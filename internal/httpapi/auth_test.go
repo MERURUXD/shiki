@@ -211,12 +211,17 @@ func TestRefreshRotates(t *testing.T) {
 		t.Fatalf("refresh returned %+v", next)
 	}
 	e.want(200, "GET", "/api/v1/me", next.AccessToken, nil, nil)
-	// The replaced pair is dead, and a refresh token works once.
-	e.want(401, "GET", "/api/v1/me", first.AccessToken, nil, nil)
+	// A refresh token works once. The old access token lives out its short
+	// lifetime so requests in flight during the refresh still succeed.
 	e.want(401, "POST", "/api/v1/auth/refresh", "", api.RefreshRequest{RefreshToken: first.RefreshToken}, nil)
+	e.want(200, "GET", "/api/v1/me", first.AccessToken, nil, nil)
 	e.want(401, "POST", "/api/v1/auth/refresh", "", api.RefreshRequest{RefreshToken: next.AccessToken}, nil)
 	// Other sessions are untouched.
 	e.want(200, "GET", "/api/v1/me", other.AccessToken, nil, nil)
+	// Logout ends the whole session, superseded access tokens included.
+	e.want(204, "POST", "/api/v1/auth/logout", next.AccessToken, nil, nil)
+	e.want(401, "GET", "/api/v1/me", first.AccessToken, nil, nil)
+	e.want(401, "POST", "/api/v1/auth/refresh", "", api.RefreshRequest{RefreshToken: next.RefreshToken}, nil)
 }
 
 func TestLogout(t *testing.T) {

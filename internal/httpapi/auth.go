@@ -36,6 +36,9 @@ func (s *server) authenticate(next http.Handler) http.Handler {
 			writeError(w, http.StatusUnauthorized, api.CodeUnauthorized, "token expired or revoked")
 			return
 		}
+		if err != nil && r.Context().Err() != nil {
+			return // client gone
+		}
 		if err != nil {
 			s.log.Error("token lookup failed", "err", err)
 			writeError(w, http.StatusInternalServerError, api.CodeInternal, "internal error")
