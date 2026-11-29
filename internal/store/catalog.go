@@ -51,11 +51,21 @@ func (db *DB) UpsertManga(ctx context.Context, src model.SourceID, m model.Manga
 }
 
 func (db *DB) Manga(ctx context.Context, id model.MangaID) (model.Manga, error) {
+	return getManga(ctx, db.r, id)
+}
+
+// querier is satisfied by *sql.DB and *sql.Tx.
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func getManga(ctx context.Context, q querier, id model.MangaID) (model.Manga, error) {
 	var m model.Manga
 	var genres string
 	var created int64
 	var fetched sql.NullInt64
-	err := db.r.QueryRowContext(ctx, `SELECT id, source_id, url, title, author, artist, description, genres,
+	err := q.QueryRowContext(ctx, `SELECT id, source_id, url, title, author, artist, description, genres,
 		status, thumbnail_url, initialized, created_at, fetched_at FROM manga WHERE id = ?`, id).Scan(
 		&m.ID, &m.SourceID, &m.URL, &m.Title, &m.Author, &m.Artist, &m.Description, &genres,
 		&m.Status, &m.ThumbnailURL, &m.Initialized, &created, &fetched)
@@ -111,7 +121,11 @@ func (db *DB) UpsertChapters(ctx context.Context, manga model.MangaID, chapters 
 
 // Chapters lists a manga's chapters in source order.
 func (db *DB) Chapters(ctx context.Context, manga model.MangaID) ([]model.Chapter, error) {
-	rows, err := db.r.QueryContext(ctx, `SELECT id, manga_id, url, name, scanlator, number, source_order,
+	return listChapters(ctx, db.r, manga)
+}
+
+func listChapters(ctx context.Context, q querier, manga model.MangaID) ([]model.Chapter, error) {
+	rows, err := q.QueryContext(ctx, `SELECT id, manga_id, url, name, scanlator, number, source_order,
 		uploaded_at, fetched_at, missing_since, coalesce(page_count, 0)
 		FROM chapter WHERE manga_id = ? ORDER BY source_order, id`, manga)
 	if err != nil {

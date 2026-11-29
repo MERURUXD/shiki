@@ -145,3 +145,52 @@ func TestOpenPathWithSpecialCharacters(t *testing.T) {
 		t.Fatalf("database not at %s: %v", path, err)
 	}
 }
+
+// TestUpgradeKeepsData builds a database at schema version 1 with data in
+// it, then opens it with the current build.
+func TestUpgradeKeepsData(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "shiki.db")
+	ms, err := loadMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ms) < 2 {
+		t.Skip("only one migration")
+	}
+	old, err := sql.Open(driverName, dsn(path, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.SetMaxOpenConns(1)
+	for _, q := range []string{
+		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL) STRICT`,
+		ms[0].sql,
+		`INSERT INTO schema_migrations VALUES (1, 0)`,
+		`INSERT INTO users (id, name, role, created_at) VALUES (1, 'alice', 'user', 0)`,
+		`INSERT INTO source (id, key, kind, name) VALUES (1, 'fake', 'plugin', 'Fake')`,
+		`INSERT INTO manga (id, source_id, url, title, created_at) VALUES (1, 1, '/m', 'M', 0)`,
+		`INSERT INTO chapter (id, manga_id, url, name, fetched_at) VALUES (1, 1, '/c', 'C', 0)`,
+		`INSERT INTO chapter_state (user_id, chapter_id, read, last_page, updated_at) VALUES (1, 1, 1, 9, 0)`,
+	} {
+		if _, err := old.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db := openAt(t, path)
+	states, err := db.ChapterStates(ctx, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := states[1]; !s.Read || s.LastPage != 9 {
+		t.Fatalf("state after upgrade = %+v", s)
+	}
+	var version int
+	if err := db.r.QueryRowContext(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != len(ms) {
+		t.Fatalf("version = %d, %v; want %d", version, err, len(ms))
+	}
+}

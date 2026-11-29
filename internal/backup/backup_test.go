@@ -1,0 +1,332 @@
+package backup
+
+import (
+	"bytes"
+	"context"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/MERURUXD/shiki/internal/backup/mihon"
+	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/store"
+)
+
+const (
+	copyID     = 6696312508930833206 // 拷贝漫画 in copy20
+	zaiID      = 524579092615598717  // 再漫画
+	unnamedSrc = 42                  // not listed in backupSources
+)
+
+var (
+	tracking = []byte{0x92, 0x01, 0x04, 0x08, 0x02, 0x10, 0x07} // field 18: a tracker record
+	prefs    = []byte{0xc2, 0x06, 0x02, 0x0a, 0x00}             // field 104
+)
+
+// fictionalBackup is a made-up backup touching every mapped field.
+func fictionalBackup() *mihon.Backup {
+	return &mihon.Backup{
+		Categories: []mihon.Category{
+			{Name: "Later", Order: 5, Flags: 4},
+			{Name: "Reading", Order: 1, Meta: map[string]string{"sukimi.shelf": "1"}, Unknown: []byte{0x18, 0x2a}},
+		},
+		Sources: []mihon.Source{{Name: "拷贝漫画", SourceID: copyID}, {Name: "再漫画", SourceID: zaiID}},
+		Meta:    map[string]string{"sukimi.later.1.7": "1700000000"},
+		Unknown: prefs,
+		Manga: []mihon.Manga{
+			{
+				Source: copyID, URL: "/comic/fiction", Title: "Fiction", Author: "A. Author", Artist: "B. Artist",
+				Description: "Made up.", Genres: []string{"热血", "冒险"}, Status: 1, ThumbnailURL: "https://img.invalid/f.jpg",
+				DateAdded: 1690000000000, Categories: []int64{1, 5}, Favorite: true, Initialized: true,
+				Meta:    map[string]string{"sukimi.reader.mode": "webtoon"},
+				Unknown: tracking,
+				Chapters: []mihon.Chapter{
+					{URL: "fiction/chapter/a", Name: "第1话", Read: true, LastPageRead: 17, DateFetch: 1690000001000,
+						DateUpload: 1680000000000, ChapterNumber: 1, SourceOrder: 1, Meta: map[string]string{"sukimi.pageBookmarks.1": "3"}},
+					{URL: "fiction/chapter/b", Name: "第2话", Scanlator: "汉化组", Bookmark: true, LastPageRead: 4,
+						DateFetch: 1690000001000, ChapterNumber: 2.5, Unknown: []byte{0x6a, 0x02, '{', '}'}},
+					{URL: "fiction/chapter/c", Name: "第3话", DateFetch: 1690000001000, ChapterNumber: 3},
+				},
+				History: []mihon.History{
+					{URL: "fiction/chapter/a", LastRead: 1700000000000, ReadDuration: 90000},
+					{URL: "fiction/chapter/b", LastRead: 1700000500000, ReadDuration: 30000},
+					{URL: "fiction/chapter/gone", LastRead: 1600000000000},
+				},
+			},
+			{
+				Source: zaiID, URL: "12345", Title: "Not in library", Favorite: false,
+				Chapters: []mihon.Chapter{{URL: "12345/1", Name: "1", Read: true, DateFetch: 1690000002000}},
+				History:  []mihon.History{{URL: "12345/1", LastRead: 1700000900000}},
+			},
+			{Source: unnamedSrc, URL: "/x", Title: "Unnamed source", Favorite: true, DateAdded: 1690000003000,
+				Chapters: []mihon.Chapter{{URL: "/x/1", Name: "1", DateFetch: 1690000003000}}},
+		},
+	}
+}
+
+type env struct {
+	ctx   context.Context
+	db    *store.DB
+	alice model.UserID
+	bob   model.UserID
+}
+
+func newEnv(t *testing.T) env {
+	t.Helper()
+	ctx := context.Background()
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "shiki.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	a, err := db.CreateUser(ctx, "alice", model.RoleUser, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := db.CreateUser(ctx, "bob", model.RoleUser, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return env{ctx, db, a.ID, b.ID}
+}
+
+func (e env) mustImport(t *testing.T, uid model.UserID, b *mihon.Backup) Report {
+	t.Helper()
+	rep, err := Import(e.ctx, e.db, uid, b, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Failed) > 0 {
+		t.Fatalf("import failures: %+v", rep.Failed)
+	}
+	return rep
+}
+
+func (e env) mustExport(t *testing.T, uid model.UserID) *mihon.Backup {
+	t.Helper()
+	b, rep, err := Export(e.ctx, e.db, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.NoMihonSource) > 0 {
+		t.Fatalf("export skipped %v", rep.NoMihonSource)
+	}
+	return b
+}
+
+// expected is what a lossless round trip must give back: the input with
+// categories renumbered the way Shiki stores them (0, 1, ... in order) and
+// history reduced to one entry per listed chapter.
+func expected() *mihon.Backup {
+	b := fictionalBackup()
+	b.Categories[0], b.Categories[1] = b.Categories[1], b.Categories[0]
+	b.Categories[0].Order, b.Categories[1].Order = 0, 1
+	b.Manga[0].Categories = []int64{0, 1}
+	b.Manga[0].History = b.Manga[0].History[:2]
+	return b
+}
+
+// byKey indexes manga by (source, URL) in canonical form: chapters and
+// history sorted by URL, empty collections as nil.
+func byKey(b *mihon.Backup) map[[2]any]mihon.Manga {
+	out := map[[2]any]mihon.Manga{}
+	for _, m := range b.Manga {
+		m.Chapters = slices.Clone(m.Chapters)
+		for i := range m.Chapters {
+			c := &m.Chapters[i]
+			c.Meta, c.Unknown = nilMap(c.Meta), emptyNil(c.Unknown)
+		}
+		slices.SortFunc(m.Chapters, func(a, b mihon.Chapter) int { return strings.Compare(a.URL, b.URL) })
+		m.History = slices.Clone(m.History)
+		for i := range m.History {
+			m.History[i].Unknown = emptyNil(m.History[i].Unknown)
+		}
+		slices.SortFunc(m.History, func(a, b mihon.History) int { return strings.Compare(a.URL, b.URL) })
+		m.Genres, m.Categories, m.Meta, m.Unknown = emptyNil(m.Genres), emptyNil(m.Categories), nilMap(m.Meta), emptyNil(m.Unknown)
+		m.Chapters, m.History = emptyNil(m.Chapters), emptyNil(m.History)
+		out[[2]any{m.Source, m.URL}] = m
+	}
+	return out
+}
+
+func emptyNil[S ~[]E, E any](v S) S {
+	if len(v) == 0 {
+		return nil
+	}
+	return v
+}
+
+func nilMap(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	return m
+}
+
+func chapter(m mihon.Manga, url string) mihon.Chapter {
+	for _, c := range m.Chapters {
+		if c.URL == url {
+			return c
+		}
+	}
+	return mihon.Chapter{}
+}
+
+func TestRoundTripKeepsEverything(t *testing.T) {
+	e := newEnv(t)
+	rep := e.mustImport(t, e.alice, fictionalBackup())
+	if rep.Manga != 3 || rep.Chapters != 5 || rep.OrphanHistory != 1 || rep.UnknownCategory != 0 {
+		t.Fatalf("report = %+v", rep)
+	}
+	got, want := e.mustExport(t, e.alice), expected()
+
+	if !reflect.DeepEqual(got.Categories, want.Categories) {
+		t.Errorf("categories:\n got %+v\nwant %+v", got.Categories, want.Categories)
+	}
+	if !reflect.DeepEqual(got.Meta, want.Meta) || !bytes.Equal(got.Unknown, want.Unknown) {
+		t.Errorf("backup meta/unknown: got %v %x", got.Meta, got.Unknown)
+	}
+	gm, wm := byKey(got), byKey(want)
+	if len(gm) != len(wm) {
+		t.Fatalf("exported %d manga, want %d", len(gm), len(wm))
+	}
+	for k, w := range wm {
+		g := gm[k]
+		if !reflect.DeepEqual(g, w) {
+			t.Errorf("manga %v:\n got %+v\nwant %+v", k, g, w)
+		}
+	}
+	names := map[int64]string{}
+	for _, s := range got.Sources {
+		names[s.SourceID] = s.Name
+	}
+	if names[copyID] != "拷贝漫画" || names[unnamedSrc] != "Mihon 42" {
+		t.Errorf("sources = %v", got.Sources)
+	}
+}
+
+func TestImportTwiceChangesNothing(t *testing.T) {
+	e := newEnv(t)
+	e.mustImport(t, e.alice, fictionalBackup())
+	once := e.mustExport(t, e.alice)
+	e.mustImport(t, e.alice, fictionalBackup())
+	twice := e.mustExport(t, e.alice)
+	if !reflect.DeepEqual(once, twice) {
+		t.Fatal("second import changed the data (history durations doubled, categories duplicated, ...)")
+	}
+}
+
+func TestImportNeverLosesProgress(t *testing.T) {
+	e := newEnv(t)
+	e.mustImport(t, e.alice, fictionalBackup())
+
+	// An older backup: chapter a unread at page 2, chapter c read.
+	older := fictionalBackup()
+	m := &older.Manga[0]
+	m.Chapters[0].Read, m.Chapters[0].LastPageRead = false, 2
+	m.Chapters[2].Read = true
+	m.History = []mihon.History{{URL: "fiction/chapter/a", LastRead: 1500000000000}}
+	e.mustImport(t, e.alice, older)
+
+	got := byKey(e.mustExport(t, e.alice))[[2]any{int64(copyID), "/comic/fiction"}]
+	a, c := chapter(got, "fiction/chapter/a"), chapter(got, "fiction/chapter/c")
+	if !a.Read || a.LastPageRead != 17 {
+		t.Errorf("chapter a = %+v, want still read at page 17", a)
+	}
+	if !c.Read {
+		t.Error("chapter c not marked read by the second backup")
+	}
+	if got.History[0].LastRead != 1700000000000 {
+		t.Errorf("last read went back to %d", got.History[0].LastRead)
+	}
+}
+
+func TestUsersImportIndependently(t *testing.T) {
+	e := newEnv(t)
+	e.mustImport(t, e.alice, fictionalBackup())
+
+	other := &mihon.Backup{Manga: []mihon.Manga{{
+		Source: copyID, URL: "/comic/fiction", Title: "Different title", Favorite: true,
+		Chapters: []mihon.Chapter{{URL: "fiction/chapter/a", Name: "renamed"}},
+	}}}
+	e.mustImport(t, e.bob, other)
+
+	bob := e.mustExport(t, e.bob)
+	if len(bob.Manga) != 1 || len(bob.Categories) != 0 || bob.Meta != nil || bob.Unknown != nil {
+		t.Fatalf("bob sees alice's data: %+v", bob)
+	}
+	m := byKey(bob)[[2]any{int64(copyID), "/comic/fiction"}]
+	if m.Title != "Fiction" || m.Unknown != nil || m.Meta != nil {
+		t.Errorf("bob's manga = %+v; want shared title kept, no residue or meta of alice", m)
+	}
+	if c := chapter(m, "fiction/chapter/a"); c.Read || c.Name != "第1话" {
+		t.Errorf("bob's chapter = %+v", c)
+	}
+	alice := byKey(e.mustExport(t, e.alice))[[2]any{int64(copyID), "/comic/fiction"}]
+	if !bytes.Equal(alice.Unknown, tracking) {
+		t.Error("alice's residue changed by bob's import")
+	}
+}
+
+func TestValidateListsSourcesWithoutPlugin(t *testing.T) {
+	e := newEnv(t)
+	missing, err := Validate(e.ctx, e.db, fictionalBackup())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(missing) != 3 {
+		t.Fatalf("missing = %+v", missing)
+	}
+	got := map[int64]MissingSource{}
+	for _, m := range missing {
+		got[m.MihonID] = m
+	}
+	if got[copyID].Name != "拷贝漫画" || got[copyID].MangaCount != 1 {
+		t.Errorf("copy source = %+v", got[copyID])
+	}
+
+	// A plugin source answering to the Mihon id is not missing.
+	e.mustImport(t, e.alice, fictionalBackup())
+	if _, err := e.db.UpsertSource(e.ctx, model.Source{Key: store.ForeignSourceKey(zaiID), Kind: model.SourcePlugin, Name: "再漫画"}); err != nil {
+		t.Fatal(err)
+	}
+	missing, _ = Validate(e.ctx, e.db, fictionalBackup())
+	for _, m := range missing {
+		if m.MihonID == zaiID {
+			t.Error("source served by a plugin still reported missing")
+		}
+	}
+}
+
+// BenchmarkImport imports a made-up library of 500 manga with 100 read
+// chapters each.
+func BenchmarkImport(b *testing.B) {
+	big := &mihon.Backup{}
+	for i := range 500 {
+		m := mihon.Manga{Source: copyID, URL: "/comic/" + strconv.Itoa(i), Title: "M" + strconv.Itoa(i), Favorite: true}
+		for j := range 100 {
+			url := m.URL + "/" + strconv.Itoa(j)
+			m.Chapters = append(m.Chapters, mihon.Chapter{URL: url, Name: strconv.Itoa(j), Read: true, ChapterNumber: float32(j)})
+			m.History = append(m.History, mihon.History{URL: url, LastRead: 1700000000000 + int64(j), ReadDuration: 1000})
+		}
+		big.Manga = append(big.Manga, m)
+	}
+	b.StopTimer()
+	for range b.N {
+		ctx := context.Background()
+		db, err := store.Open(ctx, filepath.Join(b.TempDir(), "shiki.db"))
+		if err != nil {
+			b.Fatal(err)
+		}
+		u, _ := db.CreateUser(ctx, "alice", model.RoleUser, "")
+		b.StartTimer()
+		if _, err := Import(ctx, db, u.ID, big, nil); err != nil {
+			b.Fatal(err)
+		}
+		b.StopTimer()
+		db.Close()
+	}
+}
