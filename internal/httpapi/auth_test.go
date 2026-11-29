@@ -1,0 +1,341 @@
+package httpapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/auth"
+	"github.com/MERURUXD/shiki/internal/store"
+)
+
+func TestMain(m *testing.M) {
+	auth.Iterations = 1000
+	os.Exit(m.Run())
+}
+
+const testSetupToken = "setup-token-for-tests"
+
+type env struct {
+	t   *testing.T
+	db  *store.DB
+	url string
+	log *syncBuffer
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func newEnv(t *testing.T, mutate func(*Config)) *env {
+	t.Helper()
+	db, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "shiki.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	e := &env{t: t, db: db, log: &syncBuffer{}}
+	cfg := Config{DB: db, Version: "test", SetupToken: testSetupToken, Log: slog.New(slog.NewTextHandler(e.log, nil))}
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	ts := httptest.NewServer(New(cfg))
+	t.Cleanup(ts.Close)
+	e.url = ts.URL
+	return e
+}
+
+// call sends body as JSON and decodes a 2xx response into out, or an error
+// response into *api.Error when out is one.
+func (e *env) call(method, path, token string, body, out any) int {
+	e.t.Helper()
+	var rd io.Reader
+	switch b := body.(type) {
+	case nil:
+	case string:
+		rd = strings.NewReader(b)
+	default:
+		buf, _ := json.Marshal(b)
+		rd = bytes.NewReader(buf)
+	}
+	req, err := http.NewRequest(method, e.url+path, rd)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 400 {
+		var ae api.Error
+		if err := json.Unmarshal(data, &ae); err != nil || ae.Code == "" {
+			e.t.Fatalf("%s %s: %d with non-JSON error body %q", method, path, resp.StatusCode, data)
+		}
+		if p, ok := out.(*api.Error); ok {
+			*p = ae
+		}
+		return resp.StatusCode
+	}
+	if out != nil && len(data) > 0 {
+		if err := json.Unmarshal(data, out); err != nil {
+			e.t.Fatalf("%s %s: decode %q: %v", method, path, data, err)
+		}
+	}
+	return resp.StatusCode
+}
+
+func (e *env) want(status int, method, path, token string, body, out any) {
+	e.t.Helper()
+	if got := e.call(method, path, token, body, out); got != status {
+		e.t.Fatalf("%s %s: status %d, want %d", method, path, got, status)
+	}
+}
+
+// setupAdmin claims the server and returns the admin's session.
+func (e *env) setupAdmin() api.Session {
+	e.t.Helper()
+	var s api.Session
+	e.want(200, "POST", "/api/v1/auth/setup", "", map[string]string{"name": "admin", "password": "admin-pass-1", "setupToken": testSetupToken}, &s)
+	return s
+}
+
+func (e *env) login(name, password string) api.Session {
+	e.t.Helper()
+	var s api.Session
+	e.want(200, "POST", "/api/v1/auth/login", "", api.Credentials{Name: name, Password: password}, &s)
+	return s
+}
+
+func TestSetup(t *testing.T) {
+	e := newEnv(t, nil)
+	var info api.ServerInfo
+	e.want(200, "GET", "/api/v1/info", "", nil, &info)
+	if !info.AuthRequired || !info.SetupRequired {
+		t.Fatalf("fresh server info = %+v", info)
+	}
+
+	creds := map[string]string{"name": "admin", "password": "admin-pass-1"}
+	e.want(403, "POST", "/api/v1/auth/setup", "", creds, nil)
+	creds["setupToken"] = "wrong"
+	e.want(403, "POST", "/api/v1/auth/setup", "", creds, nil)
+	creds["setupToken"] = testSetupToken
+	creds["password"] = "short"
+	e.want(400, "POST", "/api/v1/auth/setup", "", creds, nil)
+
+	s := e.setupAdmin()
+	if s.User.Role != "admin" || s.AccessToken == "" || s.RefreshToken == "" || s.ExpiresIn != 900 {
+		t.Fatalf("setup session = %+v", s)
+	}
+	var me api.User
+	e.want(200, "GET", "/api/v1/me", s.AccessToken, nil, &me)
+	if me.Name != "admin" {
+		t.Fatalf("me = %+v", me)
+	}
+
+	// The token is single-use in effect: a claimed server stays claimed.
+	creds["name"], creds["password"] = "intruder", "intruder-pass"
+	e.want(409, "POST", "/api/v1/auth/setup", "", creds, nil)
+	e.want(200, "GET", "/api/v1/info", "", nil, &info)
+	if info.SetupRequired {
+		t.Fatal("setup still required after setup")
+	}
+}
+
+func TestSetupDisabledWithoutToken(t *testing.T) {
+	e := newEnv(t, func(c *Config) { c.SetupToken = "" })
+	e.want(403, "POST", "/api/v1/auth/setup", "", map[string]string{"name": "admin", "password": "admin-pass-1", "setupToken": ""}, nil)
+}
+
+func TestLogin(t *testing.T) {
+	e := newEnv(t, nil)
+	e.setupAdmin()
+
+	var ae api.Error
+	e.want(401, "POST", "/api/v1/auth/login", "", api.Credentials{Name: "admin", Password: "wrong-pass"}, &ae)
+	wrongPassword := ae.Message
+	e.want(401, "POST", "/api/v1/auth/login", "", api.Credentials{Name: "nobody", Password: "wrong-pass"}, &ae)
+	if ae.Message != wrongPassword {
+		t.Fatalf("unknown name and wrong password give different errors: %q vs %q", ae.Message, wrongPassword)
+	}
+	// Names are unique regardless of case, so they log in regardless of case.
+	e.want(200, "POST", "/api/v1/auth/login", "", api.Credentials{Name: "ADMIN", Password: "admin-pass-1"}, nil)
+
+	s := e.login("admin", "admin-pass-1")
+	e.want(200, "GET", "/api/v1/me", s.AccessToken, nil, nil)
+
+	for _, bad := range []string{"", "garbage", "shk_a_forged", s.RefreshToken} {
+		e.want(401, "GET", "/api/v1/me", bad, nil, nil)
+	}
+}
+
+func TestRefreshRotates(t *testing.T) {
+	e := newEnv(t, nil)
+	first := e.setupAdmin()
+	other := e.login("admin", "admin-pass-1")
+
+	var next api.Session
+	e.want(200, "POST", "/api/v1/auth/refresh", "", api.RefreshRequest{RefreshToken: first.RefreshToken}, &next)
+	if next.AccessToken == first.AccessToken || next.RefreshToken == first.RefreshToken || next.User.Name != "admin" {
+		t.Fatalf("refresh returned %+v", next)
+	}
+	e.want(200, "GET", "/api/v1/me", next.AccessToken, nil, nil)
+	// The replaced pair is dead, and a refresh token works once.
+	e.want(401, "GET", "/api/v1/me", first.AccessToken, nil, nil)
+	e.want(401, "POST", "/api/v1/auth/refresh", "", api.RefreshRequest{RefreshToken: first.RefreshToken}, nil)
+	e.want(401, "POST", "/api/v1/auth/refresh", "", api.RefreshRequest{RefreshToken: next.AccessToken}, nil)
+	// Other sessions are untouched.
+	e.want(200, "GET", "/api/v1/me", other.AccessToken, nil, nil)
+}
+
+func TestLogout(t *testing.T) {
+	e := newEnv(t, nil)
+	a := e.setupAdmin()
+	b := e.login("admin", "admin-pass-1")
+	e.want(204, "POST", "/api/v1/auth/logout", a.AccessToken, nil, nil)
+	e.want(401, "GET", "/api/v1/me", a.AccessToken, nil, nil)
+	e.want(401, "POST", "/api/v1/auth/refresh", "", api.RefreshRequest{RefreshToken: a.RefreshToken}, nil)
+	e.want(200, "GET", "/api/v1/me", b.AccessToken, nil, nil)
+}
+
+func TestExpiredTokens(t *testing.T) {
+	e := newEnv(t, func(c *Config) { c.AccessTTL, c.RefreshTTL = -time.Second, -time.Second })
+	s := e.setupAdmin()
+	e.want(401, "GET", "/api/v1/me", s.AccessToken, nil, nil)
+	e.want(401, "POST", "/api/v1/auth/refresh", "", api.RefreshRequest{RefreshToken: s.RefreshToken}, nil)
+}
+
+func TestUserManagement(t *testing.T) {
+	e := newEnv(t, nil)
+	admin := e.setupAdmin().AccessToken
+
+	var u api.User
+	e.want(201, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "reader", Password: "reader-pass", Role: "user"}, &u)
+	if u.Role != "user" || u.IsLocal {
+		t.Fatalf("created %+v", u)
+	}
+	e.want(409, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "READER", Password: "reader-pass", Role: "user"}, nil)
+	e.want(400, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "local", Password: "reader-pass", Role: "user"}, nil)
+	e.want(400, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "x", Password: "reader-pass", Role: "root"}, nil)
+	e.want(400, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: " x", Password: "reader-pass", Role: "user"}, nil)
+
+	reader := e.login("reader", "reader-pass").AccessToken
+	e.want(403, "GET", "/api/v1/users", reader, nil, nil)
+	e.want(403, "POST", "/api/v1/users", reader, api.CreateUserRequest{Name: "y", Password: "reader-pass", Role: "admin"}, nil)
+
+	var users []api.User
+	e.want(200, "GET", "/api/v1/users", admin, nil, &users)
+	if len(users) != 2 {
+		t.Fatalf("users = %+v", users)
+	}
+
+	// An admin reset ends the user's sessions.
+	e.want(204, "PUT", "/api/v1/users/"+itoa(u.ID)+"/password", admin, api.SetPasswordRequest{Password: "reset-pass-1"}, nil)
+	e.want(401, "GET", "/api/v1/me", reader, nil, nil)
+	reader = e.login("reader", "reset-pass-1").AccessToken
+
+	e.want(400, "DELETE", "/api/v1/users/"+itoa(users[0].ID), admin, nil, nil) // self
+	e.want(204, "DELETE", "/api/v1/users/"+itoa(u.ID), admin, nil, nil)
+	e.want(404, "DELETE", "/api/v1/users/"+itoa(u.ID), admin, nil, nil)
+	e.want(401, "GET", "/api/v1/me", reader, nil, nil)
+	e.want(400, "DELETE", "/api/v1/users/abc", admin, nil, nil)
+}
+
+func TestChangeOwnPassword(t *testing.T) {
+	e := newEnv(t, nil)
+	s := e.setupAdmin()
+	e.want(403, "PUT", "/api/v1/me/password", s.AccessToken, api.SetPasswordRequest{CurrentPassword: "wrong-pass", Password: "new-pass-12"}, nil)
+	e.want(400, "PUT", "/api/v1/me/password", s.AccessToken, api.SetPasswordRequest{CurrentPassword: "admin-pass-1", Password: "short"}, nil)
+	e.want(204, "PUT", "/api/v1/me/password", s.AccessToken, api.SetPasswordRequest{CurrentPassword: "admin-pass-1", Password: "new-pass-12"}, nil)
+	e.want(401, "GET", "/api/v1/me", s.AccessToken, nil, nil)
+	e.want(401, "POST", "/api/v1/auth/login", "", api.Credentials{Name: "admin", Password: "admin-pass-1"}, nil)
+	e.login("admin", "new-pass-12")
+}
+
+func TestEmbeddedMode(t *testing.T) {
+	var e *env
+	e = newEnv(t, func(c *Config) {
+		u, err := c.DB.EnsureLocalUser(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.LocalUser = &u
+	})
+	var info api.ServerInfo
+	e.want(200, "GET", "/api/v1/info", "", nil, &info)
+	if info.AuthRequired || info.SetupRequired {
+		t.Fatalf("embedded info = %+v", info)
+	}
+	var me api.User
+	e.want(200, "GET", "/api/v1/me", "", nil, &me)
+	if !me.IsLocal || me.Role != "admin" || me.Name != "local" {
+		t.Fatalf("embedded me = %+v", me)
+	}
+	e.want(400, "POST", "/api/v1/auth/login", "", api.Credentials{Name: "local", Password: "whatever-1"}, nil)
+	e.want(400, "PUT", "/api/v1/me/password", "", api.SetPasswordRequest{CurrentPassword: "", Password: "new-pass-12"}, nil)
+}
+
+func TestRequestErrors(t *testing.T) {
+	e := newEnv(t, nil)
+	e.want(404, "GET", "/api/v1/nope", "", nil, nil)
+	e.want(405, "GET", "/api/v1/auth/login", "", nil, nil)
+	e.want(400, "POST", "/api/v1/auth/login", "", `{"name":"a","password":"b","extra":1}`, nil)
+	e.want(400, "POST", "/api/v1/auth/login", "", `{`, nil)
+	e.want(413, "POST", "/api/v1/auth/login", "", `{"name":"`+strings.Repeat("a", maxJSONBody)+`"}`, nil)
+}
+
+// TestSecretsStayOutOfLogs runs a full flow and checks that no password or
+// token reaches the log, even when requests fail.
+func TestSecretsStayOutOfLogs(t *testing.T) {
+	e := newEnv(t, nil)
+	s := e.setupAdmin()
+	e.login("admin", "admin-pass-1")
+	e.call("POST", "/api/v1/auth/login", "", api.Credentials{Name: "admin", Password: "wrong-pass-9"}, nil)
+	e.call("GET", "/api/v1/me", "shk_a_forged-token-value", nil, nil)
+	var next api.Session
+	e.want(200, "POST", "/api/v1/auth/refresh", "", api.RefreshRequest{RefreshToken: s.RefreshToken}, &next)
+	e.db.Close() // force internal errors on the following requests
+	e.call("GET", "/api/v1/me", next.AccessToken, nil, nil)
+	e.call("POST", "/api/v1/auth/login", "", api.Credentials{Name: "admin", Password: "admin-pass-1"}, nil)
+
+	logs := e.log.String()
+	if !strings.Contains(logs, "level=ERROR") {
+		t.Fatalf("expected internal errors to be logged, got %q", logs)
+	}
+	for _, secret := range []string{"admin-pass-1", "wrong-pass-9", testSetupToken, "forged-token-value", s.AccessToken, s.RefreshToken, next.AccessToken, next.RefreshToken} {
+		if strings.Contains(logs, secret) {
+			t.Fatalf("log contains a secret: %q", logs)
+		}
+	}
+}
+
+func itoa(n int64) string { return strconv.FormatInt(n, 10) }

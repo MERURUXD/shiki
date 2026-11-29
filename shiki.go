@@ -8,32 +8,53 @@ package shiki
 
 import (
 	"context"
-	"encoding/json"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 
+	"github.com/MERURUXD/shiki/internal/httpapi"
 	"github.com/MERURUXD/shiki/internal/store"
 )
+
+// Version is set at build time with -ldflags "-X github.com/MERURUXD/shiki.Version=…".
+var Version = "dev"
 
 // Options configures a Server.
 type Options struct {
 	// DataDir holds the database, image cache and downloads. It is created
 	// if missing.
 	DataDir string
+
+	// Embedded serves every request as the implicit local user, without
+	// login. The handler must then be reachable only in process (see
+	// package client); never serve it on a network listener.
+	Embedded bool
+
+	Log *slog.Logger
 }
 
 // Server owns all state of one Shiki instance.
 type Server struct {
-	db  *store.DB
-	mux *http.ServeMux
+	db      *store.DB
+	handler http.Handler
 }
+
+// SetupTokenFile is the file in DataDir holding the one-time token that
+// first-run setup requires. It exists only while no account does.
+const SetupTokenFile = "setup-token"
 
 // New opens the data directory and creates a Server. Call Close when done.
 func New(ctx context.Context, opts Options) (*Server, error) {
 	if opts.DataDir == "" {
 		return nil, errors.New("shiki: DataDir is required")
+	}
+	log := opts.Log
+	if log == nil {
+		log = slog.Default()
 	}
 	if err := os.MkdirAll(opts.DataDir, 0o700); err != nil {
 		return nil, err
@@ -42,19 +63,70 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{db: db, mux: http.NewServeMux()}
-	s.mux.HandleFunc("GET /api/v1/health", s.health)
-	return s, nil
+	cfg := httpapi.Config{DB: db, Version: Version, Log: log}
+	if opts.Embedded {
+		u, err := db.EnsureLocalUser(ctx)
+		if err != nil {
+			db.Close()
+			return nil, err
+		}
+		cfg.LocalUser = &u
+	} else if cfg.SetupToken, err = prepareSetup(ctx, db, opts.DataDir, log); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Server{db: db, handler: httpapi.New(cfg)}, nil
 }
 
-// Handler returns the HTTP API. Embedding hosts may serve it on a loopback
-// listener or call it in-process through a RoundTripper.
-func (s *Server) Handler() http.Handler { return s.mux }
+// prepareSetup writes a fresh setup token while the server has no account,
+// and removes a stale one otherwise. Reading the file proves access to the
+// machine, which is what claiming a new server should require.
+func prepareSetup(ctx context.Context, db *store.DB, dir string, log *slog.Logger) (string, error) {
+	path := filepath.Join(dir, SetupTokenFile)
+	users, err := db.Users(ctx)
+	if err != nil {
+		return "", err
+	}
+	if len(users) > 0 {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		return "", nil
+	}
+	b := make([]byte, 18)
+	rand.Read(b)
+	token := base64.RawURLEncoding.EncodeToString(b)
+	if err := writeFileAtomic(path, []byte(token+"\n"), 0o600); err != nil {
+		return "", err
+	}
+	log.Info("no account yet; first-run setup needs the token in the data directory", "file", path)
+	return token, nil
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, err = f.Write(data)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Chmod(tmp, perm)
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
+}
+
+// Handler returns the HTTP API.
+func (s *Server) Handler() http.Handler { return s.handler }
 
 // Close releases resources held by the Server.
 func (s *Server) Close() error { return s.db.Close() }
-
-func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
-}

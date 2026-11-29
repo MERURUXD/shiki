@@ -2,12 +2,99 @@ package shiki
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/auth"
 )
+
+func TestMain(m *testing.M) {
+	auth.Iterations = 1000
+	os.Exit(m.Run())
+}
+
+func open(t *testing.T, opts Options) *Server {
+	t.Helper()
+	s, err := New(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func serve(t *testing.T, s *Server, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+	return rec
+}
+
+func TestSetupTokenLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	tokenPath := filepath.Join(dir, SetupTokenFile)
+
+	s := open(t, Options{DataDir: dir})
+	raw, err := os.ReadFile(tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := strings.TrimSpace(string(raw))
+	body, _ := json.Marshal(map[string]string{"name": "admin", "password": "admin-pass-1", "setupToken": token})
+	if rec := serve(t, s, "POST", "/api/v1/auth/setup", string(body)); rec.Code != 200 {
+		t.Fatalf("setup: %d %s", rec.Code, rec.Body)
+	}
+	s.Close()
+
+	// Once an account exists the token is gone for good.
+	s = open(t, Options{DataDir: dir})
+	defer s.Close()
+	if _, err := os.Stat(tokenPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("setup token still present: %v", err)
+	}
+	var info api.ServerInfo
+	json.NewDecoder(serve(t, s, "GET", "/api/v1/info", "").Body).Decode(&info)
+	if info.SetupRequired || !info.AuthRequired {
+		t.Fatalf("info = %+v", info)
+	}
+}
+
+func TestSetupTokenChangesPerStart(t *testing.T) {
+	dir := t.TempDir()
+	read := func() string {
+		b, err := os.ReadFile(filepath.Join(dir, SetupTokenFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	open(t, Options{DataDir: dir}).Close()
+	first := read()
+	open(t, Options{DataDir: dir}).Close()
+	if read() == first {
+		t.Fatal("setup token reused across starts")
+	}
+}
+
+func TestEmbedded(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, Options{DataDir: dir, Embedded: true})
+	defer s.Close()
+	if _, err := os.Stat(filepath.Join(dir, SetupTokenFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("embedded mode wrote a setup token: %v", err)
+	}
+	rec := serve(t, s, "GET", "/api/v1/me", "")
+	var me api.User
+	if err := json.NewDecoder(rec.Body).Decode(&me); err != nil || rec.Code != http.StatusOK || !me.IsLocal {
+		t.Fatalf("me: %d %+v %v", rec.Code, me, err)
+	}
+}
 
 func TestNewRequiresDataDir(t *testing.T) {
 	if _, err := New(context.Background(), Options{}); err == nil {
@@ -16,15 +103,9 @@ func TestNewRequiresDataDir(t *testing.T) {
 }
 
 func TestHealth(t *testing.T) {
-	s, err := New(context.Background(), Options{DataDir: filepath.Join(t.TempDir(), "data")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-
-	rec := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/health", nil))
-
+	s := open(t, Options{DataDir: filepath.Join(t.TempDir(), "data")})
+	defer s.Close()
+	rec := serve(t, s, http.MethodGet, "/api/v1/health", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
