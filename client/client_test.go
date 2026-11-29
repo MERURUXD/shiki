@@ -1,0 +1,285 @@
+package client_test
+
+import (
+	"bytes"
+	"context"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/MERURUXD/shiki"
+	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/client"
+	"github.com/MERURUXD/shiki/internal/auth"
+	"github.com/MERURUXD/shiki/internal/backup/mihon"
+)
+
+func TestMain(m *testing.M) {
+	auth.Iterations = 1000
+	os.Exit(m.Run())
+}
+
+func newServer(t *testing.T, embedded bool) (*shiki.Server, string) {
+	t.Helper()
+	dir := t.TempDir()
+	s, err := shiki.New(context.Background(), shiki.Options{DataDir: dir, Embedded: embedded})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s, dir
+}
+
+// transports runs fn against a standalone server over TCP and in process,
+// and against an embedded server in process. connect returns a new client
+// of the server; login, nil in embedded mode, claims it as the admin.
+func transports(t *testing.T, fn func(t *testing.T, connect func() *client.Client, login func(*client.Client))) {
+	setup := func(dir string) func(*client.Client) {
+		return func(c *client.Client) {
+			t.Helper()
+			tok, err := os.ReadFile(filepath.Join(dir, shiki.SetupTokenFile))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Setup(context.Background(), "admin", "admin-pass-1", strings.TrimSpace(string(tok))); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	t.Run("tcp", func(t *testing.T) {
+		s, dir := newServer(t, false)
+		ts := httptest.NewServer(s.Handler())
+		t.Cleanup(ts.Close)
+		fn(t, func() *client.Client { return client.New(ts.URL, ts.Client()) }, setup(dir))
+	})
+	t.Run("in-process", func(t *testing.T) {
+		s, dir := newServer(t, false)
+		fn(t, func() *client.Client { return client.NewInProcess(s.Handler()) }, setup(dir))
+	})
+	t.Run("embedded", func(t *testing.T) {
+		s, _ := newServer(t, true)
+		fn(t, func() *client.Client { return client.NewInProcess(s.Handler()) }, nil)
+	})
+}
+
+func must[T any](t *testing.T) func(T, error) T {
+	return func(v T, err error) T {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+}
+
+func fictionalBackup(t *testing.T) []byte {
+	b := &mihon.Backup{
+		Categories: []mihon.Category{{Name: "收藏", Order: 0}},
+		Sources:    []mihon.Source{{Name: "虚构源", SourceID: 42}},
+		Meta:       map[string]string{"sukimi.theme": "dark"},
+	}
+	for i, title := range []string{"甲", "乙"} {
+		m := mihon.Manga{Source: 42, URL: "/comic/" + title, Title: title, Favorite: true, DateAdded: int64(1_700_000_000_000 + i)}
+		for n := range 3 {
+			m.Chapters = append(m.Chapters, mihon.Chapter{URL: m.URL + "/" + string(rune('1'+n)), Name: "话", ChapterNumber: float32(n + 1), SourceOrder: int64(2 - n)})
+		}
+		m.Chapters[0].Read = true
+		m.History = []mihon.History{{URL: m.Chapters[0].URL, LastRead: int64(1_700_000_100_000 + i)}}
+		if i == 0 {
+			m.Categories = []int64{0}
+		}
+		b.Manga = append(b.Manga, m)
+	}
+	var buf bytes.Buffer
+	if err := mihon.Encode(&buf, b); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// TestContract runs one user's whole workflow over every transport.
+func TestContract(t *testing.T) {
+	transports(t, func(t *testing.T, connect func() *client.Client, login func(*client.Client)) {
+		ctx := context.Background()
+		c := connect()
+		info := must[api.ServerInfo](t)(c.Info(ctx))
+		if info.AuthRequired != (login != nil) || info.SetupRequired != (login != nil) {
+			t.Fatalf("info = %+v", info)
+		}
+		if login != nil {
+			if _, err := c.Me(ctx); !client.IsCode(err, api.CodeUnauthorized) {
+				t.Fatalf("unauthenticated me: %v", err)
+			}
+			login(c)
+		}
+		me := must[api.User](t)(c.Me(ctx))
+		if me.Role != "admin" {
+			t.Fatalf("me = %+v", me)
+		}
+
+		// Seed through a backup import, followed on the event stream.
+		evCtx, stop := context.WithCancel(ctx)
+		defer stop()
+		events := must[<-chan api.Event](t)(c.Events(evCtx))
+		file := fictionalBackup(t)
+		v := must[api.BackupValidation](t)(c.ValidateBackup(ctx, file))
+		if len(v.MissingSources) != 1 || v.MissingSources[0].MihonID != 42 {
+			t.Fatalf("validation = %+v", v)
+		}
+		job := must[api.Job](t)(c.ImportBackup(ctx, file))
+		deadline := time.After(10 * time.Second)
+		for job.State == api.JobRunning {
+			select {
+			case ev, ok := <-events:
+				if !ok {
+					t.Fatal("event stream closed")
+				}
+				if ev.Type == api.EventJob && ev.Job.ID == job.ID {
+					job = *ev.Job
+				}
+			case <-deadline:
+				t.Fatal("import did not finish")
+			}
+		}
+		if job.State != api.JobSucceeded {
+			t.Fatalf("job = %+v", job)
+		}
+		if got := must[api.Job](t)(c.Job(ctx, job.ID)); got.State != api.JobSucceeded || len(must[[]api.Job](t)(c.Jobs(ctx))) != 1 {
+			t.Fatalf("job lookup = %+v", got)
+		}
+
+		lib := must[api.Library](t)(c.Library(ctx))
+		if len(lib.Entries) != 2 || len(lib.Categories) != 1 {
+			t.Fatalf("library = %+v", lib)
+		}
+		first := lib.Entries[0] // newest first: 乙
+		if first.Manga.Title != "乙" || first.UnreadCount != 2 || len(first.Categories) != 0 {
+			t.Fatalf("first entry = %+v", first)
+		}
+
+		cat := must[api.Category](t)(c.CreateCategory(ctx, "新分类"))
+		must[api.Category](t)(c.UpdateCategory(ctx, cat.ID, api.CategoryPatch{Name: ptr("改名")}))
+		if err := c.ReorderCategories(ctx, []int64{cat.ID, lib.Categories[0].ID}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.SetMangaCategories(ctx, first.Manga.ID, []int64{cat.ID}); err != nil {
+			t.Fatal(err)
+		}
+		cats := must[[]api.Category](t)(c.Categories(ctx))
+		if len(cats) != 2 || cats[0].Name != "改名" {
+			t.Fatalf("categories = %+v", cats)
+		}
+
+		d := must[api.MangaDetail](t)(c.Manga(ctx, first.Manga.ID))
+		if len(d.Chapters) != 3 || d.Categories[0] != cat.ID {
+			t.Fatalf("detail = %+v", d)
+		}
+		at := time.Date(2026, 7, 1, 8, 0, 0, 0, time.UTC)
+		last := d.Chapters[len(d.Chapters)-1].ID
+		if err := c.PatchChapters(ctx, api.PatchChapters{ChapterIDs: []int64{last}, Read: ptr(true), LastPage: ptr(9), ReadAt: &at}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.PatchChapters(ctx, api.PatchChapters{ChapterIDs: []int64{999999}, Read: ptr(true)}); !client.IsCode(err, api.CodeNotFound) {
+			t.Fatalf("patching a missing chapter: %v", err)
+		}
+
+		h := must[api.HistoryPage](t)(c.History(ctx, "", 1))
+		if len(h.Entries) != 1 || h.Entries[0].Chapter.ID != last || h.Next == "" {
+			t.Fatalf("history page 1 = %+v", h)
+		}
+		h = must[api.HistoryPage](t)(c.History(ctx, h.Next, 5))
+		if len(h.Entries) != 1 || h.Entries[0].Manga.Title != "甲" || h.Next != "" {
+			t.Fatalf("history page 2 = %+v", h)
+		}
+
+		meta := must[[]api.MetaEntry](t)(c.Meta(ctx, "global", nil, "sukimi."))
+		if len(meta) != 1 || meta[0].Value != "dark" {
+			t.Fatalf("imported meta = %+v", meta)
+		}
+		target := first.Manga.ID
+		if err := c.SetMeta(ctx, api.MetaEntry{MetaKey: api.MetaKey{Scope: "manga", Target: target, Key: "reader.mode"}, Value: "webtoon"}); err != nil {
+			t.Fatal(err)
+		}
+		if got := must[[]api.MetaEntry](t)(c.Meta(ctx, "manga", &target, "")); len(got) != 1 {
+			t.Fatalf("manga meta = %+v", got)
+		}
+		if err := c.DeleteMeta(ctx, api.MetaKey{Scope: "manga", Target: target, Key: "reader.mode"}); err != nil {
+			t.Fatal(err)
+		}
+
+		var exported bytes.Buffer
+		if skipped, err := c.ExportBackup(ctx, &exported); err != nil || skipped != 0 {
+			t.Fatalf("export: %d, %v", skipped, err)
+		}
+		out, err := mihon.Decode(&exported, 1<<20)
+		if err != nil || len(out.Manga) != 2 {
+			t.Fatalf("exported %v manga: %v", len(out.Manga), err)
+		}
+
+		if err := c.RemoveFromLibrary(ctx, first.Manga.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.AddToLibrary(ctx, first.Manga.ID); err != nil {
+			t.Fatal(err)
+		}
+		d = must[api.MangaDetail](t)(c.Manga(ctx, first.Manga.ID))
+		if !d.Chapters[len(d.Chapters)-1].State.Read {
+			t.Fatal("progress lost on remove and re-add")
+		}
+		if err := c.DeleteCategory(ctx, cat.ID); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func ptr[T any](v T) *T { return &v }
+
+func TestAccounts(t *testing.T) {
+	transports(t, func(t *testing.T, connect func() *client.Client, login func(*client.Client)) {
+		if login == nil {
+			t.Skip("embedded mode has no accounts")
+		}
+		ctx := context.Background()
+		c := connect()
+		login(c)
+		u := must[api.User](t)(c.CreateUser(ctx, api.CreateUserRequest{Name: "reader", Password: "reader-pass", Role: "user"}))
+		if _, err := c.CreateUser(ctx, api.CreateUserRequest{Name: "reader", Password: "reader-pass", Role: "user"}); !client.IsCode(err, api.CodeConflict) {
+			t.Fatalf("duplicate user: %v", err)
+		}
+		if users := must[[]api.User](t)(c.Users(ctx)); len(users) != 2 {
+			t.Fatalf("users = %+v", users)
+		}
+
+		r := connect()
+		if _, err := r.Login(ctx, "reader", "wrong-pass"); !client.IsCode(err, api.CodeUnauthorized) {
+			t.Fatalf("wrong password: %v", err)
+		}
+		must[api.Session](t)(r.Login(ctx, "reader", "reader-pass"))
+		if _, err := r.Users(ctx); !client.IsCode(err, api.CodeForbidden) {
+			t.Fatalf("user lists users: %v", err)
+		}
+		if err := r.ChangePassword(ctx, "reader-pass", "reader-pass-2"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Me(ctx); !client.IsCode(err, api.CodeUnauthorized) {
+			t.Fatalf("session survived password change: %v", err)
+		}
+		must[api.Session](t)(r.Login(ctx, "reader", "reader-pass-2"))
+		if err := c.ResetPassword(ctx, u.ID, "reset-pass-3"); err != nil {
+			t.Fatal(err)
+		}
+		must[api.Session](t)(r.Login(ctx, "reader", "reset-pass-3"))
+		if err := r.Logout(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Me(ctx); !client.IsCode(err, api.CodeUnauthorized) {
+			t.Fatalf("after logout: %v", err)
+		}
+		if err := c.DeleteUser(ctx, u.ID); err != nil {
+			t.Fatal(err)
+		}
+	})
+}

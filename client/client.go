@@ -1,0 +1,454 @@
+// Package client is a Go client for Shiki's HTTP API. It depends only on
+// the standard library and package api, so hosts such as Sukimi Desktop can
+// import it without pulling in the server.
+//
+// The same client works against a remote server over HTTP and against an
+// embedded server in the same process (see InProcess and NewInProcess).
+package client
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/MERURUXD/shiki/api"
+)
+
+// Client calls one Shiki server. It is safe for concurrent use.
+type Client struct {
+	base string
+	hc   *http.Client
+
+	// OnSession is called with each new session (login, setup, refresh) so
+	// the host can store the refresh token. Set it before first use.
+	OnSession func(api.Session)
+
+	mu        sync.Mutex
+	session   api.Session
+	refreshAt time.Time // zero: refresh before the next call
+}
+
+// New returns a client for the server at baseURL, e.g. "http://127.0.0.1:4580".
+// A nil hc means http.DefaultClient.
+func New(baseURL string, hc *http.Client) *Client {
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	return &Client{base: strings.TrimSuffix(baseURL, "/"), hc: hc}
+}
+
+// NewInProcess returns a client that calls h directly; see InProcess.
+func NewInProcess(h http.Handler) *Client {
+	return New("http://shiki.in-process", &http.Client{Transport: InProcess(h)})
+}
+
+// SetSession resumes a stored session. Only the refresh token is needed;
+// without a live access token the client refreshes before its first call.
+func (c *Client) SetSession(s api.Session) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.session, c.refreshAt = s, time.Time{}
+	if s.AccessToken != "" && s.ExpiresIn > 0 {
+		c.refreshAt = refreshTime(s)
+	}
+}
+
+// refreshMargin is how long before expiry an access token is replaced; short
+// lifetimes use half their length instead.
+const refreshMargin = 30 * time.Second
+
+func refreshTime(s api.Session) time.Time {
+	ttl := time.Duration(s.ExpiresIn) * time.Second
+	return time.Now().Add(ttl - min(refreshMargin, ttl/2))
+}
+
+// Error is a failed call: the HTTP status and the server's error body.
+type Error struct {
+	Status  int
+	Code    string // one of api.Code*
+	Message string
+}
+
+func (e *Error) Error() string { return fmt.Sprintf("shiki: %d %s: %s", e.Status, e.Code, e.Message) }
+
+// IsCode reports whether err is a server error with the given api.Code*.
+func IsCode(err error, code string) bool {
+	var e *Error
+	return errors.As(err, &e) && e.Code == code
+}
+
+// token returns an access token, refreshing first when it is missing or
+// due and a refresh token is known.
+func (c *Client) token(ctx context.Context) (string, error) {
+	c.mu.Lock()
+	s, due := c.session, !time.Now().Before(c.refreshAt)
+	c.mu.Unlock()
+	if s.RefreshToken != "" && (s.AccessToken == "" || due) {
+		if err := c.refresh(ctx, s.RefreshToken); err != nil {
+			return "", err
+		}
+		c.mu.Lock()
+		s = c.session
+		c.mu.Unlock()
+	}
+	return s.AccessToken, nil
+}
+
+// retryToken decides what to do after the server rejected used: retry with a
+// token another caller has meanwhile obtained, or refresh. ok is false when
+// there is nothing to retry with.
+func (c *Client) retryToken(ctx context.Context, used string) (tok string, ok bool) {
+	c.mu.Lock()
+	s := c.session
+	c.mu.Unlock()
+	if s.AccessToken != used && s.AccessToken != "" {
+		return s.AccessToken, true
+	}
+	if s.RefreshToken == "" || c.refresh(ctx, s.RefreshToken) != nil {
+		return "", false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.session.AccessToken, true
+}
+
+// refresh rotates the session unless another goroutine already did. The
+// lock is held across the request so concurrent callers wait for one
+// refresh instead of spending the single-use refresh token twice.
+func (c *Client) refresh(ctx context.Context, used string) error {
+	c.mu.Lock()
+	if c.session.RefreshToken != used {
+		c.mu.Unlock()
+		return nil
+	}
+	var s api.Session
+	err := c.send(ctx, "POST", "/api/v1/auth/refresh", "", jsonBody(api.RefreshRequest{RefreshToken: used}), &s)
+	if err == nil {
+		c.setSessionLocked(s)
+	}
+	c.mu.Unlock()
+	if err == nil {
+		c.sessionChanged(s)
+	}
+	return err
+}
+
+func (c *Client) setSessionLocked(s api.Session) {
+	c.session, c.refreshAt = s, refreshTime(s)
+}
+
+func (c *Client) sessionChanged(s api.Session) {
+	if c.OnSession != nil {
+		c.OnSession(s)
+	}
+}
+
+type body struct {
+	r           func() io.Reader // nil: no body; called again for a retry
+	contentType string
+}
+
+func jsonBody(v any) body {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return body{r: func() io.Reader { return errReader{err} }}
+	}
+	return body{r: func() io.Reader { return bytes.NewReader(data) }, contentType: "application/json"}
+}
+
+type errReader struct{ err error }
+
+func (r errReader) Read([]byte) (int, error) { return 0, r.err }
+
+// call sends an authenticated request, refreshing and retrying once if the
+// server says the access token has expired.
+func (c *Client) call(ctx context.Context, method, path string, in body, out any) error {
+	tok, err := c.token(ctx)
+	if err != nil {
+		return err
+	}
+	err = c.send(ctx, method, path, tok, in, out)
+	if !IsCode(err, api.CodeUnauthorized) || tok == "" {
+		return err
+	}
+	retry, ok := c.retryToken(ctx, tok)
+	if !ok {
+		return err
+	}
+	return c.send(ctx, method, path, retry, in, out)
+}
+
+// do sends a request and returns the response for the caller to read when
+// it is a success; errors are decoded.
+func (c *Client) do(ctx context.Context, method, path, token string, in body) (*http.Response, error) {
+	var r io.Reader
+	if in.r != nil {
+		r = in.r()
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, r)
+	if err != nil {
+		return nil, err
+	}
+	if in.contentType != "" {
+		req.Header.Set("Content-Type", in.contentType)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 400 {
+		return resp, nil
+	}
+	defer resp.Body.Close()
+	var ae api.Error
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if json.Unmarshal(data, &ae) != nil || ae.Code == "" {
+		ae.Code, ae.Message = api.CodeInternal, strings.TrimSpace(string(data))
+	}
+	return nil, &Error{Status: resp.StatusCode, Code: ae.Code, Message: ae.Message}
+}
+
+func (c *Client) send(ctx context.Context, method, path, token string, in body, out any) error {
+	resp, err := c.do(ctx, method, path, token, in)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if out == nil {
+		_, err := io.Copy(io.Discard, resp.Body)
+		return err
+	}
+	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+func (c *Client) get(ctx context.Context, path string, out any) error {
+	return c.call(ctx, "GET", path, body{}, out)
+}
+
+// Server and account.
+
+func (c *Client) Info(ctx context.Context) (api.ServerInfo, error) {
+	var v api.ServerInfo
+	return v, c.send(ctx, "GET", "/api/v1/info", "", body{}, &v)
+}
+
+// Setup claims a new server with the token from its data directory and
+// logs in as the new admin.
+func (c *Client) Setup(ctx context.Context, name, password, setupToken string) (api.Session, error) {
+	return c.startSession(ctx, "/api/v1/auth/setup", map[string]string{"name": name, "password": password, "setupToken": setupToken})
+}
+
+func (c *Client) Login(ctx context.Context, name, password string) (api.Session, error) {
+	return c.startSession(ctx, "/api/v1/auth/login", api.Credentials{Name: name, Password: password})
+}
+
+func (c *Client) startSession(ctx context.Context, path string, in any) (api.Session, error) {
+	var s api.Session
+	if err := c.send(ctx, "POST", path, "", jsonBody(in), &s); err != nil {
+		return s, err
+	}
+	c.mu.Lock()
+	c.setSessionLocked(s)
+	c.mu.Unlock()
+	c.sessionChanged(s)
+	return s, nil
+}
+
+// Logout ends the session on the server and forgets it.
+func (c *Client) Logout(ctx context.Context) error {
+	err := c.call(ctx, "POST", "/api/v1/auth/logout", body{}, nil)
+	c.mu.Lock()
+	c.session, c.refreshAt = api.Session{}, time.Time{}
+	c.mu.Unlock()
+	return err
+}
+
+func (c *Client) Me(ctx context.Context) (api.User, error) {
+	var u api.User
+	return u, c.get(ctx, "/api/v1/me", &u)
+}
+
+// ChangePassword ends every session of the user, this one included.
+func (c *Client) ChangePassword(ctx context.Context, current, next string) error {
+	return c.call(ctx, "PUT", "/api/v1/me/password", jsonBody(api.SetPasswordRequest{CurrentPassword: current, Password: next}), nil)
+}
+
+func (c *Client) Users(ctx context.Context) ([]api.User, error) {
+	var v []api.User
+	return v, c.get(ctx, "/api/v1/users", &v)
+}
+
+func (c *Client) CreateUser(ctx context.Context, req api.CreateUserRequest) (api.User, error) {
+	var u api.User
+	return u, c.call(ctx, "POST", "/api/v1/users", jsonBody(req), &u)
+}
+
+func (c *Client) DeleteUser(ctx context.Context, id int64) error {
+	return c.call(ctx, "DELETE", fmt.Sprintf("/api/v1/users/%d", id), body{}, nil)
+}
+
+func (c *Client) ResetPassword(ctx context.Context, id int64, password string) error {
+	return c.call(ctx, "PUT", fmt.Sprintf("/api/v1/users/%d/password", id), jsonBody(api.SetPasswordRequest{Password: password}), nil)
+}
+
+// Library and categories.
+
+func (c *Client) Library(ctx context.Context) (api.Library, error) {
+	var v api.Library
+	return v, c.get(ctx, "/api/v1/library", &v)
+}
+
+func (c *Client) AddToLibrary(ctx context.Context, manga int64) error {
+	return c.call(ctx, "PUT", fmt.Sprintf("/api/v1/library/%d", manga), body{}, nil)
+}
+
+// RemoveFromLibrary keeps reading progress for when the manga is re-added.
+func (c *Client) RemoveFromLibrary(ctx context.Context, manga int64) error {
+	return c.call(ctx, "DELETE", fmt.Sprintf("/api/v1/library/%d", manga), body{}, nil)
+}
+
+// SetMangaCategories replaces a library manga's categories; none means the
+// default category.
+func (c *Client) SetMangaCategories(ctx context.Context, manga int64, categories []int64) error {
+	if categories == nil {
+		categories = []int64{}
+	}
+	return c.call(ctx, "PUT", fmt.Sprintf("/api/v1/library/%d/categories", manga), jsonBody(api.SetCategories{CategoryIDs: categories}), nil)
+}
+
+func (c *Client) Categories(ctx context.Context) ([]api.Category, error) {
+	var v []api.Category
+	return v, c.get(ctx, "/api/v1/categories", &v)
+}
+
+func (c *Client) CreateCategory(ctx context.Context, name string) (api.Category, error) {
+	var v api.Category
+	return v, c.call(ctx, "POST", "/api/v1/categories", jsonBody(api.CategoryRequest{Name: name}), &v)
+}
+
+func (c *Client) UpdateCategory(ctx context.Context, id int64, p api.CategoryPatch) (api.Category, error) {
+	var v api.Category
+	return v, c.call(ctx, "PATCH", fmt.Sprintf("/api/v1/categories/%d", id), jsonBody(p), &v)
+}
+
+func (c *Client) DeleteCategory(ctx context.Context, id int64) error {
+	return c.call(ctx, "DELETE", fmt.Sprintf("/api/v1/categories/%d", id), body{}, nil)
+}
+
+// ReorderCategories sets the order; ids must list every category once.
+func (c *Client) ReorderCategories(ctx context.Context, ids []int64) error {
+	return c.call(ctx, "PUT", "/api/v1/categories/order", jsonBody(api.CategoryOrder{IDs: ids}), nil)
+}
+
+// Manga and reading state.
+
+func (c *Client) Manga(ctx context.Context, id int64) (api.MangaDetail, error) {
+	var v api.MangaDetail
+	return v, c.get(ctx, fmt.Sprintf("/api/v1/manga/%d", id), &v)
+}
+
+func (c *Client) PatchChapters(ctx context.Context, p api.PatchChapters) error {
+	return c.call(ctx, "PATCH", "/api/v1/chapters/state", jsonBody(p), nil)
+}
+
+// History returns one page; pass the previous page's Next as cursor, and
+// limit 0 for the server default.
+func (c *Client) History(ctx context.Context, cursor string, limit int) (api.HistoryPage, error) {
+	q := url.Values{}
+	if cursor != "" {
+		q.Set("cursor", cursor)
+	}
+	if limit > 0 {
+		q.Set("limit", fmt.Sprint(limit))
+	}
+	var v api.HistoryPage
+	return v, c.get(ctx, "/api/v1/history?"+q.Encode(), &v)
+}
+
+// Meta lists the user's meta entries of a scope. A nil target matches all
+// targets; prefix filters keys.
+func (c *Client) Meta(ctx context.Context, scope string, target *int64, prefix string) ([]api.MetaEntry, error) {
+	q := url.Values{"scope": {scope}, "prefix": {prefix}}
+	if target != nil {
+		q.Set("target", fmt.Sprint(*target))
+	}
+	var v api.MetaList
+	return v.Entries, c.get(ctx, "/api/v1/meta?"+q.Encode(), &v)
+}
+
+func (c *Client) SetMeta(ctx context.Context, entries ...api.MetaEntry) error {
+	return c.call(ctx, "PUT", "/api/v1/meta", jsonBody(api.MetaList{Entries: entries}), nil)
+}
+
+func (c *Client) DeleteMeta(ctx context.Context, keys ...api.MetaKey) error {
+	return c.call(ctx, "POST", "/api/v1/meta/delete", jsonBody(api.MetaDelete{Keys: keys}), nil)
+}
+
+// Backups and jobs. Backup bodies are buffered so a call can be retried
+// after a token refresh.
+
+func backupBody(data []byte) body {
+	return body{r: func() io.Reader { return bytes.NewReader(data) }, contentType: "application/octet-stream"}
+}
+
+func (c *Client) ValidateBackup(ctx context.Context, backup []byte) (api.BackupValidation, error) {
+	var v api.BackupValidation
+	return v, c.call(ctx, "POST", "/api/v1/backup/validate", backupBody(backup), &v)
+}
+
+// ImportBackup starts an import job; follow it with Job or Events.
+func (c *Client) ImportBackup(ctx context.Context, backup []byte) (api.Job, error) {
+	var v api.Job
+	return v, c.call(ctx, "POST", "/api/v1/backup/import", backupBody(backup), &v)
+}
+
+// ExportBackup writes a Mihon-compatible backup to w and returns how many
+// manga it had to leave out.
+func (c *Client) ExportBackup(ctx context.Context, w io.Writer) (skipped int, err error) {
+	resp, err := c.stream(ctx, "/api/v1/backup/export")
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	fmt.Sscan(resp.Header.Get("X-Shiki-Skipped"), &skipped)
+	_, err = io.Copy(w, resp.Body)
+	return skipped, err
+}
+
+// stream sends an authenticated GET and returns the open response.
+func (c *Client) stream(ctx context.Context, path string) (*http.Response, error) {
+	tok, err := c.token(ctx)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.do(ctx, "GET", path, tok, body{})
+	if !IsCode(err, api.CodeUnauthorized) || tok == "" {
+		return resp, err
+	}
+	retry, ok := c.retryToken(ctx, tok)
+	if !ok {
+		return nil, err
+	}
+	return c.do(ctx, "GET", path, retry, body{})
+}
+
+func (c *Client) Jobs(ctx context.Context) ([]api.Job, error) {
+	var v []api.Job
+	return v, c.get(ctx, "/api/v1/jobs", &v)
+}
+
+func (c *Client) Job(ctx context.Context, id string) (api.Job, error) {
+	var v api.Job
+	return v, c.get(ctx, "/api/v1/jobs/"+url.PathEscape(id), &v)
+}
