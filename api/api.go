@@ -113,6 +113,12 @@ type CategoryRequest struct {
 	Name string `json:"name"`
 }
 
+// CategoryPatch changes the given fields of a category.
+type CategoryPatch struct {
+	Name  *string `json:"name,omitempty"`
+	Flags *int64  `json:"flags,omitempty"`
+}
+
 type CategoryOrder struct {
 	IDs []int64 `json:"ids"`
 }
@@ -175,6 +181,7 @@ type PatchChapters struct {
 	ReadAt     *time.Time `json:"readAt,omitempty"`
 }
 
+// HistoryEntry is the most recently read chapter of one manga.
 type HistoryEntry struct {
 	Manga   Manga   `json:"manga"`
 	Chapter Chapter `json:"chapter"`
@@ -198,6 +205,7 @@ type MetaEntry struct {
 	Value string `json:"value"`
 }
 
+// MetaList is the body of GET and PUT /meta.
 type MetaList struct {
 	Entries []MetaEntry `json:"entries"`
 }

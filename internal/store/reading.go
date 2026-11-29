@@ -65,7 +65,11 @@ func (db *DB) PatchChapterStates(ctx context.Context, uid model.UserID, chapters
 // ChapterStates returns the user's states for a manga's chapters, keyed by
 // chapter id. Chapters the user never touched are absent.
 func (db *DB) ChapterStates(ctx context.Context, uid model.UserID, manga model.MangaID) (map[model.ChapterID]model.ChapterState, error) {
-	rows, err := db.r.QueryContext(ctx, `SELECT s.chapter_id, s.read, s.bookmarked, s.last_page, s.last_read_at, s.updated_at
+	return chapterStates(ctx, db.r, uid, manga)
+}
+
+func chapterStates(ctx context.Context, q querier, uid model.UserID, manga model.MangaID) (map[model.ChapterID]model.ChapterState, error) {
+	rows, err := q.QueryContext(ctx, `SELECT s.chapter_id, s.read, s.bookmarked, s.last_page, s.last_read_at, s.updated_at
 		FROM chapter_state s JOIN chapter c ON c.id = s.chapter_id
 		WHERE s.user_id = ? AND c.manga_id = ?`, uid, manga)
 	if err != nil {

@@ -70,6 +70,8 @@ func New(cfg Config) http.Handler {
 	admin("DELETE /api/v1/users/{id}", s.deleteUser)
 	admin("PUT /api/v1/users/{id}/password", s.setUserPassword)
 
+	s.libraryRoutes(user)
+
 	return jsonFallback(mux)
 }
 

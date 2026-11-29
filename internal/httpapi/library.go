@@ -1,0 +1,322 @@
+package httpapi
+
+import (
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/store"
+)
+
+// maxBatch bounds the ids one request may touch, so a single call cannot
+// hold the write lock for long.
+const maxBatch = 10_000
+
+type route func(pattern string, fn func(http.ResponseWriter, *http.Request) error)
+
+func (s *server) libraryRoutes(user route) {
+	user("GET /api/v1/library", s.library)
+	user("PUT /api/v1/library/{manga}", s.addToLibrary)
+	user("DELETE /api/v1/library/{manga}", s.removeFromLibrary)
+	user("PUT /api/v1/library/{manga}/categories", s.setMangaCategories)
+
+	user("GET /api/v1/categories", s.categories)
+	user("POST /api/v1/categories", s.createCategory)
+	user("PUT /api/v1/categories/order", s.reorderCategories)
+	user("PATCH /api/v1/categories/{id}", s.updateCategory)
+	user("DELETE /api/v1/categories/{id}", s.deleteCategory)
+
+	user("GET /api/v1/manga/{id}", s.manga)
+	user("PATCH /api/v1/chapters/state", s.patchChapters)
+	user("GET /api/v1/history", s.history)
+
+	user("GET /api/v1/meta", s.listMeta)
+	user("PUT /api/v1/meta", s.setMeta)
+	user("POST /api/v1/meta/delete", s.deleteMeta)
+}
+
+func (s *server) library(w http.ResponseWriter, r *http.Request) error {
+	uid := currentUser(r).ID
+	cats, err := s.DB.Categories(r.Context(), uid)
+	if err != nil {
+		return err
+	}
+	items, err := s.DB.LibraryItems(r.Context(), uid)
+	if err != nil {
+		return err
+	}
+	out := api.Library{Categories: toAPICategories(cats), Entries: make([]api.LibraryEntry, len(items))}
+	for i, it := range items {
+		out.Entries[i] = api.LibraryEntry{
+			Manga:        toAPIManga(it.Manga),
+			AddedAt:      it.AddedAt,
+			Categories:   ids(it.Categories),
+			ChapterCount: it.ChapterCount,
+			UnreadCount:  it.UnreadCount,
+			LastReadAt:   optTime(it.LastReadAt),
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+func (s *server) addToLibrary(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r, "manga")
+	if err != nil {
+		return err
+	}
+	if err := s.DB.AddToLibrary(r.Context(), currentUser(r).ID, model.MangaID(id)); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+// removeFromLibrary keeps the reading state, so re-adding restores progress.
+func (s *server) removeFromLibrary(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r, "manga")
+	if err != nil {
+		return err
+	}
+	if err := s.DB.RemoveFromLibrary(r.Context(), currentUser(r).ID, model.MangaID(id)); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *server) setMangaCategories(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r, "manga")
+	if err != nil {
+		return err
+	}
+	var req api.SetCategories
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	if err := s.DB.SetMangaCategories(r.Context(), currentUser(r).ID, model.MangaID(id), typed[model.CategoryID](req.CategoryIDs)); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *server) categories(w http.ResponseWriter, r *http.Request) error {
+	cats, err := s.DB.Categories(r.Context(), currentUser(r).ID)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, toAPICategories(cats))
+	return nil
+}
+
+func (s *server) createCategory(w http.ResponseWriter, r *http.Request) error {
+	var req api.CategoryRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	c, err := s.DB.CreateCategory(r.Context(), currentUser(r).ID, req.Name)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusCreated, toAPICategory(c))
+	return nil
+}
+
+func (s *server) updateCategory(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	var req api.CategoryPatch
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	c, err := s.DB.UpdateCategory(r.Context(), currentUser(r).ID, model.CategoryID(id), store.CategoryPatch{Name: req.Name, Flags: req.Flags})
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, toAPICategory(c))
+	return nil
+}
+
+func (s *server) deleteCategory(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	if err := s.DB.DeleteCategory(r.Context(), currentUser(r).ID, model.CategoryID(id)); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *server) reorderCategories(w http.ResponseWriter, r *http.Request) error {
+	var req api.CategoryOrder
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	if err := s.DB.ReorderCategories(r.Context(), currentUser(r).ID, typed[model.CategoryID](req.IDs)); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *server) manga(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	v, err := s.DB.MangaView(r.Context(), currentUser(r).ID, model.MangaID(id))
+	if err != nil {
+		return err
+	}
+	out := api.MangaDetail{
+		Manga:      toAPIManga(v.Manga),
+		Source:     toAPISource(v.Source),
+		InLibrary:  v.InLibrary,
+		Categories: ids(v.Categories),
+		Chapters:   make([]api.Chapter, len(v.Chapters)),
+	}
+	for i, c := range v.Chapters {
+		out.Chapters[i] = toAPIChapter(c, v.States[c.ID])
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+func (s *server) patchChapters(w http.ResponseWriter, r *http.Request) error {
+	var req api.PatchChapters
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	if len(req.ChapterIDs) == 0 || len(req.ChapterIDs) > maxBatch {
+		return badRequest("chapterIds must list 1 to %d chapters", maxBatch)
+	}
+	p := store.StatePatch{Read: req.Read, Bookmarked: req.Bookmarked, LastPage: req.LastPage}
+	if req.ReadAt != nil {
+		p.ReadAt = *req.ReadAt
+	}
+	if err := s.DB.PatchChapterStates(r.Context(), currentUser(r).ID, typed[model.ChapterID](req.ChapterIDs), p); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+const (
+	defaultHistoryLimit = 50
+	maxHistoryLimit     = 500
+)
+
+func (s *server) history(w http.ResponseWriter, r *http.Request) error {
+	q := r.URL.Query()
+	limit := defaultHistoryLimit
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > maxHistoryLimit {
+			return badRequest("limit must be 1 to %d", maxHistoryLimit)
+		}
+		limit = n
+	}
+	after, err := parseCursor(q.Get("cursor"))
+	if err != nil {
+		return err
+	}
+	entries, next, err := s.DB.History(r.Context(), currentUser(r).ID, after, limit)
+	if err != nil {
+		return err
+	}
+	out := api.HistoryPage{Entries: make([]api.HistoryEntry, len(entries))}
+	for i, e := range entries {
+		out.Entries[i] = api.HistoryEntry{Manga: toAPIManga(e.Manga), Chapter: toAPIChapter(e.Chapter, e.State)}
+	}
+	if !next.ReadAt.IsZero() {
+		out.Next = fmt.Sprintf("%d.%d", next.ReadAt.UnixMilli(), next.Chapter)
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+func parseCursor(v string) (store.HistoryCursor, error) {
+	if v == "" {
+		return store.HistoryCursor{}, nil
+	}
+	ms, id, ok := strings.Cut(v, ".")
+	t, err1 := strconv.ParseInt(ms, 10, 64)
+	c, err2 := strconv.ParseInt(id, 10, 64)
+	if !ok || err1 != nil || err2 != nil || t <= 0 {
+		return store.HistoryCursor{}, badRequest("bad cursor")
+	}
+	return store.HistoryCursor{ReadAt: time.UnixMilli(t), Chapter: model.ChapterID(c)}, nil
+}
+
+func (s *server) listMeta(w http.ResponseWriter, r *http.Request) error {
+	q := r.URL.Query()
+	f := store.MetaFilter{Scope: model.MetaScope(q.Get("scope")), Prefix: q.Get("prefix")}
+	if f.Scope == "" {
+		f.Scope = model.MetaGlobal
+	}
+	if v := q.Get("target"); v != "" {
+		t, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return badRequest("bad target")
+		}
+		f.Target = &t
+	}
+	m, err := s.DB.ListMeta(r.Context(), currentUser(r).ID, f)
+	if err != nil {
+		return err
+	}
+	out := api.MetaList{Entries: make([]api.MetaEntry, 0, len(m))}
+	for k, v := range m {
+		out.Entries = append(out.Entries, api.MetaEntry{MetaKey: toAPIMetaKey(k), Value: v})
+	}
+	sortMeta(out.Entries)
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+func (s *server) setMeta(w http.ResponseWriter, r *http.Request) error {
+	var req api.MetaList
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	if len(req.Entries) > maxBatch {
+		return badRequest("at most %d entries per request", maxBatch)
+	}
+	m := make(map[model.MetaKey]string, len(req.Entries))
+	for _, e := range req.Entries {
+		m[fromAPIMetaKey(e.MetaKey)] = e.Value
+	}
+	if err := s.DB.SetMeta(r.Context(), currentUser(r).ID, m); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *server) deleteMeta(w http.ResponseWriter, r *http.Request) error {
+	var req api.MetaDelete
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	if len(req.Keys) > maxBatch {
+		return badRequest("at most %d keys per request", maxBatch)
+	}
+	keys := make([]model.MetaKey, len(req.Keys))
+	for i, k := range req.Keys {
+		keys[i] = fromAPIMetaKey(k)
+	}
+	if err := s.DB.DeleteMeta(r.Context(), currentUser(r).ID, keys...); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}

@@ -60,23 +60,46 @@ type querier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-func getManga(ctx context.Context, q querier, id model.MangaID) (model.Manga, error) {
-	var m model.Manga
-	var genres string
-	var created int64
-	var fetched sql.NullInt64
-	err := q.QueryRowContext(ctx, `SELECT id, source_id, url, title, author, artist, description, genres,
-		status, thumbnail_url, initialized, created_at, fetched_at FROM manga WHERE id = ?`, id).Scan(
-		&m.ID, &m.SourceID, &m.URL, &m.Title, &m.Author, &m.Artist, &m.Description, &genres,
-		&m.Status, &m.ThumbnailURL, &m.Initialized, &created, &fetched)
+// mangaColumns are the columns scanManga reads, for a query aliasing manga as m.
+const mangaColumns = `m.id, m.source_id, m.url, m.title, m.author, m.artist, m.description, m.genres,
+	m.status, m.thumbnail_url, m.initialized, m.created_at, m.fetched_at`
+
+// mangaScan collects mangaColumns from a row; call finish after Scan.
+type mangaScan struct {
+	m       *model.Manga
+	genres  string
+	created int64
+	fetched sql.NullInt64
+}
+
+func (s *mangaScan) dest() []any {
+	m := s.m
+	return []any{&m.ID, &m.SourceID, &m.URL, &m.Title, &m.Author, &m.Artist, &m.Description, &s.genres,
+		&m.Status, &m.ThumbnailURL, &m.Initialized, &s.created, &s.fetched}
+}
+
+func (s *mangaScan) finish() error {
+	s.m.CreatedAt, s.m.FetchedAt = fromMillis(s.created), fromNullMillis(s.fetched)
+	return json.Unmarshal([]byte(s.genres), &s.m.Genres)
+}
+
+// scanManga scans mangaColumns followed by extra destinations.
+func scanManga(row interface{ Scan(...any) error }, m *model.Manga, extra ...any) error {
+	s := mangaScan{m: m}
+	err := row.Scan(append(s.dest(), extra...)...)
 	if errors.Is(err, sql.ErrNoRows) {
-		return m, model.ErrNotFound
+		return model.ErrNotFound
 	}
 	if err != nil {
-		return m, err
+		return err
 	}
-	m.CreatedAt, m.FetchedAt = fromMillis(created), fromNullMillis(fetched)
-	return m, json.Unmarshal([]byte(genres), &m.Genres)
+	return s.finish()
+}
+
+func getManga(ctx context.Context, q querier, id model.MangaID) (model.Manga, error) {
+	var m model.Manga
+	err := scanManga(q.QueryRowContext(ctx, `SELECT `+mangaColumns+` FROM manga m WHERE m.id = ?`, id), &m)
+	return m, err
 }
 
 // UpsertChapters stores chapters keyed by (manga, URL) and returns their ids
@@ -124,10 +147,38 @@ func (db *DB) Chapters(ctx context.Context, manga model.MangaID) ([]model.Chapte
 	return listChapters(ctx, db.r, manga)
 }
 
+// chapterColumns are the columns scanChapter reads, for a query aliasing
+// chapter as c.
+const chapterColumns = `c.id, c.manga_id, c.url, c.name, c.scanlator, c.number, c.source_order,
+	c.uploaded_at, c.fetched_at, c.missing_since, coalesce(c.page_count, 0)`
+
+type chapterScan struct {
+	c                 *model.Chapter
+	uploaded, missing sql.NullInt64
+	fetched           int64
+}
+
+func (s *chapterScan) dest() []any {
+	c := s.c
+	return []any{&c.ID, &c.MangaID, &c.URL, &c.Name, &c.Scanlator, &c.Number, &c.SourceOrder,
+		&s.uploaded, &s.fetched, &s.missing, &c.PageCount}
+}
+
+func (s *chapterScan) finish() {
+	s.c.UploadedAt, s.c.FetchedAt, s.c.MissingSince = fromNullMillis(s.uploaded), fromMillis(s.fetched), fromNullMillis(s.missing)
+}
+
+func scanChapter(row interface{ Scan(...any) error }, c *model.Chapter, extra ...any) error {
+	s := chapterScan{c: c}
+	if err := row.Scan(append(s.dest(), extra...)...); err != nil {
+		return err
+	}
+	s.finish()
+	return nil
+}
+
 func listChapters(ctx context.Context, q querier, manga model.MangaID) ([]model.Chapter, error) {
-	rows, err := q.QueryContext(ctx, `SELECT id, manga_id, url, name, scanlator, number, source_order,
-		uploaded_at, fetched_at, missing_since, coalesce(page_count, 0)
-		FROM chapter WHERE manga_id = ? ORDER BY source_order, id`, manga)
+	rows, err := q.QueryContext(ctx, `SELECT `+chapterColumns+` FROM chapter c WHERE c.manga_id = ? ORDER BY c.source_order, c.id`, manga)
 	if err != nil {
 		return nil, err
 	}
@@ -135,13 +186,9 @@ func listChapters(ctx context.Context, q querier, manga model.MangaID) ([]model.
 	var out []model.Chapter
 	for rows.Next() {
 		var c model.Chapter
-		var uploaded, missing sql.NullInt64
-		var fetched int64
-		if err := rows.Scan(&c.ID, &c.MangaID, &c.URL, &c.Name, &c.Scanlator, &c.Number, &c.SourceOrder,
-			&uploaded, &fetched, &missing, &c.PageCount); err != nil {
+		if err := scanChapter(rows, &c); err != nil {
 			return nil, err
 		}
-		c.UploadedAt, c.FetchedAt, c.MissingSince = fromNullMillis(uploaded), fromMillis(fetched), fromNullMillis(missing)
 		out = append(out, c)
 	}
 	return out, rows.Err()

@@ -1,0 +1,210 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/MERURUXD/shiki/internal/model"
+)
+
+func getSource(ctx context.Context, q querier, id model.SourceID) (model.Source, error) {
+	var s model.Source
+	err := q.QueryRowContext(ctx, `SELECT id, key, kind, name, lang FROM source WHERE id = ?`, id).
+		Scan(&s.ID, &s.Key, &s.Kind, &s.Name, &s.Lang)
+	if errors.Is(err, sql.ErrNoRows) {
+		return s, model.ErrNotFound
+	}
+	return s, err
+}
+
+func (db *DB) readTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	tx, err := db.r.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	return fn(tx)
+}
+
+// LibraryItem is a library entry with what a library view shows of it.
+// Counts leave out chapters the source no longer lists.
+type LibraryItem struct {
+	model.LibraryEntry
+	Manga        model.Manga
+	ChapterCount int
+	UnreadCount  int
+	LastReadAt   time.Time // zero if never read
+}
+
+// LibraryItems lists the user's library with chapter counts, newest first.
+func (db *DB) LibraryItems(ctx context.Context, uid model.UserID) ([]LibraryItem, error) {
+	var out []LibraryItem
+	err := db.readTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT `+mangaColumns+`, e.added_at,
+			(SELECT count(*) FROM chapter c WHERE c.manga_id = m.id AND c.missing_since IS NULL),
+			(SELECT count(*) FROM chapter c
+				LEFT JOIN chapter_state s ON s.user_id = e.user_id AND s.chapter_id = c.id
+				WHERE c.manga_id = m.id AND c.missing_since IS NULL AND coalesce(s.read, 0) = 0),
+			(SELECT max(s.last_read_at) FROM chapter c
+				JOIN chapter_state s ON s.user_id = e.user_id AND s.chapter_id = c.id
+				WHERE c.manga_id = m.id)
+			FROM library_entry e JOIN manga m ON m.id = e.manga_id
+			WHERE e.user_id = ?
+			ORDER BY e.added_at DESC, e.manga_id`, uid)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		index := map[model.MangaID]int{}
+		for rows.Next() {
+			var it LibraryItem
+			var added int64
+			var lastRead sql.NullInt64
+			if err := scanManga(rows, &it.Manga, &added, &it.ChapterCount, &it.UnreadCount, &lastRead); err != nil {
+				return err
+			}
+			it.MangaID, it.AddedAt, it.LastReadAt = it.Manga.ID, fromMillis(added), fromNullMillis(lastRead)
+			index[it.MangaID] = len(out)
+			out = append(out, it)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		links, err := tx.QueryContext(ctx, `SELECT cm.manga_id, cm.category_id
+			FROM category_manga cm JOIN category c ON c.id = cm.category_id
+			WHERE cm.user_id = ? ORDER BY c.sort, c.id`, uid)
+		if err != nil {
+			return err
+		}
+		defer links.Close()
+		for links.Next() {
+			var mid model.MangaID
+			var cid model.CategoryID
+			if err := links.Scan(&mid, &cid); err != nil {
+				return err
+			}
+			if i, ok := index[mid]; ok {
+				out[i].Categories = append(out[i].Categories, cid)
+			}
+		}
+		return links.Err()
+	})
+	return out, err
+}
+
+// MangaView is one manga as a user sees it.
+type MangaView struct {
+	Manga      model.Manga
+	Source     model.Source
+	InLibrary  bool
+	Categories []model.CategoryID
+	Chapters   []model.Chapter // in source order
+	States     map[model.ChapterID]model.ChapterState
+}
+
+func (db *DB) MangaView(ctx context.Context, uid model.UserID, id model.MangaID) (MangaView, error) {
+	var v MangaView
+	err := db.readTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		if v.Manga, err = getManga(ctx, tx, id); err != nil {
+			return err
+		}
+		if v.Source, err = getSource(ctx, tx, v.Manga.SourceID); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM library_entry WHERE user_id = ? AND manga_id = ?)`,
+			uid, id).Scan(&v.InLibrary); err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT cm.category_id FROM category_manga cm JOIN category c ON c.id = cm.category_id
+			WHERE cm.user_id = ? AND cm.manga_id = ? ORDER BY c.sort, c.id`, uid, id)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var c model.CategoryID
+			if err := rows.Scan(&c); err != nil {
+				return err
+			}
+			v.Categories = append(v.Categories, c)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if v.Chapters, err = listChapters(ctx, tx, id); err != nil {
+			return err
+		}
+		v.States, err = chapterStates(ctx, tx, uid, id)
+		return err
+	})
+	return v, err
+}
+
+// HistoryEntry is the most recently read chapter of one manga.
+type HistoryEntry struct {
+	Manga   model.Manga
+	Chapter model.Chapter
+	State   model.ChapterState
+}
+
+// HistoryCursor marks where a history page ended; the zero value starts
+// from the newest entry.
+type HistoryCursor struct {
+	ReadAt  time.Time
+	Chapter model.ChapterID
+}
+
+// History lists, newest first, the last read chapter of each manga the
+// user has read, whether or not it is in the library. next is zero after
+// the last page.
+func (db *DB) History(ctx context.Context, uid model.UserID, after HistoryCursor, limit int) (entries []HistoryEntry, next HistoryCursor, err error) {
+	if limit <= 0 {
+		return nil, next, fmt.Errorf("%w: limit must be positive", model.ErrInvalid)
+	}
+	q := `WITH latest AS (
+			SELECT s.*, row_number() OVER (PARTITION BY c.manga_id ORDER BY s.last_read_at DESC, s.chapter_id DESC) AS rn
+			FROM chapter_state s JOIN chapter c ON c.id = s.chapter_id
+			WHERE s.user_id = ?1 AND s.last_read_at IS NOT NULL)
+		SELECT ` + mangaColumns + `, ` + chapterColumns + `, h.read, h.bookmarked, h.last_page, h.last_read_at, h.updated_at
+		FROM latest h JOIN chapter c ON c.id = h.chapter_id JOIN manga m ON m.id = c.manga_id
+		WHERE h.rn = 1`
+	args := []any{uid}
+	if !after.ReadAt.IsZero() {
+		q += ` AND (h.last_read_at, h.chapter_id) < (?2, ?3)`
+		args = append(args, after.ReadAt.UnixMilli(), after.Chapter)
+	}
+	q += fmt.Sprintf(` ORDER BY h.last_read_at DESC, h.chapter_id DESC LIMIT %d`, limit+1)
+	rows, err := db.r.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, next, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var e HistoryEntry
+		var readAt, updated int64
+		ms, cs := mangaScan{m: &e.Manga}, chapterScan{c: &e.Chapter}
+		dest := append(append(ms.dest(), cs.dest()...), &e.State.Read, &e.State.Bookmarked, &e.State.LastPage, &readAt, &updated)
+		if err := rows.Scan(dest...); err != nil {
+			return nil, next, err
+		}
+		if err := ms.finish(); err != nil {
+			return nil, next, err
+		}
+		cs.finish()
+		e.State.ChapterID, e.State.LastReadAt, e.State.UpdatedAt = e.Chapter.ID, fromMillis(readAt), fromMillis(updated)
+		entries = append(entries, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, next, err
+	}
+	if len(entries) > limit {
+		entries = entries[:limit]
+		last := entries[limit-1]
+		next = HistoryCursor{ReadAt: last.State.LastReadAt, Chapter: last.Chapter.ID}
+	}
+	return entries, next, nil
+}

@@ -1,0 +1,251 @@
+package httpapi
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/model"
+)
+
+// seedManga adds a fictional manga with n chapters and returns its id and
+// chapter ids in source order.
+func (e *env) seedManga(title string, n int) (int64, []int64) {
+	e.t.Helper()
+	ctx := context.Background()
+	src, err := e.db.UpsertSource(ctx, model.Source{Key: "test:fixture", Kind: model.SourcePlugin, Name: "Fixture", Lang: "zh"})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	mid, err := e.db.UpsertManga(ctx, src, model.MangaInfo{URL: "/comic/" + title, Title: title, Genres: []string{"test"}})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	var chapters []model.ChapterInfo
+	for i := range n {
+		chapters = append(chapters, model.ChapterInfo{URL: fmt.Sprintf("/comic/%s/%d", title, i+1), Name: fmt.Sprintf("第%d话", i+1), Number: float64(i + 1), SourceOrder: i})
+	}
+	cids, err := e.db.UpsertChapters(ctx, mid, chapters)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return int64(mid), ids(cids)
+}
+
+// twoUsers returns an admin token and a regular user's token.
+func (e *env) twoUsers() (admin, reader string) {
+	e.t.Helper()
+	admin = e.setupAdmin().AccessToken
+	e.want(201, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "reader", Password: "reader-pass", Role: "user"}, nil)
+	return admin, e.login("reader", "reader-pass").AccessToken
+}
+
+func ptr[T any](v T) *T { return &v }
+
+func TestLibraryAndProgress(t *testing.T) {
+	e := newEnv(t, nil)
+	admin, reader := e.twoUsers()
+	a, ach := e.seedManga("alpha", 3)
+	b, _ := e.seedManga("beta", 2)
+
+	e.want(204, "PUT", fmt.Sprintf("/api/v1/library/%d", a), reader, nil, nil)
+	e.want(204, "PUT", fmt.Sprintf("/api/v1/library/%d", a), reader, nil, nil) // idempotent
+	e.want(204, "PUT", fmt.Sprintf("/api/v1/library/%d", b), reader, nil, nil)
+	e.want(404, "PUT", "/api/v1/library/999", reader, nil, nil)
+
+	var fav api.Category
+	e.want(201, "POST", "/api/v1/categories", reader, api.CategoryRequest{Name: "追更"}, &fav)
+	e.want(204, "PUT", fmt.Sprintf("/api/v1/library/%d/categories", a), reader, api.SetCategories{CategoryIDs: []int64{fav.ID}}, nil)
+
+	readAt := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	e.want(204, "PATCH", "/api/v1/chapters/state", reader, api.PatchChapters{ChapterIDs: ach[:1], Read: ptr(true), LastPage: ptr(17), ReadAt: &readAt}, nil)
+	e.want(204, "PATCH", "/api/v1/chapters/state", reader, api.PatchChapters{ChapterIDs: ach[2:], Bookmarked: ptr(true)}, nil)
+
+	var lib api.Library
+	e.want(200, "GET", "/api/v1/library", reader, nil, &lib)
+	if len(lib.Categories) != 1 || len(lib.Entries) != 2 {
+		t.Fatalf("library = %+v", lib)
+	}
+	byID := map[int64]api.LibraryEntry{}
+	for _, en := range lib.Entries {
+		byID[en.Manga.ID] = en
+	}
+	ea := byID[a]
+	if ea.ChapterCount != 3 || ea.UnreadCount != 2 || ea.LastReadAt == nil || !ea.LastReadAt.Equal(readAt) || len(ea.Categories) != 1 || ea.Categories[0] != fav.ID {
+		t.Fatalf("alpha entry = %+v", ea)
+	}
+	if eb := byID[b]; eb.UnreadCount != 2 || eb.LastReadAt != nil || eb.Categories == nil || len(eb.Categories) != 0 {
+		t.Fatalf("beta entry = %+v", eb)
+	}
+
+	var d api.MangaDetail
+	e.want(200, "GET", fmt.Sprintf("/api/v1/manga/%d", a), reader, nil, &d)
+	if !d.InLibrary || d.Source.Key != "test:fixture" || len(d.Chapters) != 3 {
+		t.Fatalf("detail = %+v", d)
+	}
+	if st := d.Chapters[0].State; !st.Read || st.LastPage != 17 || !st.LastReadAt.Equal(readAt) {
+		t.Fatalf("chapter 1 state = %+v", st)
+	}
+	if st := d.Chapters[2].State; st.Read || !st.Bookmarked {
+		t.Fatalf("chapter 3 state = %+v", st)
+	}
+
+	// Removing from the library keeps progress for when it comes back.
+	e.want(204, "DELETE", fmt.Sprintf("/api/v1/library/%d", a), reader, nil, nil)
+	e.want(200, "GET", fmt.Sprintf("/api/v1/manga/%d", a), reader, nil, &d)
+	if d.InLibrary || !d.Chapters[0].State.Read {
+		t.Fatalf("after removal: inLibrary=%v state=%+v", d.InLibrary, d.Chapters[0].State)
+	}
+
+	// Another user shares the catalog but none of the personal data.
+	e.want(200, "GET", "/api/v1/library", admin, nil, &lib)
+	if len(lib.Entries) != 0 || len(lib.Categories) != 0 {
+		t.Fatalf("admin sees reader's library: %+v", lib)
+	}
+	e.want(200, "GET", fmt.Sprintf("/api/v1/manga/%d", a), admin, nil, &d)
+	if d.InLibrary || d.Chapters[0].State.Read || d.Chapters[2].State.Bookmarked {
+		t.Fatalf("admin sees reader's state: %+v", d)
+	}
+	e.want(204, "PUT", fmt.Sprintf("/api/v1/library/%d", a), admin, nil, nil)
+	e.want(200, "GET", "/api/v1/library", admin, nil, &lib)
+	if en := lib.Entries[0]; en.UnreadCount != 3 || en.LastReadAt != nil {
+		t.Fatalf("admin's counts include reader's progress: %+v", en)
+	}
+	e.want(404, "PUT", fmt.Sprintf("/api/v1/library/%d/categories", a), admin, api.SetCategories{CategoryIDs: []int64{fav.ID}}, nil)
+}
+
+func TestChapterPatchErrors(t *testing.T) {
+	e := newEnv(t, nil)
+	tok := e.setupAdmin().AccessToken
+	mid, ch := e.seedManga("gamma", 1)
+	e.want(400, "PATCH", "/api/v1/chapters/state", tok, api.PatchChapters{Read: ptr(true)}, nil)
+	e.want(404, "PATCH", "/api/v1/chapters/state", tok, api.PatchChapters{ChapterIDs: []int64{ch[0], 999}, Read: ptr(true)}, nil)
+	e.want(400, "PATCH", "/api/v1/chapters/state", tok, api.PatchChapters{ChapterIDs: ch, LastPage: ptr(-1)}, nil)
+	e.want(404, "GET", "/api/v1/manga/999", tok, nil, nil)
+
+	// A failed batch changes nothing.
+	var d api.MangaDetail
+	e.want(200, "GET", fmt.Sprintf("/api/v1/manga/%d", mid), tok, nil, &d)
+	if d.Chapters[0].State.Read {
+		t.Fatal("partial batch was applied")
+	}
+}
+
+func TestCategories(t *testing.T) {
+	e := newEnv(t, nil)
+	_, tok := e.twoUsers()
+	var a, b, c api.Category
+	e.want(201, "POST", "/api/v1/categories", tok, api.CategoryRequest{Name: "A"}, &a)
+	e.want(201, "POST", "/api/v1/categories", tok, api.CategoryRequest{Name: "B"}, &b)
+	e.want(201, "POST", "/api/v1/categories", tok, api.CategoryRequest{Name: "C"}, &c)
+	e.want(409, "POST", "/api/v1/categories", tok, api.CategoryRequest{Name: "A"}, nil)
+	e.want(400, "POST", "/api/v1/categories", tok, api.CategoryRequest{Name: "  "}, nil)
+
+	var got api.Category
+	e.want(200, "PATCH", fmt.Sprintf("/api/v1/categories/%d", a.ID), tok, api.CategoryPatch{Name: ptr("A2")}, &got)
+	if got.Name != "A2" || got.Flags != 0 {
+		t.Fatalf("renamed = %+v", got)
+	}
+	e.want(200, "PATCH", fmt.Sprintf("/api/v1/categories/%d", a.ID), tok, api.CategoryPatch{Flags: ptr(int64(5))}, &got)
+	if got.Name != "A2" || got.Flags != 5 {
+		t.Fatalf("flags = %+v", got)
+	}
+	e.want(409, "PATCH", fmt.Sprintf("/api/v1/categories/%d", a.ID), tok, api.CategoryPatch{Name: ptr("B")}, nil)
+	e.want(404, "PATCH", "/api/v1/categories/999", tok, api.CategoryPatch{Name: ptr("X")}, nil)
+
+	for _, bad := range [][]int64{{c.ID, a.ID}, {c.ID, a.ID, a.ID}, {c.ID, a.ID, 999}} {
+		e.want(400, "PUT", "/api/v1/categories/order", tok, api.CategoryOrder{IDs: bad}, nil)
+	}
+	e.want(204, "PUT", "/api/v1/categories/order", tok, api.CategoryOrder{IDs: []int64{c.ID, a.ID, b.ID}}, nil)
+	var cats []api.Category
+	e.want(200, "GET", "/api/v1/categories", tok, nil, &cats)
+	if len(cats) != 3 || cats[0].ID != c.ID || cats[1].ID != a.ID || cats[2].ID != b.ID {
+		t.Fatalf("order = %+v", cats)
+	}
+
+	e.want(204, "DELETE", fmt.Sprintf("/api/v1/categories/%d", b.ID), tok, nil, nil)
+	e.want(404, "DELETE", fmt.Sprintf("/api/v1/categories/%d", b.ID), tok, nil, nil)
+
+	// Another user's categories are out of reach.
+	other := e.login("admin", "admin-pass-1").AccessToken
+	e.want(404, "PATCH", fmt.Sprintf("/api/v1/categories/%d", a.ID), other, api.CategoryPatch{Name: ptr("mine")}, nil)
+	e.want(404, "DELETE", fmt.Sprintf("/api/v1/categories/%d", a.ID), other, nil, nil)
+	e.want(400, "PUT", "/api/v1/categories/order", other, api.CategoryOrder{IDs: []int64{c.ID, a.ID}}, nil)
+}
+
+func TestHistory(t *testing.T) {
+	e := newEnv(t, nil)
+	admin, reader := e.twoUsers()
+	base := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	read := func(tok string, chapter int64, at time.Time) {
+		e.want(204, "PATCH", "/api/v1/chapters/state", tok, api.PatchChapters{ChapterIDs: []int64{chapter}, Read: ptr(true), ReadAt: &at}, nil)
+	}
+	_, x := e.seedManga("x", 3)
+	_, y := e.seedManga("y", 1)
+	_, z := e.seedManga("z", 1)
+	read(reader, x[0], base)
+	read(reader, x[2], base.Add(3*time.Hour)) // latest of x
+	read(reader, x[1], base.Add(1*time.Hour))
+	read(reader, y[0], base.Add(2*time.Hour))
+	read(reader, z[0], base.Add(4*time.Hour))
+	read(admin, y[0], base.Add(9*time.Hour))
+
+	var page api.HistoryPage
+	e.want(200, "GET", "/api/v1/history?limit=2", reader, nil, &page)
+	if len(page.Entries) != 2 || page.Entries[0].Chapter.ID != z[0] || page.Entries[1].Chapter.ID != x[2] || page.Next == "" {
+		t.Fatalf("page 1 = %+v", page)
+	}
+	e.want(200, "GET", "/api/v1/history?limit=2&cursor="+page.Next, reader, nil, &page)
+	if len(page.Entries) != 1 || page.Entries[0].Chapter.ID != y[0] || page.Next != "" {
+		t.Fatalf("page 2 = %+v", page)
+	}
+	if !page.Entries[0].Chapter.State.LastReadAt.Equal(base.Add(2 * time.Hour)) {
+		t.Fatalf("reader sees another user's read time: %+v", page.Entries[0].Chapter.State)
+	}
+
+	e.want(200, "GET", "/api/v1/history", admin, nil, &page)
+	if len(page.Entries) != 1 {
+		t.Fatalf("admin history = %+v", page)
+	}
+	for _, q := range []string{"limit=0", "limit=x", "limit=501", "cursor=abc", "cursor=1", "cursor=-5.1"} {
+		e.want(400, "GET", "/api/v1/history?"+q, reader, nil, nil)
+	}
+}
+
+func TestMeta(t *testing.T) {
+	e := newEnv(t, nil)
+	admin, reader := e.twoUsers()
+	e.want(204, "PUT", "/api/v1/meta", reader, api.MetaList{Entries: []api.MetaEntry{
+		{MetaKey: api.MetaKey{Scope: "global", Key: "sukimi.theme"}, Value: "dark"},
+		{MetaKey: api.MetaKey{Scope: "global", Key: "sukimi.lang"}, Value: "zh"},
+		{MetaKey: api.MetaKey{Scope: "global", Key: "other"}, Value: "1"},
+		{MetaKey: api.MetaKey{Scope: "manga", Target: 7, Key: "reader.mode"}, Value: "webtoon"},
+	}}, nil)
+
+	var list api.MetaList
+	e.want(200, "GET", "/api/v1/meta?prefix=sukimi.", reader, nil, &list)
+	if len(list.Entries) != 2 || list.Entries[0].Key != "sukimi.lang" || list.Entries[1].Value != "dark" {
+		t.Fatalf("prefix list = %+v", list)
+	}
+	e.want(200, "GET", "/api/v1/meta?scope=manga&target=7", reader, nil, &list)
+	if len(list.Entries) != 1 || list.Entries[0].Value != "webtoon" {
+		t.Fatalf("manga meta = %+v", list)
+	}
+	e.want(200, "GET", "/api/v1/meta", admin, nil, &list)
+	if len(list.Entries) != 0 {
+		t.Fatalf("admin sees reader's meta: %+v", list)
+	}
+
+	e.want(204, "POST", "/api/v1/meta/delete", reader, api.MetaDelete{Keys: []api.MetaKey{{Scope: "global", Key: "other"}}}, nil)
+	e.want(200, "GET", "/api/v1/meta", reader, nil, &list)
+	if len(list.Entries) != 2 {
+		t.Fatalf("after delete = %+v", list)
+	}
+
+	e.want(400, "GET", "/api/v1/meta?scope=bogus", reader, nil, nil)
+	e.want(400, "GET", "/api/v1/meta?scope=manga&target=x", reader, nil, nil)
+	e.want(400, "PUT", "/api/v1/meta", reader, api.MetaList{Entries: []api.MetaEntry{{MetaKey: api.MetaKey{Scope: "manga", Key: "k"}, Value: "v"}}}, nil)
+	e.want(400, "PUT", "/api/v1/meta", reader, api.MetaList{Entries: []api.MetaEntry{{MetaKey: api.MetaKey{Scope: "global", Target: 3, Key: "k"}, Value: "v"}}}, nil)
+}

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -152,4 +153,63 @@ func anySlice[T any](s []T) []any {
 		out[i] = v
 	}
 	return out
+}
+
+// CategoryPatch changes the given fields of a category; nil fields stay.
+type CategoryPatch struct {
+	Name  *string
+	Flags *int64
+}
+
+func (db *DB) UpdateCategory(ctx context.Context, uid model.UserID, id model.CategoryID, p CategoryPatch) (model.Category, error) {
+	var name any
+	if p.Name != nil {
+		n := strings.TrimSpace(*p.Name)
+		if n == "" {
+			return model.Category{}, fmt.Errorf("%w: category name is required", model.ErrInvalid)
+		}
+		name = n
+	}
+	var flags any
+	if p.Flags != nil {
+		flags = *p.Flags
+	}
+	c := model.Category{ID: id}
+	err := db.w.QueryRowContext(ctx, `UPDATE category SET name = coalesce(?, name), flags = coalesce(?, flags)
+		WHERE user_id = ? AND id = ? RETURNING name, sort, flags`, name, flags, uid, id).Scan(&c.Name, &c.Sort, &c.Flags)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return c, fmt.Errorf("%w: category %d", model.ErrNotFound, id)
+	case isUniqueViolation(err):
+		return c, fmt.Errorf("%w: category %q exists", model.ErrConflict, deref(p.Name))
+	}
+	return c, err
+}
+
+// ReorderCategories sets the order of the user's categories. ids must list
+// each of them exactly once.
+func (db *DB) ReorderCategories(ctx context.Context, uid model.UserID, ids []model.CategoryID) error {
+	return db.tx(ctx, func(tx *sql.Tx) error {
+		var n int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM category WHERE user_id = ?`, uid).Scan(&n); err != nil {
+			return err
+		}
+		seen := make(map[model.CategoryID]bool, len(ids))
+		for _, id := range ids {
+			seen[id] = true
+		}
+		if len(ids) != n || len(seen) != n {
+			return fmt.Errorf("%w: the order must list each of the %d categories once", model.ErrInvalid, n)
+		}
+		for i, id := range ids {
+			res, err := tx.ExecContext(ctx, `UPDATE category SET sort = ? WHERE user_id = ? AND id = ?`, i, uid, id)
+			if err != nil {
+				return err
+			}
+			if err := requireAffected(res); err != nil {
+				return fmt.Errorf("%w: category %d", model.ErrInvalid, id)
+			}
+		}
+		return nil
+	})
 }
