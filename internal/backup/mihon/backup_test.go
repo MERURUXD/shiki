@@ -1,0 +1,181 @@
+package mihon
+
+import (
+	"bytes"
+	"compress/gzip"
+	"errors"
+	"math"
+	"reflect"
+	"testing"
+
+	"google.golang.org/protobuf/encoding/protowire"
+)
+
+// raw builds wire bytes by hand, independent of this package's encoder, the
+// way kotlinx.serialization would write them.
+type raw []byte
+
+func (r raw) str(n protowire.Number, s string) raw {
+	r = protowire.AppendTag(r, n, protowire.BytesType)
+	return protowire.AppendString(r, s)
+}
+
+func (r raw) varint(n protowire.Number, v uint64) raw {
+	r = protowire.AppendTag(r, n, protowire.VarintType)
+	return protowire.AppendVarint(r, v)
+}
+
+func (r raw) msg(n protowire.Number, m raw) raw {
+	r = protowire.AppendTag(r, n, protowire.BytesType)
+	return protowire.AppendBytes(r, m)
+}
+
+func (r raw) f32(n protowire.Number, v float32) raw {
+	r = protowire.AppendTag(r, n, protowire.Fixed32Type)
+	return protowire.AppendFixed32(r, math.Float32bits(v))
+}
+
+func entry(k, v string) raw { return raw(nil).str(1, k).str(2, v) }
+
+var (
+	// Fields this package does not model; they must survive a round trip.
+	trackingField = raw(nil).msg(18, raw(nil).varint(1, 2).varint(2, 12345).str(5, "Fiction on a tracker"))
+	memoField     = raw(nil).msg(112, raw("{}"))
+	syTitleField  = raw(nil).str(800, "Custom title")
+	chapterMemo   = raw(nil).msg(13, raw("{}"))
+	categoryID    = raw(nil).varint(3, 42)
+	prefsField    = raw(nil).msg(104, raw(nil).str(1, "pref_key").msg(2, raw(nil).str(1, "eu.kanade.tachiyomi.data.backup.models.BooleanPreferenceValue").msg(2, raw(nil).varint(1, 1))))
+)
+
+func fixture() []byte {
+	packedCats := protowire.AppendVarint(protowire.AppendVarint(nil, 0), 2)
+	chapter1 := raw(nil).str(1, "fiction/chapter/aaa").str(2, "第1话").varint(4, 1).
+		varint(6, math.MaxUint64). // int32 -1, sign-extended as kotlinx writes it
+		varint(8, 1700000000000).f32(9, 1).varint(10, 1).
+		msg(9000, entry("sukimi.pageBookmarks.1", "3,7")).
+		append(chapterMemo)
+	chapter2 := raw(nil).str(1, "fiction/chapter/bbb").str(2, "第2话").str(3, "汉化组").varint(5, 1).varint(6, 12).f32(9, 2.5)
+	manga := raw(nil).varint(1, 6696312508930833206).str(2, "/comic/fiction").str(3, "Fiction").
+		str(5, "A. Author").str(7, "热血").str(7, "冒险").varint(8, 1).str(9, "https://img.invalid/c.jpg").
+		varint(13, 1690000000000).
+		msg(16, chapter1).msg(16, chapter2).
+		msg(17, packedCats). // packed repeated
+		append(trackingField).
+		msg(104, raw(nil).str(1, "fiction/chapter/bbb").varint(2, 1700000005000).varint(3, 60000)).
+		append(memoField).append(syTitleField).
+		msg(9000, entry("sukimi.reader.mode", "webtoon"))
+	// Second manga omits favorite (defaults to true) and sets it explicitly false on a third.
+	notFavorite := raw(nil).varint(1, 524579092615598717).str(2, "12345").str(3, "Other").varint(100, 0)
+	return raw(nil).
+		msg(1, manga).
+		msg(1, raw(nil).varint(1, 1).str(2, "/x").str(3, "Implicit favorite")).
+		msg(1, notFavorite).
+		msg(2, raw(nil).str(1, "Reading").append(categoryID)).
+		msg(2, raw(nil).str(1, "Later").varint(2, 2).varint(100, 4)).
+		msg(101, raw(nil).str(1, "拷贝漫画").varint(2, 6696312508930833206)).
+		append(prefsField).
+		msg(9000, entry("sukimi.later.1.7", "1700000000"))
+}
+
+func (r raw) append(b raw) raw { return append(r, b...) }
+
+func TestUnmarshalFixture(t *testing.T) {
+	b, err := Unmarshal(fixture())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Manga) != 3 || len(b.Categories) != 2 || len(b.Sources) != 1 {
+		t.Fatalf("counts: %d manga, %d categories, %d sources", len(b.Manga), len(b.Categories), len(b.Sources))
+	}
+	m := b.Manga[0]
+	if m.Source != 6696312508930833206 || m.URL != "/comic/fiction" || m.Author != "A. Author" ||
+		!reflect.DeepEqual(m.Genres, []string{"热血", "冒险"}) || m.Status != 1 || m.DateAdded != 1690000000000 {
+		t.Fatalf("manga = %+v", m)
+	}
+	if !reflect.DeepEqual(m.Categories, []int64{0, 2}) {
+		t.Fatalf("packed categories = %v", m.Categories)
+	}
+	if !m.Favorite || !b.Manga[1].Favorite || b.Manga[2].Favorite {
+		t.Fatalf("favorite flags = %v %v %v, want true true false", m.Favorite, b.Manga[1].Favorite, b.Manga[2].Favorite)
+	}
+	c1, c2 := m.Chapters[0], m.Chapters[1]
+	if !c1.Read || c1.LastPageRead != -1 || c1.ChapterNumber != 1 || c1.Meta["sukimi.pageBookmarks.1"] != "3,7" {
+		t.Fatalf("chapter 1 = %+v", c1)
+	}
+	if !c2.Bookmark || c2.Scanlator != "汉化组" || c2.ChapterNumber != 2.5 || c2.LastPageRead != 12 {
+		t.Fatalf("chapter 2 = %+v", c2)
+	}
+	if len(m.History) != 1 || m.History[0].ReadDuration != 60000 {
+		t.Fatalf("history = %+v", m.History)
+	}
+	if m.Meta["sukimi.reader.mode"] != "webtoon" || b.Meta["sukimi.later.1.7"] != "1700000000" {
+		t.Fatalf("meta: manga %v, global %v", m.Meta, b.Meta)
+	}
+	if want := raw(nil).append(trackingField).append(memoField).append(syTitleField); !bytes.Equal(m.Unknown, want) {
+		t.Fatalf("manga unknown bytes not kept verbatim")
+	}
+	if !bytes.Equal(c1.Unknown, chapterMemo) || !bytes.Equal(b.Categories[0].Unknown, categoryID) || !bytes.Equal(b.Unknown, prefsField) {
+		t.Fatal("chapter, category or backup unknown bytes not kept verbatim")
+	}
+	if b.Categories[1].Order != 2 || b.Categories[1].Flags != 4 {
+		t.Fatalf("category = %+v", b.Categories[1])
+	}
+}
+
+func TestRoundTripIsLossless(t *testing.T) {
+	first, err := Unmarshal(fixture())
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := Unmarshal(first.Marshal())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(first, second) {
+		t.Fatalf("round trip changed the backup:\n%+v\n%+v", first, second)
+	}
+}
+
+func TestDecodeGzipAndBare(t *testing.T) {
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	zw.Write(fixture())
+	zw.Close()
+	for name, in := range map[string][]byte{"gzip": gz.Bytes(), "bare": fixture()} {
+		b, err := Decode(bytes.NewReader(in), 1<<20)
+		if err != nil || len(b.Manga) != 3 {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+
+	var out bytes.Buffer
+	b, _ := Unmarshal(fixture())
+	if err := Encode(&out, b); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := Decode(&out, 1<<20); err != nil || !reflect.DeepEqual(again, b) {
+		t.Fatalf("Encode/Decode round trip: %v", err)
+	}
+}
+
+func TestDecodeEnforcesSizeLimit(t *testing.T) {
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	zw.Write(make([]byte, 1<<20)) // compresses to about 1 KiB
+	zw.Close()
+	if _, err := Decode(&gz, 1<<16); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("Decode = %v, want ErrTooLarge", err)
+	}
+}
+
+func TestUnmarshalRejectsCorruptInput(t *testing.T) {
+	data := fixture()
+	for _, bad := range [][]byte{data[:len(data)-3], raw(nil).str(1, "x").append(raw{0xff})} {
+		if _, err := Unmarshal(bad); err == nil {
+			t.Fatalf("Unmarshal accepted corrupt input % x", bad[len(bad)-4:])
+		}
+	}
+	if _, err := Unmarshal(raw(nil).msg(1, raw(nil).varint(1, 1))); err == nil {
+		t.Fatal("Unmarshal accepted a manga without url")
+	}
+}

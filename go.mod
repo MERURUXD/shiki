@@ -2,7 +2,10 @@ module github.com/MERURUXD/shiki
 
 go 1.27.3
 
-require modernc.org/sqlite v1.63.0
+require (
+	google.golang.org/protobuf v1.36.12
+	modernc.org/sqlite v1.63.0
+)
 
 require (
 	github.com/dustin/go-humanize v1.1.0 // indirect
