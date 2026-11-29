@@ -1,0 +1,22 @@
+/build/
+/shiki.exe
+/shiki
+
+# 本地维护，不进 Git
+/CLAUDE.md
+/AGENTS.md
+/AGENTS.override.md
+/PLAN.md
+/.claude/
+/.agents/
+
+# 审计与性能实测报告只在本地留档，不进 Git
+/docs/
+
+# 本地临时文件与环境配置
+/temp/
+.env*
+!.env.example
+
+# Default data directory of a local run
+/data/
