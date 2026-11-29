@@ -1,0 +1,80 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/MERURUXD/shiki/internal/model"
+)
+
+// LocalUserName is the name of the implicit user of embedded mode.
+const LocalUserName = "local"
+
+const userColumns = `id, name, role, is_local, created_at`
+
+func scanUser(row interface{ Scan(...any) error }) (model.User, error) {
+	var u model.User
+	var created int64
+	err := row.Scan(&u.ID, &u.Name, &u.Role, &u.IsLocal, &created)
+	if errors.Is(err, sql.ErrNoRows) {
+		return u, model.ErrNotFound
+	}
+	u.CreatedAt = fromMillis(created)
+	return u, err
+}
+
+// CreateUser adds an account. passwordHash is stored as given; hashing is
+// the caller's job so this package never sees a plain password.
+func (db *DB) CreateUser(ctx context.Context, name string, role model.Role, passwordHash string) (model.User, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || !role.Valid() {
+		return model.User{}, fmt.Errorf("%w: user name and role are required", model.ErrInvalid)
+	}
+	row := db.w.QueryRowContext(ctx, `INSERT INTO users (name, role, password_hash, created_at) VALUES (?, ?, ?, ?)
+		RETURNING `+userColumns, name, role, passwordHash, now())
+	u, err := scanUser(row)
+	if isUniqueViolation(err) {
+		return model.User{}, fmt.Errorf("%w: user %q exists", model.ErrConflict, name)
+	}
+	return u, err
+}
+
+// EnsureLocalUser returns the implicit local user, creating it on first use.
+func (db *DB) EnsureLocalUser(ctx context.Context) (model.User, error) {
+	_, err := db.w.ExecContext(ctx, `INSERT INTO users (name, role, is_local, created_at) VALUES (?, 'admin', 1, ?)
+		ON CONFLICT (is_local) WHERE is_local = 1 DO NOTHING`, LocalUserName, now())
+	if isUniqueViolation(err) {
+		return model.User{}, fmt.Errorf("%w: a regular user is named %q", model.ErrConflict, LocalUserName)
+	}
+	if err != nil {
+		return model.User{}, err
+	}
+	return scanUser(db.r.QueryRowContext(ctx, `SELECT `+userColumns+` FROM users WHERE is_local = 1`))
+}
+
+func (db *DB) User(ctx context.Context, id model.UserID) (model.User, error) {
+	return scanUser(db.r.QueryRowContext(ctx, `SELECT `+userColumns+` FROM users WHERE id = ?`, id))
+}
+
+// DeleteUser removes an account and all of its personal data.
+func (db *DB) DeleteUser(ctx context.Context, id model.UserID) error {
+	res, err := db.w.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	return requireAffected(res)
+}
+
+func requireAffected(res sql.Result) error {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return model.ErrNotFound
+	}
+	return nil
+}

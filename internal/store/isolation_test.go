@@ -1,0 +1,215 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/MERURUXD/shiki/internal/model"
+)
+
+type fixture struct {
+	db       *DB
+	alice    model.UserID
+	bob      model.UserID
+	manga    model.MangaID
+	chapters []model.ChapterID
+}
+
+func newFixture(t *testing.T) fixture {
+	t.Helper()
+	ctx := context.Background()
+	db := openTest(t)
+	f := fixture{db: db}
+	for _, p := range []struct {
+		name string
+		id   *model.UserID
+	}{{"alice", &f.alice}, {"bob", &f.bob}} {
+		u, err := db.CreateUser(ctx, p.name, model.RoleUser, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		*p.id = u.ID
+	}
+	src, err := db.UpsertSource(ctx, model.Source{Key: "fake", Kind: model.SourcePlugin, Name: "Fake", Lang: "zh"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.manga, err = db.UpsertManga(ctx, src, model.MangaInfo{URL: "/comic/fiction", Title: "Fiction"}); err != nil {
+		t.Fatal(err)
+	}
+	if f.chapters, err = db.UpsertChapters(ctx, f.manga, []model.ChapterInfo{
+		{URL: "fiction/1", Name: "第1话", Number: 1, SourceOrder: 1},
+		{URL: "fiction/2", Name: "第2话", Number: 2, SourceOrder: 0},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range []model.UserID{f.alice, f.bob} {
+		if err := db.AddToLibrary(ctx, u, f.manga); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return f
+}
+
+func ptr[T any](v T) *T { return &v }
+
+func TestCategoriesAreIsolated(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	fav, err := f.db.CreateCategory(ctx, f.alice, "Fav")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetMangaCategories(ctx, f.alice, f.manga, []model.CategoryID{fav.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	if cats, _ := f.db.Categories(ctx, f.bob); len(cats) != 0 {
+		t.Fatalf("bob sees categories %v", cats)
+	}
+	lib, err := f.db.Library(ctx, f.bob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lib) != 1 || len(lib[0].Categories) != 0 {
+		t.Fatalf("bob's library = %+v, want the manga in the default category", lib)
+	}
+	if _, err := f.db.CreateCategory(ctx, f.bob, "Fav"); err != nil {
+		t.Fatalf("bob cannot reuse a name alice uses: %v", err)
+	}
+
+	if err := f.db.SetMangaCategories(ctx, f.bob, f.manga, []model.CategoryID{fav.ID}); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("bob linking alice's category = %v, want ErrNotFound", err)
+	}
+	if err := f.db.DeleteCategory(ctx, f.bob, fav.ID); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("bob deleting alice's category = %v, want ErrNotFound", err)
+	}
+	lib, _ = f.db.Library(ctx, f.alice)
+	if len(lib) != 1 || len(lib[0].Categories) != 1 || lib[0].Categories[0] != fav.ID {
+		t.Fatalf("alice's library changed: %+v", lib)
+	}
+}
+
+func TestChapterStatesAreIsolated(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	c1 := f.chapters[0]
+	if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{c1}, StatePatch{Read: ptr(true), LastPage: ptr(5)}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := f.db.ChapterStates(ctx, f.bob, f.manga); len(got) != 0 {
+		t.Fatalf("bob sees states %v", got)
+	}
+	if err := f.db.PatchChapterStates(ctx, f.bob, []model.ChapterID{c1}, StatePatch{Bookmarked: ptr(true)}); err != nil {
+		t.Fatal(err)
+	}
+
+	a, _ := f.db.ChapterStates(ctx, f.alice, f.manga)
+	if s := a[c1]; !s.Read || s.LastPage != 5 || s.Bookmarked {
+		t.Fatalf("alice's state = %+v", s)
+	}
+	b, _ := f.db.ChapterStates(ctx, f.bob, f.manga)
+	if s := b[c1]; s.Read || s.LastPage != 0 || !s.Bookmarked {
+		t.Fatalf("bob's state = %+v", s)
+	}
+}
+
+func TestMetaIsIsolated(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	key := model.MetaKey{Scope: model.MetaManga, TargetID: int64(f.manga), Key: "sukimi.reader.mode"}
+	if err := f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{key: "webtoon"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetMeta(ctx, f.bob, map[model.MetaKey]string{key: "single"}); err != nil {
+		t.Fatal(err)
+	}
+	for u, want := range map[model.UserID]string{f.alice: "webtoon", f.bob: "single"} {
+		got, err := f.db.ListMeta(ctx, u, MetaFilter{Scope: model.MetaManga, Prefix: "sukimi.reader."})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[key] != want {
+			t.Fatalf("user %d meta = %v, want %s", u, got, want)
+		}
+	}
+}
+
+func TestDeleteUserKeepsSharedDataAndOthers(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	if err := f.db.PatchChapterStates(ctx, f.bob, f.chapters, StatePatch{Read: ptr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.PatchChapterStates(ctx, f.alice, f.chapters, StatePatch{Read: ptr(true)}); err != nil {
+		t.Fatal(err)
+	}
+
+	cat, err := f.db.CreateCategory(ctx, f.alice, "Fav")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetMangaCategories(ctx, f.alice, f.manga, []model.CategoryID{cat.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{{Scope: model.MetaGlobal, Key: "k"}: "v"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := f.db.DeleteUser(ctx, f.alice); err != nil {
+		t.Fatal(err)
+	}
+	// Every table with a user_id column, including ones added later, must
+	// be empty for the deleted user.
+	rows, err := f.db.r.QueryContext(ctx, `SELECT m.name FROM sqlite_master m, pragma_table_info(m.name) p
+		WHERE m.type = 'table' AND p.name = 'user_id'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tables []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		tables = append(tables, name)
+	}
+	rows.Close()
+	if len(tables) < 5 {
+		t.Fatalf("found only %d per-user tables: %v", len(tables), tables)
+	}
+	for _, table := range tables {
+		var n int
+		if err := f.db.r.QueryRowContext(ctx, `SELECT count(*) FROM `+table+` WHERE user_id = ?`, f.alice).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
+			t.Errorf("%s keeps %d rows of the deleted user", table, n)
+		}
+	}
+	if _, err := f.db.Manga(ctx, f.manga); err != nil {
+		t.Fatalf("shared manga lost: %v", err)
+	}
+	if got, _ := f.db.ChapterStates(ctx, f.bob, f.manga); len(got) != 2 {
+		t.Fatalf("bob's states = %v, want 2", got)
+	}
+}
+
+func TestReAddingToLibraryKeepsProgress(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	if err := f.db.PatchChapterStates(ctx, f.alice, f.chapters[:1], StatePatch{LastPage: ptr(7)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.RemoveFromLibrary(ctx, f.alice, f.manga); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.AddToLibrary(ctx, f.alice, f.manga); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := f.db.ChapterStates(ctx, f.alice, f.manga)
+	if got[f.chapters[0]].LastPage != 7 {
+		t.Fatalf("progress lost: %+v", got)
+	}
+}
