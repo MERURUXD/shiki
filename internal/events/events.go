@@ -1,0 +1,77 @@
+// Package events fans server events out to each user's live subscribers.
+package events
+
+import (
+	"sync"
+
+	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/model"
+)
+
+// buffer is how many events a subscriber may lag behind before it is cut
+// off. A cut-off subscriber sees its channel close and should reconnect and
+// reload state, rather than silently miss events.
+const buffer = 64
+
+type Bus struct {
+	mu     sync.Mutex
+	subs   map[*sub]struct{}
+	closed bool
+}
+
+type sub struct {
+	user model.UserID
+	ch   chan api.Event
+}
+
+func NewBus() *Bus { return &Bus{subs: map[*sub]struct{}{}} }
+
+// Subscribe returns the user's event stream and a function that ends it.
+func (b *Bus) Subscribe(user model.UserID) (<-chan api.Event, func()) {
+	s := &sub{user: user, ch: make(chan api.Event, buffer)}
+	b.mu.Lock()
+	if b.closed {
+		close(s.ch)
+	} else {
+		b.subs[s] = struct{}{}
+	}
+	b.mu.Unlock()
+	return s.ch, func() { b.drop(s) }
+}
+
+func (b *Bus) drop(s *sub) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, ok := b.subs[s]; ok {
+		delete(b.subs, s)
+		close(s.ch)
+	}
+}
+
+// Publish sends ev to the user's subscribers without blocking.
+func (b *Bus) Publish(user model.UserID, ev api.Event) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for s := range b.subs {
+		if s.user != user {
+			continue
+		}
+		select {
+		case s.ch <- ev:
+		default:
+			delete(b.subs, s)
+			close(s.ch)
+		}
+	}
+}
+
+// Close ends every subscription, present and future.
+func (b *Bus) Close() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.closed = true
+	for s := range b.subs {
+		delete(b.subs, s)
+		close(s.ch)
+	}
+}

@@ -1,0 +1,225 @@
+package httpapi
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/backup/mihon"
+)
+
+// fictionalBackup has one manga on a source no plugin serves.
+func fictionalBackup() []byte {
+	b := &mihon.Backup{
+		Categories: []mihon.Category{{Name: "收藏", Order: 0}},
+		Sources:    []mihon.Source{{Name: "虚构源", SourceID: 1234567}},
+		Manga: []mihon.Manga{{
+			Source: 1234567, URL: "/comic/fake", Title: "虚构漫画", Favorite: true, DateAdded: 1_700_000_000_000,
+			Categories: []int64{0},
+			Chapters: []mihon.Chapter{
+				{URL: "/comic/fake/1", Name: "第1话", Read: true, ChapterNumber: 1, SourceOrder: 1},
+				{URL: "/comic/fake/2", Name: "第2话", LastPageRead: 4, ChapterNumber: 2, SourceOrder: 0},
+			},
+			History: []mihon.History{{URL: "/comic/fake/1", LastRead: 1_700_000_100_000}},
+		}},
+	}
+	var buf bytes.Buffer
+	if err := mihon.Encode(&buf, b); err != nil {
+		panic(err)
+	}
+	return buf.Bytes()
+}
+
+func (e *env) post(path, token string, body []byte) *http.Response {
+	e.t.Helper()
+	req, _ := http.NewRequest("POST", e.url+path, bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(func() { resp.Body.Close() })
+	return resp
+}
+
+func decode[T any](t *testing.T, r io.Reader) T {
+	t.Helper()
+	var v T
+	if err := json.NewDecoder(r).Decode(&v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+// sse subscribes to the user's events and returns a channel of them. The
+// stream ends with the test.
+func (e *env) sse(token string) <-chan api.Event {
+	e.t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, "GET", e.url+"/api/v1/events", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "text/event-stream" {
+		e.t.Fatalf("events: %d %s", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	sc := bufio.NewScanner(resp.Body)
+	if !sc.Scan() || sc.Text() != ": ok" {
+		e.t.Fatalf("stream did not open: %q", sc.Text())
+	}
+	out := make(chan api.Event, 64)
+	go func() {
+		defer close(out)
+		var name string
+		for sc.Scan() {
+			line := sc.Text()
+			switch {
+			case strings.HasPrefix(line, "event: "):
+				name = strings.TrimPrefix(line, "event: ")
+			case strings.HasPrefix(line, "data: "):
+				var ev api.Event
+				if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev) == nil && ev.Type == name {
+					out <- ev
+				}
+			}
+		}
+	}()
+	e.t.Cleanup(func() { cancel(); resp.Body.Close() })
+	return out
+}
+
+func TestBackupImportAndExport(t *testing.T) {
+	e := newEnv(t, nil)
+	admin, reader := e.twoUsers()
+	file := fictionalBackup()
+
+	resp := e.post("/api/v1/backup/validate", reader, file)
+	v := decode[api.BackupValidation](t, resp.Body)
+	if resp.StatusCode != 200 || len(v.MissingSources) != 1 || v.MissingSources[0].MihonID != 1234567 || v.MissingSources[0].Name != "虚构源" {
+		t.Fatalf("validate: %d %+v", resp.StatusCode, v)
+	}
+
+	events := e.sse(reader)
+	adminEvents := e.sse(admin)
+	resp = e.post("/api/v1/backup/import", reader, file)
+	job := decode[api.Job](t, resp.Body)
+	if resp.StatusCode != 202 || job.Kind != "backup.import" || job.ID == "" {
+		t.Fatalf("import: %d %+v", resp.StatusCode, job)
+	}
+
+	var final api.Job
+	timeout := time.After(10 * time.Second)
+	for final.State == "" || final.State == api.JobRunning {
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				t.Fatal("event stream ended")
+			}
+			if ev.Job != nil && ev.Job.ID == job.ID {
+				final = *ev.Job
+			}
+		case <-timeout:
+			t.Fatal("no job completion event")
+		}
+	}
+	if final.State != api.JobSucceeded {
+		t.Fatalf("job = %+v", final)
+	}
+	var res api.ImportResult
+	if err := json.Unmarshal(final.Result, &res); err != nil || res.Manga != 1 || res.Chapters != 2 || len(res.Failed) != 0 {
+		t.Fatalf("result = %s (%v)", final.Result, err)
+	}
+	select {
+	case ev := <-adminEvents:
+		t.Fatalf("admin received reader's event: %+v", ev)
+	default:
+	}
+
+	var got api.Job
+	e.want(200, "GET", "/api/v1/jobs/"+job.ID, reader, nil, &got)
+	if got.State != api.JobSucceeded {
+		t.Fatalf("job = %+v", got)
+	}
+	e.want(404, "GET", "/api/v1/jobs/"+job.ID, admin, nil, nil)
+	var list []api.Job
+	e.want(200, "GET", "/api/v1/jobs", admin, nil, &list)
+	if len(list) != 0 {
+		t.Fatalf("admin jobs = %+v", list)
+	}
+
+	var lib api.Library
+	e.want(200, "GET", "/api/v1/library", reader, nil, &lib)
+	if len(lib.Entries) != 1 || lib.Entries[0].UnreadCount != 1 || len(lib.Entries[0].Categories) != 1 {
+		t.Fatalf("library after import = %+v", lib)
+	}
+
+	// Export round-trips the user's data, not anyone else's.
+	req, _ := http.NewRequest("GET", e.url+"/api/v1/backup/export", nil)
+	req.Header.Set("Authorization", "Bearer "+reader)
+	er, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer er.Body.Close()
+	if er.StatusCode != 200 || !strings.Contains(er.Header.Get("Content-Disposition"), ".tachibk") || er.Header.Get("X-Shiki-Skipped") != "0" {
+		t.Fatalf("export: %d %v", er.StatusCode, er.Header)
+	}
+	out, err := mihon.Decode(er.Body, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Manga) != 1 || out.Manga[0].Source != 1234567 || out.Manga[0].Title != "虚构漫画" || len(out.Categories) != 1 {
+		t.Fatalf("exported = %+v", out)
+	}
+	read := map[string]bool{}
+	for _, c := range out.Manga[0].Chapters {
+		read[c.URL] = c.Read
+	}
+	if !read["/comic/fake/1"] || read["/comic/fake/2"] {
+		t.Fatalf("exported read flags = %v", read)
+	}
+}
+
+func TestBackupRejectsBadUploads(t *testing.T) {
+	e := newEnv(t, nil)
+	tok := e.setupAdmin().AccessToken
+	for _, path := range []string{"/api/v1/backup/validate", "/api/v1/backup/import"} {
+		if resp := e.post(path, tok, []byte("not a backup")); resp.StatusCode != 400 {
+			t.Fatalf("%s garbage: %d", path, resp.StatusCode)
+		}
+	}
+
+	old := maxBackupUpload
+	maxBackupUpload = 64
+	defer func() { maxBackupUpload = old }()
+	if resp := e.post("/api/v1/backup/import", tok, fictionalBackup()); resp.StatusCode != 413 {
+		t.Fatalf("oversized upload: %d", resp.StatusCode)
+	}
+	maxBackupUpload = old
+
+	oldDecoded := maxBackupDecoded
+	maxBackupDecoded = 16
+	defer func() { maxBackupDecoded = oldDecoded }()
+	if resp := e.post("/api/v1/backup/validate", tok, fictionalBackup()); resp.StatusCode != 413 {
+		t.Fatalf("oversized decoded backup: %d", resp.StatusCode)
+	}
+	var list []api.Job
+	e.want(200, "GET", "/api/v1/jobs", tok, nil, &list)
+	if len(list) != 0 {
+		t.Fatalf("rejected uploads started jobs: %+v", list)
+	}
+}
+
+func TestEventsNeedAuth(t *testing.T) {
+	e := newEnv(t, nil)
+	e.want(401, "GET", "/api/v1/events", "", nil, nil)
+}

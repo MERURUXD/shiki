@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/events"
+	"github.com/MERURUXD/shiki/internal/jobs"
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/store"
 )
@@ -30,19 +32,41 @@ type Config struct {
 
 type server struct {
 	Config
-	log *slog.Logger
+	log  *slog.Logger
+	jobs *jobs.Manager
+	bus  *events.Bus
 }
 
-func New(cfg Config) http.Handler {
+// Handler is the API. Close it after the HTTP server has stopped.
+type Handler struct {
+	http.Handler
+	s *server
+}
+
+// CloseStreams ends open event streams, which would otherwise keep an
+// http.Server.Shutdown waiting. Register it with RegisterOnShutdown.
+func (h *Handler) CloseStreams() { h.s.bus.Close() }
+
+// Close stops running jobs, waits for them, and ends event streams.
+func (h *Handler) Close() {
+	h.s.jobs.Close()
+	h.s.bus.Close()
+}
+
+func New(cfg Config) *Handler {
 	if cfg.AccessTTL == 0 {
 		cfg.AccessTTL = 15 * time.Minute
 	}
 	if cfg.RefreshTTL == 0 {
 		cfg.RefreshTTL = 30 * 24 * time.Hour
 	}
-	s := &server{Config: cfg, log: cfg.Log}
+	s := &server{Config: cfg, log: cfg.Log, jobs: jobs.NewManager(), bus: events.NewBus()}
 	if s.log == nil {
 		s.log = slog.Default()
+	}
+	s.jobs.OnChange = func(j jobs.Job) {
+		aj := s.toAPIJob(j)
+		s.bus.Publish(j.Owner, api.Event{Type: api.EventJob, Job: &aj})
 	}
 
 	mux := http.NewServeMux()
@@ -71,8 +95,9 @@ func New(cfg Config) http.Handler {
 	admin("PUT /api/v1/users/{id}/password", s.setUserPassword)
 
 	s.libraryRoutes(user)
+	s.backupRoutes(user)
 
-	return jsonFallback(mux)
+	return &Handler{Handler: jsonFallback(mux), s: s}
 }
 
 // jsonFallback gives the mux's own 404 and 405 replies the JSON error body

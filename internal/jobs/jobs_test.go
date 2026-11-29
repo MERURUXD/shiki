@@ -1,0 +1,162 @@
+package jobs
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/MERURUXD/shiki/internal/model"
+)
+
+type recorder struct {
+	mu   sync.Mutex
+	seen []Job
+	done chan Job
+}
+
+func newManager(t *testing.T) (*Manager, *recorder) {
+	m := NewManager()
+	rec := &recorder{done: make(chan Job, 16)}
+	m.OnChange = func(j Job) {
+		rec.mu.Lock()
+		rec.seen = append(rec.seen, j)
+		rec.mu.Unlock()
+		if j.State != Running {
+			rec.done <- j
+		}
+	}
+	t.Cleanup(m.Close)
+	return m, rec
+}
+
+func (r *recorder) wait(t *testing.T) Job {
+	t.Helper()
+	select {
+	case j := <-r.done:
+		return j
+	case <-time.After(5 * time.Second):
+		t.Fatal("job did not finish")
+		return Job{}
+	}
+}
+
+func TestJobLifecycle(t *testing.T) {
+	m, rec := newManager(t)
+	m.ProgressInterval = 0
+	release := make(chan struct{})
+	j, err := m.Start(1, "k", func(ctx context.Context, progress func(int, int)) (any, error) {
+		progress(1, 2)
+		<-release
+		progress(2, 2)
+		return "result", nil
+	})
+	if err != nil || j.State != Running {
+		t.Fatalf("start = %+v, %v", j, err)
+	}
+	if _, err := m.Start(1, "k", nil); !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("second job of a kind: %v", err)
+	}
+	other, err := m.Start(2, "k", func(context.Context, func(int, int)) (any, error) { return nil, nil })
+	if err != nil {
+		t.Fatalf("another user's job refused: %v", err)
+	}
+	rec.wait(t) // the other user's job
+	if _, err := m.Get(2, j.ID); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("job visible to another user: %v", err)
+	}
+	if got := m.List(1); len(got) != 1 || got[0].ID != j.ID {
+		t.Fatalf("list = %+v", got)
+	}
+
+	close(release)
+	end := rec.wait(t)
+	if end.ID != j.ID || end.State != Succeeded || end.Result != "result" || end.Done != 2 || end.Finished.IsZero() {
+		t.Fatalf("end = %+v", end)
+	}
+	got, err := m.Get(1, j.ID)
+	if err != nil || got.State != Succeeded {
+		t.Fatalf("get = %+v, %v", got, err)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	var progressed bool
+	for _, s := range rec.seen {
+		progressed = progressed || (s.ID == j.ID && s.State == Running && s.Done == 1)
+	}
+	if !progressed {
+		t.Fatalf("no progress event: %+v", rec.seen)
+	}
+	if _, err := m.Get(1, other.ID); !errors.Is(err, model.ErrNotFound) {
+		t.Fatal("job visible to the wrong owner")
+	}
+}
+
+func TestJobFailureAndPanic(t *testing.T) {
+	m, rec := newManager(t)
+	m.Start(1, "fail", func(context.Context, func(int, int)) (any, error) { return nil, errors.New("boom") })
+	if j := rec.wait(t); j.State != Failed || j.Err != "boom" {
+		t.Fatalf("failed job = %+v", j)
+	}
+	m.Start(1, "panic", func(context.Context, func(int, int)) (any, error) { panic("oops") })
+	if j := rec.wait(t); j.State != Failed || j.Err == "" {
+		t.Fatalf("panicked job = %+v", j)
+	}
+	// A finished job no longer blocks a new one of its kind.
+	if _, err := m.Start(1, "fail", func(context.Context, func(int, int)) (any, error) { return nil, nil }); err != nil {
+		t.Fatal(err)
+	}
+	rec.wait(t)
+}
+
+func TestProgressThrottled(t *testing.T) {
+	m, rec := newManager(t)
+	m.ProgressInterval = time.Hour
+	m.Start(1, "k", func(_ context.Context, progress func(int, int)) (any, error) {
+		for i := range 1000 {
+			progress(i+1, 1000)
+		}
+		return nil, nil
+	})
+	if j := rec.wait(t); j.Done != 1000 {
+		t.Fatalf("final = %+v", j)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.seen) > 3 { // start, first progress, end
+		t.Fatalf("%d notifications for 1000 progress calls", len(rec.seen))
+	}
+}
+
+func TestCloseCancelsAndWaits(t *testing.T) {
+	m := NewManager()
+	stopped := make(chan struct{})
+	started := make(chan struct{})
+	m.Start(1, "k", func(ctx context.Context, _ func(int, int)) (any, error) {
+		close(started)
+		<-ctx.Done()
+		close(stopped)
+		return nil, ctx.Err()
+	})
+	<-started
+	m.Close()
+	select {
+	case <-stopped:
+	default:
+		t.Fatal("Close returned before the job stopped")
+	}
+	if _, err := m.Start(1, "k", nil); err == nil {
+		t.Fatal("closed manager started a job")
+	}
+}
+
+func TestPrune(t *testing.T) {
+	m, rec := newManager(t)
+	m.Keep = 0
+	j, _ := m.Start(1, "k", func(context.Context, func(int, int)) (any, error) { return nil, nil })
+	rec.wait(t)
+	if got := m.List(1); len(got) != 0 {
+		t.Fatalf("expired job %s still listed: %+v", j.ID, got)
+	}
+}

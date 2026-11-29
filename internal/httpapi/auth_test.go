@@ -64,7 +64,9 @@ func newEnv(t *testing.T, mutate func(*Config)) *env {
 	if mutate != nil {
 		mutate(&cfg)
 	}
-	ts := httptest.NewServer(New(cfg))
+	h := New(cfg)
+	t.Cleanup(h.Close)
+	ts := httptest.NewServer(h)
 	t.Cleanup(ts.Close)
 	e.url = ts.URL
 	return e

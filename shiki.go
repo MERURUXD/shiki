@@ -39,8 +39,8 @@ type Options struct {
 
 // Server owns all state of one Shiki instance.
 type Server struct {
-	db      *store.DB
-	handler http.Handler
+	db  *store.DB
+	api *httpapi.Handler
 }
 
 // SetupTokenFile is the file in DataDir holding the one-time token that
@@ -75,7 +75,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Server{db: db, handler: httpapi.New(cfg)}, nil
+	return &Server{db: db, api: httpapi.New(cfg)}, nil
 }
 
 // prepareSetup writes a fresh setup token while the server has no account,
@@ -126,7 +126,15 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 }
 
 // Handler returns the HTTP API.
-func (s *Server) Handler() http.Handler { return s.handler }
+func (s *Server) Handler() http.Handler { return s.api }
 
-// Close releases resources held by the Server.
-func (s *Server) Close() error { return s.db.Close() }
+// CloseStreams ends open event streams so that http.Server.Shutdown does not
+// wait on them; pass it to http.Server.RegisterOnShutdown.
+func (s *Server) CloseStreams() { s.api.CloseStreams() }
+
+// Close stops background jobs and releases the data directory. Call it once
+// no request is being served.
+func (s *Server) Close() error {
+	s.api.Close()
+	return s.db.Close()
+}

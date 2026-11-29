@@ -1,0 +1,206 @@
+package httpapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/backup"
+	"github.com/MERURUXD/shiki/internal/backup/mihon"
+	"github.com/MERURUXD/shiki/internal/jobs"
+)
+
+// Backup size limits: the upload as sent, and the protobuf once
+// decompressed. Real Mihon backups are a few MB to some tens of MB. Tests
+// lower them.
+var (
+	maxBackupUpload  int64 = 256 << 20
+	maxBackupDecoded int64 = 512 << 20
+)
+
+const jobBackupImport = "backup.import"
+
+func (s *server) backupRoutes(user route) {
+	user("POST /api/v1/backup/validate", s.validateBackup)
+	user("POST /api/v1/backup/import", s.importBackup)
+	user("GET /api/v1/backup/export", s.exportBackup)
+	user("GET /api/v1/jobs", s.listJobs)
+	user("GET /api/v1/jobs/{id}", s.getJob)
+	user("GET /api/v1/events", s.events)
+}
+
+// readBackup decodes a backup sent as the raw request body.
+func readBackup(w http.ResponseWriter, r *http.Request) (*mihon.Backup, error) {
+	b, err := mihon.Decode(http.MaxBytesReader(w, r.Body, maxBackupUpload), maxBackupDecoded)
+	var mbe *http.MaxBytesError
+	switch {
+	case errors.As(err, &mbe), errors.Is(err, mihon.ErrTooLarge):
+		return nil, &httpError{http.StatusRequestEntityTooLarge, api.CodeTooLarge, "backup too large"}
+	case err != nil && r.Context().Err() != nil:
+		return nil, r.Context().Err()
+	case err != nil:
+		return nil, badRequest("not a readable backup: %v", err)
+	}
+	return b, nil
+}
+
+func (s *server) validateBackup(w http.ResponseWriter, r *http.Request) error {
+	b, err := readBackup(w, r)
+	if err != nil {
+		return err
+	}
+	missing, err := backup.Validate(r.Context(), s.DB, b)
+	if err != nil {
+		return err
+	}
+	out := api.BackupValidation{MissingSources: make([]api.MissingSource, len(missing))}
+	for i, m := range missing {
+		out.MissingSources[i] = api.MissingSource{MihonID: m.MihonID, Name: m.Name, MangaCount: m.MangaCount}
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+// importBackup decodes the upload before answering, so a bad file fails the
+// request itself; the merge then runs as a job.
+func (s *server) importBackup(w http.ResponseWriter, r *http.Request) error {
+	b, err := readBackup(w, r)
+	if err != nil {
+		return err
+	}
+	uid := currentUser(r).ID
+	j, err := s.jobs.Start(uid, jobBackupImport, func(ctx context.Context, progress func(int, int)) (any, error) {
+		rep, err := backup.Import(ctx, s.DB, uid, b, progress)
+		if err != nil {
+			return nil, err
+		}
+		return toAPIImportResult(rep), nil
+	})
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusAccepted, s.toAPIJob(j))
+	return nil
+}
+
+func toAPIImportResult(rep backup.Report) api.ImportResult {
+	out := api.ImportResult{Manga: rep.Manga, Chapters: rep.Chapters, OrphanHistory: rep.OrphanHistory,
+		UnknownCategory: rep.UnknownCategory, Failed: make([]api.ImportFailure, len(rep.Failed))}
+	for i, f := range rep.Failed {
+		out.Failed[i] = api.ImportFailure{Title: f.Title, URL: f.URL, Error: f.Err}
+	}
+	return out
+}
+
+// exportBackup sends a Mihon-compatible backup. Manga that Mihon could not
+// place are counted in the X-Shiki-Skipped header.
+func (s *server) exportBackup(w http.ResponseWriter, r *http.Request) error {
+	b, rep, err := backup.Export(r.Context(), s.DB, currentUser(r).ID)
+	if err != nil {
+		return err
+	}
+	var buf bytes.Buffer
+	if err := mihon.Encode(&buf, b); err != nil {
+		return err
+	}
+	name := fmt.Sprintf("shiki_%s.tachibk", time.Now().UTC().Format("2006-01-02_15-04"))
+	h := w.Header()
+	h.Set("Content-Type", "application/octet-stream")
+	h.Set("Content-Disposition", `attachment; filename="`+name+`"`)
+	h.Set("Content-Length", strconv.Itoa(buf.Len()))
+	h.Set("X-Shiki-Skipped", strconv.Itoa(len(rep.NoMihonSource)))
+	// Once headers are out a failed write cannot be reported; the client sees
+	// a short body.
+	_, _ = io.Copy(w, &buf)
+	return nil
+}
+
+func (s *server) listJobs(w http.ResponseWriter, r *http.Request) error {
+	js := s.jobs.List(currentUser(r).ID)
+	out := make([]api.Job, len(js))
+	for i, j := range js {
+		out[i] = s.toAPIJob(j)
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+func (s *server) getJob(w http.ResponseWriter, r *http.Request) error {
+	j, err := s.jobs.Get(currentUser(r).ID, r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, s.toAPIJob(j))
+	return nil
+}
+
+func (s *server) toAPIJob(j jobs.Job) api.Job {
+	out := api.Job{ID: j.ID, Kind: j.Kind, State: string(j.State), Done: j.Done, Total: j.Total, Error: j.Err}
+	if j.Result != nil {
+		raw, err := json.Marshal(j.Result)
+		if err != nil {
+			s.log.Error("job result not encodable", "kind", j.Kind, "err", err)
+		}
+		out.Result = raw
+	}
+	return out
+}
+
+const heartbeat = 25 * time.Second
+
+// events streams the user's events as server-sent events. When the stream
+// ends, the client should reconnect and reload what it shows: events missed
+// in between are not replayed.
+func (s *server) events(w http.ResponseWriter, r *http.Request) error {
+	ch, stop := s.bus.Subscribe(currentUser(r).ID)
+	defer stop()
+	rc := http.NewResponseController(w)
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	// The first comment tells the client the subscription is live.
+	if !send(w, rc, ": ok\n\n") {
+		return nil
+	}
+	tick := time.NewTicker(heartbeat)
+	defer tick.Stop()
+	for {
+		var msg string
+		select {
+		case <-r.Context().Done():
+			return nil
+		case <-tick.C:
+			msg = ": ping\n\n"
+		case ev, ok := <-ch:
+			if !ok {
+				return nil
+			}
+			data, err := json.Marshal(ev)
+			if err != nil {
+				return err
+			}
+			msg = "event: " + ev.Type + "\ndata: " + string(data) + "\n\n"
+		}
+		if !send(w, rc, msg) {
+			return nil
+		}
+	}
+}
+
+// send writes and flushes one SSE message, reporting whether the client is
+// still there.
+func send(w io.Writer, rc *http.ResponseController, msg string) bool {
+	if _, err := io.WriteString(w, msg); err != nil {
+		return false
+	}
+	return rc.Flush() == nil
+}

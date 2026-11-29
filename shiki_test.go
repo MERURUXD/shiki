@@ -1,15 +1,18 @@
 package shiki
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/internal/auth"
@@ -111,5 +114,34 @@ func TestHealth(t *testing.T) {
 	}
 	if body := strings.TrimSpace(rec.Body.String()); body != `{"status":"ok"}` {
 		t.Fatalf("body = %s", body)
+	}
+}
+
+// TestShutdownEndsEventStreams checks that an open event stream does not
+// keep http.Server.Shutdown waiting.
+func TestShutdownEndsEventStreams(t *testing.T) {
+	s := open(t, Options{DataDir: t.TempDir(), Embedded: true})
+	defer s.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := &http.Server{Handler: s.Handler()}
+	hs.RegisterOnShutdown(s.CloseStreams)
+	go hs.Serve(ln)
+
+	resp, err := http.Get("http://" + ln.Addr().String() + "/api/v1/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if line, _ := bufio.NewReader(resp.Body).ReadString('\n'); line != ": ok\n" {
+		t.Fatalf("stream did not open: %q", line)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := hs.Shutdown(ctx); err != nil {
+		t.Fatalf("shutdown: %v", err)
 	}
 }
