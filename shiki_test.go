@@ -53,6 +53,9 @@ func TestSetupTokenLifecycle(t *testing.T) {
 	if rec := serve(t, s, "POST", "/api/v1/auth/setup", string(body)); rec.Code != 200 {
 		t.Fatalf("setup: %d %s", rec.Code, rec.Body)
 	}
+	if _, err := os.Stat(tokenPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("setup token kept after setup: %v", err)
+	}
 	s.Close()
 
 	// Once an account exists the token is gone for good.

@@ -25,6 +25,8 @@ type Config struct {
 
 	// SetupToken must accompany first-run setup. Empty disables setup.
 	SetupToken string
+	// SetupDone, if set, runs after first-run setup has created the admin.
+	SetupDone func()
 
 	AccessTTL  time.Duration // default 15 minutes
 	RefreshTTL time.Duration // default 30 days

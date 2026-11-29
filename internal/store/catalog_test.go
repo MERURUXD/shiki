@@ -75,14 +75,46 @@ func TestUsers(t *testing.T) {
 	}
 }
 
+func TestLocalUserNameIsReserved(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	for _, name := range []string{LocalUserName, "Local", "LOCAL"} {
+		if _, err := db.CreateUser(ctx, name, model.RoleUser, "h"); !errors.Is(err, model.ErrInvalid) {
+			t.Fatalf("CreateUser(%q) = %v, want ErrInvalid", name, err)
+		}
+		if _, err := db.CreateFirstAdmin(ctx, name, "h"); !errors.Is(err, model.ErrInvalid) {
+			t.Fatalf("CreateFirstAdmin(%q) = %v, want ErrInvalid", name, err)
+		}
+	}
+	if _, err := db.EnsureLocalUser(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestEnsureLocalUserRefusesNameTakenByRegularUser(t *testing.T) {
 	ctx := context.Background()
 	db := openTest(t)
-	if _, err := db.CreateUser(ctx, LocalUserName, model.RoleUser, ""); err != nil {
+	// Possible only in databases written before the name was reserved.
+	if _, err := db.w.ExecContext(ctx, `INSERT INTO users (name, role, created_at) VALUES ('Local', 'user', 0)`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.EnsureLocalUser(ctx); !errors.Is(err, model.ErrConflict) {
 		t.Fatalf("EnsureLocalUser = %v, want ErrConflict", err)
+	}
+}
+
+func TestLocalUserCannotBeDeleted(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	local, err := db.EnsureLocalUser(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.DeleteUser(ctx, local.ID); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("DeleteUser(local) = %v, want ErrNotFound", err)
+	}
+	if _, err := db.User(ctx, local.ID); err != nil {
+		t.Fatalf("local user gone: %v", err)
 	}
 }
 

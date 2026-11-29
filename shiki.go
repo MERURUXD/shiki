@@ -44,7 +44,8 @@ type Server struct {
 }
 
 // SetupTokenFile is the file in DataDir holding the one-time token that
-// first-run setup requires. It exists only while no account does.
+// first-run setup requires. It exists only while no account does: setup
+// removes it, and so does the next start if that failed.
 const SetupTokenFile = "setup-token"
 
 // New opens the data directory and creates a Server. Call Close when done.
@@ -71,9 +72,17 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 			return nil, err
 		}
 		cfg.LocalUser = &u
-	} else if cfg.SetupToken, err = prepareSetup(ctx, db, opts.DataDir, log); err != nil {
-		db.Close()
-		return nil, err
+	} else {
+		if cfg.SetupToken, err = prepareSetup(ctx, db, opts.DataDir, log); err != nil {
+			db.Close()
+			return nil, err
+		}
+		tokenFile := filepath.Join(opts.DataDir, SetupTokenFile)
+		cfg.SetupDone = func() {
+			if err := os.Remove(tokenFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+				log.Warn("could not remove used setup token", "file", tokenFile, "err", err)
+			}
+		}
 	}
 	return &Server{db: db, api: httpapi.New(cfg)}, nil
 }

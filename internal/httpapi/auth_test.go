@@ -153,6 +153,7 @@ func TestSetup(t *testing.T) {
 	creds["setupToken"] = testSetupToken
 	creds["password"] = "short"
 	e.want(400, "POST", "/api/v1/auth/setup", "", creds, nil)
+	e.want(400, "POST", "/api/v1/auth/setup", "", map[string]string{"name": "LOCAL", "password": "admin-pass-1", "setupToken": testSetupToken}, nil)
 
 	s := e.setupAdmin()
 	if s.User.Role != "admin" || s.AccessToken == "" || s.RefreshToken == "" || s.ExpiresIn != 900 {
@@ -252,6 +253,7 @@ func TestUserManagement(t *testing.T) {
 	}
 	e.want(409, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "READER", Password: "reader-pass", Role: "user"}, nil)
 	e.want(400, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "local", Password: "reader-pass", Role: "user"}, nil)
+	e.want(400, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "Local", Password: "reader-pass", Role: "user"}, nil)
 	e.want(400, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "x", Password: "reader-pass", Role: "root"}, nil)
 	e.want(400, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: " x", Password: "reader-pass", Role: "user"}, nil)
 
@@ -275,6 +277,14 @@ func TestUserManagement(t *testing.T) {
 	e.want(404, "DELETE", "/api/v1/users/"+itoa(u.ID), admin, nil, nil)
 	e.want(401, "GET", "/api/v1/me", reader, nil, nil)
 	e.want(400, "DELETE", "/api/v1/users/abc", admin, nil, nil)
+
+	// The embedded user of the same data directory is not an account.
+	local, err := e.db.EnsureLocalUser(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.want(404, "DELETE", "/api/v1/users/"+itoa(int64(local.ID)), admin, nil, nil)
+	e.want(404, "PUT", "/api/v1/users/"+itoa(int64(local.ID))+"/password", admin, api.SetPasswordRequest{Password: "takeover-1"}, nil)
 }
 
 func TestChangeOwnPassword(t *testing.T) {

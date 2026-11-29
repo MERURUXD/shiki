@@ -33,6 +33,9 @@ func (db *DB) CreateUser(ctx context.Context, name string, role model.Role, pass
 	if name == "" || !role.Valid() {
 		return model.User{}, fmt.Errorf("%w: user name and role are required", model.ErrInvalid)
 	}
+	if err := checkName(name); err != nil {
+		return model.User{}, err
+	}
 	row := db.w.QueryRowContext(ctx, `INSERT INTO users (name, role, password_hash, created_at) VALUES (?, ?, ?, ?)
 		RETURNING `+userColumns, name, role, passwordHash, now())
 	u, err := scanUser(row)
@@ -40,6 +43,16 @@ func (db *DB) CreateUser(ctx context.Context, name string, role model.Role, pass
 		return model.User{}, fmt.Errorf("%w: user %q exists", model.ErrConflict, name)
 	}
 	return u, err
+}
+
+// checkName keeps accounts off the local user's name, which names are unique
+// on regardless of case; taking it would stop the data directory from ever
+// opening in embedded mode.
+func checkName(name string) error {
+	if strings.EqualFold(name, LocalUserName) {
+		return fmt.Errorf("%w: user name %q is reserved", model.ErrInvalid, name)
+	}
+	return nil
 }
 
 // EnsureLocalUser returns the implicit local user, creating it on first use.
@@ -59,9 +72,10 @@ func (db *DB) User(ctx context.Context, id model.UserID) (model.User, error) {
 	return scanUser(db.r.QueryRowContext(ctx, `SELECT `+userColumns+` FROM users WHERE id = ?`, id))
 }
 
-// DeleteUser removes an account and all of its personal data.
+// DeleteUser removes an account and all of its personal data. The local
+// user is not an account and cannot be deleted.
 func (db *DB) DeleteUser(ctx context.Context, id model.UserID) error {
-	res, err := db.w.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, id)
+	res, err := db.w.ExecContext(ctx, `DELETE FROM users WHERE id = ? AND is_local = 0`, id)
 	if err != nil {
 		return err
 	}

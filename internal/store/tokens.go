@@ -139,6 +139,9 @@ func (db *DB) Users(ctx context.Context) ([]model.User, error) {
 // CreateFirstAdmin creates an admin only while no account exists, so the
 // setup endpoint cannot be replayed once someone has claimed the server.
 func (db *DB) CreateFirstAdmin(ctx context.Context, name, passwordHash string) (model.User, error) {
+	if err := checkName(name); err != nil {
+		return model.User{}, err
+	}
 	var u model.User
 	err := db.tx(ctx, func(tx *sql.Tx) error {
 		var n int

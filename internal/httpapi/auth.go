@@ -96,6 +96,9 @@ func (s *server) setup(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	if s.SetupDone != nil {
+		s.SetupDone()
+	}
 	return s.startSession(w, r, u)
 }
 
@@ -262,9 +265,6 @@ func (s *server) createUser(w http.ResponseWriter, r *http.Request) error {
 	}
 	if err := validCredentials(api.Credentials{Name: req.Name, Password: req.Password}); err != nil {
 		return err
-	}
-	if req.Name == store.LocalUserName {
-		return badRequest("name %q is reserved", req.Name)
 	}
 	hash, err := auth.HashPassword(req.Password)
 	if err != nil {
