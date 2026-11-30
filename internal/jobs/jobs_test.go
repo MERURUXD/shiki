@@ -160,3 +160,81 @@ func TestPrune(t *testing.T) {
 		t.Fatalf("expired job %s still listed: %+v", j.ID, got)
 	}
 }
+
+// TestSharedJobs: a job of Everyone is every user's to see, and runs in
+// the caller's goroutine, returning how it ended.
+func TestSharedJobs(t *testing.T) {
+	m, _ := newManager(t)
+	release := make(chan struct{})
+	ended := make(chan Job)
+	go func() {
+		j, err := m.Run(context.Background(), Everyone, "k", func(_ context.Context, progress func(int, int)) (any, error) {
+			progress(1, 1)
+			<-release
+			return "result", nil
+		})
+		if err != nil {
+			t.Error(err)
+		}
+		ended <- j
+	}()
+	var shared Job
+	for deadline := time.Now().Add(5 * time.Second); shared.ID == ""; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("shared job not listed")
+		}
+		if l := m.List(1); len(l) == 1 {
+			shared = l[0]
+		}
+	}
+	if l := m.List(2); len(l) != 1 || l[0].ID != shared.ID {
+		t.Fatalf("another user's list = %+v", l)
+	}
+	if _, err := m.Get(2, shared.ID); err != nil {
+		t.Fatalf("get shared: %v", err)
+	}
+	if _, err := m.Run(context.Background(), Everyone, "k", nil); !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("second shared job of a kind: %v", err)
+	}
+	// A user's own job of the kind runs beside the shared one.
+	if _, err := m.Start(1, "k", func(context.Context, func(int, int)) (any, error) { return nil, nil }); err != nil {
+		t.Fatalf("own job beside the shared one: %v", err)
+	}
+	close(release)
+	if j := <-ended; j.ID != shared.ID || j.State != Succeeded || j.Result != "result" || j.Finished.IsZero() {
+		t.Fatalf("run = %+v", j)
+	}
+}
+
+func TestRunStopsWithItsContextAndTheManager(t *testing.T) {
+	m := NewManager()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	wait := func(ctx context.Context, _ func(int, int)) (any, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if j, err := m.Run(ctx, 1, "k", wait); err != nil || j.State != Failed {
+		t.Fatalf("cancelled run = %+v, %v", j, err)
+	}
+
+	started := make(chan struct{})
+	ended := make(chan Job)
+	go func() {
+		j, _ := m.Run(context.Background(), 1, "k", func(ctx context.Context, p func(int, int)) (any, error) {
+			close(started)
+			return wait(ctx, p)
+		})
+		ended <- j
+	}()
+	<-started
+	m.Close()
+	select {
+	case j := <-ended:
+		if j.State != Failed {
+			t.Fatalf("run after close = %+v", j)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not stop the run")
+	}
+}

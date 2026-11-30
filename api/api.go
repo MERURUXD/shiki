@@ -465,6 +465,17 @@ type LibraryUpdateRequest struct {
 	CategoryID *int64 `json:"categoryId,omitempty"`
 }
 
+// LibraryUpdateStatus is the caller's view of library updates.
+type LibraryUpdateStatus struct {
+	// LastUpdatedAt is when the caller's library was last fully checked
+	// for new chapters, by their own update or the scheduled one; nil if
+	// never.
+	LastUpdatedAt *time.Time `json:"lastUpdatedAt"`
+	// Running lists the "library.update" jobs running that the caller
+	// sees: their own and the shared scheduled one.
+	Running []Job `json:"running"`
+}
+
 // LibraryUpdateResult is the result of a "library.update" job.
 type LibraryUpdateResult struct {
 	Refreshed   int `json:"refreshed"`
@@ -614,15 +625,20 @@ const (
 	JobFailed    = "failed"
 )
 
-// Job is a background task owned by one user.
+// Job is a background task owned by one user, or shared by all.
 type Job struct {
-	ID     string          `json:"id"`
-	Kind   string          `json:"kind"` // e.g. "backup.import"
-	State  string          `json:"state"`
-	Done   int             `json:"done"`
-	Total  int             `json:"total"`
-	Error  string          `json:"error,omitempty"`
-	Result json.RawMessage `json:"result,omitempty"`
+	ID    string `json:"id"`
+	Kind  string `json:"kind"` // e.g. "backup.import"
+	State string `json:"state"`
+	// Shared jobs are the server's own, such as the scheduled library
+	// update: every user sees them and their events.
+	Shared     bool            `json:"shared"`
+	Done       int             `json:"done"`
+	Total      int             `json:"total"`
+	Error      string          `json:"error,omitempty"`
+	Result     json.RawMessage `json:"result,omitempty"`
+	StartedAt  time.Time       `json:"startedAt"`
+	FinishedAt *time.Time      `json:"finishedAt,omitempty"`
 }
 
 // Download states.

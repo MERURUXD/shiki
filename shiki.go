@@ -108,13 +108,6 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	if err != nil {
 		return fail(err)
 	}
-	s.updates = schedule.Start(set.LibraryUpdateInterval(), s.lastScheduledUpdate, s.scheduledUpdate)
-	s.settings.OnServerChange(func(set settings.Server) {
-		cache.SetMax(set.ImageCacheBytes())
-		s.sources.SetLimits(set.DownloadsAtOnce, set.UpdateSourcesAtOnce)
-		s.backups.SetSchedule(set.BackupInterval(), set.BackupKeep)
-		s.updates.SetEvery(set.LibraryUpdateInterval())
-	})
 	instance, err := db.InstanceID(ctx)
 	if err != nil {
 		return fail(err)
@@ -139,6 +132,14 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		}
 	}
 	s.api = httpapi.New(cfg)
+	// The scheduled update runs as a job of the API, so it starts after it.
+	s.updates = schedule.Start(set.LibraryUpdateInterval(), s.lastScheduledUpdate, s.scheduledUpdate)
+	s.settings.OnServerChange(func(set settings.Server) {
+		cache.SetMax(set.ImageCacheBytes())
+		s.sources.SetLimits(set.DownloadsAtOnce, set.UpdateSourcesAtOnce)
+		s.backups.SetSchedule(set.BackupInterval(), set.BackupKeep)
+		s.updates.SetEvery(set.LibraryUpdateInterval())
+	})
 	return s, nil
 }
 
@@ -177,11 +178,11 @@ func (s *Server) CloseStreams() { s.api.CloseStreams() }
 // Close stops background jobs and releases the data directory. Call it once
 // no request is being served.
 func (s *Server) Close() error {
-	if s.api != nil {
-		s.api.Close()
-	}
 	if s.updates != nil {
 		s.updates.Close()
+	}
+	if s.api != nil {
+		s.api.Close()
 	}
 	if s.backups != nil {
 		s.backups.Close()

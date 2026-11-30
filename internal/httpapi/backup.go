@@ -142,7 +142,12 @@ func (s *server) getJob(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *server) toAPIJob(j jobs.Job) api.Job {
-	out := api.Job{ID: j.ID, Kind: j.Kind, State: string(j.State), Done: j.Done, Total: j.Total, Error: j.Err}
+	out := api.Job{ID: j.ID, Kind: j.Kind, State: string(j.State), Shared: j.Owner == jobs.Everyone,
+		Done: j.Done, Total: j.Total, Error: j.Err, StartedAt: j.Started.UTC()}
+	if !j.Finished.IsZero() {
+		at := j.Finished.UTC()
+		out.FinishedAt = &at
+	}
 	if j.Result != nil {
 		raw, err := json.Marshal(j.Result)
 		if err != nil {

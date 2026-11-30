@@ -2,10 +2,14 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"time"
 
 	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/jobs"
 	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/sources"
 	"github.com/MERURUXD/shiki/internal/store"
 )
 
@@ -13,6 +17,7 @@ const jobLibraryUpdate = "library.update"
 
 func (s *server) updateRoutes(user route) {
 	user("POST /api/v1/library/update", s.updateLibrary)
+	user("GET /api/v1/library/update", s.libraryUpdateStatus)
 	user("GET /api/v1/updates", s.updates)
 	user("POST /api/v1/manga/{id}/migrate", s.migrate)
 }
@@ -73,17 +78,75 @@ func (s *server) updateLibrary(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return nil, err
 		}
-		out := api.LibraryUpdateResult{Refreshed: rep.Refreshed, NewChapters: rep.NewChapters, Skipped: skipped,
-			Unavailable: rep.Unavailable, Failed: make([]api.LibraryUpdateFailure, len(rep.Failed))}
-		for i, f := range rep.Failed {
-			out.Failed[i] = api.LibraryUpdateFailure{MangaID: int64(f.Manga.ID), Title: f.Manga.Title, Error: f.Err}
+		if req.CategoryID == nil { // an update of one category leaves the rest unchecked
+			if err := s.DB.SetLibraryUpdated(ctx, time.Now(), uid); err != nil {
+				return nil, err
+			}
 		}
-		return out, nil
+		return updateResult(rep, skipped), nil
 	})
 	if err != nil {
 		return err
 	}
 	writeJSON(w, http.StatusAccepted, s.toAPIJob(j))
+	return nil
+}
+
+// UpdateEveryLibrary runs the scheduled update of ids as a "library.update"
+// job every user sees, records that every library was checked, and returns
+// when the update ends.
+func (h *Handler) UpdateEveryLibrary(ctx context.Context, ids []model.MangaID) (sources.UpdateReport, error) {
+	s := h.s
+	m, err := s.manager()
+	if err != nil {
+		return sources.UpdateReport{}, err
+	}
+	var rep sources.UpdateReport
+	j, err := s.jobs.Run(ctx, jobs.Everyone, jobLibraryUpdate, func(ctx context.Context, progress func(int, int)) (any, error) {
+		var err error
+		if rep, err = m.UpdateManga(ctx, ids, progress); err != nil {
+			return nil, err
+		}
+		if err := s.DB.SetLibraryUpdated(ctx, time.Now()); err != nil {
+			return nil, err
+		}
+		return updateResult(rep, 0), nil
+	})
+	if err == nil && j.State != jobs.Succeeded {
+		err = errors.New(j.Err)
+	}
+	return rep, err
+}
+
+func updateResult(rep sources.UpdateReport, skipped int) api.LibraryUpdateResult {
+	out := api.LibraryUpdateResult{Refreshed: rep.Refreshed, NewChapters: rep.NewChapters, Skipped: skipped,
+		Unavailable: rep.Unavailable, Failed: make([]api.LibraryUpdateFailure, len(rep.Failed))}
+	for i, f := range rep.Failed {
+		out.Failed[i] = api.LibraryUpdateFailure{MangaID: int64(f.Manga.ID), Title: f.Manga.Title, Error: f.Err}
+	}
+	return out
+}
+
+// libraryUpdateStatus tells when the caller's library was last checked and
+// which library updates the caller sees running: their own and the
+// scheduled one.
+func (s *server) libraryUpdateStatus(w http.ResponseWriter, r *http.Request) error {
+	uid := currentUser(r).ID
+	at, err := s.DB.LibraryUpdated(r.Context(), uid)
+	if err != nil {
+		return err
+	}
+	out := api.LibraryUpdateStatus{Running: []api.Job{}}
+	if !at.IsZero() {
+		at = at.UTC()
+		out.LastUpdatedAt = &at
+	}
+	for _, j := range s.jobs.List(uid) {
+		if j.Kind == jobLibraryUpdate && j.State == jobs.Running {
+			out.Running = append(out.Running, s.toAPIJob(j))
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
 	return nil
 }
 

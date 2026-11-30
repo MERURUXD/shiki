@@ -21,6 +21,7 @@ import (
 	"github.com/MERURUXD/shiki/client"
 	"github.com/MERURUXD/shiki/internal/httpapi"
 	"github.com/MERURUXD/shiki/internal/images"
+	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/plugin"
 	"github.com/MERURUXD/shiki/internal/plugin/plugintest"
 	"github.com/MERURUXD/shiki/internal/settings"
@@ -38,6 +39,13 @@ func pluginServer(t *testing.T) (admin, reader *client.Client, rt *plugin.Runtim
 // pluginServerOver is pluginServer over TCP when tcp is set, in process
 // otherwise.
 func pluginServerOver(t *testing.T, tcp bool) (admin, reader *client.Client, rt *plugin.Runtime) {
+	t.Helper()
+	admin, reader, rt, _ = pluginHandler(t, tcp)
+	return admin, reader, rt
+}
+
+// pluginHandler is pluginServerOver that also returns the API.
+func pluginHandler(t *testing.T, tcp bool) (admin, reader *client.Client, rt *plugin.Runtime, h *httpapi.Handler) {
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -90,7 +98,7 @@ func pluginServerOver(t *testing.T, tcp bool) (admin, reader *client.Client, rt 
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := httpapi.New(httpapi.Config{DB: db, Settings: set, SetupToken: "tok", Sources: m})
+	h = httpapi.New(httpapi.Config{DB: db, Settings: set, SetupToken: "tok", Sources: m})
 	t.Cleanup(h.Close)
 	newClient := func() *client.Client { return client.NewInProcess(h) }
 	if tcp {
@@ -109,7 +117,7 @@ func pluginServerOver(t *testing.T, tcp bool) (admin, reader *client.Client, rt 
 	if _, err := reader.Login(ctx, "reader", "reader-pass"); err != nil {
 		t.Fatal(err)
 	}
-	return admin, reader, rt
+	return admin, reader, rt, h
 }
 
 func TestPluginsAndBrowsing(t *testing.T) {
@@ -399,10 +407,25 @@ func TestLibraryUpdateOverAPI(t *testing.T) {
 	if _, err := reader.UpdateLibrary(ctx, api.LibraryUpdateRequest{CategoryID: ptr[int64](42)}); !client.IsCode(err, api.CodeNotFound) {
 		t.Fatalf("unknown category: %v", err)
 	}
+	if st := must[api.LibraryUpdateStatus](t)(reader.LibraryUpdateStatus(ctx)); st.LastUpdatedAt != nil || len(st.Running) != 0 {
+		t.Fatalf("status before any update = %+v", st)
+	}
+	before := time.Now()
 	j := waitJob(t, reader, must[api.Job](t)(reader.UpdateLibrary(ctx, api.LibraryUpdateRequest{})))
 	var res api.LibraryUpdateResult
 	if err := json.Unmarshal(j.Result, &res); err != nil || j.State != api.JobSucceeded || res.Refreshed != 1 || res.NewChapters != 0 || j.Kind != "library.update" {
 		t.Fatalf("job = %+v, %+v, %v", j, res, err)
+	}
+	if j.Shared || j.StartedAt.Before(before.Add(-time.Second)) || j.FinishedAt == nil || j.FinishedAt.Before(j.StartedAt) {
+		t.Fatalf("job times = %+v", j)
+	}
+	st := must[api.LibraryUpdateStatus](t)(reader.LibraryUpdateStatus(ctx))
+	if st.LastUpdatedAt == nil || st.LastUpdatedAt.Before(j.StartedAt.Truncate(time.Millisecond)) || len(st.Running) != 0 {
+		t.Fatalf("status after the update = %+v", st)
+	}
+	// Each user's library has its own time.
+	if st := must[api.LibraryUpdateStatus](t)(admin.LibraryUpdateStatus(ctx)); st.LastUpdatedAt != nil {
+		t.Fatalf("another user's status = %+v", st)
 	}
 	if d := must[api.MangaDetail](t)(reader.Manga(ctx, page.Manga[0].ID)); len(d.Chapters) != 2 {
 		t.Fatalf("chapters after update: %d", len(d.Chapters))
@@ -443,8 +466,13 @@ func TestLibraryUpdateOverAPI(t *testing.T) {
 	if res := update(api.LibraryUpdateRequest{}); res.Refreshed != 0 || res.Skipped != 0 {
 		t.Fatalf("excluded: %+v", res)
 	}
+	last := must[api.LibraryUpdateStatus](t)(reader.LibraryUpdateStatus(ctx)).LastUpdatedAt
 	if res := update(api.LibraryUpdateRequest{CategoryID: &cat.ID}); res.Refreshed != 1 {
 		t.Fatalf("the excluded category itself: %+v", res)
+	}
+	// Updating one category does not check the whole library.
+	if st := must[api.LibraryUpdateStatus](t)(reader.LibraryUpdateStatus(ctx)); !st.LastUpdatedAt.Equal(*last) {
+		t.Fatalf("a category update moved the library's time from %v to %v", last, st.LastUpdatedAt)
 	}
 }
 
@@ -509,5 +537,59 @@ func TestMigrateOverAPI(t *testing.T) {
 	// Refreshing the target needs its plugin: an imported manga cannot be one.
 	if _, err := reader.Migrate(ctx, target, api.MigrateRequest{TargetID: old}); !client.IsCode(err, api.CodeUnavailable) {
 		t.Fatalf("migrate to a manga no plugin serves: %v", err)
+	}
+}
+
+// TestScheduledUpdateIsShared: the scheduled update is a job every user
+// sees, and counts as an update of every user's library.
+func TestScheduledUpdateIsShared(t *testing.T) {
+	ctx := context.Background()
+	admin, reader, _, h := pluginHandler(t, false)
+	if _, err := admin.UploadPlugin(ctx, plugintest.Fiction(t, nil)); err != nil {
+		t.Fatal(err)
+	}
+	srcs, _ := reader.Sources(ctx)
+	page := must[api.BrowsePage](t)(reader.Browse(ctx, srcs[0].ID, api.BrowseRequest{Listing: api.ListingPopular, Page: 1}))
+	if err := reader.AddToLibrary(ctx, page.Manga[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	evCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	events := must[<-chan api.Event](t)(admin.Events(evCtx)) // admin follows nothing, yet sees it
+	type ran struct {
+		rep sources.UpdateReport
+		err error
+	}
+	done := make(chan ran, 1)
+	go func() {
+		rep, err := h.UpdateEveryLibrary(ctx, []model.MangaID{model.MangaID(page.Manga[0].ID)})
+		done <- ran{rep, err}
+	}()
+	var end api.Job
+	for end.State == "" || end.State == api.JobRunning {
+		select {
+		case ev := <-events:
+			if ev.Type == api.EventJob {
+				end = *ev.Job
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("no end of the shared job")
+		}
+	}
+	var res api.LibraryUpdateResult
+	if err := json.Unmarshal(end.Result, &res); err != nil || end.State != api.JobSucceeded || !end.Shared ||
+		end.Kind != "library.update" || res.Refreshed != 1 {
+		t.Fatalf("shared job = %+v, %+v, %v", end, res, err)
+	}
+	if r := <-done; r.err != nil || r.rep.Refreshed != 1 {
+		t.Fatalf("run = %+v", r)
+	}
+	if j := must[api.Job](t)(reader.Job(ctx, end.ID)); !j.Shared || j.State != api.JobSucceeded {
+		t.Fatalf("reader's view = %+v", j)
+	}
+	for _, c := range []*client.Client{admin, reader} {
+		if st := must[api.LibraryUpdateStatus](t)(c.LibraryUpdateStatus(ctx)); st.LastUpdatedAt == nil || st.LastUpdatedAt.After(*end.FinishedAt) {
+			t.Fatalf("status = %+v", st)
+		}
 	}
 }

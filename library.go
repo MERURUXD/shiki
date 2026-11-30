@@ -39,9 +39,13 @@ func (s *Server) scheduledUpdate(ctx context.Context) error {
 		}
 		return err
 	}
-	rep, err := s.sources.UpdateManga(ctx, ids, nil)
+	rep, err := s.api.UpdateEveryLibrary(ctx, ids)
 	if err != nil {
-		return err // stopped with the server
+		if ctx.Err() == nil {
+			s.log.Error("scheduled library update failed", "err", err)
+			s.undoTaskRun(prev, ran)
+		}
+		return err
 	}
 	s.log.Info("scheduled library update done", "manga", len(ids), "refreshed", rep.Refreshed,
 		"newChapters", rep.NewChapters, "unavailable", rep.Unavailable, "failed", len(rep.Failed))

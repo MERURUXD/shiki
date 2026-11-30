@@ -22,6 +22,10 @@ const (
 	Failed    State = "failed"
 )
 
+// Everyone owns the jobs the server runs for all users, such as the
+// scheduled library update: every user sees them.
+const Everyone model.UserID = 0
+
 // Job is a snapshot of one task.
 type Job struct {
 	ID       string
@@ -61,19 +65,42 @@ func NewManager() *Manager {
 	return &Manager{ctx: ctx, cancel: cancel, jobs: map[string]*Job{}, ProgressInterval: 250 * time.Millisecond, Keep: time.Hour}
 }
 
-// Start runs fn in the background. A user runs at most one job of a kind at
-// a time; a second one is refused with model.ErrConflict.
+// Start runs fn in the background. An owner runs at most one job of a kind
+// at a time; a second one is refused with model.ErrConflict.
 func (m *Manager) Start(owner model.UserID, kind string, fn Func) (Job, error) {
+	j, snap, err := m.begin(owner, kind)
+	if err != nil {
+		return Job{}, err
+	}
+	go m.run(m.ctx, j, fn)
+	return snap, nil
+}
+
+// Run runs fn as a job in the caller's goroutine and returns how it ended.
+// It stops when ctx is cancelled or the manager closes.
+func (m *Manager) Run(ctx context.Context, owner model.UserID, kind string, fn Func) (Job, error) {
+	j, _, err := m.begin(owner, kind)
+	if err != nil {
+		return Job{}, err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(m.ctx, cancel)
+	defer stop()
+	return m.run(ctx, j, fn), nil
+}
+
+func (m *Manager) begin(owner model.UserID, kind string) (*Job, Job, error) {
 	m.mu.Lock()
 	if m.ctx.Err() != nil {
 		m.mu.Unlock()
-		return Job{}, fmt.Errorf("jobs: manager closed")
+		return nil, Job{}, fmt.Errorf("jobs: manager closed")
 	}
 	m.prune()
 	for _, j := range m.jobs {
 		if j.Owner == owner && j.Kind == kind && j.State == Running {
 			m.mu.Unlock()
-			return Job{}, fmt.Errorf("%w: a %s job is already running", model.ErrConflict, kind)
+			return nil, Job{}, fmt.Errorf("%w: a %s job is already running", model.ErrConflict, kind)
 		}
 	}
 	b := make([]byte, 8)
@@ -85,11 +112,10 @@ func (m *Manager) Start(owner model.UserID, kind string, fn Func) (Job, error) {
 	m.mu.Unlock()
 
 	m.notify(snap)
-	go m.run(j, fn)
-	return snap, nil
+	return j, snap, nil
 }
 
-func (m *Manager) run(j *Job, fn Func) {
+func (m *Manager) run(ctx context.Context, j *Job, fn Func) Job {
 	defer m.wg.Done()
 	var last time.Time
 	progress := func(done, total int) {
@@ -102,7 +128,7 @@ func (m *Manager) run(j *Job, fn Func) {
 			m.notify(snap)
 		}
 	}
-	result, err := m.call(fn, progress)
+	result, err := call(ctx, fn, progress)
 
 	m.mu.Lock()
 	j.Finished = time.Now()
@@ -114,16 +140,17 @@ func (m *Manager) run(j *Job, fn Func) {
 	snap := *j
 	m.mu.Unlock()
 	m.notify(snap)
+	return snap
 }
 
 // call turns a panic in fn into a failed job instead of a crashed server.
-func (m *Manager) call(fn Func, progress func(done, total int)) (result any, err error) {
+func call(ctx context.Context, fn Func, progress func(done, total int)) (result any, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("job panicked: %v", p)
 		}
 	}()
-	return fn(m.ctx, progress)
+	return fn(ctx, progress)
 }
 
 func (m *Manager) notify(j Job) {
@@ -142,25 +169,26 @@ func (m *Manager) prune() {
 	}
 }
 
-// Get returns one of the owner's jobs; other users' jobs are not found.
+// Get returns one of the owner's jobs or of everyone's; other users' jobs
+// are not found.
 func (m *Manager) Get(owner model.UserID, id string) (Job, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	j, ok := m.jobs[id]
-	if !ok || j.Owner != owner {
+	if !ok || j.Owner != owner && j.Owner != Everyone {
 		return Job{}, fmt.Errorf("%w: job %s", model.ErrNotFound, id)
 	}
 	return *j, nil
 }
 
-// List returns the owner's jobs, newest first.
+// List returns the owner's jobs and everyone's, newest first.
 func (m *Manager) List(owner model.UserID) []Job {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.prune()
 	var out []Job
 	for _, j := range m.jobs {
-		if j.Owner == owner {
+		if j.Owner == owner || j.Owner == Everyone {
 			out = append(out, *j)
 		}
 	}

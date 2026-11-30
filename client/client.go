@@ -520,6 +520,11 @@ func (c *Client) Updates(ctx context.Context, cursor string, limit int) (api.Upd
 
 // UpdateLibrary starts a "library.update" job refreshing the library, or
 // one category of it.
+func (c *Client) LibraryUpdateStatus(ctx context.Context) (api.LibraryUpdateStatus, error) {
+	var v api.LibraryUpdateStatus
+	return v, c.get(ctx, "/api/v1/library/update", &v)
+}
+
 func (c *Client) UpdateLibrary(ctx context.Context, req api.LibraryUpdateRequest) (api.Job, error) {
 	var v api.Job
 	return v, c.call(ctx, "POST", "/api/v1/library/update", jsonBody(req), &v)

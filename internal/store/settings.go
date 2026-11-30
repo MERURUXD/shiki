@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -135,4 +136,31 @@ func (db *DB) InstanceID(ctx context.Context) (string, error) {
 	var id string
 	err := db.r.QueryRowContext(ctx, `SELECT id FROM instance`).Scan(&id)
 	return id, err
+}
+
+// SetLibraryUpdated records that the users' libraries were checked for new
+// chapters at at; no users means every user.
+func (db *DB) SetLibraryUpdated(ctx context.Context, at time.Time, uids ...model.UserID) error {
+	if len(uids) == 0 {
+		_, err := db.w.ExecContext(ctx, `UPDATE users SET library_updated_at = ?`, at.UnixMilli())
+		return err
+	}
+	list, err := json.Marshal(uids)
+	if err != nil {
+		return err
+	}
+	_, err = db.w.ExecContext(ctx, `UPDATE users SET library_updated_at = ? WHERE id IN (SELECT value FROM json_each(?))`,
+		at.UnixMilli(), string(list))
+	return err
+}
+
+// LibraryUpdated reports when the user's library was last checked for new
+// chapters; zero if never.
+func (db *DB) LibraryUpdated(ctx context.Context, uid model.UserID) (time.Time, error) {
+	var at sql.NullInt64
+	err := db.r.QueryRowContext(ctx, `SELECT library_updated_at FROM users WHERE id = ?`, uid).Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, fmt.Errorf("%w: user %d", model.ErrNotFound, uid)
+	}
+	return fromNullMillis(at), err
 }

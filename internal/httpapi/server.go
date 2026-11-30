@@ -86,7 +86,12 @@ func New(cfg Config) *Handler {
 	}
 	s.jobs.OnChange = func(j jobs.Job) {
 		aj := s.toAPIJob(j)
-		s.bus.Publish(j.Owner, api.Event{Type: api.EventJob, Job: &aj})
+		ev := api.Event{Type: api.EventJob, Job: &aj}
+		if j.Owner == jobs.Everyone {
+			s.bus.Broadcast(ev)
+		} else {
+			s.bus.Publish(j.Owner, ev)
+		}
 	}
 	if s.Sources != nil {
 		s.Sources.OnDownload(s.publishDownload)

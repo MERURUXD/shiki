@@ -169,12 +169,13 @@ func TestSettingsApplyAtOnceAndPersist(t *testing.T) {
 		all, _ := filepath.Glob(filepath.Join(dir, "backups", "shiki-auto-*.zip"))
 		return len(all) == 1
 	})
-	var updated time.Time
+	// It counts as an update of every user's library.
 	waitFor(t, "a scheduled library update", func() bool {
-		at, ok, _ := s.db.TaskRun(context.Background(), libraryUpdateTask)
-		updated = at
-		return ok
+		var st api.LibraryUpdateStatus
+		json.NewDecoder(serve(t, s, "GET", "/api/v1/library/update", "").Body).Decode(&st)
+		return st.LastUpdatedAt != nil
 	})
+	updated, _, _ := s.db.TaskRun(context.Background(), libraryUpdateTask)
 	s.Close()
 	closed = true
 
