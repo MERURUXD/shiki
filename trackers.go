@@ -18,8 +18,10 @@ const (
 // trackers are the real trackers. Tests build their own against local
 // stand-ins (package trackingtest), so nothing here is reached from tests.
 func trackers() []tracking.Tracker {
-	// Bangumi asks API users for a User-Agent naming the app.
-	ua := "shiki/" + Version
+	// Bangumi asks API users for a User-Agent of developer ID, app name and,
+	// for distributed apps, version; the homepage joins once the repository
+	// is public.
+	ua := "MERURUXD/shiki/" + Version
 	al := tracking.AniListEndpoints()
 	al.ClientID, al.UA = aniListClientID, ua
 	bgm := tracking.BangumiEndpoints()
