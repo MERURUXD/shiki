@@ -63,8 +63,12 @@ func pagePath(chapter model.ChapterID, index int) string {
 }
 
 func toAPISource(s model.Source) api.Source {
-	return api.Source{ID: int64(s.ID), Key: s.Key, Kind: string(s.Kind), Name: s.Name, Lang: s.Lang,
+	out := api.Source{ID: int64(s.ID), Key: s.Key, Kind: string(s.Kind), Name: s.Name, Lang: s.Lang,
 		NSFW: s.NSFW, Plugin: s.PluginID, Available: s.PluginID != ""}
+	if s.IconVersion != "" {
+		out.IconURL = pluginIconURL(s.PluginID, s.IconVersion)
+	}
+	return out
 }
 
 func toAPIChapter(c model.Chapter, st model.ChapterState) api.Chapter {

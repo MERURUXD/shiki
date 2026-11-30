@@ -1,14 +1,19 @@
 package httpapi
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/internal/images"
@@ -29,6 +34,7 @@ func (s *server) sourceRoutes(user, admin route) {
 	user("GET /api/v1/chapters/{id}/pages", s.pages)
 	user("GET /api/v1/chapters/{id}/pages/{index}", s.pageImage)
 	user("GET /api/v1/manga/{id}/cover", s.cover)
+	user("GET /api/v1/plugins/{id}/icon", s.pluginIcon)
 
 	admin("GET /api/v1/sources/{id}/settings", s.sourceSettings)
 	admin("PATCH /api/v1/sources/{id}/settings", s.setSourceSettings)
@@ -187,6 +193,39 @@ func (s *server) cover(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	serveImage(w, r, im)
+	return nil
+}
+
+// iconURL is where a plugin's icon is served, versioned so that clients
+// can cache it until the plugin changes; "" without one.
+func iconURL(rec store.PluginRecord) string {
+	if !rec.HasIcon {
+		return ""
+	}
+	return pluginIconURL(rec.ID, rec.SHA256[:12])
+}
+
+func pluginIconURL(id, version string) string {
+	return "/api/v1/plugins/" + url.PathEscape(id) + "/icon?v=" + url.QueryEscape(version)
+}
+
+// pluginIcon serves the icon a plugin ships, for it and its sources.
+func (s *server) pluginIcon(w http.ResponseWriter, r *http.Request) error {
+	b, err := s.DB.PluginIcon(r.Context(), r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	typ := plugin.IconType(b)
+	if typ == "" {
+		return fmt.Errorf("%w: unusable icon of plugin %s", model.ErrNotFound, r.PathValue("id"))
+	}
+	sum := sha256.Sum256(b)
+	h := w.Header()
+	h.Set("Content-Type", typ)
+	h.Set("ETag", `"`+hex.EncodeToString(sum[:8])+`"`)
+	h.Set("Cache-Control", "private, max-age=86400")
+	h.Set("X-Content-Type-Options", "nosniff")
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(b))
 	return nil
 }
 
@@ -350,7 +389,7 @@ func (s *server) deleteRepo(w http.ResponseWriter, r *http.Request) error {
 
 func (s *server) toAPIPlugin(rec store.PluginRecord, repos map[int64]store.Repo) api.Plugin {
 	out := api.Plugin{ID: rec.ID, Version: rec.Version, RepoID: rec.RepoID, InstalledAt: rec.InstalledAt,
-		UpdatedAt: rec.UpdatedAt, Sources: []api.PluginSource{}}
+		UpdatedAt: rec.UpdatedAt, Sources: []api.PluginSource{}, IconURL: iconURL(rec)}
 	if man, err := sources.Manifest(rec); err == nil {
 		for _, src := range man.Sources {
 			ps := api.PluginSource{Key: src.Key, Name: src.Name, Lang: src.Lang, NSFW: src.NSFW, Hosts: src.Hosts}

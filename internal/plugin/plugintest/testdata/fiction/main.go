@@ -26,7 +26,7 @@ var (
 )
 
 func init() {
-	sdk.Register(sdk.Plugin{ID: pluginID, Version: version, Sources: []sdk.Source{source{}}})
+	sdk.Register(sdk.Plugin{ID: pluginID, Version: version, Sources: []sdk.Source{source{}}, Icon: []byte("\x89PNG\r\n\x1a\nfiction-icon")})
 }
 
 func main() {}

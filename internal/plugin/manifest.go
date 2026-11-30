@@ -67,6 +67,9 @@ func (m *Manifest) Validate() error {
 	if len(m.Sources) == 0 {
 		return errors.New("plugin declares no sources")
 	}
+	if len(m.Icon) > 0 && IconType(m.Icon) == "" {
+		return fmt.Errorf("icon must be a PNG, JPEG or WebP of at most %d KiB", MaxIconSize>>10)
+	}
 	keys, mihon := map[string]bool{}, map[int64]bool{}
 	for i := range m.Sources {
 		s := &m.Sources[i]
@@ -276,6 +279,23 @@ func cutLast(s, sep string) (before, after string, found bool) {
 		return s[:i], s[i+len(sep):], true
 	}
 	return s, "", false
+}
+
+// MaxIconSize caps a plugin's icon.
+const MaxIconSize = 64 << 10
+
+// IconType returns the media type of an acceptable icon, or "" if b is too
+// big or not a PNG, JPEG or WebP. Clients get only these, labelled by
+// what the bytes are.
+func IconType(b []byte) string {
+	if len(b) > MaxIconSize {
+		return ""
+	}
+	switch t := http.DetectContentType(b); t {
+	case "image/png", "image/jpeg", "image/webp":
+		return t
+	}
+	return ""
 }
 
 // ValidHeaders checks request headers a plugin asks Shiki to send. Headers

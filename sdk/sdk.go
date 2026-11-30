@@ -30,6 +30,9 @@ type Plugin struct {
 	ID      string
 	Version string
 	Sources []Source
+	// Icon is a PNG, JPEG or WebP of at most 64 KiB, square, which clients
+	// show for the plugin and its sources; embed it with go:embed.
+	Icon []byte
 }
 
 // Source is one site in one language.

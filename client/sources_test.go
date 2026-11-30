@@ -139,6 +139,20 @@ func TestPluginsAndBrowsing(t *testing.T) {
 	if len(srcs) != 1 || !srcs[0].Available || srcs[0].Plugin != "fiction" || len(srcs[0].Filters) != 4 || srcs[0].Filters[0].Default != "hot" {
 		t.Fatalf("sources = %+v", srcs)
 	}
+	// The plugin's icon stands for it and its sources.
+	if srcs[0].IconURL == "" {
+		t.Fatalf("source without icon: %+v", srcs[0])
+	}
+	if resp, body := readAll(t)(reader.Open(ctx, srcs[0].IconURL, "")); body != "\x89PNG\r\n\x1a\nfiction-icon" ||
+		resp.Header.Get("Content-Type") != "image/png" || resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("icon = %q, %v", body, resp.Header)
+	}
+	if ps := must[[]api.Plugin](t)(admin.Plugins(ctx)); ps[0].IconURL != srcs[0].IconURL {
+		t.Fatalf("plugin icon %q, source icon %q", ps[0].IconURL, srcs[0].IconURL)
+	}
+	if _, err := reader.Open(ctx, "/api/v1/plugins/nope/icon", ""); !client.IsCode(err, api.CodeNotFound) {
+		t.Fatalf("icon of no plugin: %v", err)
+	}
 	if g := srcs[0].Filters[3]; g.Type != "group" || len(g.Fields) != 2 || g.Fields[1].Key != "tags" || len(g.Fields[1].Options) != 2 {
 		t.Fatalf("filter group = %+v", g)
 	}
@@ -177,7 +191,7 @@ func TestPluginsAndBrowsing(t *testing.T) {
 	}
 
 	d := must[api.MangaDetail](t)(reader.RefreshManga(ctx, page.Manga[0].ID))
-	if d.Manga.Author != "某人" || !d.Manga.Initialized || len(d.Chapters) != 2 || d.Chapters[0].Number != 2 || !d.Source.Available {
+	if d.Manga.Author != "某人" || !d.Manga.Initialized || len(d.Chapters) != 2 || d.Chapters[0].Number != 2 || !d.Source.Available || d.Source.IconURL != srcs[0].IconURL {
 		t.Fatalf("refresh = %+v", d)
 	}
 	pages := must[[]api.Page](t)(reader.Pages(ctx, d.Chapters[0].ID))

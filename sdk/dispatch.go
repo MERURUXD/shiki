@@ -35,6 +35,7 @@ type manifest struct {
 	ID      string       `json:"id"`
 	Version string       `json:"version"`
 	Sources []SourceInfo `json:"sources"`
+	Icon    []byte       `json:"icon,omitempty"`
 }
 
 var registered *Plugin
@@ -71,7 +72,7 @@ func dispatch(ctx context.Context, p *Plugin, in []byte, client HTTPClient, logf
 
 func run(ctx context.Context, p *Plugin, c call, client HTTPClient, logf func(string)) (any, error) {
 	if c.Method == "manifest" {
-		m := manifest{ABI: ABIVersion, ID: p.ID, Version: p.Version, Sources: []SourceInfo{}}
+		m := manifest{ABI: ABIVersion, ID: p.ID, Version: p.Version, Sources: []SourceInfo{}, Icon: p.Icon}
 		for _, s := range p.Sources {
 			m.Sources = append(m.Sources, s.Info())
 		}

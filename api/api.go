@@ -101,6 +101,9 @@ type Source struct {
 	NSFW      bool   `json:"nsfw"`
 	Plugin    string `json:"plugin,omitempty"`
 	Available bool   `json:"available"`
+	// IconURL is the serving plugin's icon (an authenticated GET); empty
+	// when it ships none.
+	IconURL string `json:"iconUrl,omitempty"`
 	// Listed by GET /sources for available sources.
 	HasLatest bool    `json:"hasLatest,omitempty"`
 	Filters   []Field `json:"filters,omitempty"`
@@ -200,6 +203,7 @@ type Plugin struct {
 	Version     string         `json:"version"`
 	RepoID      int64          `json:"repoId"`
 	Latest      string         `json:"latest,omitempty"` // newer version its repository lists
+	IconURL     string         `json:"iconUrl,omitempty"`
 	Sources     []PluginSource `json:"sources"`
 	InstalledAt time.Time      `json:"installedAt"`
 	UpdatedAt   time.Time      `json:"updatedAt"`

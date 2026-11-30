@@ -85,6 +85,9 @@ type Source struct {
 	// PluginID is the installed plugin serving the source; empty for
 	// foreign sources and for plugin sources whose plugin is gone.
 	PluginID string
+	// IconVersion changes whenever the serving plugin's icon may have; it
+	// is empty when the plugin ships none.
+	IconVersion string
 }
 
 // MangaStatus follows Mihon's numbering so backups map one to one.

@@ -10,10 +10,11 @@ import (
 	"github.com/MERURUXD/shiki/internal/model"
 )
 
-const sourceColumns = `id, key, kind, name, lang, nsfw, coalesce(plugin_id, '')`
+const sourceColumns = `id, key, kind, name, lang, nsfw, coalesce(plugin_id, ''),
+	coalesce((SELECT substr(p.sha256, 1, 12) FROM plugin p WHERE p.id = source.plugin_id AND p.icon IS NOT NULL), '')`
 
 func sourceDest(s *model.Source) []any {
-	return []any{&s.ID, &s.Key, &s.Kind, &s.Name, &s.Lang, &s.NSFW, &s.PluginID}
+	return []any{&s.ID, &s.Key, &s.Kind, &s.Name, &s.Lang, &s.NSFW, &s.PluginID, &s.IconVersion}
 }
 
 // Source returns a source by id.
@@ -42,11 +43,14 @@ func (db *DB) Sources(ctx context.Context) ([]model.Source, error) {
 // PluginRecord is an installed plugin. RepoID is 0 for a plugin installed
 // from a file.
 type PluginRecord struct {
-	ID          string
-	RepoID      int64
-	Version     string
-	SHA256      string
-	Manifest    []byte // JSON, as the plugin reported it
+	ID       string
+	RepoID   int64
+	Version  string
+	SHA256   string
+	Manifest []byte // JSON, as the plugin reported it, without the icon
+	// Icon is written at install; reads leave it out and set HasIcon.
+	Icon        []byte
+	HasIcon     bool
 	InstalledAt time.Time
 	UpdatedAt   time.Time
 }
@@ -85,11 +89,15 @@ func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []Plu
 			return fmt.Errorf("%w: plugin %s is installed from another repository", model.ErrConflict, rec.ID)
 		}
 		t := now()
-		if _, err := tx.ExecContext(ctx, `INSERT INTO plugin (id, repo_id, version, sha256, manifest, installed_at, updated_at)
-			VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+		var icon any
+		if len(rec.Icon) > 0 {
+			icon = rec.Icon
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO plugin (id, repo_id, version, sha256, manifest, icon, installed_at, updated_at)
+			VALUES (?1, ?2, ?3, ?4, ?5, ?7, ?6, ?6)
 			ON CONFLICT (id) DO UPDATE SET version = excluded.version, sha256 = excluded.sha256,
-				manifest = excluded.manifest, updated_at = excluded.updated_at`,
-			rec.ID, sql.NullInt64{Int64: rec.RepoID, Valid: rec.RepoID != 0}, rec.Version, rec.SHA256, string(rec.Manifest), t); err != nil {
+				manifest = excluded.manifest, icon = excluded.icon, updated_at = excluded.updated_at`,
+			rec.ID, sql.NullInt64{Int64: rec.RepoID, Valid: rec.RepoID != 0}, rec.Version, rec.SHA256, string(rec.Manifest), t, icon); err != nil {
 			return err
 		}
 		keep := map[string]bool{}
@@ -205,13 +213,13 @@ func (db *DB) UninstallPlugin(ctx context.Context, id string) error {
 	})
 }
 
-const pluginColumns = `id, coalesce(repo_id, 0), version, sha256, manifest, installed_at, updated_at`
+const pluginColumns = `id, coalesce(repo_id, 0), version, sha256, manifest, icon IS NOT NULL, installed_at, updated_at`
 
 func scanPlugin(row interface{ Scan(...any) error }) (PluginRecord, error) {
 	var p PluginRecord
 	var manifest string
 	var inst, upd int64
-	err := row.Scan(&p.ID, &p.RepoID, &p.Version, &p.SHA256, &manifest, &inst, &upd)
+	err := row.Scan(&p.ID, &p.RepoID, &p.Version, &p.SHA256, &manifest, &p.HasIcon, &inst, &upd)
 	if errors.Is(err, sql.ErrNoRows) {
 		return p, model.ErrNotFound
 	}
@@ -221,6 +229,16 @@ func scanPlugin(row interface{ Scan(...any) error }) (PluginRecord, error) {
 
 func (db *DB) Plugin(ctx context.Context, id string) (PluginRecord, error) {
 	return scanPlugin(db.r.QueryRowContext(ctx, `SELECT `+pluginColumns+` FROM plugin WHERE id = ?`, id))
+}
+
+// PluginIcon returns the icon of an installed plugin.
+func (db *DB) PluginIcon(ctx context.Context, id string) ([]byte, error) {
+	var icon []byte
+	err := db.r.QueryRowContext(ctx, `SELECT icon FROM plugin WHERE id = ? AND icon IS NOT NULL`, id).Scan(&icon)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w: no icon of plugin %s", model.ErrNotFound, id)
+	}
+	return icon, err
 }
 
 func (db *DB) Plugins(ctx context.Context) ([]PluginRecord, error) {

@@ -11,6 +11,7 @@ type Manifest struct {
 	ID      string       `json:"id"`
 	Version string       `json:"version"`
 	Sources []SourceInfo `json:"sources"`
+	Icon    []byte       `json:"icon,omitempty"`
 }
 
 type SourceInfo struct {

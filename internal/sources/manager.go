@@ -252,7 +252,9 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 	if err := fsutil.WriteFileAtomic(path, wasm, 0o600); err != nil {
 		return Installed{}, err
 	}
-	manifest, err := json.Marshal(man)
+	stored := man
+	stored.Icon = nil
+	manifest, err := json.Marshal(stored)
 	if err != nil {
 		return Installed{}, err
 	}
@@ -260,7 +262,8 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 	for _, s := range man.Sources {
 		srcs = append(srcs, store.PluginSource{Key: s.Key, Name: s.Name, Lang: s.Lang, NSFW: s.NSFW, MihonIDs: s.MihonIDs})
 	}
-	res, err := m.cfg.DB.InstallPlugin(ctx, store.PluginRecord{ID: man.ID, RepoID: repoID, Version: man.Version, SHA256: sum, Manifest: manifest}, srcs)
+	res, err := m.cfg.DB.InstallPlugin(ctx, store.PluginRecord{ID: man.ID, RepoID: repoID, Version: man.Version, SHA256: sum,
+		Manifest: manifest, Icon: man.Icon}, srcs)
 	if err != nil {
 		os.Remove(path)
 		return Installed{}, err

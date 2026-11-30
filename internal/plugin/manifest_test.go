@@ -60,6 +60,8 @@ func TestManifestValidate(t *testing.T) {
 		"header name":  func(m *Manifest) { m.Sources[0].ImageHeaders = map[string]string{"Bad Name": "x"} },
 		"header value": func(m *Manifest) { m.Sources[0].ImageHeaders = map[string]string{"Referer": "a\r\nX-Evil: 1"} },
 		"host header":  func(m *Manifest) { m.Sources[0].ImageHeaders = map[string]string{"host": "x"} },
+		"svg icon":     func(m *Manifest) { m.Icon = []byte(`<svg xmlns="http://www.w3.org/2000/svg"/>`) },
+		"big icon":     func(m *Manifest) { m.Icon = append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, MaxIconSize)...) },
 	} {
 		m := good()
 		mut(&m)
