@@ -16,6 +16,41 @@ const jobLibraryUpdate = "library.update"
 func (s *server) updateRoutes(user route) {
 	user("POST /api/v1/library/update", s.updateLibrary)
 	user("GET /api/v1/updates", s.updates)
+	user("POST /api/v1/manga/{id}/migrate", s.migrate)
+}
+
+// migrate refreshes the target, outside the write transaction, and then
+// copies the caller's data over in one.
+func (s *server) migrate(w http.ResponseWriter, r *http.Request) error {
+	m, err := s.manager()
+	if err != nil {
+		return err
+	}
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	var req api.MigrateRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	from, to := model.MangaID(id), model.MangaID(req.TargetID)
+	if from == to {
+		return badRequest("targetId must be another manga")
+	}
+	if _, err := s.DB.Manga(r.Context(), from); err != nil {
+		return err
+	}
+	if _, err := m.Refresh(r.Context(), to); err != nil {
+		return err
+	}
+	res, err := s.DB.MigrateManga(r.Context(), currentUser(r).ID, from, to, req.RemoveOld)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, api.MigrateResult{MangaID: int64(from), TargetID: int64(to),
+		Matched: res.Matched, MarkedRead: res.MarkedRead, Unmatched: res.Unmatched})
+	return nil
 }
 
 // updateLibrary refreshes the caller's library, or one category of it, as

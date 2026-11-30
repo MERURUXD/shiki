@@ -495,3 +495,10 @@ func (c *Client) UpdateLibrary(ctx context.Context, req api.LibraryUpdateRequest
 	var v api.Job
 	return v, c.call(ctx, "POST", "/api/v1/library/update", jsonBody(req), &v)
 }
+
+// Migrate moves the caller's data on a manga to another one, typically the
+// same series on another source.
+func (c *Client) Migrate(ctx context.Context, manga int64, req api.MigrateRequest) (api.MigrateResult, error) {
+	var v api.MigrateResult
+	return v, c.call(ctx, "POST", fmt.Sprintf("/api/v1/manga/%d/migrate", manga), jsonBody(req), &v)
+}

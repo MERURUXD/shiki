@@ -320,6 +320,25 @@ type HistoryPage struct {
 	Next    string         `json:"next"`
 }
 
+// MigrateRequest moves the caller's data on a manga to TargetID, usually
+// the same series on another source. The target's chapters are refreshed
+// first. RemoveOld takes the old manga out of the library; its reading
+// state stays either way.
+type MigrateRequest struct {
+	TargetID  int64 `json:"targetId"`
+	RemoveOld bool  `json:"removeOld"`
+}
+
+// MigrateResult says how chapters matched by number. Global meta keys
+// that embed the old manga id are the client's to re-key.
+type MigrateResult struct {
+	MangaID    int64 `json:"mangaId"`
+	TargetID   int64 `json:"targetId"`
+	Matched    int   `json:"matched"`    // target chapters that took over an old chapter's state
+	MarkedRead int   `json:"markedRead"` // unmatched target chapters below the last read number
+	Unmatched  int   `json:"unmatched"`  // old chapters with state and no counterpart
+}
+
 // UpdateEntry is a chapter that appeared in a manga of the library.
 type UpdateEntry struct {
 	Manga   Manga   `json:"manga"`

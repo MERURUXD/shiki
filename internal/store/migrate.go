@@ -1,0 +1,178 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+
+	"github.com/MERURUXD/shiki/internal/model"
+)
+
+// MigrateResult reports a migration of one user's data between manga.
+type MigrateResult struct {
+	// Matched counts target chapters that took over the data of an old
+	// chapter with the same number.
+	Matched int
+	// MarkedRead counts target chapters without a match that were marked
+	// read because an old chapter with a higher number was read.
+	MarkedRead int
+	// Unmatched counts old chapters with data that no target chapter has
+	// the number of.
+	Unmatched int
+}
+
+// MigrateManga copies a user's data on manga from to manga to, as when
+// the user moves a series to another source. It never removes anything:
+// the old manga keeps its state for the user, so a migration can be redone
+// or undone by hand. Only with removeOld does from leave the library.
+//
+// Chapters match by number, never by an unknown (negative) one. A matched
+// target chapter takes read and bookmark (or), page and last read time
+// (max), chapter meta and backup residue it does not have yet; unmatched
+// target chapters up to the highest number read are marked read. Reading
+// events move to the matched chapter so that statistics count them once.
+// The target joins the library, in from's categories, with the date of the
+// migration, so its chapters do not show as updates. Running it twice
+// changes nothing more.
+func (db *DB) MigrateManga(ctx context.Context, uid model.UserID, from, to model.MangaID, removeOld bool) (MigrateResult, error) {
+	if from == to {
+		return MigrateResult{}, fmt.Errorf("%w: migrating a manga to itself", model.ErrInvalid)
+	}
+	var res MigrateResult
+	err := db.tx(ctx, func(tx *sql.Tx) error {
+		res = MigrateResult{}
+		old, err := numberedChapters(ctx, tx, uid, from)
+		if err != nil {
+			return err
+		}
+		target, err := numberedChapters(ctx, tx, uid, to)
+		if err != nil {
+			return err
+		}
+		if len(target) == 0 {
+			return fmt.Errorf("%w: manga %d has no chapters to migrate to", model.ErrInvalid, to)
+		}
+		byNumber := map[float64][]migrChapter{}
+		maxRead := -1.0
+		for _, c := range old {
+			if c.number >= 0 && c.hasData {
+				byNumber[c.number] = append(byNumber[c.number], c)
+			}
+			if c.read && c.number > maxRead {
+				maxRead = c.number
+			}
+		}
+		t := now()
+		taken := map[float64]bool{}
+		for _, c := range target {
+			if c.number < 0 {
+				continue
+			}
+			matches := byNumber[c.number]
+			if len(matches) == 0 {
+				if c.number <= maxRead && !c.read {
+					if _, err := tx.ExecContext(ctx, `INSERT INTO chapter_state (user_id, chapter_id, read, updated_at) VALUES (?1, ?2, 1, ?3)
+						ON CONFLICT (user_id, chapter_id) DO UPDATE SET read = 1, updated_at = ?3`, uid, c.id, t); err != nil {
+						return err
+					}
+					res.MarkedRead++
+				}
+				continue
+			}
+			taken[c.number] = true
+			for _, o := range matches {
+				if err := copyChapterData(ctx, tx, uid, o.id, c.id); err != nil {
+					return err
+				}
+			}
+			res.Matched++
+		}
+		for _, o := range old {
+			if o.hasData && !taken[o.number] {
+				res.Unmatched++
+			}
+		}
+		for _, q := range []string{
+			`INSERT OR IGNORE INTO user_meta (user_id, scope, target_id, key, value)
+				SELECT user_id, scope, ?3, key, value FROM user_meta WHERE user_id = ?1 AND scope = 'manga' AND target_id = ?2`,
+			`INSERT OR IGNORE INTO manga_residue (user_id, manga_id, data)
+				SELECT user_id, ?3, data FROM manga_residue WHERE user_id = ?1 AND manga_id = ?2`,
+			`INSERT INTO library_entry (user_id, manga_id, added_at) VALUES (?1, ?3, ?4) ON CONFLICT DO NOTHING`,
+			`INSERT OR IGNORE INTO category_manga (user_id, category_id, manga_id)
+				SELECT user_id, category_id, ?3 FROM category_manga WHERE user_id = ?1 AND manga_id = ?2`,
+		} {
+			if _, err := tx.ExecContext(ctx, q, uid, from, to, t); err != nil {
+				return err
+			}
+		}
+		if removeOld {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM library_entry WHERE user_id = ? AND manga_id = ?`, uid, from); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return res, err
+}
+
+// copyChapterData merges one user's data on chapter from into chapter to.
+func copyChapterData(ctx context.Context, tx *sql.Tx, uid model.UserID, from, to int64) error {
+	for _, q := range []string{
+		`INSERT INTO chapter_state (user_id, chapter_id, read, bookmarked, last_page, last_read_at, updated_at, residue)
+			SELECT user_id, ?3, read, bookmarked, last_page, last_read_at, updated_at, residue
+			FROM chapter_state WHERE user_id = ?1 AND chapter_id = ?2
+			ON CONFLICT (user_id, chapter_id) DO UPDATE SET
+				read = max(read, excluded.read),
+				bookmarked = max(bookmarked, excluded.bookmarked),
+				last_page = max(last_page, excluded.last_page),
+				last_read_at = coalesce(max(last_read_at, excluded.last_read_at), last_read_at, excluded.last_read_at),
+				residue = coalesce(residue, excluded.residue),
+				updated_at = max(updated_at, excluded.updated_at)`,
+		`INSERT OR IGNORE INTO user_meta (user_id, scope, target_id, key, value)
+			SELECT user_id, scope, ?3, key, value FROM user_meta WHERE user_id = ?1 AND scope = 'chapter' AND target_id = ?2`,
+		`UPDATE OR IGNORE read_event SET chapter_id = ?3 WHERE user_id = ?1 AND chapter_id = ?2`,
+	} {
+		if _, err := tx.ExecContext(ctx, q, uid, from, to); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type migrChapter struct {
+	id      int64
+	number  float64
+	read    bool
+	hasData bool // the user's state, chapter meta or reading events
+}
+
+// numberedChapters lists a manga's chapters with the user's read flag. It
+// fails with ErrNotFound for an unknown manga.
+func numberedChapters(ctx context.Context, tx *sql.Tx, uid model.UserID, manga model.MangaID) ([]migrChapter, error) {
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM manga WHERE id = ?)`, manga).Scan(&exists); err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, fmt.Errorf("%w: manga %d", model.ErrNotFound, manga)
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT c.id, c.number, coalesce(s.read, 0),
+			s.chapter_id IS NOT NULL
+			OR EXISTS (SELECT 1 FROM user_meta u WHERE u.user_id = ?1 AND u.scope = 'chapter' AND u.target_id = c.id)
+			OR EXISTS (SELECT 1 FROM read_event e WHERE e.user_id = ?1 AND e.chapter_id = c.id)
+		FROM chapter c LEFT JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
+		WHERE c.manga_id = ?2 ORDER BY c.id`, uid, manga)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []migrChapter
+	for rows.Next() {
+		var c migrChapter
+		if err := rows.Scan(&c.id, &c.number, &c.read, &c.hasData); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}

@@ -394,13 +394,7 @@ func TestLibraryUpdateOverAPI(t *testing.T) {
 	if _, err := reader.UpdateLibrary(ctx, api.LibraryUpdateRequest{CategoryID: ptr[int64](42)}); !client.IsCode(err, api.CodeNotFound) {
 		t.Fatalf("unknown category: %v", err)
 	}
-	j := must[api.Job](t)(reader.UpdateLibrary(ctx, api.LibraryUpdateRequest{}))
-	for deadline := time.Now().Add(10 * time.Second); j.State == api.JobRunning; time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("library update did not finish")
-		}
-		j = must[api.Job](t)(reader.Job(ctx, j.ID))
-	}
+	j := waitJob(t, reader, must[api.Job](t)(reader.UpdateLibrary(ctx, api.LibraryUpdateRequest{})))
 	var res api.LibraryUpdateResult
 	if err := json.Unmarshal(j.Result, &res); err != nil || j.State != api.JobSucceeded || res.Refreshed != 1 || res.NewChapters != 0 || j.Kind != "library.update" {
 		t.Fatalf("job = %+v, %+v, %v", j, res, err)
@@ -414,5 +408,69 @@ func TestLibraryUpdateOverAPI(t *testing.T) {
 	}
 	if _, err := reader.Updates(ctx, "bad", 10); !client.IsCode(err, api.CodeInvalid) {
 		t.Fatalf("bad cursor: %v", err)
+	}
+}
+
+func waitJob(t *testing.T, c *client.Client, j api.Job) api.Job {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); j.State == api.JobRunning; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("job %s did not finish", j.Kind)
+		}
+		j = must[api.Job](t)(c.Job(context.Background(), j.ID))
+	}
+	return j
+}
+
+// TestMigrateOverAPI moves an imported manga whose source has no plugin
+// onto the same series of an installed source.
+func TestMigrateOverAPI(t *testing.T) {
+	ctx := context.Background()
+	admin, reader, _ := pluginServerOver(t, false)
+	if _, err := admin.UploadPlugin(ctx, plugintest.Fiction(t, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if j := waitJob(t, reader, must[api.Job](t)(reader.ImportBackup(ctx, fictionalBackup(t)))); j.State != api.JobSucceeded {
+		t.Fatalf("import = %+v", j)
+	}
+	lib := must[api.Library](t)(reader.Library(ctx))
+	var old int64
+	for _, e := range lib.Entries {
+		if e.Manga.Title == "甲" {
+			old = e.Manga.ID
+		}
+	}
+	srcs, _ := reader.Sources(ctx)
+	var fiction int64
+	for _, s := range srcs {
+		if s.Available {
+			fiction = s.ID
+		}
+	}
+	page := must[api.BrowsePage](t)(reader.Browse(ctx, fiction, api.BrowseRequest{Listing: api.ListingPopular, Page: 1}))
+	target := page.Manga[0].ID
+
+	res, err := reader.Migrate(ctx, old, api.MigrateRequest{TargetID: target, RemoveOld: true})
+	if err != nil || res.Matched != 1 || res.MarkedRead != 0 || res.Unmatched != 0 || res.TargetID != target {
+		t.Fatalf("migrate = %+v, %v", res, err)
+	}
+	d := must[api.MangaDetail](t)(reader.Manga(ctx, target))
+	for _, c := range d.Chapters {
+		if c.State.Read != (c.Number == 1) {
+			t.Fatalf("chapter %v read = %v", c.Number, c.State.Read)
+		}
+	}
+	if !d.InLibrary || len(d.Categories) != 1 {
+		t.Fatalf("target in library %v, categories %v", d.InLibrary, d.Categories)
+	}
+	if d := must[api.MangaDetail](t)(reader.Manga(ctx, old)); d.InLibrary || !d.Chapters[len(d.Chapters)-1].State.Read {
+		t.Fatalf("old manga: in library %v", d.InLibrary)
+	}
+	if _, err := reader.Migrate(ctx, old, api.MigrateRequest{TargetID: old}); !client.IsCode(err, api.CodeInvalid) {
+		t.Fatalf("migrate to itself: %v", err)
+	}
+	// Refreshing the target needs its plugin: an imported manga cannot be one.
+	if _, err := reader.Migrate(ctx, target, api.MigrateRequest{TargetID: old}); !client.IsCode(err, api.CodeUnavailable) {
+		t.Fatalf("migrate to a manga no plugin serves: %v", err)
 	}
 }

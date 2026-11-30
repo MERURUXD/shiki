@@ -1,0 +1,113 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/MERURUXD/shiki/internal/model"
+)
+
+func readTime(t *testing.T, db *DB, uid model.UserID) int64 {
+	t.Helper()
+	var ms int64
+	if err := db.r.QueryRow(`SELECT coalesce(sum(duration_ms), 0) FROM read_event WHERE user_id = ?`, uid).Scan(&ms); err != nil {
+		t.Fatal(err)
+	}
+	return ms
+}
+
+func TestMigrateManga(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	c1, c2 := f.chapters[0], f.chapters[1] // numbers 1 and 2
+	at := time.UnixMilli(1_700_000_000_000)
+	f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{c1}, StatePatch{Read: ptr(true), Bookmarked: ptr(true), ReadAt: at})
+	f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{c2}, StatePatch{LastPage: ptr(5), ReadAt: at.Add(time.Hour)})
+	f.db.PatchChapterStates(ctx, f.bob, []model.ChapterID{c2}, StatePatch{Read: ptr(true)})
+	f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{
+		{Scope: model.MetaManga, TargetID: int64(f.manga), Key: "reader.mode"}: "webtoon",
+		{Scope: model.MetaChapter, TargetID: int64(c1), Key: "pageBookmarks"}:  "[3]",
+	})
+	cat, _ := f.db.CreateCategory(ctx, f.alice, "追更")
+	f.db.SetMangaCategories(ctx, f.alice, f.manga, []model.CategoryID{cat.ID})
+	if _, err := f.db.w.Exec(`INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms) VALUES (?, ?, 1, 60000)`, f.alice, c1); err != nil {
+		t.Fatal(err)
+	}
+
+	src, _ := f.db.UpsertSource(ctx, model.Source{Key: "other", Kind: model.SourcePlugin, Name: "Other"})
+	ms, _ := f.db.AddBrowsedManga(ctx, src, []model.MangaInfo{{URL: "/o", Title: "Fiction"}})
+	to := ms[0].ID
+	empty, _ := f.db.AddBrowsedManga(ctx, src, []model.MangaInfo{{URL: "/empty", Title: "Empty"}})
+	if _, err := f.db.MigrateManga(ctx, f.alice, f.manga, empty[0].ID, true); !errors.Is(err, model.ErrInvalid) {
+		t.Fatalf("migrate to a manga without chapters: %v", err)
+	}
+	if _, err := f.db.MigrateManga(ctx, f.alice, f.manga, f.manga, true); !errors.Is(err, model.ErrInvalid) {
+		t.Fatalf("migrate to itself: %v", err)
+	}
+	if _, err := f.db.MigrateManga(ctx, f.alice, f.manga, 999, true); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("migrate to an unknown manga: %v", err)
+	}
+	f.db.SyncChapters(ctx, to, []model.ChapterInfo{
+		{URL: "o/1", Name: "1", Number: 1}, {URL: "o/0.5", Name: "0.5", Number: 0.5}, {URL: "o/2", Name: "2", Number: 2},
+		{URL: "o/3", Name: "3", Number: 3}, {URL: "o/x", Name: "番外", Number: -1},
+	})
+	tick()
+	before := readTime(t, f.db, f.alice)
+
+	for run := range 2 {
+		res, err := f.db.MigrateManga(ctx, f.alice, f.manga, to, true)
+		want := MigrateResult{Matched: 2, MarkedRead: 1}
+		if run == 1 {
+			want.MarkedRead = 0
+		}
+		if err != nil || res != want {
+			t.Fatalf("run %d: %+v, %v", run, res, err)
+		}
+	}
+	chs := chaptersByURL(t, f.db, to)
+	st, _ := f.db.ChapterStates(ctx, f.alice, to)
+	if s := st[chs["o/1"].ID]; !s.Read || !s.Bookmarked || !s.LastReadAt.Equal(at) {
+		t.Fatalf("o/1 = %+v", s)
+	}
+	if s := st[chs["o/2"].ID]; s.Read || s.LastPage != 5 {
+		t.Fatalf("o/2 = %+v", s)
+	}
+	if !st[chs["o/0.5"].ID].Read || st[chs["o/3"].ID].Read || st[chs["o/x"].ID].Read {
+		t.Fatalf("states = %+v", st)
+	}
+	if old, _ := f.db.ChapterStates(ctx, f.alice, f.manga); !old[c1].Read || old[c2].LastPage != 5 {
+		t.Fatalf("old states changed: %+v", old)
+	}
+	if got := readTime(t, f.db, f.alice); got != before {
+		t.Fatalf("read time %d, was %d", got, before)
+	}
+	meta, _ := f.db.ListMeta(ctx, f.alice, MetaFilter{Scope: model.MetaChapter, Target: ptr(int64(chs["o/1"].ID))})
+	if meta[model.MetaKey{Scope: model.MetaChapter, TargetID: int64(chs["o/1"].ID), Key: "pageBookmarks"}] != "[3]" {
+		t.Fatalf("chapter meta = %v", meta)
+	}
+	meta, _ = f.db.ListMeta(ctx, f.alice, MetaFilter{Scope: model.MetaManga, Target: ptr(int64(to))})
+	if len(meta) != 1 {
+		t.Fatalf("manga meta = %v", meta)
+	}
+
+	lib, _ := f.db.Library(ctx, f.alice)
+	if len(lib) != 1 || lib[0].MangaID != to || len(lib[0].Categories) != 1 || lib[0].Categories[0] != cat.ID {
+		t.Fatalf("alice's library = %+v", lib)
+	}
+	if u := updateURLs(t, f.db, f.alice); len(u) != 0 {
+		t.Fatalf("migrated chapters show as updates: %v", u)
+	}
+
+	// Bob is untouched.
+	if lib, _ := f.db.Library(ctx, f.bob); len(lib) != 1 || lib[0].MangaID != f.manga {
+		t.Fatalf("bob's library = %+v", lib)
+	}
+	if st, _ := f.db.ChapterStates(ctx, f.bob, to); len(st) != 0 {
+		t.Fatalf("bob got states: %+v", st)
+	}
+	if st, _ := f.db.ChapterStates(ctx, f.bob, f.manga); !st[c2].Read {
+		t.Fatal("bob lost his state")
+	}
+}
