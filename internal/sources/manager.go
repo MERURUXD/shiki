@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/chapternum"
@@ -67,6 +68,7 @@ type Manager struct {
 	fetches       images.Flight[fetched]
 	listFlight    images.Flight[pageList]
 	listMu        sync.Mutex
+	listSeq       atomic.Uint64
 	lists         map[model.ChapterID]pageList
 	prefetchSlots chan struct{}
 

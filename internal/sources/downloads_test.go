@@ -234,3 +234,30 @@ func TestDownloadsSurviveRestart(t *testing.T) {
 		t.Fatalf("page 1 = %q", body)
 	}
 }
+
+// TestRefreshMovesARunningDownload: a refresh that hands the chapter to a
+// successor while it downloads must not crash the worker; the successor
+// downloads instead, and the first attempt leaves no file.
+func TestRefreshMovesARunningDownload(t *testing.T) {
+	e := newImageEnv(t, 2, false)
+	e.site.gated.Store(true)
+	old, _ := e.db.Chapter(e.ctx, e.chapter)
+	next := strings.TrimSuffix(old.URL, "c1") + "c2"
+	e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter})
+	waitFor(t, "the first page request", func() bool { return e.site.hit("p0.png") > 0 })
+	res, err := e.db.SyncChapters(e.ctx, e.manga, []model.ChapterInfo{{URL: next, Name: "第1话", Number: 1}})
+	if err != nil || res.Transferred != 1 {
+		t.Fatalf("sync = %+v, %v", res, err)
+	}
+	chs, _ := e.db.Chapters(e.ctx, e.manga)
+	if len(chs) != 1 || chs[0].URL != next {
+		t.Fatalf("chapters = %+v", chs)
+	}
+	if d, err := e.db.Download(e.ctx, chs[0].ID); err != nil || d.State != store.DownloadQueued {
+		t.Fatalf("moved download = %+v, %v", d, err)
+	}
+	close(e.site.gate)
+	e.chapter = chs[0].ID
+	d := e.waitState(t, store.DownloadDone)
+	waitFor(t, "only the successor's file", func() bool { return slices.Equal(e.files(t), []string{d.File}) })
+}

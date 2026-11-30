@@ -50,7 +50,7 @@ func (s *imageSite) handler() http.Handler {
 	mux.HandleFunc("GET api.fiction.test/manga/1/chapters", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"chapters":[{"id":"c1","name":"第1话"}]}`)
 	})
-	mux.HandleFunc("GET api.fiction.test/chapter/c1", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET api.fiction.test/chapter/{id}", func(w http.ResponseWriter, r *http.Request) {
 		s.lists.Add(1)
 		var urls []string
 		for i := range s.pages {

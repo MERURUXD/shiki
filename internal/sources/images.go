@@ -60,6 +60,7 @@ type pageList struct {
 	url   string        // the chapter URL the list is for
 	pages []plugin.Page // headers already merged with the source's
 	at    time.Time
+	seq   uint64 // order of fetching; clocks are too coarse to tell
 }
 
 // fetchImage downloads one image with the given headers and nothing of the
@@ -202,7 +203,7 @@ func (m *Manager) PageImage(ctx context.Context, id model.ChapterID, index int) 
 func (m *Manager) fetchPage(c model.Chapter, index int, keep bool) (fetched, error) {
 	ctx, cancel := context.WithTimeout(m.ctx, fetchTimeout)
 	defer cancel()
-	start := time.Now()
+	start := m.listSeq.Load()
 	what := fmt.Sprintf("page %d of chapter %d", index+1, c.ID)
 	list, err := m.pageList(ctx, c, false)
 	if err != nil {
@@ -220,9 +221,9 @@ func (m *Manager) fetchPage(c model.Chapter, index int, keep bool) (fetched, err
 			}
 			return f, nil
 		}
-		// Image URLs may have expired since the list was fetched; a list
-		// fetched after this call began gets one more try.
-		if ctx.Err() != nil || !list.at.Before(start) {
+		// Image URLs may have expired since the list was fetched: one
+		// fetched before this call began is fetched again, once.
+		if ctx.Err() != nil || list.seq > start {
 			return fetched{}, err
 		}
 		if list, err = m.pageList(ctx, c, true); err != nil {
@@ -258,7 +259,7 @@ func (m *Manager) pageList(ctx context.Context, c model.Chapter, fresh bool) (pa
 			maps.Copy(h, pages[i].Headers)
 			pages[i].Headers = h
 		}
-		l := pageList{url: c.URL, pages: pages, at: time.Now()}
+		l := pageList{url: c.URL, pages: pages, at: time.Now(), seq: m.listSeq.Add(1)}
 		m.listMu.Lock()
 		for k, old := range m.lists {
 			if time.Since(old.at) >= pageListTTL {

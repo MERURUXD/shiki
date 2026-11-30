@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path"
@@ -95,10 +96,15 @@ func (m *Manager) startDownloads() error {
 	keep := map[string]bool{}
 	var lost []model.ChapterID
 	for _, d := range done {
-		if _, err := os.Stat(filepath.Join(m.dl.dir, d.File)); err != nil {
+		_, err := os.Stat(filepath.Join(m.dl.dir, d.File))
+		if errors.Is(err, fs.ErrNotExist) {
 			m.log.Warn("downloaded chapter file is gone; forgetting the download", "chapter", d.ChapterID)
 			lost = append(lost, d.ChapterID)
 			continue
+		}
+		if err != nil {
+			// Unreadable is not gone: keep the row and the file.
+			m.log.Warn("cannot check a downloaded chapter file", "chapter", d.ChapterID, "err", err)
 		}
 		keep[d.File] = true
 	}
@@ -271,15 +277,19 @@ func (m *Manager) download(ctx context.Context, d store.Download) {
 	m.report(DownloadProgress{ChapterID: id, State: store.DownloadDownloading})
 	file, pages, size, err := m.writeChapter(ctx, id)
 	if err == nil {
-		var ok bool
-		ok, err = m.cfg.DB.FinishDownload(m.ctx, id, file, pages, size)
-		if err == nil && ok {
+		ok, ferr := m.cfg.DB.FinishDownload(m.ctx, id, file, pages, size)
+		if ferr == nil && ok {
 			m.report(DownloadProgress{ChapterID: id, State: store.DownloadDone, Done: pages, Total: pages})
 			return
 		}
-		// Cancelled while finishing, or the record failed: the file has no
-		// row and must go.
+		// No row took the file, so it must go.
 		os.Remove(filepath.Join(m.dl.dir, file))
+		if ferr == nil {
+			// The row was cancelled, or a refresh moved it to a successor
+			// chapter, where it is queued again.
+			return
+		}
+		err = ferr
 	}
 	switch {
 	case m.ctx.Err() != nil:
