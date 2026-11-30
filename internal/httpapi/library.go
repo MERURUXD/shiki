@@ -173,7 +173,11 @@ func (s *server) manga(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	v, err := s.DB.MangaView(r.Context(), currentUser(r).ID, model.MangaID(id))
+	return s.writeMangaDetail(w, r, model.MangaID(id))
+}
+
+func (s *server) writeMangaDetail(w http.ResponseWriter, r *http.Request, id model.MangaID) error {
+	v, err := s.DB.MangaView(r.Context(), currentUser(r).ID, id)
 	if err != nil {
 		return err
 	}

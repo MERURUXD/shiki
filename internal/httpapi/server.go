@@ -11,6 +11,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/events"
 	"github.com/MERURUXD/shiki/internal/jobs"
 	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/sources"
 	"github.com/MERURUXD/shiki/internal/store"
 )
 
@@ -27,6 +28,9 @@ type Config struct {
 	SetupToken string
 	// SetupDone, if set, runs after first-run setup has created the admin.
 	SetupDone func()
+
+	// Sources serves source plugins; nil disables browsing and plugins.
+	Sources *sources.Manager
 
 	AccessTTL  time.Duration // default 15 minutes
 	RefreshTTL time.Duration // default 30 days
@@ -98,6 +102,7 @@ func New(cfg Config) *Handler {
 
 	s.libraryRoutes(user)
 	s.backupRoutes(user)
+	s.sourceRoutes(user, admin)
 
 	return &Handler{Handler: jsonFallback(mux), s: s}
 }

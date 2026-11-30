@@ -18,6 +18,8 @@ import (
 
 	"github.com/MERURUXD/shiki/internal/fsutil"
 	"github.com/MERURUXD/shiki/internal/httpapi"
+	"github.com/MERURUXD/shiki/internal/plugin"
+	"github.com/MERURUXD/shiki/internal/sources"
 	"github.com/MERURUXD/shiki/internal/store"
 )
 
@@ -40,8 +42,10 @@ type Options struct {
 
 // Server owns all state of one Shiki instance.
 type Server struct {
-	db  *store.DB
-	api *httpapi.Handler
+	db      *store.DB
+	plugins *plugin.Runtime
+	sources *sources.Manager
+	api     *httpapi.Handler
 }
 
 // SetupTokenFile is the file in DataDir holding the one-time token that
@@ -65,18 +69,29 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg := httpapi.Config{DB: db, Version: Version, Log: log}
+	s := &Server{db: db}
+	fail := func(err error) (*Server, error) {
+		s.Close()
+		return nil, err
+	}
+	s.plugins, err = plugin.NewRuntime(ctx, plugin.Config{CacheDir: filepath.Join(opts.DataDir, "cache", "wazero"), Log: log})
+	if err != nil {
+		return fail(err)
+	}
+	s.sources, err = sources.New(sources.Config{DB: db, Runtime: s.plugins, Dir: filepath.Join(opts.DataDir, "plugins"), Log: log})
+	if err != nil {
+		return fail(err)
+	}
+	cfg := httpapi.Config{DB: db, Version: Version, Log: log, Sources: s.sources}
 	if opts.Embedded {
 		u, err := db.EnsureLocalUser(ctx)
 		if err != nil {
-			db.Close()
-			return nil, err
+			return fail(err)
 		}
 		cfg.LocalUser = &u
 	} else {
 		if cfg.SetupToken, err = prepareSetup(ctx, db, opts.DataDir, log); err != nil {
-			db.Close()
-			return nil, err
+			return fail(err)
 		}
 		tokenFile := filepath.Join(opts.DataDir, SetupTokenFile)
 		cfg.SetupDone = func() {
@@ -85,7 +100,8 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 			}
 		}
 	}
-	return &Server{db: db, api: httpapi.New(cfg)}, nil
+	s.api = httpapi.New(cfg)
+	return s, nil
 }
 
 // prepareSetup writes a fresh setup token while the server has no account,
@@ -123,6 +139,15 @@ func (s *Server) CloseStreams() { s.api.CloseStreams() }
 // Close stops background jobs and releases the data directory. Call it once
 // no request is being served.
 func (s *Server) Close() error {
-	s.api.Close()
-	return s.db.Close()
+	if s.api != nil {
+		s.api.Close()
+	}
+	if s.sources != nil {
+		s.sources.Close()
+	}
+	var err error
+	if s.plugins != nil {
+		err = s.plugins.Close(context.Background())
+	}
+	return errors.Join(err, s.db.Close())
 }

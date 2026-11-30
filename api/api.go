@@ -29,6 +29,11 @@ const (
 	CodeForbidden    = "forbidden"
 	CodeTooLarge     = "too_large"
 	CodeInternal     = "internal"
+	// CodeUnavailable: the source has no installed plugin that serves it.
+	CodeUnavailable = "unavailable"
+	// CodeUpstream: a source site, its plugin or a plugin repository
+	// failed; the message says which and how.
+	CodeUpstream = "upstream"
 )
 
 // ServerInfo is served without authentication so a client can decide how
@@ -80,12 +85,130 @@ type SetPasswordRequest struct {
 	Password        string `json:"password"`
 }
 
+// Source is a site in one language. A foreign source is known only from an
+// imported backup; it, and a plugin source whose plugin is not installed,
+// is not Available: its manga stay readable but cannot be refreshed.
 type Source struct {
-	ID   int64  `json:"id"`
-	Key  string `json:"key"`
-	Kind string `json:"kind"` // "plugin" or "foreign"
-	Name string `json:"name"`
-	Lang string `json:"lang"`
+	ID        int64  `json:"id"`
+	Key       string `json:"key"`
+	Kind      string `json:"kind"` // "plugin" or "foreign"
+	Name      string `json:"name"`
+	Lang      string `json:"lang"`
+	NSFW      bool   `json:"nsfw"`
+	Plugin    string `json:"plugin,omitempty"`
+	Available bool   `json:"available"`
+	// Listed by GET /sources for available sources.
+	HasLatest bool    `json:"hasLatest,omitempty"`
+	Filters   []Field `json:"filters,omitempty"`
+}
+
+// Field is a search filter or a source preference.
+type Field struct {
+	Key     string   `json:"key"`
+	Type    string   `json:"type"` // select, text, toggle, secret
+	Name    string   `json:"name"`
+	Summary string   `json:"summary,omitempty"`
+	Options []Option `json:"options,omitempty"`
+	Default string   `json:"default,omitempty"`
+}
+
+type Option struct {
+	Value string `json:"value"`
+	Name  string `json:"name"`
+}
+
+// Browse listings.
+const (
+	ListingPopular = "popular"
+	ListingLatest  = "latest"
+	ListingSearch  = "search"
+)
+
+// BrowseRequest asks a source for one page of a listing. Page starts at 1;
+// Query and Filters apply to search.
+type BrowseRequest struct {
+	Listing string            `json:"listing"`
+	Page    int               `json:"page"`
+	Query   string            `json:"query,omitempty"`
+	Filters map[string]string `json:"filters,omitempty"`
+}
+
+// BrowsePage holds the listed manga, already stored with ids.
+type BrowsePage struct {
+	Manga   []Manga `json:"manga"`
+	HasNext bool    `json:"hasNext"`
+}
+
+// Page is one image of a chapter as the source lists it. Until Shiki proxies
+// images, URL points at the site and Headers must accompany the request.
+type Page struct {
+	Index   int               `json:"index"`
+	URL     string            `json:"url"`
+	Headers map[string]string `json:"headers,omitempty"`
+}
+
+// Setting is a source preference with its value. Secret values are never
+// returned; Set tells whether one is stored.
+type Setting struct {
+	Field
+	Value string `json:"value"`
+	Set   bool   `json:"set"`
+}
+
+// Repo is a plugin repository, pinned to its public key.
+type Repo struct {
+	ID        int64        `json:"id"`
+	URL       string       `json:"url"`
+	Name      string       `json:"name"`
+	PublicKey string       `json:"publicKey"`
+	FetchedAt *time.Time   `json:"fetchedAt"`
+	Plugins   []RepoPlugin `json:"plugins"`
+}
+
+type RepoPlugin struct {
+	ID        string         `json:"id"`
+	Version   string         `json:"version"`
+	Sources   []PluginSource `json:"sources"`
+	Installed string         `json:"installed,omitempty"` // installed version
+}
+
+type AddRepoRequest struct {
+	URL       string `json:"url"`
+	PublicKey string `json:"publicKey"`
+}
+
+// Plugin is an installed plugin. RepoID is 0 for one installed from a file.
+type Plugin struct {
+	ID          string         `json:"id"`
+	Version     string         `json:"version"`
+	RepoID      int64          `json:"repoId"`
+	Latest      string         `json:"latest,omitempty"` // newer version its repository lists
+	Sources     []PluginSource `json:"sources"`
+	InstalledAt time.Time      `json:"installedAt"`
+	UpdatedAt   time.Time      `json:"updatedAt"`
+}
+
+type PluginSource struct {
+	Key      string   `json:"key"`
+	Name     string   `json:"name"`
+	Lang     string   `json:"lang"`
+	NSFW     bool     `json:"nsfw,omitempty"`
+	Hosts    []string `json:"hosts,omitempty"`
+	MihonIDs []string `json:"mihonIds,omitempty"`
+}
+
+type InstallRequest struct {
+	RepoID int64  `json:"repoId"`
+	ID     string `json:"id"`
+}
+
+// InstallResult reports an install or update. MovedManga counts manga of
+// imported backups the plugin's sources took over.
+type InstallResult struct {
+	Plugin      Plugin   `json:"plugin"`
+	MovedManga  int      `json:"movedManga"`
+	MergedManga int      `json:"mergedManga"`
+	Released    []string `json:"released,omitempty"` // source keys no longer served
 }
 
 type Manga struct {

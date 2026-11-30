@@ -9,6 +9,7 @@ import (
 
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/plugin"
 )
 
 const maxJSONBody = 1 << 20
@@ -57,10 +58,15 @@ func (s *server) handle(fn func(http.ResponseWriter, *http.Request) error) http.
 			writeError(w, http.StatusNotFound, api.CodeNotFound, err.Error())
 		case errors.Is(err, model.ErrConflict):
 			writeError(w, http.StatusConflict, api.CodeConflict, err.Error())
-		case errors.Is(err, model.ErrInvalid):
+		case errors.Is(err, model.ErrInvalid), errors.Is(err, plugin.ErrUnsupported):
 			writeError(w, http.StatusBadRequest, api.CodeInvalid, err.Error())
-		case errors.Is(err, r.Context().Err()):
+		case errors.Is(err, model.ErrUnavailable):
+			writeError(w, http.StatusServiceUnavailable, api.CodeUnavailable, err.Error())
+		case r.Context().Err() != nil && errors.Is(err, r.Context().Err()):
 			// Client went away; nothing useful to send.
+		case isUpstream(err):
+			status, msg, _ := upstreamError(err)
+			writeError(w, status, api.CodeUpstream, msg)
 		default:
 			s.log.Error("request failed", "method", r.Method, "path", r.URL.Path, "err", err)
 			writeError(w, http.StatusInternalServerError, api.CodeInternal, "internal error")
@@ -87,4 +93,9 @@ func pathID(r *http.Request, name string) (int64, error) {
 		return 0, badRequest("bad %s", name)
 	}
 	return id, nil
+}
+
+func isUpstream(err error) bool {
+	_, _, ok := upstreamError(err)
+	return ok
 }

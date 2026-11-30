@@ -60,14 +60,19 @@ var ErrClosed = errors.New("plugin: closed")
 // ErrUnsupported matches an Error whose source does not offer the call.
 var ErrUnsupported = errors.New("plugin: unsupported")
 
-// Error is a failure the plugin itself reported.
+// Error is a failed plugin call: one the plugin reported (codes
+// unsupported, http, failed, panic), or one the host saw (timeout, crashed).
+// Message is safe to show; Err holds the host-side cause.
 type Error struct {
 	Plugin  string
-	Code    string // unsupported, http, failed, panic
+	Code    string
 	Message string
+	Err     error
 }
 
 func (e *Error) Error() string { return fmt.Sprintf("plugin %s: %s", e.Plugin, e.Message) }
+
+func (e *Error) Unwrap() error { return e.Err }
 
 func (e *Error) Is(target error) bool { return target == ErrUnsupported && e.Code == "unsupported" }
 
@@ -479,10 +484,10 @@ func (p *Plugin) do(ctx context.Context, c call, out any) error {
 	p.release(in, err == nil)
 	if err != nil {
 		if ctx.Err() != nil {
-			return fmt.Errorf("plugin %s: %s: %w", p.man.ID, c.Method, ctx.Err())
+			return &Error{Plugin: p.man.ID, Code: "timeout", Message: c.Method + " did not finish in time", Err: ctx.Err()}
 		}
 		p.rt.log.Warn("plugin crashed", "plugin", p.man.ID, "method", c.Method, "err", err, "stderr", in.stderr.String())
-		return fmt.Errorf("plugin %s: %s crashed: %w", p.man.ID, c.Method, err)
+		return &Error{Plugin: p.man.ID, Code: "crashed", Message: c.Method + " crashed", Err: err}
 	}
 	var rep struct {
 		Result json.RawMessage `json:"result"`
