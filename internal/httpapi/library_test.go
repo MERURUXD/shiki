@@ -19,19 +19,20 @@ func (e *env) seedManga(title string, n int) (int64, []int64) {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	mid, err := e.db.UpsertManga(ctx, src, model.MangaInfo{URL: "/comic/" + title, Title: title, Genres: []string{"test"}})
+	ms, err := e.db.AddBrowsedManga(ctx, src, []model.MangaInfo{{URL: "/comic/" + title, Title: title, Genres: []string{"test"}}})
 	if err != nil {
 		e.t.Fatal(err)
 	}
+	mid := ms[0].ID
 	var chapters []model.ChapterInfo
 	for i := range n {
 		chapters = append(chapters, model.ChapterInfo{URL: fmt.Sprintf("/comic/%s/%d", title, i+1), Name: fmt.Sprintf("第%d话", i+1), Number: float64(i + 1), SourceOrder: i})
 	}
-	cids, err := e.db.UpsertChapters(ctx, mid, chapters)
+	sync, err := e.db.SyncChapters(ctx, mid, chapters)
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	return int64(mid), ids(cids)
+	return int64(mid), ids(sync.IDs)
 }
 
 // twoUsers returns an admin token and a regular user's token.

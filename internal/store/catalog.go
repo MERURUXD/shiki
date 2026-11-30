@@ -23,31 +23,80 @@ func (db *DB) UpsertSource(ctx context.Context, s model.Source) (model.SourceID,
 	return id, err
 }
 
-// UpsertManga stores source-provided manga data keyed by (source, URL) and
-// returns the manga id, which stays stable across updates.
-func (db *DB) UpsertManga(ctx context.Context, src model.SourceID, m model.MangaInfo) (model.MangaID, error) {
-	if m.URL == "" {
-		return 0, fmt.Errorf("%w: manga URL is required", model.ErrInvalid)
+// fillFromList is the update of a manga row a browse listing may make:
+// a list item knows less than a details fetch, so it only fills empty fields
+// or replaces fields of a manga whose details were never fetched.
+func fillFromList(col, empty string) string {
+	return col + ` = CASE WHEN excluded.` + col + ` <> ` + empty + ` AND (` + col + ` = ` + empty +
+		` OR initialized = 0) THEN excluded.` + col + ` ELSE ` + col + ` END`
+}
+
+var browseUpsert = `INSERT INTO manga
+	(source_id, url, title, author, artist, description, genres, status, thumbnail_url, created_at)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT (source_id, url) DO UPDATE SET ` +
+	fillFromList("title", "''") + `, ` + fillFromList("author", "''") + `, ` +
+	fillFromList("artist", "''") + `, ` + fillFromList("description", "''") + `, ` +
+	fillFromList("genres", "'[]'") + `, ` + fillFromList("status", "0") + `, ` +
+	fillFromList("thumbnail_url", "''") + `
+	RETURNING id`
+
+// AddBrowsedManga stores manga from a source listing and returns them as
+// stored, in input order. Details already fetched are never overwritten.
+func (db *DB) AddBrowsedManga(ctx context.Context, src model.SourceID, list []model.MangaInfo) ([]model.Manga, error) {
+	out := make([]model.Manga, 0, len(list))
+	err := db.tx(ctx, func(tx *sql.Tx) error {
+		for _, m := range list {
+			if m.URL == "" || m.Title == "" {
+				return fmt.Errorf("%w: manga URL and title are required", model.ErrInvalid)
+			}
+			genres, err := json.Marshal(nonNil(m.Genres))
+			if err != nil {
+				return err
+			}
+			var id model.MangaID
+			err = tx.QueryRowContext(ctx, browseUpsert, src, m.URL, m.Title, m.Author, m.Artist, m.Description,
+				string(genres), m.Status, m.ThumbnailURL, now()).Scan(&id)
+			if isForeignKeyViolation(err) {
+				return fmt.Errorf("%w: source %d", model.ErrNotFound, src)
+			}
+			if err != nil {
+				return err
+			}
+			row, err := getManga(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			out = append(out, row)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
+	return out, nil
+}
+
+// UpdateMangaDetails stores a details fetch: every field is replaced, except
+// that an empty title or thumbnail keeps the stored one.
+func (db *DB) UpdateMangaDetails(ctx context.Context, id model.MangaID, m model.MangaInfo) error {
 	genres, err := json.Marshal(nonNil(m.Genres))
 	if err != nil {
-		return 0, err
+		return err
 	}
-	var id model.MangaID
-	err = db.w.QueryRowContext(ctx, `INSERT INTO manga
-		(source_id, url, title, author, artist, description, genres, status, thumbnail_url, initialized, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (source_id, url) DO UPDATE SET
-			title = excluded.title, author = excluded.author, artist = excluded.artist,
-			description = excluded.description, genres = excluded.genres, status = excluded.status,
-			thumbnail_url = excluded.thumbnail_url, initialized = excluded.initialized
-		RETURNING id`,
-		src, m.URL, m.Title, m.Author, m.Artist, m.Description, string(genres), m.Status, m.ThumbnailURL, m.Initialized, now(),
-	).Scan(&id)
-	if isForeignKeyViolation(err) {
-		return 0, fmt.Errorf("%w: source %d", model.ErrNotFound, src)
+	r, err := db.w.ExecContext(ctx, `UPDATE manga SET
+		title = CASE WHEN ?1 <> '' THEN ?1 ELSE title END,
+		author = ?2, artist = ?3, description = ?4, genres = ?5, status = ?6,
+		thumbnail_url = CASE WHEN ?7 <> '' THEN ?7 ELSE thumbnail_url END,
+		initialized = 1, fetched_at = ?8
+		WHERE id = ?9`, m.Title, m.Author, m.Artist, m.Description, string(genres), m.Status, m.ThumbnailURL, now(), id)
+	if err != nil {
+		return err
 	}
-	return id, err
+	if n, _ := r.RowsAffected(); n == 0 {
+		return fmt.Errorf("%w: manga %d", model.ErrNotFound, id)
+	}
+	return nil
 }
 
 func (db *DB) Manga(ctx context.Context, id model.MangaID) (model.Manga, error) {
@@ -102,44 +151,171 @@ func getManga(ctx context.Context, q querier, id model.MangaID) (model.Manga, er
 	return m, err
 }
 
-// UpsertChapters stores chapters keyed by (manga, URL) and returns their ids
-// in input order. Existing rows keep their id, so reading state survives.
-func (db *DB) UpsertChapters(ctx context.Context, manga model.MangaID, chapters []model.ChapterInfo) ([]model.ChapterID, error) {
-	ids := make([]model.ChapterID, 0, len(chapters))
-	fetched := now()
+// SyncResult reports a chapter list refresh.
+type SyncResult struct {
+	IDs         []model.ChapterID // per input chapter
+	Added       int
+	Missing     int // newly marked missing
+	Transferred int // new chapters that took over a missing chapter's user data
+	Ambiguous   int // new chapters whose possible predecessor was not unique
+}
+
+// SyncChapters makes the stored chapter list of a manga match a fresh one
+// from its source, keyed by URL. Stored chapters keep their ids; chapters
+// the source no longer lists are marked missing, never deleted while they
+// carry user data. A new chapter takes over the user data of a missing one
+// when exactly one missing chapter has its number (and scanlator, when both
+// have one) and that chapter matches no other new one; the emptied missing
+// row is then removed. This covers sites and imports that changed URL form.
+//
+// An empty list for a manga with listed chapters is refused: it is far more
+// likely a broken response than a manga that lost every chapter.
+func (db *DB) SyncChapters(ctx context.Context, manga model.MangaID, chapters []model.ChapterInfo) (SyncResult, error) {
+	var res SyncResult
 	err := db.tx(ctx, func(tx *sql.Tx) error {
+		res = SyncResult{}
+		existing, err := syncedChapters(ctx, tx, manga)
+		if err != nil {
+			return err
+		}
+		if len(chapters) == 0 {
+			for _, e := range existing {
+				if !e.missing {
+					return fmt.Errorf("%w: source returned no chapters for manga %d", model.ErrInvalid, manga)
+				}
+			}
+			return nil
+		}
 		st, err := tx.PrepareContext(ctx, `INSERT INTO chapter
 			(manga_id, url, name, scanlator, number, source_order, uploaded_at, fetched_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (manga_id, url) DO UPDATE SET
 				name = excluded.name, scanlator = excluded.scanlator, number = excluded.number,
-				source_order = excluded.source_order, uploaded_at = excluded.uploaded_at, missing_since = NULL
+				source_order = excluded.source_order, uploaded_at = excluded.uploaded_at,
+				fetched_at = excluded.fetched_at, missing_since = NULL
 			RETURNING id`)
 		if err != nil {
 			return err
 		}
 		defer st.Close()
+		t := now()
+		seen := map[string]model.ChapterID{}
+		var added []syncChapter
 		for _, c := range chapters {
 			if c.URL == "" {
 				return fmt.Errorf("%w: chapter URL is required", model.ErrInvalid)
 			}
+			if id, dup := seen[c.URL]; dup {
+				res.IDs = append(res.IDs, id)
+				continue
+			}
 			var id model.ChapterID
 			err := st.QueryRowContext(ctx, manga, c.URL, c.Name, c.Scanlator, c.Number, c.SourceOrder,
-				nullMillis(c.UploadedAt), fetched).Scan(&id)
+				nullMillis(c.UploadedAt), t).Scan(&id)
 			if isForeignKeyViolation(err) {
 				return fmt.Errorf("%w: manga %d", model.ErrNotFound, manga)
 			}
 			if err != nil {
 				return err
 			}
-			ids = append(ids, id)
+			seen[c.URL] = id
+			res.IDs = append(res.IDs, id)
+			if _, ok := existing[c.URL]; !ok {
+				added = append(added, syncChapter{id: int64(id), number: c.Number, scanlator: c.Scanlator})
+				res.Added++
+			}
 		}
-		return nil
+		var gone []syncChapter
+		for url, e := range existing {
+			if _, listed := seen[url]; listed {
+				continue
+			}
+			if !e.missing {
+				if _, err := tx.ExecContext(ctx, `UPDATE chapter SET missing_since = ? WHERE id = ?`, t, e.id); err != nil {
+					return err
+				}
+				res.Missing++
+			}
+			used, err := chapterReferenced(ctx, tx, e.id)
+			if err != nil {
+				return err
+			}
+			if used {
+				gone = append(gone, e)
+			}
+		}
+		return reconcile(ctx, tx, added, gone, &res)
 	})
+	if err != nil {
+		return SyncResult{}, err
+	}
+	return res, nil
+}
+
+type syncChapter struct {
+	id        int64
+	number    float64
+	scanlator string
+	missing   bool
+}
+
+func syncedChapters(ctx context.Context, tx *sql.Tx, manga model.MangaID) (map[string]syncChapter, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id, url, number, scanlator, missing_since IS NOT NULL FROM chapter WHERE manga_id = ?`, manga)
 	if err != nil {
 		return nil, err
 	}
-	return ids, nil
+	defer rows.Close()
+	out := map[string]syncChapter{}
+	for rows.Next() {
+		var c syncChapter
+		var url string
+		if err := rows.Scan(&c.id, &url, &c.number, &c.scanlator, &c.missing); err != nil {
+			return nil, err
+		}
+		out[url] = c
+	}
+	return out, rows.Err()
+}
+
+// successor reports whether chapter b could be chapter a under another URL.
+func successor(a, b syncChapter) bool {
+	return a.number >= 0 && a.number == b.number && (a.scanlator == "" || b.scanlator == "" || a.scanlator == b.scanlator)
+}
+
+// reconcile moves user data from missing chapters (gone, all carrying data)
+// to new chapters (added) where the pairing is unambiguous both ways.
+func reconcile(ctx context.Context, tx *sql.Tx, added, gone []syncChapter, res *SyncResult) error {
+	for _, a := range added {
+		var match []syncChapter
+		for _, g := range gone {
+			if successor(a, g) {
+				match = append(match, g)
+			}
+		}
+		if len(match) == 0 {
+			continue
+		}
+		rivals := 0
+		if len(match) == 1 {
+			for _, b := range added {
+				if successor(b, match[0]) {
+					rivals++
+				}
+			}
+		}
+		if len(match) > 1 || rivals > 1 {
+			res.Ambiguous++
+			continue
+		}
+		if err := mergeChapter(ctx, tx, match[0].id, a.id); err != nil {
+			return err
+		}
+		if _, err := deleteChapterIfUnreferenced(ctx, tx, match[0].id); err != nil {
+			return err
+		}
+		res.Transferred++
+	}
+	return nil
 }
 
 // Chapters lists a manga's chapters in source order.

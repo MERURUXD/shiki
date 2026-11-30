@@ -1,0 +1,181 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+)
+
+// Moving user data between catalog rows. Merges never drop personal data:
+// read and bookmark are OR-ed, page and last-read time take the maximum,
+// and where both sides have a value that cannot be combined (a meta key,
+// backup residue) the destination's is kept.
+//
+// Every table that references a chapter or a manga must be handled here;
+// TestMergeCoversEveryReference fails when a migration adds one.
+
+func mergeChapter(ctx context.Context, tx *sql.Tx, from, to int64) error {
+	for _, q := range []string{
+		`INSERT INTO chapter_state (user_id, chapter_id, read, bookmarked, last_page, last_read_at, updated_at, residue)
+			SELECT user_id, ?2, read, bookmarked, last_page, last_read_at, updated_at, residue
+			FROM chapter_state WHERE chapter_id = ?1
+			ON CONFLICT (user_id, chapter_id) DO UPDATE SET
+				read = max(read, excluded.read),
+				bookmarked = max(bookmarked, excluded.bookmarked),
+				last_page = max(last_page, excluded.last_page),
+				last_read_at = coalesce(max(last_read_at, excluded.last_read_at), last_read_at, excluded.last_read_at),
+				updated_at = max(updated_at, excluded.updated_at),
+				residue = coalesce(residue, excluded.residue)`,
+		`DELETE FROM chapter_state WHERE chapter_id = ?1`,
+		// Imported events are unique per (user, chapter, time); a clash
+		// means the destination already has that very event.
+		`UPDATE OR IGNORE read_event SET chapter_id = ?2 WHERE chapter_id = ?1`,
+		`DELETE FROM read_event WHERE chapter_id = ?1`,
+		`UPDATE OR IGNORE user_meta SET target_id = ?2 WHERE scope = 'chapter' AND target_id = ?1`,
+		`DELETE FROM user_meta WHERE scope = 'chapter' AND target_id = ?1`,
+	} {
+		if _, err := tx.ExecContext(ctx, q, from, to); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// chapterReferenced reports whether anything still points at a chapter.
+func chapterReferenced(ctx context.Context, tx *sql.Tx, id int64) (bool, error) {
+	var n int
+	err := tx.QueryRowContext(ctx, `SELECT
+		EXISTS (SELECT 1 FROM chapter_state WHERE chapter_id = ?1) OR
+		EXISTS (SELECT 1 FROM read_event WHERE chapter_id = ?1) OR
+		EXISTS (SELECT 1 FROM user_meta WHERE scope = 'chapter' AND target_id = ?1)`, id).Scan(&n)
+	return n != 0, err
+}
+
+// deleteChapterIfUnreferenced removes a chapter row nothing points at any
+// more. A chapter that still carries data stays, marked missing.
+func deleteChapterIfUnreferenced(ctx context.Context, tx *sql.Tx, id int64) (bool, error) {
+	used, err := chapterReferenced(ctx, tx, id)
+	if err != nil || used {
+		return false, err
+	}
+	_, err = tx.ExecContext(ctx, `DELETE FROM chapter WHERE id = ?`, id)
+	return err == nil, err
+}
+
+// mergeManga moves everything of manga from onto manga to and deletes from.
+// Chapters with the same URL are merged; the rest move over with their ids.
+func mergeManga(ctx context.Context, tx *sql.Tx, from, to int64) error {
+	rows, err := tx.QueryContext(ctx, `SELECT f.id, t.id FROM chapter f
+		LEFT JOIN chapter t ON t.manga_id = ?2 AND t.url = f.url WHERE f.manga_id = ?1`, from, to)
+	if err != nil {
+		return err
+	}
+	type pair struct {
+		from int64
+		to   sql.NullInt64
+	}
+	var pairs []pair
+	for rows.Next() {
+		var p pair
+		if err := rows.Scan(&p.from, &p.to); err != nil {
+			rows.Close()
+			return err
+		}
+		pairs = append(pairs, p)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for _, p := range pairs {
+		if !p.to.Valid {
+			if _, err := tx.ExecContext(ctx, `UPDATE chapter SET manga_id = ? WHERE id = ?`, to, p.from); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := mergeChapter(ctx, tx, p.from, p.to.Int64); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM chapter WHERE id = ?`, p.from); err != nil {
+			return err
+		}
+	}
+	for _, q := range []string{
+		`INSERT INTO library_entry (user_id, manga_id, added_at)
+			SELECT user_id, ?2, added_at FROM library_entry WHERE manga_id = ?1
+			ON CONFLICT (user_id, manga_id) DO UPDATE SET added_at = min(added_at, excluded.added_at)`,
+		`INSERT OR IGNORE INTO category_manga (user_id, category_id, manga_id)
+			SELECT user_id, category_id, ?2 FROM category_manga WHERE manga_id = ?1`,
+		`DELETE FROM category_manga WHERE manga_id = ?1`,
+		`DELETE FROM library_entry WHERE manga_id = ?1`,
+		`INSERT OR IGNORE INTO manga_residue (user_id, manga_id, data)
+			SELECT user_id, ?2, data FROM manga_residue WHERE manga_id = ?1`,
+		`DELETE FROM manga_residue WHERE manga_id = ?1`,
+		`UPDATE OR IGNORE user_meta SET target_id = ?2 WHERE scope = 'manga' AND target_id = ?1`,
+		`DELETE FROM user_meta WHERE scope = 'manga' AND target_id = ?1`,
+		// Shared metadata: keep the destination's, fill its gaps.
+		`UPDATE manga SET
+			author = CASE WHEN manga.author = '' THEN f.author ELSE manga.author END,
+			artist = CASE WHEN manga.artist = '' THEN f.artist ELSE manga.artist END,
+			description = CASE WHEN manga.description = '' THEN f.description ELSE manga.description END,
+			genres = CASE WHEN manga.genres = '[]' THEN f.genres ELSE manga.genres END,
+			status = CASE WHEN manga.status = 0 THEN f.status ELSE manga.status END,
+			thumbnail_url = CASE WHEN manga.thumbnail_url = '' THEN f.thumbnail_url ELSE manga.thumbnail_url END
+			FROM (SELECT * FROM manga WHERE id = ?1) AS f WHERE manga.id = ?2`,
+		`DELETE FROM manga WHERE id = ?1`,
+	} {
+		if _, err := tx.ExecContext(ctx, q, from, to); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// remapSource moves every manga and Mihon alias of source from to source
+// to, merging manga whose URL to already has, then deletes from.
+func remapSource(ctx context.Context, tx *sql.Tx, from, to int64) (moved, merged int, err error) {
+	rows, err := tx.QueryContext(ctx, `SELECT f.id, t.id FROM manga f
+		LEFT JOIN manga t ON t.source_id = ?2 AND t.url = f.url WHERE f.source_id = ?1`, from, to)
+	if err != nil {
+		return 0, 0, err
+	}
+	type pair struct {
+		from int64
+		to   sql.NullInt64
+	}
+	var pairs []pair
+	for rows.Next() {
+		var p pair
+		if err := rows.Scan(&p.from, &p.to); err != nil {
+			rows.Close()
+			return 0, 0, err
+		}
+		pairs = append(pairs, p)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return 0, 0, err
+	}
+	for _, p := range pairs {
+		if p.to.Valid {
+			if err := mergeManga(ctx, tx, p.from, p.to.Int64); err != nil {
+				return 0, 0, err
+			}
+			merged++
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE manga SET source_id = ? WHERE id = ?`, to, p.from); err != nil {
+			return 0, 0, err
+		}
+		moved++
+	}
+	for _, q := range []string{
+		`UPDATE source_alias SET source_id = ?2 WHERE source_id = ?1`,
+		`DELETE FROM source_setting WHERE source_id = ?1`,
+		`DELETE FROM source WHERE id = ?1`,
+	} {
+		if _, err := tx.ExecContext(ctx, q, from, to); err != nil {
+			return 0, 0, err
+		}
+	}
+	return moved, merged, nil
+}

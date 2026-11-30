@@ -1,0 +1,240 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/MERURUXD/shiki/internal/model"
+)
+
+// importForeign seeds what a backup import of a foreign source leaves: a
+// manga with read chapters in alice's library.
+func importForeign(t *testing.T, f fixture, mihon int64, url string) (model.SourceID, model.MangaID, []model.ChapterID) {
+	t.Helper()
+	ctx := context.Background()
+	src, err := f.db.ResolveMihonSource(ctx, mihon, "外来源")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms, err := f.db.AddBrowsedManga(ctx, src, []model.MangaInfo{{URL: url, Title: "外来", Description: "旧简介"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := f.db.SyncChapters(ctx, ms[0].ID, []model.ChapterInfo{{URL: url + "/1", Name: "第1话", Number: 1}, {URL: url + "/2", Name: "第2话", Number: 2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.AddToLibrary(ctx, f.alice, ms[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.PatchChapterStates(ctx, f.alice, res.IDs[:1], StatePatch{Read: ptr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	return src, ms[0].ID, res.IDs
+}
+
+func TestInstallTakesOverForeignSource(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	foreign, manga, chapters := importForeign(t, f, 42, "/comic/a")
+	cat, err := f.db.CreateCategory(ctx, f.alice, "收藏")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetMangaCategories(ctx, f.alice, manga, []model.CategoryID{cat.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.0.0", SHA256: "x", Manifest: []byte(`{}`)},
+		[]PluginSource{{Key: "site", Name: "站点", Lang: "zh", MihonIDs: []int64{42, 43}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.MovedManga != 1 || res.MergedManga != 0 {
+		t.Fatalf("install = %+v", res)
+	}
+	m := mustManga(t, f.db, manga)
+	src, err := f.db.Source(ctx, m.SourceID)
+	if err != nil || src.Key != "site" || src.PluginID != "p" || src.Kind != model.SourcePlugin {
+		t.Fatalf("source = %+v, %v", src, err)
+	}
+	if _, err := f.db.Source(ctx, foreign); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("emptied foreign source kept: %v", err)
+	}
+	if kind, ok, _ := f.db.MihonSourceKind(ctx, 43); !ok || kind != model.SourcePlugin {
+		t.Fatal("unclaimed Mihon id not registered")
+	}
+	states, _ := f.db.ChapterStates(ctx, f.alice, manga)
+	if !states[chapters[0]].Read {
+		t.Fatal("reading state lost")
+	}
+	lib, _ := f.db.LibraryItems(ctx, f.alice)
+	found := false
+	for _, it := range lib {
+		if it.Manga.ID == manga && len(it.Categories) == 1 && it.Categories[0] == cat.ID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("library entry or category lost: %+v", lib)
+	}
+
+	// A later import of the same Mihon id lands on the plugin source.
+	again, err := f.db.ResolveMihonSource(ctx, 42, "")
+	if err != nil || again != m.SourceID {
+		t.Fatalf("resolve after takeover = %d, %v", again, err)
+	}
+}
+
+func TestInstallMergesCollidingManga(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.0.0"}, []PluginSource{{Key: "site", Name: "站点"}}); err != nil {
+		t.Fatal(err)
+	}
+	native, _ := f.db.Sources(ctx)
+	var site model.SourceID
+	for _, s := range native {
+		if s.Key == "site" {
+			site = s.ID
+		}
+	}
+	// The user browsed the native source and read chapter 2 there...
+	ms, _ := f.db.AddBrowsedManga(ctx, site, []model.MangaInfo{{URL: "/comic/a", Title: "原生"}})
+	nat, _ := f.db.SyncChapters(ctx, ms[0].ID, []model.ChapterInfo{{URL: "/comic/a/2", Name: "第2话", Number: 2}})
+	if err := f.db.PatchChapterStates(ctx, f.bob, nat.IDs, StatePatch{Bookmarked: ptr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	// ...and also has it from an imported backup under a foreign source.
+	_, foreignManga, foreignChapters := importForeign(t, f, 42, "/comic/a")
+	if err := f.db.PatchChapterStates(ctx, f.alice, foreignChapters[1:], StatePatch{LastPage: ptr(4)}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.1.0"}, []PluginSource{{Key: "site", Name: "站点", MihonIDs: []int64{42}}})
+	if err != nil || res.MergedManga != 1 {
+		t.Fatalf("update = %+v, %v", res, err)
+	}
+	if _, err := f.db.Manga(ctx, foreignManga); !errors.Is(err, model.ErrNotFound) {
+		t.Fatal("merged manga kept")
+	}
+	m := mustManga(t, f.db, ms[0].ID)
+	if m.Title != "原生" || m.Description != "旧简介" {
+		t.Fatalf("merged metadata = %+v", m)
+	}
+	chs := chaptersByURL(t, f.db, m.ID)
+	if len(chs) != 2 || chs["/comic/a/2"].ID != nat.IDs[0] || chs["/comic/a/1"].ID != foreignChapters[0] {
+		t.Fatalf("chapters = %+v", chs)
+	}
+	a, _ := f.db.ChapterStates(ctx, f.alice, m.ID)
+	b, _ := f.db.ChapterStates(ctx, f.bob, m.ID)
+	if !a[foreignChapters[0]].Read || a[nat.IDs[0]].LastPage != 4 || !b[nat.IDs[0]].Bookmarked {
+		t.Fatalf("states: alice %+v, bob %+v", a, b)
+	}
+	if lib, _ := f.db.LibraryItems(ctx, f.alice); !containsManga(lib, m.ID) {
+		t.Fatal("alice's library entry not moved")
+	}
+}
+
+func containsManga(items []LibraryItem, id model.MangaID) bool {
+	for _, it := range items {
+		if it.Manga.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func TestInstallConflictsAndUninstall(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	repo, err := f.db.AddRepo(ctx, "https://repo.test/index.json", "官方", []byte("key"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.AddRepo(ctx, repo.URL, "", []byte("k2"), nil); !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("duplicate repo: %v", err)
+	}
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", RepoID: repo.ID, Version: "1.0.0"},
+		[]PluginSource{{Key: "site", Name: "站点", MihonIDs: []int64{42}}, {Key: "site2", Name: "站点二"}}); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		rec PluginRecord
+		src []PluginSource
+	}{
+		"other repo, same id":      {PluginRecord{ID: "p", Version: "2.0.0"}, []PluginSource{{Key: "site", Name: "x"}}},
+		"other plugin, same key":   {PluginRecord{ID: "q", RepoID: repo.ID}, []PluginSource{{Key: "site", Name: "x"}}},
+		"other plugin, same mihon": {PluginRecord{ID: "q", RepoID: repo.ID}, []PluginSource{{Key: "q", Name: "x", MihonIDs: []int64{42}}}},
+	} {
+		if _, err := f.db.InstallPlugin(ctx, tc.rec, tc.src); !errors.Is(err, model.ErrConflict) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if _, err := f.db.Plugin(ctx, "q"); !errors.Is(err, model.ErrNotFound) {
+		t.Fatal("refused install left a plugin row")
+	}
+
+	sources, _ := f.db.Sources(ctx)
+	var site, site2 model.SourceID
+	for _, s := range sources {
+		switch s.Key {
+		case "site":
+			site = s.ID
+		case "site2":
+			site2 = s.ID
+		}
+	}
+	if err := f.db.SetSourceSettings(ctx, site, map[string]string{"mirror": "b"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetSourceSettings(ctx, site2, map[string]string{"k": "v"}); err != nil {
+		t.Fatal(err)
+	}
+	// An update that drops site2 releases it.
+	res, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", RepoID: repo.ID, Version: "1.1.0"}, []PluginSource{{Key: "site", Name: "站点", MihonIDs: []int64{42}}})
+	if err != nil || len(res.Released) != 1 || res.Released[0] != "site2" {
+		t.Fatalf("update = %+v, %v", res, err)
+	}
+	if s, _ := f.db.Source(ctx, site2); s.PluginID != "" {
+		t.Fatalf("released source = %+v", s)
+	}
+	if v, _ := f.db.SourceSettings(ctx, site2); len(v) != 0 {
+		t.Fatalf("released source kept settings %v", v)
+	}
+	if v, _ := f.db.SourceSettings(ctx, site); v["mirror"] != "b" {
+		t.Fatalf("kept source lost settings %v", v)
+	}
+
+	if err := f.db.DeleteRepo(ctx, repo.ID); !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("delete repo in use: %v", err)
+	}
+	ms, _ := f.db.AddBrowsedManga(ctx, site, []model.MangaInfo{{URL: "/x", Title: "X"}})
+	if err := f.db.UninstallPlugin(ctx, "p"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.UninstallPlugin(ctx, "p"); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("second uninstall: %v", err)
+	}
+	if s, err := f.db.Source(ctx, site); err != nil || s.PluginID != "" {
+		t.Fatalf("source after uninstall = %+v, %v", s, err)
+	}
+	if _, err := f.db.Manga(ctx, ms[0].ID); err != nil {
+		t.Fatalf("manga gone after uninstall: %v", err)
+	}
+	if v, _ := f.db.SourceSettings(ctx, site); len(v) != 0 {
+		t.Fatalf("settings survived uninstall: %v", v)
+	}
+	// Another plugin may now take the key and the Mihon id; the source and
+	// its manga keep their ids.
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "q", Version: "1.0.0"}, []PluginSource{{Key: "site", Name: "新", MihonIDs: []int64{42}}}); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := f.db.Source(ctx, site); s.PluginID != "q" || s.Name != "新" {
+		t.Fatalf("source after takeover = %+v", s)
+	}
+	if err := f.db.DeleteRepo(ctx, repo.ID); err != nil {
+		t.Fatal(err)
+	}
+}

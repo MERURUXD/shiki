@@ -12,8 +12,7 @@ import (
 
 func getSource(ctx context.Context, q querier, id model.SourceID) (model.Source, error) {
 	var s model.Source
-	err := q.QueryRowContext(ctx, `SELECT id, key, kind, name, lang FROM source WHERE id = ?`, id).
-		Scan(&s.ID, &s.Key, &s.Kind, &s.Name, &s.Lang)
+	err := q.QueryRowContext(ctx, `SELECT `+sourceColumns+` FROM source WHERE id = ?`, id).Scan(sourceDest(&s)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return s, model.ErrNotFound
 	}

@@ -1,0 +1,362 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/MERURUXD/shiki/internal/model"
+)
+
+const sourceColumns = `id, key, kind, name, lang, nsfw, coalesce(plugin_id, '')`
+
+func sourceDest(s *model.Source) []any {
+	return []any{&s.ID, &s.Key, &s.Kind, &s.Name, &s.Lang, &s.NSFW, &s.PluginID}
+}
+
+// Source returns a source by id.
+func (db *DB) Source(ctx context.Context, id model.SourceID) (model.Source, error) {
+	return getSource(ctx, db.r, id)
+}
+
+// Sources lists every source, plugin-backed or foreign, by name.
+func (db *DB) Sources(ctx context.Context) ([]model.Source, error) {
+	rows, err := db.r.QueryContext(ctx, `SELECT `+sourceColumns+` FROM source ORDER BY name, key`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Source
+	for rows.Next() {
+		var s model.Source
+		if err := rows.Scan(sourceDest(&s)...); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// PluginRecord is an installed plugin. RepoID is 0 for a plugin installed
+// from a file.
+type PluginRecord struct {
+	ID          string
+	RepoID      int64
+	Version     string
+	SHA256      string
+	Manifest    []byte // JSON, as the plugin reported it
+	InstalledAt time.Time
+	UpdatedAt   time.Time
+}
+
+// PluginSource is a source as an installing plugin declares it.
+type PluginSource struct {
+	Key      string
+	Name     string
+	Lang     string
+	NSFW     bool
+	MihonIDs []int64
+}
+
+// InstallResult reports what an install or update did to existing data.
+type InstallResult struct {
+	MovedManga  int      // manga taken over from foreign sources
+	MergedManga int      // of those, manga merged into one the source already had
+	Released    []string // source keys the plugin no longer serves
+}
+
+// InstallPlugin records a plugin and the sources it serves, in one
+// transaction. It refuses a plugin bound to another repository, a source key
+// served by another installed plugin, and a Mihon id answered by a source
+// another installed plugin serves. Manga of foreign sources whose Mihon id
+// the plugin claims move to its source, keeping their ids.
+func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []PluginSource) (InstallResult, error) {
+	var res InstallResult
+	err := db.tx(ctx, func(tx *sql.Tx) error {
+		var repo sql.NullInt64
+		err := tx.QueryRowContext(ctx, `SELECT repo_id FROM plugin WHERE id = ?`, rec.ID).Scan(&repo)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+		case err != nil:
+			return err
+		case repo.Int64 != rec.RepoID:
+			return fmt.Errorf("%w: plugin %s is installed from another repository", model.ErrConflict, rec.ID)
+		}
+		t := now()
+		if _, err := tx.ExecContext(ctx, `INSERT INTO plugin (id, repo_id, version, sha256, manifest, installed_at, updated_at)
+			VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+			ON CONFLICT (id) DO UPDATE SET version = excluded.version, sha256 = excluded.sha256,
+				manifest = excluded.manifest, updated_at = excluded.updated_at`,
+			rec.ID, sql.NullInt64{Int64: rec.RepoID, Valid: rec.RepoID != 0}, rec.Version, rec.SHA256, string(rec.Manifest), t); err != nil {
+			return err
+		}
+		keep := map[string]bool{}
+		for _, s := range sources {
+			keep[s.Key] = true
+			id, err := claimSource(ctx, tx, rec.ID, s)
+			if err != nil {
+				return err
+			}
+			for _, mihon := range s.MihonIDs {
+				moved, merged, err := claimMihonID(ctx, tx, rec.ID, id, mihon)
+				if err != nil {
+					return err
+				}
+				res.MovedManga += moved
+				res.MergedManga += merged
+			}
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT id, key FROM source WHERE plugin_id = ?`, rec.ID)
+		if err != nil {
+			return err
+		}
+		var released []int64
+		for rows.Next() {
+			var id int64
+			var key string
+			if err := rows.Scan(&id, &key); err != nil {
+				rows.Close()
+				return err
+			}
+			if !keep[key] {
+				released = append(released, id)
+				res.Released = append(res.Released, key)
+			}
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+		for _, id := range released {
+			if err := releaseSource(ctx, tx, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return res, err
+}
+
+func claimSource(ctx context.Context, tx *sql.Tx, plugin string, s PluginSource) (int64, error) {
+	var owner sql.NullString
+	err := tx.QueryRowContext(ctx, `SELECT plugin_id FROM source WHERE key = ?`, s.Key).Scan(&owner)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	if owner.Valid && owner.String != plugin {
+		return 0, fmt.Errorf("%w: source %s is served by plugin %s", model.ErrConflict, s.Key, owner.String)
+	}
+	var id int64
+	err = tx.QueryRowContext(ctx, `INSERT INTO source (key, kind, name, lang, nsfw, plugin_id) VALUES (?, 'plugin', ?, ?, ?, ?)
+		ON CONFLICT (key) DO UPDATE SET kind = 'plugin', name = excluded.name, lang = excluded.lang,
+			nsfw = excluded.nsfw, plugin_id = excluded.plugin_id
+		RETURNING id`, s.Key, s.Name, s.Lang, s.NSFW, plugin).Scan(&id)
+	return id, err
+}
+
+func claimMihonID(ctx context.Context, tx *sql.Tx, plugin string, source, mihon int64) (moved, merged int, err error) {
+	var cur int64
+	var owner sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT a.source_id, s.plugin_id FROM source_alias a JOIN source s ON s.id = a.source_id
+		WHERE a.mihon_id = ?`, mihon).Scan(&cur, &owner)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		_, err = tx.ExecContext(ctx, `INSERT INTO source_alias (mihon_id, source_id) VALUES (?, ?)`, mihon, source)
+		return 0, 0, err
+	case err != nil:
+		return 0, 0, err
+	case cur == source:
+		return 0, 0, nil
+	case owner.Valid:
+		return 0, 0, fmt.Errorf("%w: Mihon source %d is taken by plugin %s", model.ErrConflict, mihon, owner.String)
+	}
+	// A foreign source, or a plugin source left behind by an uninstalled
+	// plugin: its manga carry the Mihon extension's URLs, which a claiming
+	// source promises to understand.
+	return remapSource(ctx, tx, cur, source)
+}
+
+// releaseSource detaches a source from its plugin. Its manga stay readable.
+func releaseSource(ctx context.Context, tx *sql.Tx, id int64) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE source SET plugin_id = NULL WHERE id = ?`, id); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `DELETE FROM source_setting WHERE source_id = ?`, id)
+	return err
+}
+
+// UninstallPlugin removes a plugin. Its sources and manga stay, readable but
+// no longer refreshable, and their settings are deleted.
+func (db *DB) UninstallPlugin(ctx context.Context, id string) error {
+	return db.tx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM source_setting WHERE source_id IN
+			(SELECT id FROM source WHERE plugin_id = ?)`, id); err != nil {
+			return err
+		}
+		r, err := tx.ExecContext(ctx, `DELETE FROM plugin WHERE id = ?`, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := r.RowsAffected(); n == 0 {
+			return fmt.Errorf("%w: plugin %s", model.ErrNotFound, id)
+		}
+		return nil
+	})
+}
+
+const pluginColumns = `id, coalesce(repo_id, 0), version, sha256, manifest, installed_at, updated_at`
+
+func scanPlugin(row interface{ Scan(...any) error }) (PluginRecord, error) {
+	var p PluginRecord
+	var manifest string
+	var inst, upd int64
+	err := row.Scan(&p.ID, &p.RepoID, &p.Version, &p.SHA256, &manifest, &inst, &upd)
+	if errors.Is(err, sql.ErrNoRows) {
+		return p, model.ErrNotFound
+	}
+	p.Manifest, p.InstalledAt, p.UpdatedAt = []byte(manifest), fromMillis(inst), fromMillis(upd)
+	return p, err
+}
+
+func (db *DB) Plugin(ctx context.Context, id string) (PluginRecord, error) {
+	return scanPlugin(db.r.QueryRowContext(ctx, `SELECT `+pluginColumns+` FROM plugin WHERE id = ?`, id))
+}
+
+func (db *DB) Plugins(ctx context.Context) ([]PluginRecord, error) {
+	rows, err := db.r.QueryContext(ctx, `SELECT `+pluginColumns+` FROM plugin ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PluginRecord
+	for rows.Next() {
+		p, err := scanPlugin(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// Repo is a plugin repository. Index is the last index whose signature
+// verified against PublicKey.
+type Repo struct {
+	ID        int64
+	URL       string
+	Name      string
+	PublicKey []byte
+	Index     []byte
+	FetchedAt time.Time
+	AddedAt   time.Time
+}
+
+const repoColumns = `id, url, name, public_key, index_json, fetched_at, added_at`
+
+func scanRepo(row interface{ Scan(...any) error }) (Repo, error) {
+	var r Repo
+	var fetched sql.NullInt64
+	var added int64
+	err := row.Scan(&r.ID, &r.URL, &r.Name, &r.PublicKey, &r.Index, &fetched, &added)
+	if errors.Is(err, sql.ErrNoRows) {
+		return r, model.ErrNotFound
+	}
+	r.FetchedAt, r.AddedAt = fromNullMillis(fetched), fromMillis(added)
+	return r, err
+}
+
+func (db *DB) AddRepo(ctx context.Context, url, name string, publicKey, index []byte) (Repo, error) {
+	t := now()
+	r, err := scanRepo(db.w.QueryRowContext(ctx, `INSERT INTO plugin_repo (url, name, public_key, index_json, fetched_at, added_at)
+		VALUES (?1, ?2, ?3, ?4, ?5, ?5) RETURNING `+repoColumns, url, name, publicKey, index, t))
+	if isUniqueViolation(err) {
+		return r, fmt.Errorf("%w: repository %s already added", model.ErrConflict, url)
+	}
+	return r, err
+}
+
+func (db *DB) Repo(ctx context.Context, id int64) (Repo, error) {
+	return scanRepo(db.r.QueryRowContext(ctx, `SELECT `+repoColumns+` FROM plugin_repo WHERE id = ?`, id))
+}
+
+func (db *DB) Repos(ctx context.Context) ([]Repo, error) {
+	rows, err := db.r.QueryContext(ctx, `SELECT `+repoColumns+` FROM plugin_repo ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Repo
+	for rows.Next() {
+		r, err := scanRepo(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// SetRepoIndex stores a freshly verified index.
+func (db *DB) SetRepoIndex(ctx context.Context, id int64, name string, index []byte) error {
+	r, err := db.w.ExecContext(ctx, `UPDATE plugin_repo SET name = ?, index_json = ?, fetched_at = ? WHERE id = ?`, name, index, now(), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := r.RowsAffected(); n == 0 {
+		return fmt.Errorf("%w: repository %d", model.ErrNotFound, id)
+	}
+	return nil
+}
+
+// DeleteRepo removes a repository that no installed plugin came from.
+func (db *DB) DeleteRepo(ctx context.Context, id int64) error {
+	r, err := db.w.ExecContext(ctx, `DELETE FROM plugin_repo WHERE id = ?`, id)
+	if isForeignKeyViolation(err) {
+		return fmt.Errorf("%w: plugins from this repository are installed", model.ErrConflict)
+	}
+	if err != nil {
+		return err
+	}
+	if n, _ := r.RowsAffected(); n == 0 {
+		return fmt.Errorf("%w: repository %d", model.ErrNotFound, id)
+	}
+	return nil
+}
+
+// SourceSettings returns the stored preference values of a source.
+func (db *DB) SourceSettings(ctx context.Context, src model.SourceID) (map[string]string, error) {
+	rows, err := db.r.QueryContext(ctx, `SELECT key, value FROM source_setting WHERE source_id = ?`, src)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		out[k] = v
+	}
+	return out, rows.Err()
+}
+
+// SetSourceSettings replaces a source's preference values.
+func (db *DB) SetSourceSettings(ctx context.Context, src model.SourceID, values map[string]string) error {
+	return db.tx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM source_setting WHERE source_id = ?`, src); err != nil {
+			return err
+		}
+		for k, v := range values {
+			_, err := tx.ExecContext(ctx, `INSERT INTO source_setting (source_id, key, value) VALUES (?, ?, ?)`, src, k, v)
+			if isForeignKeyViolation(err) {
+				return fmt.Errorf("%w: source %d", model.ErrNotFound, src)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}

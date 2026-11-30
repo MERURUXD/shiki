@@ -75,6 +75,10 @@ type Source struct {
 	Kind SourceKind
 	Name string
 	Lang string
+	NSFW bool
+	// PluginID is the installed plugin serving the source; empty for
+	// foreign sources and for plugin sources whose plugin is gone.
+	PluginID string
 }
 
 // MangaStatus follows Mihon's numbering so backups map one to one.

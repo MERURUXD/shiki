@@ -35,15 +35,19 @@ func newFixture(t *testing.T) fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.manga, err = db.UpsertManga(ctx, src, model.MangaInfo{URL: "/comic/fiction", Title: "Fiction"}); err != nil {
+	ms, err := db.AddBrowsedManga(ctx, src, []model.MangaInfo{{URL: "/comic/fiction", Title: "Fiction"}})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if f.chapters, err = db.UpsertChapters(ctx, f.manga, []model.ChapterInfo{
+	f.manga = ms[0].ID
+	sync, err := db.SyncChapters(ctx, f.manga, []model.ChapterInfo{
 		{URL: "fiction/1", Name: "第1话", Number: 1, SourceOrder: 1},
 		{URL: "fiction/2", Name: "第2话", Number: 2, SourceOrder: 0},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
+	f.chapters = sync.IDs
 	for _, u := range []model.UserID{f.alice, f.bob} {
 		if err := db.AddToLibrary(ctx, u, f.manga); err != nil {
 			t.Fatal(err)

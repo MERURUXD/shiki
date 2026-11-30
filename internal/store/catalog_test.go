@@ -10,45 +10,6 @@ import (
 	"github.com/MERURUXD/shiki/internal/model"
 )
 
-func TestUpsertKeepsIDsAndReadingState(t *testing.T) {
-	ctx := context.Background()
-	f := newFixture(t)
-	if err := f.db.PatchChapterStates(ctx, f.alice, f.chapters[:1], StatePatch{Read: ptr(true)}); err != nil {
-		t.Fatal(err)
-	}
-
-	m, err := f.db.Manga(ctx, f.manga)
-	if err != nil {
-		t.Fatal(err)
-	}
-	m.Title = "Fiction (renamed)"
-	again, err := f.db.UpsertManga(ctx, m.SourceID, m.MangaInfo)
-	if err != nil || again != f.manga {
-		t.Fatalf("re-upsert manga = %d, %v; want %d", again, err, f.manga)
-	}
-	ids, err := f.db.UpsertChapters(ctx, f.manga, []model.ChapterInfo{
-		{URL: "fiction/3", Name: "第3话", Number: 3},
-		{URL: "fiction/1", Name: "第1话 (fixed)", Number: 1},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ids[1] != f.chapters[0] {
-		t.Fatalf("existing chapter got a new id: %d, want %d", ids[1], f.chapters[0])
-	}
-	states, _ := f.db.ChapterStates(ctx, f.alice, f.manga)
-	if !states[f.chapters[0]].Read {
-		t.Fatal("read state lost on chapter update")
-	}
-	if m, _ := f.db.Manga(ctx, f.manga); m.Title != "Fiction (renamed)" {
-		t.Fatalf("title = %q", m.Title)
-	}
-	chs, _ := f.db.Chapters(ctx, f.manga)
-	if len(chs) != 3 {
-		t.Fatalf("got %d chapters, want 3", len(chs))
-	}
-}
-
 func TestUsers(t *testing.T) {
 	ctx := context.Background()
 	db := openTest(t)
