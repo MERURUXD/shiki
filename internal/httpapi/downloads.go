@@ -16,6 +16,58 @@ func (s *server) downloadRoutes(user, admin route) {
 	user("POST /api/v1/downloads", s.enqueueDownloads)
 	user("POST /api/v1/downloads/cancel", s.cancelDownloads)
 	admin("POST /api/v1/downloads/delete", s.deleteDownloads)
+	user("POST /api/v1/downloads/move", s.moveDownload)
+	user("GET /api/v1/downloader", s.downloaderState)
+	user("PUT /api/v1/downloader", s.setDownloader)
+}
+
+func (s *server) moveDownload(w http.ResponseWriter, r *http.Request) error {
+	m, err := s.manager()
+	if err != nil {
+		return err
+	}
+	var req api.DownloadMove
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	if err := m.MoveDownload(r.Context(), model.ChapterID(req.ChapterID), req.To); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *server) downloaderState(w http.ResponseWriter, r *http.Request) error {
+	m, err := s.manager()
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, api.Downloader{Paused: m.DownloadsPaused()})
+	return nil
+}
+
+func (s *server) setDownloader(w http.ResponseWriter, r *http.Request) error {
+	m, err := s.manager()
+	if err != nil {
+		return err
+	}
+	var req api.Downloader
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	s.downloader.Lock()
+	defer s.downloader.Unlock()
+	if req.Paused {
+		err = m.PauseDownloads()
+	} else {
+		err = m.ResumeDownloads()
+	}
+	if err != nil {
+		return err
+	}
+	s.bus.Broadcast(api.Event{Type: api.EventDownloader, Downloader: &req})
+	writeJSON(w, http.StatusOK, req)
+	return nil
 }
 
 func (s *server) publishDownload(p sources.DownloadProgress) {

@@ -25,6 +25,21 @@ func (c *Client) CancelDownloads(ctx context.Context, chapters ...int64) error {
 	return c.call(ctx, "POST", "/api/v1/downloads/cancel", jsonBody(api.DownloadRequest{ChapterIDs: chapters}), nil)
 }
 
+// MoveDownload moves a chapter to index to of the queue Downloads lists.
+func (c *Client) MoveDownload(ctx context.Context, chapter int64, to int) error {
+	return c.call(ctx, "POST", "/api/v1/downloads/move", jsonBody(api.DownloadMove{ChapterID: chapter, To: to}), nil)
+}
+
+func (c *Client) Downloader(ctx context.Context) (api.Downloader, error) {
+	var v api.Downloader
+	return v, c.get(ctx, "/api/v1/downloader", &v)
+}
+
+// SetDownloadsPaused pauses or resumes every download on the server.
+func (c *Client) SetDownloadsPaused(ctx context.Context, paused bool) error {
+	return c.call(ctx, "PUT", "/api/v1/downloader", jsonBody(api.Downloader{Paused: paused}), nil)
+}
+
 // DeleteDownloads (admin) also deletes finished downloads and their files.
 func (c *Client) DeleteDownloads(ctx context.Context, chapters ...int64) error {
 	return c.call(ctx, "POST", "/api/v1/downloads/delete", jsonBody(api.DownloadRequest{ChapterIDs: chapters}), nil)

@@ -675,6 +675,20 @@ type DownloadRequest struct {
 
 // DownloadEnqueued says how many chapters were newly queued; the rest were
 // already queued or downloaded.
+// Downloader is the state of the shared download queue as a whole. Any
+// user may pause it. Paused, running downloads go back to their places in
+// the queue and none starts until it is resumed or the server restarts.
+type Downloader struct {
+	Paused bool `json:"paused"`
+}
+
+// DownloadMove moves a chapter to index To of the queue GET /downloads
+// lists, clamped to the queue; the others keep their order.
+type DownloadMove struct {
+	ChapterID int64 `json:"chapterId"`
+	To        int   `json:"to"`
+}
+
 type DownloadEnqueued struct {
 	Queued int `json:"queued"`
 }
@@ -693,13 +707,17 @@ type DownloadProgress struct {
 const (
 	EventJob      = "job"
 	EventDownload = "download" // sent to every user
+	// EventDownloader says downloads were paused or resumed; sent to every
+	// user.
+	EventDownloader = "downloader"
 )
 
 // Event is the data of one server-sent event; its SSE event name is Type.
 type Event struct {
-	Type     string            `json:"type"`
-	Job      *Job              `json:"job,omitempty"`
-	Download *DownloadProgress `json:"download,omitempty"`
+	Type       string            `json:"type"`
+	Job        *Job              `json:"job,omitempty"`
+	Download   *DownloadProgress `json:"download,omitempty"`
+	Downloader *Downloader       `json:"downloader,omitempty"`
 }
 
 // Tracker is a tracker (AniList, Bangumi...) as the caller sees it. Ids are

@@ -593,3 +593,60 @@ func TestScheduledUpdateIsShared(t *testing.T) {
 		}
 	}
 }
+
+// TestDownloaderOverAPI: any user pauses the shared queue, every user
+// hears of it, and the queue can be reordered.
+func TestDownloaderOverAPI(t *testing.T) {
+	ctx := context.Background()
+	admin, reader, _ := pluginServerOver(t, false)
+	if _, err := admin.UploadPlugin(ctx, plugintest.Fiction(t, nil)); err != nil {
+		t.Fatal(err)
+	}
+	srcs, _ := reader.Sources(ctx)
+	page := must[api.BrowsePage](t)(reader.Browse(ctx, srcs[0].ID, api.BrowseRequest{Listing: api.ListingPopular, Page: 1}))
+	d := must[api.MangaDetail](t)(reader.RefreshManga(ctx, page.Manga[0].ID))
+	if st := must[api.Downloader](t)(reader.Downloader(ctx)); st.Paused {
+		t.Fatal("paused from the start")
+	}
+	evCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	events := must[<-chan api.Event](t)(admin.Events(evCtx))
+	if err := reader.SetDownloadsPaused(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	for paused := false; !paused; {
+		select {
+		case ev := <-events:
+			paused = ev.Type == api.EventDownloader && ev.Downloader.Paused
+		case <-time.After(10 * time.Second):
+			t.Fatal("no downloader event")
+		}
+	}
+	if st := must[api.Downloader](t)(admin.Downloader(ctx)); !st.Paused {
+		t.Fatal("another user sees it running")
+	}
+	first, second := d.Chapters[0].ID, d.Chapters[1].ID
+	if _, err := reader.EnqueueDownloads(ctx, first, second); err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.MoveDownload(ctx, second, 0); err != nil {
+		t.Fatal(err)
+	}
+	if q := must[[]api.Download](t)(reader.Downloads(ctx)); len(q) != 2 || q[0].ChapterID != second || q[0].State != api.DownloadQueued {
+		t.Fatalf("queue = %+v", q)
+	}
+	if err := reader.MoveDownload(ctx, 999_999, 0); !client.IsCode(err, api.CodeNotFound) {
+		t.Fatalf("moving what is not queued: %v", err)
+	}
+	if err := admin.SetDownloadsPaused(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	waitFor := func(ok func() bool) {
+		for deadline := time.Now().Add(10 * time.Second); !ok(); time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("queue not done after resuming")
+			}
+		}
+	}
+	waitFor(func() bool { return len(must[[]api.Download](t)(reader.Downloads(ctx))) == 0 })
+}

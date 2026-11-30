@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -100,7 +101,7 @@ func (db *DB) Downloads(ctx context.Context, states ...DownloadState) ([]Downloa
 			args = append(args, string(s))
 		}
 	}
-	rows, err := db.r.QueryContext(ctx, q+` ORDER BY d.position`, args...)
+	rows, err := db.r.QueryContext(ctx, q+` ORDER BY d.position, d.chapter_id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -192,5 +193,55 @@ func (db *DB) RequeueInterrupted(ctx context.Context) error {
 	return db.tx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `UPDATE download SET state = 'queued' WHERE state = 'downloading'`)
 		return err
+	})
+}
+
+// RequeueDownload puts a running download back in the queue, in its old
+// place, as if it had not started.
+func (db *DB) RequeueDownload(ctx context.Context, id model.ChapterID) (bool, error) {
+	return db.setDownload(ctx, id, DownloadDownloading, `state = 'queued', tries = max(tries - 1, 0)`)
+}
+
+// MoveDownload moves a download that is not done to index to of the
+// queue as Downloads lists it (queued, downloading and failed ones),
+// clamped to the queue. The others keep their order.
+func (db *DB) MoveDownload(ctx context.Context, id model.ChapterID, to int) error {
+	return db.tx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT chapter_id, position FROM download WHERE state != 'done' ORDER BY position, chapter_id`)
+		if err != nil {
+			return err
+		}
+		var order []model.ChapterID
+		var positions []int64
+		for rows.Next() {
+			var c model.ChapterID
+			var p int64
+			if err := rows.Scan(&c, &p); err != nil {
+				rows.Close()
+				return err
+			}
+			order, positions = append(order, c), append(positions, p)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		from := slices.Index(order, id)
+		if from < 0 {
+			return fmt.Errorf("%w: chapter %d is not in the download queue", model.ErrNotFound, id)
+		}
+		to = min(max(to, 0), len(order)-1)
+		if to == from {
+			return nil
+		}
+		order = slices.Insert(slices.Delete(order, from, from+1), to, id)
+		// The queue's own positions are handed out again in the new order,
+		// so finished downloads and later enqueues keep their places.
+		for i := min(from, to); i <= max(from, to); i++ {
+			if _, err := tx.ExecContext(ctx, `UPDATE download SET position = ? WHERE chapter_id = ?`, positions[i], order[i]); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }

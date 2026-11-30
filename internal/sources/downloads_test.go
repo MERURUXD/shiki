@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/settings"
@@ -300,5 +301,39 @@ func TestRefreshQueuesNewChapters(t *testing.T) {
 	}
 	if _, err := e.db.Download(e.ctx, e.chapter); !errors.Is(err, model.ErrNotFound) {
 		t.Fatalf("the read chapter was queued: %v", err)
+	}
+}
+
+// TestPauseRequeuesAndResumes: a pause puts the running download back in
+// its place, starts nothing until resumed, and leaves no file.
+func TestPauseRequeuesAndResumes(t *testing.T) {
+	e := newImageEnv(t, 3, false)
+	var rep reports
+	e.m.OnDownload(rep.add)
+	e.site.gated.Store(true)
+	e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter})
+	waitFor(t, "the first page request", func() bool { return e.site.hit("p0.png") > 0 })
+	if err := e.m.PauseDownloads(); err != nil || !e.m.DownloadsPaused() {
+		t.Fatalf("pause: %v", err)
+	}
+	if d := e.waitState(t, store.DownloadQueued); d.Tries != 0 {
+		t.Fatalf("paused download = %+v", d)
+	}
+	waitFor(t, "the partial file to go", func() bool { return len(e.files(t)) == 0 })
+	e.site.gated.Store(false)
+	close(e.site.gate)
+	// Paused, the queue stays put.
+	time.Sleep(50 * time.Millisecond)
+	if d := e.download(t); d.State != store.DownloadQueued {
+		t.Fatalf("download while paused = %+v", d)
+	}
+	if err := e.m.ResumeDownloads(); err != nil || e.m.DownloadsPaused() {
+		t.Fatalf("resume: %v", err)
+	}
+	if d := e.waitState(t, store.DownloadDone); d.Tries != 1 {
+		t.Fatalf("resumed download = %+v", d)
+	}
+	if got := rep.states(e.chapter); !slices.Equal(got, []store.DownloadState{store.DownloadDownloading, store.DownloadQueued, store.DownloadDownloading, store.DownloadDone}) {
+		t.Fatalf("reports = %v", got)
 	}
 }

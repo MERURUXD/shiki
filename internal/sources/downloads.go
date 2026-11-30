@@ -48,7 +48,9 @@ type downloads struct {
 	// source: the queue is the only throttle on image requests.
 	atOnce atomic.Int64
 
-	mu       sync.Mutex
+	mu sync.Mutex
+	// paused starts no download; it lasts until resumed or a restart.
+	paused   bool
 	running  map[model.ChapterID]context.CancelFunc
 	progress map[model.ChapterID][2]int
 	notify   func(DownloadProgress)
@@ -177,6 +179,53 @@ func (m *Manager) RemoveDownloads(ctx context.Context, ids []model.ChapterID, wi
 	return nil
 }
 
+// PauseDownloads stops running downloads, which go back to their places
+// in the queue, and starts no more until ResumeDownloads or a restart.
+func (m *Manager) PauseDownloads() error {
+	if err := m.downloadsEnabled(); err != nil {
+		return err
+	}
+	m.dl.mu.Lock()
+	m.dl.paused = true
+	for _, cancel := range m.dl.running {
+		cancel()
+	}
+	m.dl.mu.Unlock()
+	return nil
+}
+
+// ResumeDownloads undoes PauseDownloads.
+func (m *Manager) ResumeDownloads() error {
+	if err := m.downloadsEnabled(); err != nil {
+		return err
+	}
+	m.dl.mu.Lock()
+	m.dl.paused = false
+	m.dl.mu.Unlock()
+	m.wakeDownloads()
+	return nil
+}
+
+// DownloadsPaused reports whether downloads are paused.
+func (m *Manager) DownloadsPaused() bool {
+	m.dl.mu.Lock()
+	defer m.dl.mu.Unlock()
+	return m.dl.paused
+}
+
+// MoveDownload moves a chapter to index to of the queue that Queue lists.
+func (m *Manager) MoveDownload(ctx context.Context, id model.ChapterID, to int) error {
+	if err := m.downloadsEnabled(); err != nil {
+		return err
+	}
+	if err := m.cfg.DB.MoveDownload(ctx, id, to); err != nil {
+		return err
+	}
+	m.report(DownloadProgress{})
+	m.wakeDownloads()
+	return nil
+}
+
 // QueuedDownload is a download that is not done, with its live progress.
 type QueuedDownload struct {
 	store.Download
@@ -230,7 +279,7 @@ func (m *Manager) dispatch() {
 	var retry <-chan time.Time // after a database error
 	for {
 		maxDownloads := int(m.dl.atOnce.Load())
-		if running < maxDownloads {
+		if running < maxDownloads && !m.DownloadsPaused() {
 			queue, err := m.cfg.DB.Downloads(m.ctx, store.DownloadQueued)
 			if err != nil && m.ctx.Err() == nil {
 				m.log.Error("reading the download queue failed", "err", err)
@@ -253,8 +302,18 @@ func (m *Manager) dispatch() {
 				}
 				ctx, cancel := context.WithCancel(m.ctx)
 				m.dl.mu.Lock()
-				m.dl.running[d.ChapterID] = cancel
+				paused := m.dl.paused
+				if !paused {
+					m.dl.running[d.ChapterID] = cancel
+				}
 				m.dl.mu.Unlock()
+				if paused { // since the queue was read
+					cancel()
+					if _, err := m.cfg.DB.RequeueDownload(m.ctx, d.ChapterID); err != nil && m.ctx.Err() == nil {
+						m.log.Error("putting a download back in the queue failed", "chapter", d.ChapterID, "err", err)
+					}
+					break
+				}
 				busy[d.SourceID] = true
 				running++
 				started := m.background(func() {
@@ -315,7 +374,15 @@ func (m *Manager) download(ctx context.Context, d store.Download) {
 		// Shutting down: the row stays "downloading" and is queued again
 		// at the next start.
 	case ctx.Err() != nil:
-		// Cancelled; RemoveDownloads deleted the row and reported it.
+		// Paused, or cancelled. A cancel has deleted the row and reported
+		// it, so only a pause finds it to put back.
+		ok, err := m.cfg.DB.RequeueDownload(m.ctx, id)
+		if err != nil && m.ctx.Err() == nil {
+			m.log.Error("putting a paused download back in the queue failed", "chapter", id, "err", err)
+		}
+		if ok {
+			m.report(DownloadProgress{ChapterID: id, State: store.DownloadQueued})
+		}
 	default:
 		m.log.Warn("download failed", "chapter", id, "err", err)
 		if ok, ferr := m.cfg.DB.FailDownload(m.ctx, id, err.Error()); ferr == nil && ok {

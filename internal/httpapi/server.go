@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/MERURUXD/shiki/api"
@@ -52,6 +53,9 @@ type server struct {
 	log  *slog.Logger
 	jobs *jobs.Manager
 	bus  *events.Bus
+	// downloader orders pauses and resumes with their events, so the last
+	// event tells the state.
+	downloader sync.Mutex
 }
 
 // Handler is the API. Close it after the HTTP server has stopped.

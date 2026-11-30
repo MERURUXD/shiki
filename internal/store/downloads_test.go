@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -180,5 +182,81 @@ func TestMergeWithDownloadsOnBoth(t *testing.T) {
 		if _, err := f.db.Download(ctx, from); !errors.Is(err, model.ErrNotFound) {
 			t.Fatalf("from kept its download: %v", err)
 		}
+	}
+}
+
+func TestMoveDownload(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	var infos []model.ChapterInfo
+	for i := range 5 {
+		infos = append(infos, model.ChapterInfo{URL: fmt.Sprintf("fiction/%d", i+1), Name: fmt.Sprintf("第%d话", i+1),
+			Number: float64(i + 1), SourceOrder: 4 - i})
+	}
+	if _, err := f.db.SyncChapters(ctx, f.manga, infos); err != nil {
+		t.Fatal(err)
+	}
+	chs, _ := f.db.Chapters(ctx, f.manga)
+	byName := map[string]model.ChapterID{}
+	for _, c := range chs {
+		byName[c.Name] = c.ID
+	}
+	a, b, c, d, e := byName["第1话"], byName["第2话"], byName["第3话"], byName["第4话"], byName["第5话"]
+	if _, err := f.db.EnqueueDownloads(ctx, []model.ChapterID{a, b, c, d}); err != nil {
+		t.Fatal(err)
+	}
+	// a finishes, so it is out of the queue the indexes count.
+	f.db.StartDownload(ctx, a)
+	f.db.FinishDownload(ctx, a, "a.cbz", 1, 1)
+	queue := func() []model.ChapterID {
+		t.Helper()
+		ds, err := f.db.Downloads(ctx, DownloadQueued, DownloadDownloading, DownloadFailed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []model.ChapterID
+		for _, d := range ds {
+			out = append(out, d.ChapterID)
+		}
+		return out
+	}
+	for _, step := range []struct {
+		id   model.ChapterID
+		to   int
+		want []model.ChapterID
+	}{
+		{d, 0, []model.ChapterID{d, b, c}},
+		{d, 99, []model.ChapterID{b, c, d}},
+		{b, 1, []model.ChapterID{c, b, d}},
+		{c, -5, []model.ChapterID{c, b, d}},
+	} {
+		if err := f.db.MoveDownload(ctx, step.id, step.to); err != nil {
+			t.Fatal(err)
+		}
+		if got := queue(); !slices.Equal(got, step.want) {
+			t.Fatalf("move %d to %d: %v, want %v", step.id, step.to, got, step.want)
+		}
+	}
+	// Later enqueues still go last.
+	f.db.EnqueueDownloads(ctx, []model.ChapterID{e})
+	if got := queue(); !slices.Equal(got, []model.ChapterID{c, b, d, e}) {
+		t.Fatalf("after enqueue: %v", got)
+	}
+	if err := f.db.MoveDownload(ctx, a, 0); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("moving a finished download: %v", err)
+	}
+
+	f.db.StartDownload(ctx, c)
+	if ok, err := f.db.RequeueDownload(ctx, c); !ok || err != nil {
+		t.Fatalf("requeue = %v, %v", ok, err)
+	}
+	if dl, _ := f.db.Download(ctx, c); dl.State != DownloadQueued || dl.Tries != 0 {
+		t.Fatalf("requeued = %+v", dl)
+	}
+	if got := queue(); !slices.Equal(got, []model.ChapterID{c, b, d, e}) {
+		t.Fatalf("requeue moved it: %v", got)
+	}
+	if ok, _ := f.db.RequeueDownload(ctx, c); ok {
+		t.Fatal("requeued a download that was not running")
 	}
 }
