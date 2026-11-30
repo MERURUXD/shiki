@@ -194,6 +194,13 @@ func TestContract(t *testing.T) {
 		if len(h.Entries) != 1 || h.Entries[0].Manga.Title != "甲" || h.Next != "" {
 			t.Fatalf("history page 2 = %+v", h)
 		}
+		byChapter := must[api.HistoryPage](t)(c.ChapterHistory(ctx, "", 0))
+		if n := must[int](t)(c.DeleteHistory(ctx, api.HistoryDelete{ChapterIDs: []int64{last}})); n != 1 {
+			t.Fatalf("deleted %d", n)
+		}
+		if after := must[api.HistoryPage](t)(c.ChapterHistory(ctx, "", 0)); len(after.Entries) != len(byChapter.Entries)-1 {
+			t.Fatalf("per chapter %d before, %d after deleting one", len(byChapter.Entries), len(after.Entries))
+		}
 
 		meta := must[[]api.MetaEntry](t)(c.Meta(ctx, client.MetaQuery{Prefix: "sukimi."}))
 		if len(meta) != 1 || meta[0].Value != "dark" {

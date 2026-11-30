@@ -244,11 +244,12 @@ func (db *DB) MangaView(ctx context.Context, uid model.UserID, id model.MangaID)
 	return v, err
 }
 
-// HistoryEntry is the most recently read chapter of one manga.
+// HistoryEntry is a read chapter, with the user's meta of it.
 type HistoryEntry struct {
 	Manga   model.Manga
 	Chapter model.Chapter
 	State   model.ChapterState
+	Meta    map[string]string
 }
 
 // HistoryCursor marks where a history page ended; the zero value starts
@@ -258,26 +259,40 @@ type HistoryCursor struct {
 	Chapter model.ChapterID
 }
 
-// History lists, newest first, the last read chapter of each manga the
-// user has read, whether or not it is in the library. next is zero after
-// the last page.
-func (db *DB) History(ctx context.Context, uid model.UserID, after HistoryCursor, limit int) (entries []HistoryEntry, next HistoryCursor, err error) {
-	if limit <= 0 {
+// HistoryQuery asks for one page of history.
+type HistoryQuery struct {
+	After HistoryCursor
+	Limit int
+	// PerChapter lists every read chapter; otherwise only the last read
+	// chapter of each manga.
+	PerChapter bool
+}
+
+// History lists, newest first, what the user has read, whether or not it
+// is in the library. next is zero after the last page.
+func (db *DB) History(ctx context.Context, uid model.UserID, hq HistoryQuery) (entries []HistoryEntry, next HistoryCursor, err error) {
+	if hq.Limit <= 0 {
 		return nil, next, fmt.Errorf("%w: limit must be positive", model.ErrInvalid)
 	}
-	q := `WITH latest AS (
-			SELECT s.*, row_number() OVER (PARTITION BY c.manga_id ORDER BY s.last_read_at DESC, s.chapter_id DESC) AS rn
+	// Per chapter, the (user, last_read_at) index walks the page itself.
+	from := `chapter_state h`
+	if !hq.PerChapter {
+		from = `(SELECT s.*, row_number() OVER (PARTITION BY c.manga_id ORDER BY s.last_read_at DESC, s.chapter_id DESC) AS rn
 			FROM chapter_state s JOIN chapter c ON c.id = s.chapter_id
-			WHERE s.user_id = ?1 AND s.last_read_at IS NOT NULL)
-		SELECT ` + mangaColumns + `, ` + chapterColumns + `, h.read, h.bookmarked, h.last_page, h.last_read_at, h.updated_at
-		FROM latest h JOIN chapter c ON c.id = h.chapter_id JOIN manga m ON m.id = c.manga_id
-		WHERE h.rn = 1`
-	args := []any{uid}
-	if !after.ReadAt.IsZero() {
-		q += ` AND (h.last_read_at, h.chapter_id) < (?2, ?3)`
-		args = append(args, after.ReadAt.UnixMilli(), after.Chapter)
+			WHERE s.user_id = ?1 AND s.last_read_at IS NOT NULL) h`
 	}
-	q += fmt.Sprintf(` ORDER BY h.last_read_at DESC, h.chapter_id DESC LIMIT %d`, limit+1)
+	q := `SELECT ` + mangaColumns + `, ` + chapterColumns + `, h.read, h.bookmarked, h.last_page, h.last_read_at, h.updated_at
+		FROM ` + from + ` JOIN chapter c ON c.id = h.chapter_id JOIN manga m ON m.id = c.manga_id
+		WHERE h.user_id = ?1 AND h.last_read_at IS NOT NULL`
+	if !hq.PerChapter {
+		q += ` AND h.rn = 1`
+	}
+	args := []any{uid}
+	if !hq.After.ReadAt.IsZero() {
+		q += ` AND (h.last_read_at, h.chapter_id) < (?2, ?3)`
+		args = append(args, hq.After.ReadAt.UnixMilli(), hq.After.Chapter)
+	}
+	q += fmt.Sprintf(` ORDER BY h.last_read_at DESC, h.chapter_id DESC LIMIT %d`, hq.Limit+1)
 	rows, err := db.r.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, next, err
@@ -301,10 +316,97 @@ func (db *DB) History(ctx context.Context, uid model.UserID, after HistoryCursor
 	if err := rows.Err(); err != nil {
 		return nil, next, err
 	}
-	if len(entries) > limit {
-		entries = entries[:limit]
-		last := entries[limit-1]
+	if len(entries) > hq.Limit {
+		entries = entries[:hq.Limit]
+		last := entries[hq.Limit-1]
 		next = HistoryCursor{ReadAt: last.State.LastReadAt, Chapter: last.Chapter.ID}
 	}
+	ids := make([]model.ChapterID, len(entries))
+	for i, e := range entries {
+		ids[i] = e.Chapter.ID
+	}
+	meta, err := db.chapterMeta(ctx, uid, ids)
+	if err != nil {
+		return nil, next, err
+	}
+	for i := range entries {
+		entries[i].Meta = meta[entries[i].Chapter.ID]
+	}
 	return entries, next, nil
+}
+
+// chapterMeta returns the user's meta of each of the chapters that has any.
+func (db *DB) chapterMeta(ctx context.Context, uid model.UserID, ids []model.ChapterID) (map[model.ChapterID]map[string]string, error) {
+	out := map[model.ChapterID]map[string]string{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	list, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.r.QueryContext(ctx, `SELECT target_id, key, value FROM user_meta
+		WHERE user_id = ? AND scope = ? AND target_id IN (SELECT value FROM json_each(?))`, uid, model.MetaChapter, string(list))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var c model.ChapterID
+		var k, v string
+		if err := rows.Scan(&c, &k, &v); err != nil {
+			return nil, err
+		}
+		if out[c] == nil {
+			out[c] = map[string]string{}
+		}
+		out[c][k] = v
+	}
+	return out, rows.Err()
+}
+
+// HistoryClear names what history to clear: chapters, every chapter of
+// manga, or with All everything the user read.
+type HistoryClear struct {
+	Chapters []model.ChapterID
+	Manga    []model.MangaID
+	All      bool
+}
+
+// ClearHistory forgets when the user read the chapters, which takes them
+// out of history and of the day counts of stats. Whether they are read,
+// the page reached and bookmarks stay. It returns how many chapters left
+// history.
+func (db *DB) ClearHistory(ctx context.Context, uid model.UserID, c HistoryClear) (int, error) {
+	q := `UPDATE chapter_state SET last_read_at = NULL, updated_at = ?2 WHERE user_id = ?1 AND last_read_at IS NOT NULL`
+	args := []any{uid, now()}
+	switch {
+	case c.All:
+	case c.Chapters != nil:
+		list, err := json.Marshal(c.Chapters)
+		if err != nil {
+			return 0, err
+		}
+		q += ` AND chapter_id IN (SELECT value FROM json_each(?3))`
+		args = append(args, string(list))
+	case c.Manga != nil:
+		list, err := json.Marshal(c.Manga)
+		if err != nil {
+			return 0, err
+		}
+		q += ` AND chapter_id IN (SELECT id FROM chapter WHERE manga_id IN (SELECT value FROM json_each(?3)))`
+		args = append(args, string(list))
+	default:
+		return 0, nil
+	}
+	var n int64
+	err := db.tx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, q, args...)
+		if err != nil {
+			return err
+		}
+		n, err = res.RowsAffected()
+		return err
+	})
+	return int(n), err
 }

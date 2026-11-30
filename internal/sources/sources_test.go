@@ -396,7 +396,7 @@ func snapshot(t *testing.T, e *env) map[float64]string {
 	id := lib[0].Manga.ID
 	chs, _ := e.db.Chapters(e.ctx, id)
 	states, _ := e.db.ChapterStates(e.ctx, e.alice, id)
-	hist, _, err := e.db.History(e.ctx, e.alice, store.HistoryCursor{}, 10)
+	hist, _, err := e.db.History(e.ctx, e.alice, store.HistoryQuery{Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}

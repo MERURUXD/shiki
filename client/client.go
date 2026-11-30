@@ -373,10 +373,27 @@ func (c *Client) PatchChapters(ctx context.Context, p api.PatchChapters) error {
 	return c.call(ctx, "PATCH", "/api/v1/chapters/state", jsonBody(p), nil)
 }
 
-// History returns one page; pass the previous page's Next as cursor, and
-// limit 0 for the server default.
+// History returns one page of the last read chapter of each manga; pass
+// the previous page's Next as cursor, and limit 0 for the server default.
 func (c *Client) History(ctx context.Context, cursor string, limit int) (api.HistoryPage, error) {
-	q := url.Values{}
+	return c.history(ctx, "manga", cursor, limit)
+}
+
+// ChapterHistory is History listing every read chapter.
+func (c *Client) ChapterHistory(ctx context.Context, cursor string, limit int) (api.HistoryPage, error) {
+	return c.history(ctx, "chapter", cursor, limit)
+}
+
+// DeleteHistory forgets when chapters were read and reports how many left
+// history; see api.HistoryDelete.
+func (c *Client) DeleteHistory(ctx context.Context, d api.HistoryDelete) (int, error) {
+	var v api.HistoryDeleted
+	err := c.call(ctx, "POST", "/api/v1/history/delete", jsonBody(d), &v)
+	return v.Cleared, err
+}
+
+func (c *Client) history(ctx context.Context, group, cursor string, limit int) (api.HistoryPage, error) {
+	q := url.Values{"group": {group}}
 	if cursor != "" {
 		q.Set("cursor", cursor)
 	}
@@ -387,8 +404,6 @@ func (c *Client) History(ctx context.Context, cursor string, limit int) (api.His
 	return v, c.get(ctx, "/api/v1/history?"+q.Encode(), &v)
 }
 
-// Meta lists the user's meta entries of a scope. A nil target matches all
-// targets; prefix filters keys.
 // MetaQuery selects the caller's meta entries of one scope (global when
 // empty). Empty fields match everything; otherwise Target matches one
 // target, Manga (for chapter meta) the chapters of one manga, Prefix keys

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -198,8 +199,8 @@ func TestHistory(t *testing.T) {
 	read := func(tok string, chapter int64, at time.Time) {
 		e.want(204, "PATCH", "/api/v1/chapters/state", tok, api.PatchChapters{ChapterIDs: []int64{chapter}, Read: ptr(true), ReadAt: &at}, nil)
 	}
-	_, x := e.seedManga("x", 3)
-	_, y := e.seedManga("y", 1)
+	xID, x := e.seedManga("x", 3)
+	yID, y := e.seedManga("y", 1)
 	_, z := e.seedManga("z", 1)
 	read(reader, x[0], base)
 	read(reader, x[2], base.Add(3*time.Hour)) // latest of x
@@ -225,8 +226,70 @@ func TestHistory(t *testing.T) {
 	if len(page.Entries) != 1 {
 		t.Fatalf("admin history = %+v", page)
 	}
-	for _, q := range []string{"limit=0", "limit=x", "limit=501", "cursor=abc", "cursor=1", "cursor=-5.1"} {
+	for _, q := range []string{"limit=0", "limit=x", "limit=501", "cursor=abc", "cursor=1", "cursor=-5.1", "group=day"} {
 		e.want(400, "GET", "/api/v1/history?"+q, reader, nil, nil)
+	}
+
+	// Per chapter, every read chapter is listed, with the caller's meta.
+	e.want(204, "PUT", "/api/v1/meta", reader, api.MetaList{Entries: []api.MetaEntry{
+		{MetaKey: api.MetaKey{Scope: "chapter", Target: x[2], Key: "note"}, Value: "mine"}}}, nil)
+	e.want(204, "PUT", "/api/v1/meta", admin, api.MetaList{Entries: []api.MetaEntry{
+		{MetaKey: api.MetaKey{Scope: "chapter", Target: y[0], Key: "note"}, Value: "admin's"}}}, nil)
+	ids := func(group string) []int64 {
+		t.Helper()
+		var out []int64
+		for next := "start"; next != ""; {
+			q := "/api/v1/history?limit=2&group=" + group
+			if next != "start" {
+				q += "&cursor=" + next
+			}
+			var p api.HistoryPage
+			e.want(200, "GET", q, reader, nil, &p)
+			for _, en := range p.Entries {
+				out = append(out, en.Chapter.ID)
+				if want := map[int64]string{x[2]: "mine"}[en.Chapter.ID]; en.Chapter.Meta["note"] != want {
+					t.Fatalf("meta of chapter %d = %v", en.Chapter.ID, en.Chapter.Meta)
+				}
+			}
+			next = p.Next
+		}
+		return out
+	}
+	if got := ids("chapter"); !slices.Equal(got, []int64{z[0], x[2], y[0], x[1], x[0]}) {
+		t.Fatalf("per chapter = %v", got)
+	}
+
+	del := func(d api.HistoryDelete, want int) {
+		t.Helper()
+		var res api.HistoryDeleted
+		e.want(200, "POST", "/api/v1/history/delete", reader, d, &res)
+		if res.Cleared != want {
+			t.Fatalf("delete %+v cleared %d, want %d", d, res.Cleared, want)
+		}
+	}
+	del(api.HistoryDelete{ChapterIDs: []int64{x[2]}}, 1)
+	if got := ids("manga"); !slices.Equal(got, []int64{z[0], y[0], x[1]}) {
+		t.Fatalf("by manga after deleting a chapter = %v", got)
+	}
+	del(api.HistoryDelete{MangaIDs: []int64{yID}}, 1)
+	del(api.HistoryDelete{All: true}, 3)
+	if got := ids("chapter"); len(got) != 0 {
+		t.Fatalf("after deleting all = %v", got)
+	}
+	// Only when it was read is gone, and only the caller's.
+	var d api.MangaDetail
+	e.want(200, "GET", fmt.Sprintf("/api/v1/manga/%d", xID), reader, nil, &d)
+	for _, c := range d.Chapters {
+		if !c.State.Read || c.State.LastReadAt != nil {
+			t.Fatalf("chapter after deleting history = %+v", c)
+		}
+	}
+	e.want(200, "GET", "/api/v1/history", admin, nil, &page)
+	if len(page.Entries) != 1 {
+		t.Fatalf("admin history after reader's delete = %+v", page)
+	}
+	for _, bad := range []api.HistoryDelete{{}, {All: true, ChapterIDs: []int64{x[0]}}, {ChapterIDs: []int64{x[0]}, MangaIDs: []int64{1}}} {
+		e.want(400, "POST", "/api/v1/history/delete", reader, bad, nil)
 	}
 }
 

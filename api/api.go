@@ -368,10 +368,26 @@ type PatchChapters struct {
 	ReadAt     *time.Time `json:"readAt,omitempty"`
 }
 
-// HistoryEntry is the most recently read chapter of one manga.
+// HistoryEntry is a read chapter and its manga. Chapter.Meta holds the
+// caller's meta of the chapter.
 type HistoryEntry struct {
 	Manga   Manga   `json:"manga"`
 	Chapter Chapter `json:"chapter"`
+}
+
+// HistoryDelete is the body of POST /history/delete: exactly one of
+// ChapterIDs, MangaIDs (every chapter of each) and All. Deleting history
+// forgets when the chapters were read, so they also leave the day counts
+// of stats; whether they are read, the last page and bookmarks stay.
+type HistoryDelete struct {
+	ChapterIDs []int64 `json:"chapterIds,omitempty"`
+	MangaIDs   []int64 `json:"mangaIds,omitempty"`
+	All        bool    `json:"all,omitempty"`
+}
+
+type HistoryDeleted struct {
+	// Cleared counts the chapters that left history.
+	Cleared int `json:"cleared"`
 }
 
 // HistoryPage is one page of history, newest first. Pass Next as the

@@ -34,6 +34,7 @@ func (s *server) libraryRoutes(user route) {
 	user("POST /api/v1/manga/summaries", s.mangaSummaries)
 	user("PATCH /api/v1/chapters/state", s.patchChapters)
 	user("GET /api/v1/history", s.history)
+	user("POST /api/v1/history/delete", s.deleteHistory)
 
 	user("GET /api/v1/meta", s.listMeta)
 	user("PUT /api/v1/meta", s.setMeta)
@@ -296,16 +297,55 @@ func (s *server) history(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	entries, next, err := s.DB.History(r.Context(), currentUser(r).ID, store.HistoryCursor{ReadAt: at, Chapter: ch}, limit)
+	hq := store.HistoryQuery{After: store.HistoryCursor{ReadAt: at, Chapter: ch}, Limit: limit}
+	switch r.URL.Query().Get("group") {
+	case "", "manga":
+	case "chapter":
+		hq.PerChapter = true
+	default:
+		return badRequest("group must be manga or chapter")
+	}
+	entries, next, err := s.DB.History(r.Context(), currentUser(r).ID, hq)
 	if err != nil {
 		return err
 	}
 	out := api.HistoryPage{Entries: make([]api.HistoryEntry, len(entries))}
 	for i, e := range entries {
 		out.Entries[i] = api.HistoryEntry{Manga: toAPIManga(e.Manga), Chapter: toAPIChapter(e.Chapter, e.State)}
+		out.Entries[i].Chapter.Meta = e.Meta
 	}
 	out.Next = cursor(next.ReadAt, next.Chapter)
 	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+func (s *server) deleteHistory(w http.ResponseWriter, r *http.Request) error {
+	var req api.HistoryDelete
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	var c store.HistoryClear
+	picked := 0
+	if req.All {
+		c.All = true
+		picked++
+	}
+	if req.ChapterIDs != nil {
+		c.Chapters = typed[model.ChapterID](req.ChapterIDs)
+		picked++
+	}
+	if req.MangaIDs != nil {
+		c.Manga = typed[model.MangaID](req.MangaIDs)
+		picked++
+	}
+	if picked != 1 || len(req.ChapterIDs) > maxBatch || len(req.MangaIDs) > maxBatch {
+		return badRequest("give exactly one of chapterIds and mangaIds, each at most %d, or all", maxBatch)
+	}
+	n, err := s.DB.ClearHistory(r.Context(), currentUser(r).ID, c)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, api.HistoryDeleted{Cleared: n})
 	return nil
 }
 
