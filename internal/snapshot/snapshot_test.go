@@ -65,9 +65,6 @@ func TestWriteAndRestore(t *testing.T) {
 	if info, _ := os.Stat(archive); runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("archive mode %v", info.Mode())
 	}
-	if raw, _ := os.ReadFile(archive); bytes.Contains(raw, []byte("access-digest")) {
-		t.Fatal("archive holds a session token")
-	}
 
 	// Restore over an existing data directory, which is kept aside.
 	target := filepath.Join(t.TempDir(), "restored")
@@ -79,6 +76,10 @@ func TestWriteAndRestore(t *testing.T) {
 	}
 	if b, err := os.ReadFile(filepath.Join(aside, "old.txt")); err != nil || string(b) != "old" {
 		t.Fatalf("old data directory not kept aside: %v", err)
+	}
+	// Not even in free pages of the file.
+	if raw, _ := os.ReadFile(filepath.Join(target, "shiki.db")); bytes.Contains(raw, []byte("access-digest")) || bytes.Contains(raw, []byte("refresh-digest")) {
+		t.Fatal("the restored database holds a session token")
 	}
 	if b, err := os.ReadFile(filepath.Join(target, "plugins", "fiction-0123456789abcdef.wasm")); err != nil || string(b) != "\x00asm fiction" {
 		t.Fatalf("plugin module: %q, %v", b, err)
@@ -213,4 +214,31 @@ func TestScheduleKeepsTheNewest(t *testing.T) {
 		t.Fatalf("open = %+v, %v", b, err)
 	}
 	f.Close()
+}
+
+// TestRestoreFromInsideTheDataDirectory: scheduled backups live in the
+// data directory, and restoring one of them must work.
+func TestRestoreFromInsideTheDataDirectory(t *testing.T) {
+	ctx := context.Background()
+	s := newServer(t)
+	m, err := snapshot.New(snapshot.Config{Source: s.src, Dir: filepath.Join(s.dir, "backups")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := m.Create(ctx)
+	m.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.db.Close() // the server is stopped
+	aside, err := snapshot.Restore(ctx, filepath.Join(s.dir, "backups", b.Name), s.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(aside, "backups", b.Name)); err != nil {
+		t.Fatalf("the archive did not move aside with the old data: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.dir, "shiki.db")); err != nil {
+		t.Fatal(err)
+	}
 }

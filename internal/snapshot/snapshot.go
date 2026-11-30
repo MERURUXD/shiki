@@ -156,17 +156,10 @@ var ErrNewer = errors.New("snapshot: archive is newer than this build")
 // Restore puts the server in archive back at dataDir. The server must not
 // be running. An existing dataDir is not overwritten but renamed aside;
 // Restore returns where it went, or "" when there was none. The archive
-// is checked and unpacked before anything is moved.
+// is checked, unpacked and closed before anything is moved, so it may lie
+// in dataDir itself, as scheduled backups do; it then moves aside with
+// the rest.
 func Restore(ctx context.Context, archive, dataDir string) (aside string, err error) {
-	zr, err := zip.OpenReader(archive)
-	if err != nil {
-		return "", fmt.Errorf("snapshot: %w", err)
-	}
-	defer zr.Close()
-	man, err := readManifest(zr)
-	if err != nil {
-		return "", err
-	}
 	dataDir = filepath.Clean(dataDir)
 	parent := filepath.Dir(dataDir)
 	if err := os.MkdirAll(parent, 0o700); err != nil {
@@ -181,40 +174,8 @@ func Restore(ctx context.Context, archive, dataDir string) (aside string, err er
 			os.RemoveAll(tmp)
 		}
 	}()
-	if err := os.Mkdir(filepath.Join(tmp, pluginsDir), 0o700); err != nil {
+	if err := unpack(ctx, archive, tmp); err != nil {
 		return "", err
-	}
-	want := map[string]bool{dbName: true}
-	for _, p := range man.Plugins {
-		if !safeName(p) || !strings.HasSuffix(p, ".wasm") {
-			return "", fmt.Errorf("snapshot: bad plugin file name %q", p)
-		}
-		want[pluginsDir+"/"+p] = true
-	}
-	for _, f := range zr.File {
-		if f.Name == manifestName {
-			continue
-		}
-		if !want[f.Name] {
-			return "", fmt.Errorf("snapshot: unexpected file %q in archive", f.Name)
-		}
-		delete(want, f.Name)
-		if err := extract(f, filepath.Join(tmp, filepath.FromSlash(f.Name))); err != nil {
-			return "", err
-		}
-	}
-	if len(want) > 0 {
-		return "", fmt.Errorf("snapshot: archive is missing %d of its files", len(want))
-	}
-	v, err := store.FileSchemaVersion(ctx, filepath.Join(tmp, dbName))
-	if err != nil {
-		return "", err
-	}
-	if v != man.Schema {
-		return "", fmt.Errorf("snapshot: database is at schema %d, manifest says %d", v, man.Schema)
-	}
-	if v > store.SchemaVersion() {
-		return "", fmt.Errorf("%w: schema %d, this build knows %d", ErrNewer, v, store.SchemaVersion())
 	}
 	if _, err := os.Stat(dataDir); err == nil {
 		aside = fmt.Sprintf("%s.before-restore-%s", dataDir, time.Now().Format("20060102-150405"))
@@ -231,6 +192,56 @@ func Restore(ctx context.Context, archive, dataDir string) (aside string, err er
 		return "", err
 	}
 	return aside, nil
+}
+
+// unpack extracts archive into dir after checking its manifest, its file
+// names and its schema.
+func unpack(ctx context.Context, archive, dir string) error {
+	zr, err := zip.OpenReader(archive)
+	if err != nil {
+		return fmt.Errorf("snapshot: %w", err)
+	}
+	defer zr.Close()
+	man, err := readManifest(zr)
+	if err != nil {
+		return err
+	}
+	if err := os.Mkdir(filepath.Join(dir, pluginsDir), 0o700); err != nil {
+		return err
+	}
+	want := map[string]bool{dbName: true}
+	for _, p := range man.Plugins {
+		if !safeName(p) || !strings.HasSuffix(p, ".wasm") {
+			return fmt.Errorf("snapshot: bad plugin file name %q", p)
+		}
+		want[pluginsDir+"/"+p] = true
+	}
+	for _, f := range zr.File {
+		if f.Name == manifestName {
+			continue
+		}
+		if !want[f.Name] {
+			return fmt.Errorf("snapshot: unexpected file %q in archive", f.Name)
+		}
+		delete(want, f.Name)
+		if err := extract(f, filepath.Join(dir, filepath.FromSlash(f.Name))); err != nil {
+			return err
+		}
+	}
+	if len(want) > 0 {
+		return fmt.Errorf("snapshot: archive is missing %d of its files", len(want))
+	}
+	v, err := store.FileSchemaVersion(ctx, filepath.Join(dir, dbName))
+	if err != nil {
+		return err
+	}
+	if v != man.Schema {
+		return fmt.Errorf("snapshot: database is at schema %d, manifest says %d", v, man.Schema)
+	}
+	if v > store.SchemaVersion() {
+		return fmt.Errorf("%w: schema %d, this build knows %d", ErrNewer, v, store.SchemaVersion())
+	}
+	return nil
 }
 
 func readManifest(zr *zip.ReadCloser) (Manifest, error) {

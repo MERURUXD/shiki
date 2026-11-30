@@ -43,7 +43,7 @@ func restore() error {
 		return err
 	}
 	if aside != "" {
-		slog.Info("previous data directory kept", "path", aside)
+		slog.Info("previous data directory kept, with its backups", "path", aside)
 	}
 	slog.Info("server backup restored; downloads and the image cache start empty", "data", *dataDir)
 	return nil
