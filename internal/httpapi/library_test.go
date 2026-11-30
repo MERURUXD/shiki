@@ -260,6 +260,38 @@ func TestMeta(t *testing.T) {
 		t.Fatalf("after delete = %+v", list)
 	}
 
+	// Chapter meta: by key list, by manga, and in the manga's details.
+	m, chs := e.seedManga("meta", 2)
+	_, other := e.seedManga("other", 1)
+	e.want(204, "PUT", "/api/v1/meta", reader, api.MetaList{Entries: []api.MetaEntry{
+		{MetaKey: api.MetaKey{Scope: "chapter", Target: chs[0], Key: "sukimi.pageBookmarks"}, Value: "1,5"},
+		{MetaKey: api.MetaKey{Scope: "chapter", Target: chs[1], Key: "hidden"}, Value: "1"},
+		{MetaKey: api.MetaKey{Scope: "chapter", Target: other[0], Key: "hidden"}, Value: "1"},
+	}}, nil)
+	e.want(200, "GET", fmt.Sprintf("/api/v1/meta?scope=chapter&manga=%d", m), reader, nil, &list)
+	if len(list.Entries) != 2 {
+		t.Fatalf("chapter meta of one manga = %+v", list)
+	}
+	e.want(200, "GET", "/api/v1/meta?scope=chapter&key=hidden&key=absent", reader, nil, &list)
+	if len(list.Entries) != 2 || list.Entries[0].Key != "hidden" || list.Entries[1].Key != "hidden" {
+		t.Fatalf("chapter meta by key = %+v", list)
+	}
+	e.want(200, "GET", "/api/v1/meta?key=sukimi.lang&key=other", reader, nil, &list)
+	if len(list.Entries) != 1 || list.Entries[0].Key != "sukimi.lang" {
+		t.Fatalf("global meta by key = %+v", list)
+	}
+	var d api.MangaDetail
+	e.want(200, "GET", fmt.Sprintf("/api/v1/manga/%d", m), reader, nil, &d)
+	if d.Chapters[0].Meta["sukimi.pageBookmarks"] != "1,5" || d.Chapters[1].Meta["hidden"] != "1" || len(d.Chapters[0].Meta) != 1 {
+		t.Fatalf("chapter meta in details = %+v, %+v", d.Chapters[0].Meta, d.Chapters[1].Meta)
+	}
+	var ad api.MangaDetail
+	e.want(200, "GET", fmt.Sprintf("/api/v1/manga/%d", m), admin, nil, &ad)
+	if ad.Chapters[0].Meta != nil {
+		t.Fatalf("admin sees reader's chapter meta: %+v", ad.Chapters[0].Meta)
+	}
+	e.want(400, "GET", fmt.Sprintf("/api/v1/meta?scope=manga&manga=%d", m), reader, nil, nil)
+
 	e.want(400, "GET", "/api/v1/meta?scope=bogus", reader, nil, nil)
 	e.want(400, "GET", "/api/v1/meta?scope=manga&target=x", reader, nil, nil)
 	e.want(400, "PUT", "/api/v1/meta", reader, api.MetaList{Entries: []api.MetaEntry{{MetaKey: api.MetaKey{Scope: "manga", Key: "k"}, Value: "v"}}}, nil)

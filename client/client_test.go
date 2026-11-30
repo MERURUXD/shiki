@@ -195,7 +195,7 @@ func TestContract(t *testing.T) {
 			t.Fatalf("history page 2 = %+v", h)
 		}
 
-		meta := must[[]api.MetaEntry](t)(c.Meta(ctx, "global", nil, "sukimi."))
+		meta := must[[]api.MetaEntry](t)(c.Meta(ctx, client.MetaQuery{Prefix: "sukimi."}))
 		if len(meta) != 1 || meta[0].Value != "dark" {
 			t.Fatalf("imported meta = %+v", meta)
 		}
@@ -203,7 +203,7 @@ func TestContract(t *testing.T) {
 		if err := c.SetMeta(ctx, api.MetaEntry{MetaKey: api.MetaKey{Scope: "manga", Target: target, Key: "reader.mode"}, Value: "webtoon"}); err != nil {
 			t.Fatal(err)
 		}
-		if got := must[[]api.MetaEntry](t)(c.Meta(ctx, "manga", &target, "")); len(got) != 1 {
+		if got := must[[]api.MetaEntry](t)(c.Meta(ctx, client.MetaQuery{Scope: "manga", Target: &target})); len(got) != 1 {
 			t.Fatalf("manga meta = %+v", got)
 		}
 		if err := c.DeleteMeta(ctx, api.MetaKey{Scope: "manga", Target: target, Key: "reader.mode"}); err != nil {

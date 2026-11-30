@@ -389,11 +389,33 @@ func (c *Client) History(ctx context.Context, cursor string, limit int) (api.His
 
 // Meta lists the user's meta entries of a scope. A nil target matches all
 // targets; prefix filters keys.
-func (c *Client) Meta(ctx context.Context, scope string, target *int64, prefix string) ([]api.MetaEntry, error) {
-	q := url.Values{"scope": {scope}, "prefix": {prefix}}
-	if target != nil {
-		q.Set("target", fmt.Sprint(*target))
+// MetaQuery selects the caller's meta entries of one scope (global when
+// empty). Empty fields match everything; otherwise Target matches one
+// target, Manga (for chapter meta) the chapters of one manga, Prefix keys
+// starting with it and Keys exactly those keys.
+type MetaQuery struct {
+	Scope  string
+	Target *int64
+	Manga  *int64
+	Prefix string
+	Keys   []string
+}
+
+func (c *Client) Meta(ctx context.Context, mq MetaQuery) ([]api.MetaEntry, error) {
+	q := url.Values{}
+	if mq.Scope != "" {
+		q.Set("scope", mq.Scope)
 	}
+	if mq.Prefix != "" {
+		q.Set("prefix", mq.Prefix)
+	}
+	if mq.Target != nil {
+		q.Set("target", fmt.Sprint(*mq.Target))
+	}
+	if mq.Manga != nil {
+		q.Set("manga", fmt.Sprint(*mq.Manga))
+	}
+	q["key"] = mq.Keys
 	var v api.MetaList
 	return v.Entries, c.get(ctx, "/api/v1/meta?"+q.Encode(), &v)
 }

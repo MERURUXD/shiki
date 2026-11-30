@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -55,16 +56,27 @@ func (db *DB) DeleteMeta(ctx context.Context, uid model.UserID, keys ...model.Me
 }
 
 // MetaFilter selects meta entries of one scope. A nil Target matches every
-// target; Prefix matches keys that start with it.
+// target; Manga, for chapter meta, matches the chapters of that manga;
+// Prefix matches keys that start with it; Keys, when not nil, lists the
+// only keys that match.
 type MetaFilter struct {
 	Scope  model.MetaScope
 	Target *int64
+	Manga  *model.MangaID
 	Prefix string
+	Keys   []string
 }
 
 func (db *DB) ListMeta(ctx context.Context, uid model.UserID, f MetaFilter) (map[model.MetaKey]string, error) {
+	return listMeta(ctx, db.r, uid, f)
+}
+
+func listMeta(ctx context.Context, db querier, uid model.UserID, f MetaFilter) (map[model.MetaKey]string, error) {
 	if !f.Scope.Valid() {
 		return nil, fmt.Errorf("%w: meta scope %q", model.ErrInvalid, f.Scope)
+	}
+	if f.Manga != nil && f.Scope != model.MetaChapter {
+		return nil, fmt.Errorf("%w: only chapter meta is filtered by manga", model.ErrInvalid)
 	}
 	q := `SELECT target_id, key, value FROM user_meta WHERE user_id = ? AND scope = ? AND substr(key, 1, length(?)) = ?`
 	args := []any{uid, f.Scope, f.Prefix, f.Prefix}
@@ -72,7 +84,19 @@ func (db *DB) ListMeta(ctx context.Context, uid model.UserID, f MetaFilter) (map
 		q += ` AND target_id = ?`
 		args = append(args, *f.Target)
 	}
-	rows, err := db.r.QueryContext(ctx, q, args...)
+	if f.Manga != nil {
+		q += ` AND target_id IN (SELECT id FROM chapter WHERE manga_id = ?)`
+		args = append(args, *f.Manga)
+	}
+	if f.Keys != nil {
+		keys, err := json.Marshal(f.Keys)
+		if err != nil {
+			return nil, err
+		}
+		q += ` AND key IN (SELECT value FROM json_each(?))`
+		args = append(args, string(keys))
+	}
+	rows, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}

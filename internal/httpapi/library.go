@@ -229,6 +229,7 @@ func (s *server) writeMangaDetail(w http.ResponseWriter, r *http.Request, id mod
 	}
 	for i, c := range v.Chapters {
 		out.Chapters[i] = toAPIChapter(c, v.States[c.ID])
+		out.Chapters[i].Meta = v.ChapterMeta[c.ID]
 	}
 	writeJSON(w, http.StatusOK, out)
 	return nil
@@ -320,6 +321,19 @@ func (s *server) listMeta(w http.ResponseWriter, r *http.Request) error {
 			return badRequest("bad target")
 		}
 		f.Target = &t
+	}
+	if v := q.Get("manga"); v != "" {
+		id, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return badRequest("bad manga")
+		}
+		m := model.MangaID(id)
+		f.Manga = &m
+	}
+	if q.Has("key") {
+		if f.Keys = q["key"]; len(f.Keys) > maxBatch {
+			return badRequest("at most %d keys per request", maxBatch)
+		}
 	}
 	m, err := s.DB.ListMeta(r.Context(), currentUser(r).ID, f)
 	if err != nil {

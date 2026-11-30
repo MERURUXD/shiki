@@ -187,6 +187,8 @@ type MangaView struct {
 	Categories []model.CategoryID
 	Chapters   []model.Chapter // in source order
 	States     map[model.ChapterID]model.ChapterState
+	// ChapterMeta is the user's meta of each chapter that has any.
+	ChapterMeta map[model.ChapterID]map[string]string
 }
 
 func (db *DB) MangaView(ctx context.Context, uid model.UserID, id model.MangaID) (MangaView, error) {
@@ -222,8 +224,22 @@ func (db *DB) MangaView(ctx context.Context, uid model.UserID, id model.MangaID)
 		if v.Chapters, err = listChapters(ctx, tx, id); err != nil {
 			return err
 		}
-		v.States, err = chapterStates(ctx, tx, uid, id)
-		return err
+		if v.States, err = chapterStates(ctx, tx, uid, id); err != nil {
+			return err
+		}
+		meta, err := listMeta(ctx, tx, uid, MetaFilter{Scope: model.MetaChapter, Manga: &id})
+		if err != nil {
+			return err
+		}
+		v.ChapterMeta = map[model.ChapterID]map[string]string{}
+		for k, val := range meta {
+			c := model.ChapterID(k.TargetID)
+			if v.ChapterMeta[c] == nil {
+				v.ChapterMeta[c] = map[string]string{}
+			}
+			v.ChapterMeta[c][k.Key] = val
+		}
+		return nil
 	})
 	return v, err
 }

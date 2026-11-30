@@ -328,6 +328,8 @@ type Chapter struct {
 	PageCount   int          `json:"pageCount"`
 	Downloaded  bool         `json:"downloaded"`
 	State       ChapterState `json:"state"`
+	// Meta is the caller's chapter meta. Only manga details fill it.
+	Meta map[string]string `json:"meta,omitempty"`
 }
 
 type MangaDetail struct {
