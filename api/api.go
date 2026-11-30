@@ -320,6 +320,56 @@ type HistoryPage struct {
 	Next    string         `json:"next"`
 }
 
+// ReadingSession is a stretch of reading one chapter. A client reports a
+// session under its start time and may send it again as it grows; the
+// longest duration is kept.
+type ReadingSession struct {
+	ChapterID  int64     `json:"chapterId"`
+	StartedAt  time.Time `json:"startedAt"`
+	DurationMs int64     `json:"durationMs"`
+}
+
+type ReadingSessions struct {
+	Sessions []ReadingSession `json:"sessions"`
+}
+
+// ReadingRecorded reports sessions of chapters that no longer exist, which
+// were dropped; the client should not send them again.
+type ReadingRecorded struct {
+	Skipped int `json:"skipped"`
+}
+
+// Stats sums up the caller's library and reading. Reading counts within
+// the requested bounds: durations from reported or imported sessions,
+// chapters by when they were last read.
+type Stats struct {
+	Library      LibraryStats `json:"library"`
+	DurationMs   int64        `json:"durationMs"`
+	Sessions     int          `json:"sessions"`
+	ChaptersRead int          `json:"chaptersRead"`
+	Days         []DayStats   `json:"days"` // oldest first, only days with reading
+	TopManga     []MangaTime  `json:"topManga"`
+}
+
+type LibraryStats struct {
+	Manga      int `json:"manga"`
+	Finished   int `json:"finished"` // every listed chapter read
+	Chapters   int `json:"chapters"`
+	Read       int `json:"read"`
+	Downloaded int `json:"downloaded"`
+}
+
+type DayStats struct {
+	Date         string `json:"date"` // YYYY-MM-DD at the requested UTC offset
+	DurationMs   int64  `json:"durationMs"`
+	ChaptersRead int    `json:"chaptersRead"`
+}
+
+type MangaTime struct {
+	Manga      Manga `json:"manga"`
+	DurationMs int64 `json:"durationMs"`
+}
+
 // MigrateRequest moves the caller's data on a manga to TargetID, usually
 // the same series on another source. The target's chapters are refreshed
 // first. RemoveOld takes the old manga out of the library; its reading

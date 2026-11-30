@@ -502,3 +502,36 @@ func (c *Client) Migrate(ctx context.Context, manga int64, req api.MigrateReques
 	var v api.MigrateResult
 	return v, c.call(ctx, "POST", fmt.Sprintf("/api/v1/manga/%d/migrate", manga), jsonBody(req), &v)
 }
+
+// RecordReading reports reading sessions and returns how many were dropped
+// because their chapter no longer exists.
+func (c *Client) RecordReading(ctx context.Context, sessions ...api.ReadingSession) (int, error) {
+	var v api.ReadingRecorded
+	err := c.call(ctx, "POST", "/api/v1/reading/sessions", jsonBody(api.ReadingSessions{Sessions: sessions}), &v)
+	return v.Skipped, err
+}
+
+// StatsQuery bounds Stats; zero values leave a bound open.
+type StatsQuery struct {
+	Since, Until time.Time
+	UTCOffset    time.Duration // where the caller's days start
+	Top          int           // manga ranked by reading time; 0 means the server's default
+}
+
+func (c *Client) Stats(ctx context.Context, q StatsQuery) (api.Stats, error) {
+	v := url.Values{}
+	if !q.Since.IsZero() {
+		v.Set("since", q.Since.Format(time.RFC3339))
+	}
+	if !q.Until.IsZero() {
+		v.Set("until", q.Until.Format(time.RFC3339))
+	}
+	if q.UTCOffset != 0 {
+		v.Set("utcOffset", fmt.Sprint(int(q.UTCOffset/time.Minute)))
+	}
+	if q.Top > 0 {
+		v.Set("top", fmt.Sprint(q.Top))
+	}
+	var out api.Stats
+	return out, c.get(ctx, "/api/v1/stats?"+v.Encode(), &out)
+}

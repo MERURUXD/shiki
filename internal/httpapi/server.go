@@ -106,6 +106,7 @@ func New(cfg Config) *Handler {
 	s.libraryRoutes(user)
 	s.backupRoutes(user)
 	s.updateRoutes(user)
+	s.statsRoutes(user)
 	s.sourceRoutes(user, admin)
 	s.downloadRoutes(user, admin)
 
