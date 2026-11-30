@@ -59,6 +59,9 @@ var (
 	ErrNotFound = errors.New("not found")
 	ErrConflict = errors.New("conflict")
 	ErrInvalid  = errors.New("invalid argument")
+	// ErrUnavailable means a source cannot be asked: its plugin is not
+	// installed, failed to load, or the source is only known from a backup.
+	ErrUnavailable = errors.New("source unavailable")
 )
 
 type User struct {

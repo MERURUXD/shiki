@@ -318,6 +318,16 @@ func reconcile(ctx context.Context, tx *sql.Tx, added, gone []syncChapter, res *
 	return nil
 }
 
+// Chapter returns one chapter.
+func (db *DB) Chapter(ctx context.Context, id model.ChapterID) (model.Chapter, error) {
+	var c model.Chapter
+	err := scanChapter(db.r.QueryRowContext(ctx, `SELECT `+chapterColumns+` FROM chapter c WHERE c.id = ?`, id), &c)
+	if errors.Is(err, sql.ErrNoRows) {
+		return c, fmt.Errorf("%w: chapter %d", model.ErrNotFound, id)
+	}
+	return c, err
+}
+
 // Chapters lists a manga's chapters in source order.
 func (db *DB) Chapters(ctx context.Context, manga model.MangaID) ([]model.Chapter, error) {
 	return listChapters(ctx, db.r, manga)

@@ -1,0 +1,117 @@
+package sources
+
+import (
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/MERURUXD/shiki/internal/plugin"
+)
+
+// A plugin repository is a directory of files served over HTTP:
+//
+//	index.json      the Index, as JSON
+//	index.json.sig  base64 ed25519 signature of index.json's exact bytes
+//	*.wasm          plugin modules, at URLs relative to index.json
+//
+// The admin adds a repository with its public key, which is pinned: an
+// index that does not verify against it is never used.
+
+// IndexFormat is the index format this build reads.
+const IndexFormat = 1
+
+type Index struct {
+	Format  int          `json:"format"`
+	Name    string       `json:"name"`
+	Plugins []IndexEntry `json:"plugins"`
+}
+
+type IndexEntry struct {
+	ID      string        `json:"id"`
+	Version string        `json:"version"`
+	ABI     int           `json:"abi"`
+	SHA256  string        `json:"sha256"`
+	Size    int64         `json:"size"`
+	URL     string        `json:"url"` // relative to the index
+	Sources []IndexSource `json:"sources"`
+}
+
+type IndexSource struct {
+	Key  string `json:"key"`
+	Name string `json:"name"`
+	Lang string `json:"lang"`
+	NSFW bool   `json:"nsfw,omitempty"`
+}
+
+// Entry returns the index entry of a plugin.
+func (ix Index) Entry(id string) (IndexEntry, bool) {
+	for _, e := range ix.Plugins {
+		if e.ID == id {
+			return e, true
+		}
+	}
+	return IndexEntry{}, false
+}
+
+const keyPrefix = "ed25519:"
+
+// FormatPublicKey renders a key the way admins paste it.
+func FormatPublicKey(k ed25519.PublicKey) string {
+	return keyPrefix + base64.StdEncoding.EncodeToString(k)
+}
+
+// ParsePublicKey accepts FormatPublicKey's output, with or without prefix.
+func ParsePublicKey(s string) (ed25519.PublicKey, error) {
+	b, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(strings.TrimSpace(s), keyPrefix))
+	if err != nil || len(b) != ed25519.PublicKeySize {
+		return nil, errors.New("public key must be ed25519:<base64 of 32 bytes>")
+	}
+	return ed25519.PublicKey(b), nil
+}
+
+// SignIndex encodes and signs an index.
+func SignIndex(key ed25519.PrivateKey, ix Index) (data, sig []byte, err error) {
+	ix.Format = IndexFormat
+	data, err = json.MarshalIndent(ix, "", "  ")
+	if err != nil {
+		return nil, nil, err
+	}
+	sig = []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(key, data)))
+	return data, sig, nil
+}
+
+// VerifyIndex checks data against sig and parses it.
+func VerifyIndex(key ed25519.PublicKey, data, sig []byte) (Index, error) {
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(sig)))
+	if err != nil || !ed25519.Verify(key, data, raw) {
+		return Index{}, errors.New("repository index signature does not verify against the pinned key")
+	}
+	var ix Index
+	if err := json.Unmarshal(data, &ix); err != nil {
+		return Index{}, fmt.Errorf("repository index: %w", err)
+	}
+	if ix.Format != IndexFormat {
+		return Index{}, fmt.Errorf("repository index format %d not supported", ix.Format)
+	}
+	for _, e := range ix.Plugins {
+		if !plugin.ValidID(e.ID) {
+			return Index{}, fmt.Errorf("repository index: invalid plugin id %q", e.ID)
+		}
+		if _, err := plugin.ParseVersion(e.Version); err != nil {
+			return Index{}, fmt.Errorf("repository index: plugin %s: %w", e.ID, err)
+		}
+	}
+	return ix, nil
+}
+
+// IndexEntryFor describes a built plugin for an index.
+func IndexEntryFor(m plugin.Manifest, sha256 string, size int64, url string) IndexEntry {
+	e := IndexEntry{ID: m.ID, Version: m.Version, ABI: m.ABI, SHA256: sha256, Size: size, URL: url}
+	for _, s := range m.Sources {
+		e.Sources = append(e.Sources, IndexSource{Key: s.Key, Name: s.Name, Lang: s.Lang, NSFW: s.NSFW})
+	}
+	return e
+}

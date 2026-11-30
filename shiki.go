@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/MERURUXD/shiki/internal/fsutil"
 	"github.com/MERURUXD/shiki/internal/httpapi"
 	"github.com/MERURUXD/shiki/internal/store"
 )
@@ -105,33 +106,11 @@ func prepareSetup(ctx context.Context, db *store.DB, dir string, log *slog.Logge
 	b := make([]byte, 18)
 	rand.Read(b)
 	token := base64.RawURLEncoding.EncodeToString(b)
-	if err := writeFileAtomic(path, []byte(token+"\n"), 0o600); err != nil {
+	if err := fsutil.WriteFileAtomic(path, []byte(token+"\n"), 0o600); err != nil {
 		return "", err
 	}
 	log.Info("no account yet; first-run setup needs the token in the data directory", "file", path)
 	return token, nil
-}
-
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	_, err = f.Write(data)
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = os.Chmod(tmp, perm)
-	}
-	if err == nil {
-		err = os.Rename(tmp, path)
-	}
-	if err != nil {
-		os.Remove(tmp)
-	}
-	return err
 }
 
 // Handler returns the HTTP API.

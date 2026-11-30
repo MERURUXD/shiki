@@ -1,0 +1,416 @@
+package sources_test
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	"github.com/MERURUXD/shiki/internal/auth"
+	"github.com/MERURUXD/shiki/internal/backup"
+	"github.com/MERURUXD/shiki/internal/backup/mihon"
+	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/plugin"
+	"github.com/MERURUXD/shiki/internal/plugin/plugintest"
+	"github.com/MERURUXD/shiki/internal/sources"
+	"github.com/MERURUXD/shiki/internal/store"
+)
+
+var cacheDir string
+
+func TestMain(m *testing.M) {
+	auth.Iterations = 1000
+	dir, err := os.MkdirTemp("", "shiki-sources-test")
+	if err != nil {
+		panic(err)
+	}
+	cacheDir = dir
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+// fictionSite fakes the site the test plugin reads. Chapter lists use
+// names only, like the real first sources, so numbers come from names.
+func fictionSite(t *testing.T) http.RoundTripper {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /list", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"items":[{"id":"1","title":"甲","cover":"https://img.fiction.test/1.jpg"},{"id":"2","title":"乙 (%s)"}],"more":true}`, r.Header.Get("Mirror"))
+	})
+	mux.HandleFunc("GET /search", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"items":[{"id":"3","title":"%s"}]}`, r.URL.Query().Get("q"))
+	})
+	mux.HandleFunc("GET /manga/{id}", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"id":%q,"title":"甲","author":"某人","desc":"简介","status":1}`, r.PathValue("id"))
+	})
+	mux.HandleFunc("GET /manga/{id}/chapters", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"chapters":[{"id":"c3","name":"第3话"},{"id":"c2","name":"第2话"},{"id":"c1","name":"第1话"}]}`)
+	})
+	mux.HandleFunc("GET /chapter/{id}", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"images":["https://img.fiction.test/p1.jpg","https://img.fiction.test/p2.jpg"]}`)
+	})
+	return plugintest.Site(t, mux)
+}
+
+// repo serves a signed plugin repository whose contents tests swap.
+type repo struct {
+	t    *testing.T
+	srv  *httptest.Server
+	key  ed25519.PrivateKey
+	pub  string
+	mu   sync.Mutex
+	file map[string][]byte
+}
+
+func newRepo(t *testing.T) *repo {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &repo{t: t, key: priv, pub: sources.FormatPublicKey(pub), file: map[string][]byte{}}
+	r.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		r.mu.Lock()
+		b, ok := r.file[req.URL.Path]
+		r.mu.Unlock()
+		if !ok {
+			http.NotFound(w, req)
+			return
+		}
+		w.Write(b)
+	}))
+	t.Cleanup(r.srv.Close)
+	return r
+}
+
+func (r *repo) url() string { return r.srv.URL + "/repo/index.json" }
+
+// publish replaces the index with the given plugin builds.
+func (r *repo) publish(rt *plugin.Runtime, builds ...[]byte) {
+	r.t.Helper()
+	ix := sources.Index{Name: "测试仓库"}
+	files := map[string][]byte{}
+	for _, wasm := range builds {
+		p, err := rt.Load(context.Background(), wasm)
+		if err != nil {
+			r.t.Fatal(err)
+		}
+		m := p.Manifest()
+		p.Close()
+		name := m.ID + "-" + m.Version + ".wasm"
+		files["/repo/"+name] = wasm
+		ix.Plugins = append(ix.Plugins, sources.IndexEntryFor(m, sha(wasm), int64(len(wasm)), name))
+	}
+	data, sig, err := sources.SignIndex(r.key, ix)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	files["/repo/index.json"], files["/repo/index.json.sig"] = data, sig
+	r.mu.Lock()
+	r.file = files
+	r.mu.Unlock()
+}
+
+type env struct {
+	ctx   context.Context
+	db    *store.DB
+	rt    *plugin.Runtime
+	m     *sources.Manager
+	dir   string
+	alice model.UserID
+}
+
+func newEnv(t *testing.T) *env {
+	t.Helper()
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "shiki.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: cacheDir, Transport: fictionSite(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { rt.Close(ctx) })
+	e := &env{ctx: ctx, db: db, rt: rt, dir: filepath.Join(dir, "plugins")}
+	e.m = e.manager(t)
+	u, err := db.CreateUser(ctx, "alice", model.RoleUser, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.alice = u.ID
+	return e
+}
+
+func (e *env) manager(t *testing.T) *sources.Manager {
+	m, err := sources.New(sources.Config{DB: e.db, Runtime: e.rt, Dir: e.dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	return m
+}
+
+func (e *env) sourceID(t *testing.T, key string) model.SourceID {
+	t.Helper()
+	all, err := e.db.Sources(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range all {
+		if s.Key == key {
+			return s.ID
+		}
+	}
+	t.Fatalf("no source %s", key)
+	return 0
+}
+
+func TestRepoInstallUpdateUninstall(t *testing.T) {
+	e := newEnv(t)
+	r := newRepo(t)
+	v1 := plugintest.Fiction(t, nil)
+	v2 := plugintest.Fiction(t, map[string]string{"version": "1.1.0"})
+	r.publish(e.rt, v1)
+
+	if _, _, err := e.m.AddRepo(e.ctx, r.url(), "ed25519:AAAA"); !errors.Is(err, model.ErrInvalid) {
+		t.Fatalf("bad key: %v", err)
+	}
+	other, _, _ := ed25519.GenerateKey(nil)
+	if _, _, err := e.m.AddRepo(e.ctx, r.url(), sources.FormatPublicKey(other)); !errors.Is(err, model.ErrInvalid) {
+		t.Fatalf("wrong key: %v", err)
+	}
+	repo, ix, err := e.m.AddRepo(e.ctx, r.url(), r.pub)
+	if err != nil || ix.Name != "测试仓库" || len(ix.Plugins) != 1 {
+		t.Fatalf("add repo = %+v, %v", ix, err)
+	}
+	inst, err := e.m.InstallFromRepo(e.ctx, repo.ID, "fiction")
+	if err != nil || inst.Manifest.Version != "1.0.0" {
+		t.Fatalf("install = %+v, %v", inst, err)
+	}
+	src := e.sourceID(t, "fiction")
+
+	manga, more, err := e.m.Browse(e.ctx, src, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+	if err != nil || len(manga) != 2 || !more || manga[0].URL != "/m/1" || manga[1].Title != "乙 (a)" {
+		t.Fatalf("browse = %+v, %v", manga, err)
+	}
+	res, err := e.m.Refresh(e.ctx, manga[0].ID)
+	if err != nil || res.Added != 3 {
+		t.Fatalf("refresh = %+v, %v", res, err)
+	}
+	m, _ := e.db.Manga(e.ctx, manga[0].ID)
+	chs, _ := e.db.Chapters(e.ctx, manga[0].ID)
+	if !m.Initialized || m.Author != "某人" || len(chs) != 3 || chs[0].URL != "/c/c3" || chs[0].Number != 3 || chs[2].Number != 1 {
+		t.Fatalf("after refresh: %+v %+v", m, chs)
+	}
+	pages, err := e.m.Pages(e.ctx, chs[0].ID)
+	if err != nil || len(pages) != 2 {
+		t.Fatalf("pages = %+v, %v", pages, err)
+	}
+	if _, _, err := e.m.Browse(e.ctx, src, sources.BrowseRequest{Listing: sources.Latest, Page: 1}); !errors.Is(err, model.ErrInvalid) {
+		t.Fatalf("latest on a source without it: %v", err)
+	}
+	if _, _, err := e.m.Browse(e.ctx, src, sources.BrowseRequest{Listing: sources.Search, Page: 1, Filters: map[string]string{"sort": "bogus"}}); !errors.Is(err, model.ErrInvalid) {
+		t.Fatalf("bad filter: %v", err)
+	}
+	found, _, err := e.m.Browse(e.ctx, src, sources.BrowseRequest{Listing: sources.Search, Page: 1, Query: "勇者", Filters: map[string]string{"sort": "new"}})
+	if err != nil || len(found) != 1 || found[0].Title != "勇者" {
+		t.Fatalf("search = %+v, %v", found, err)
+	}
+
+	// Update, then a replayed old index cannot roll it back.
+	r.publish(e.rt, v2)
+	if inst, err := e.m.UpdatePlugin(e.ctx, "fiction"); err != nil || inst.Manifest.Version != "1.1.0" {
+		t.Fatalf("update = %+v, %v", inst, err)
+	}
+	r.publish(e.rt, v1)
+	if _, err := e.m.UpdatePlugin(e.ctx, "fiction"); !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("downgrade: %v", err)
+	}
+	if mods, _ := filepath.Glob(filepath.Join(e.dir, "*.wasm")); len(mods) != 1 {
+		t.Fatalf("modules on disk: %v", mods)
+	}
+
+	// A file install cannot replace a repository plugin.
+	v3 := plugintest.Fiction(t, map[string]string{"version": "2.0.0"})
+	if _, err := e.m.InstallFile(e.ctx, v3); !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("file over repo plugin: %v", err)
+	}
+
+	if err := e.m.Uninstall(e.ctx, "fiction"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.m.Browse(e.ctx, src, sources.BrowseRequest{Listing: sources.Popular, Page: 1}); !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("browse after uninstall: %v", err)
+	}
+	if chs2, _ := e.db.Chapters(e.ctx, manga[0].ID); len(chs2) != 3 {
+		t.Fatal("chapters lost on uninstall")
+	}
+	if _, err := e.m.InstallFile(e.ctx, v3); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.sourceID(t, "fiction"); got != src {
+		t.Fatalf("reinstalled source id %d, want %d", got, src)
+	}
+	if _, err := e.m.Refresh(e.ctx, manga[0].ID); err != nil {
+		t.Fatalf("refresh after reinstall: %v", err)
+	}
+}
+
+func TestModuleTamperingIsRefused(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.m.InstallFile(e.ctx, plugintest.Fiction(t, nil)); err != nil {
+		t.Fatal(err)
+	}
+	mods, _ := filepath.Glob(filepath.Join(e.dir, "*.wasm"))
+	if len(mods) != 1 {
+		t.Fatalf("modules: %v", mods)
+	}
+	other := plugintest.Fiction(t, map[string]string{"version": "9.9.9"})
+	if err := os.WriteFile(mods[0], other, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fresh := e.manager(t) // a restart: nothing loaded yet
+	_, _, err := fresh.Browse(e.ctx, e.sourceID(t, "fiction"), sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+	if !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("tampered module: %v", err)
+	}
+}
+
+func TestSettings(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.m.InstallFile(e.ctx, plugintest.Fiction(t, nil)); err != nil {
+		t.Fatal(err)
+	}
+	src := e.sourceID(t, "fiction")
+	b, secret := "b", "tok-1"
+	if err := e.m.SetSettings(e.ctx, src, map[string]*string{"mirror": ptr("c")}); !errors.Is(err, model.ErrInvalid) {
+		t.Fatalf("invalid select value: %v", err)
+	}
+	if err := e.m.SetSettings(e.ctx, src, map[string]*string{"nope": &b}); !errors.Is(err, model.ErrInvalid) {
+		t.Fatalf("unknown key: %v", err)
+	}
+	if err := e.m.SetSettings(e.ctx, src, map[string]*string{"mirror": &b, "token": &secret}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := e.m.Settings(e.ctx, src)
+	if err != nil || len(got) != 2 || got[0].Value != "b" || !got[0].Set || got[1].Value != "" || !got[1].Set {
+		t.Fatalf("settings = %+v, %v", got, err)
+	}
+	manga, _, err := e.m.Browse(e.ctx, src, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+	if err != nil || manga[1].Title != "乙 (b)" {
+		t.Fatalf("browse with mirror b = %+v, %v", manga, err)
+	}
+	if err := e.m.SetSettings(e.ctx, src, map[string]*string{"mirror": nil}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := e.m.Settings(e.ctx, src); got[0].Value != "a" || got[0].Set || !got[1].Set {
+		t.Fatalf("after reset = %+v", got)
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
+
+func sha(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+// TestImportThenInstallKeepsReadingData is the milestone's acceptance case:
+// a backup from a Mihon extension whose chapter URLs differ from the plugin's
+// is imported first; installing the plugin takes the manga over, and the
+// first refresh moves every chapter's reading data onto the new URLs.
+// Uninstalling and reinstalling then loses nothing.
+func TestImportThenInstallKeepsReadingData(t *testing.T) {
+	e := newEnv(t)
+	b := &mihon.Backup{Sources: []mihon.Source{{Name: "虚构漫画", SourceID: 42}}}
+	m := mihon.Manga{Source: 42, URL: "/m/1", Title: "甲", Favorite: true, DateAdded: 1_700_000_000_000}
+	for n := 1; n <= 3; n++ {
+		m.Chapters = append(m.Chapters, mihon.Chapter{URL: fmt.Sprintf("/old/1/%d", n), Name: fmt.Sprintf("第%d话", n),
+			ChapterNumber: float32(n), Read: n < 3, Bookmark: n == 2, LastPageRead: int64(n * 10)})
+	}
+	m.History = []mihon.History{{URL: "/old/1/2", LastRead: 1_700_000_100_000, ReadDuration: 60_000}}
+	b.Manga = append(b.Manga, m)
+	if _, err := backup.Import(e.ctx, e.db, e.alice, b, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	before := snapshot(t, e)
+	if _, err := e.m.InstallFile(e.ctx, plugintest.Fiction(t, map[string]string{"mihonIDs": "42"})); err != nil {
+		t.Fatal(err)
+	}
+	lib, _ := e.db.LibraryItems(e.ctx, e.alice)
+	if len(lib) != 1 {
+		t.Fatalf("library = %+v", lib)
+	}
+	id := lib[0].Manga.ID
+	if src, _ := e.db.Source(e.ctx, lib[0].Manga.SourceID); src.Key != "fiction" {
+		t.Fatalf("manga not taken over: %+v", src)
+	}
+	res, err := e.m.Refresh(e.ctx, id)
+	if err != nil || res.Transferred != 3 {
+		t.Fatalf("refresh = %+v, %v", res, err)
+	}
+	after := snapshot(t, e)
+	if fmt.Sprint(before) != fmt.Sprint(after) {
+		t.Fatalf("reading data changed:\nbefore %v\nafter  %v", before, after)
+	}
+	chs, _ := e.db.Chapters(e.ctx, id)
+	if len(chs) != 3 || chs[0].URL != "/c/c3" {
+		t.Fatalf("chapters = %+v", chs)
+	}
+
+	if err := e.m.Uninstall(e.ctx, "fiction"); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(snapshot(t, e)) != fmt.Sprint(after) {
+		t.Fatal("uninstall changed reading data")
+	}
+	if _, err := e.m.InstallFile(e.ctx, plugintest.Fiction(t, map[string]string{"mihonIDs": "42", "version": "1.0.1"})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.m.Refresh(e.ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(snapshot(t, e)) != fmt.Sprint(after) {
+		t.Fatal("reinstall changed reading data")
+	}
+}
+
+// snapshot is alice's reading data keyed by chapter number, which is what
+// must survive URL changes.
+func snapshot(t *testing.T, e *env) map[float64]string {
+	t.Helper()
+	lib, err := e.db.LibraryItems(e.ctx, e.alice)
+	if err != nil || len(lib) != 1 {
+		t.Fatalf("library = %+v, %v", lib, err)
+	}
+	id := lib[0].Manga.ID
+	chs, _ := e.db.Chapters(e.ctx, id)
+	states, _ := e.db.ChapterStates(e.ctx, e.alice, id)
+	hist, _, err := e.db.History(e.ctx, e.alice, store.HistoryCursor{}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[float64]string{}
+	for _, c := range chs {
+		s, ok := states[c.ID]
+		if !ok {
+			continue
+		}
+		out[c.Number] = fmt.Sprintf("read=%v bm=%v page=%d at=%v", s.Read, s.Bookmarked, s.LastPage, s.LastReadAt.UnixMilli())
+	}
+	for _, h := range hist {
+		out[-1] = fmt.Sprintf("history=%v@%d", h.Chapter.Number, h.State.LastReadAt.UnixMilli())
+	}
+	return out
+}

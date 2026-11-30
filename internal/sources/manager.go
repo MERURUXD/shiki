@@ -1,0 +1,641 @@
+// Package sources installs source plugins and serves their sources:
+// browsing, searching, refreshing manga and listing pages.
+package sources
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/MERURUXD/shiki/internal/chapternum"
+	"github.com/MERURUXD/shiki/internal/fsutil"
+	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/plugin"
+	"github.com/MERURUXD/shiki/internal/store"
+)
+
+type Config struct {
+	DB      *store.DB
+	Runtime *plugin.Runtime
+	// Dir holds installed plugin modules.
+	Dir string
+	// HTTP fetches repository files. Repositories are added by an admin,
+	// so these requests are not restricted like plugin requests.
+	HTTP *http.Client
+	Log  *slog.Logger
+}
+
+const (
+	maxIndexSize  = 4 << 20
+	maxModuleSize = 64 << 20
+)
+
+type Manager struct {
+	cfg Config
+	log *slog.Logger
+
+	installMu sync.Mutex // serialises installs, updates and uninstalls
+
+	mu     sync.Mutex // guards loaded; held while a module loads
+	loaded map[string]*plugin.Plugin
+}
+
+func New(cfg Config) (*Manager, error) {
+	if cfg.Log == nil {
+		cfg.Log = slog.New(slog.DiscardHandler)
+	}
+	if cfg.HTTP == nil {
+		cfg.HTTP = &http.Client{Timeout: 2 * time.Minute}
+	}
+	if err := os.MkdirAll(cfg.Dir, 0o700); err != nil {
+		return nil, err
+	}
+	return &Manager{cfg: cfg, log: cfg.Log, loaded: map[string]*plugin.Plugin{}}, nil
+}
+
+// Close unloads every plugin. The runtime belongs to the caller.
+func (m *Manager) Close() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, p := range m.loaded {
+		p.Close()
+		delete(m.loaded, id)
+	}
+}
+
+func (m *Manager) modulePath(id, sum string) string {
+	return filepath.Join(m.cfg.Dir, id+"-"+sum[:16]+".wasm")
+}
+
+// pluginFor returns the loaded plugin, loading it from its file on first
+// use. A module that no longer matches its recorded hash is refused.
+func (m *Manager) pluginFor(ctx context.Context, id string) (*plugin.Plugin, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if p := m.loaded[id]; p != nil {
+		return p, nil
+	}
+	rec, err := m.cfg.DB.Plugin(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	b, err := os.ReadFile(m.modulePath(rec.ID, rec.SHA256))
+	if err != nil {
+		return nil, fmt.Errorf("%w: plugin %s: %v", model.ErrUnavailable, id, err)
+	}
+	if digest(b) != rec.SHA256 {
+		return nil, fmt.Errorf("%w: plugin %s: module file does not match the installed plugin", model.ErrUnavailable, id)
+	}
+	p, err := m.cfg.Runtime.Load(ctx, b)
+	if err != nil {
+		return nil, fmt.Errorf("%w: plugin %s: %v", model.ErrUnavailable, id, err)
+	}
+	if man := p.Manifest(); man.ID != rec.ID || man.Version != rec.Version {
+		p.Close()
+		return nil, fmt.Errorf("%w: plugin %s: module reports %s %s", model.ErrUnavailable, id, man.ID, man.Version)
+	}
+	m.loaded[id] = p
+	return p, nil
+}
+
+func digest(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+// Installed reports an install or update.
+type Installed struct {
+	Manifest plugin.Manifest
+	store.InstallResult
+}
+
+// InstallFile installs or updates a plugin from a module the admin
+// uploaded. It cannot replace a plugin installed from a repository.
+func (m *Manager) InstallFile(ctx context.Context, wasm []byte) (Installed, error) {
+	return m.install(ctx, 0, wasm, nil)
+}
+
+// InstallFromRepo installs a plugin, or updates it to the version the
+// repository's current index lists.
+func (m *Manager) InstallFromRepo(ctx context.Context, repoID int64, pluginID string) (Installed, error) {
+	repo, ix, err := m.RefreshRepo(ctx, repoID)
+	if err != nil {
+		return Installed{}, err
+	}
+	e, ok := ix.Entry(pluginID)
+	if !ok {
+		return Installed{}, fmt.Errorf("%w: repository %s has no plugin %s", model.ErrNotFound, repo.Name, pluginID)
+	}
+	u, err := resolve(repo.URL, e.URL)
+	if err != nil {
+		return Installed{}, err
+	}
+	wasm, err := m.fetch(ctx, u, maxModuleSize)
+	if err != nil {
+		return Installed{}, err
+	}
+	return m.install(ctx, repo.ID, wasm, &e)
+}
+
+// UpdatePlugin updates a repository plugin to the latest listed version.
+func (m *Manager) UpdatePlugin(ctx context.Context, id string) (Installed, error) {
+	rec, err := m.cfg.DB.Plugin(ctx, id)
+	if err != nil {
+		return Installed{}, err
+	}
+	if rec.RepoID == 0 {
+		return Installed{}, fmt.Errorf("%w: plugin %s was installed from a file; upload the new version", model.ErrInvalid, id)
+	}
+	return m.InstallFromRepo(ctx, rec.RepoID, id)
+}
+
+func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *IndexEntry) (Installed, error) {
+	m.installMu.Lock()
+	defer m.installMu.Unlock()
+	sum := digest(wasm)
+	if want != nil && sum != want.SHA256 {
+		return Installed{}, fmt.Errorf("%w: downloaded module of %s does not match the signed index", model.ErrInvalid, want.ID)
+	}
+	p, err := m.cfg.Runtime.Load(ctx, wasm)
+	if err != nil {
+		return Installed{}, fmt.Errorf("%w: %v", model.ErrInvalid, err)
+	}
+	man := p.Manifest()
+	keep := false
+	defer func() {
+		if !keep {
+			p.Close()
+		}
+	}()
+	if want != nil && (man.ID != want.ID || man.Version != want.Version) {
+		return Installed{}, fmt.Errorf("%w: module is %s %s, index lists %s %s", model.ErrInvalid, man.ID, man.Version, want.ID, want.Version)
+	}
+	old, err := m.cfg.DB.Plugin(ctx, man.ID)
+	switch {
+	case errors.Is(err, model.ErrNotFound):
+	case err != nil:
+		return Installed{}, err
+	default:
+		// Only ever forward, so a replayed old index cannot roll back.
+		ov, _ := plugin.ParseVersion(old.Version)
+		nv, _ := plugin.ParseVersion(man.Version)
+		if nv.Compare(ov) <= 0 {
+			return Installed{}, fmt.Errorf("%w: %s %s is not newer than installed %s", model.ErrConflict, man.ID, man.Version, old.Version)
+		}
+	}
+	path := m.modulePath(man.ID, sum)
+	if err := fsutil.WriteFileAtomic(path, wasm, 0o600); err != nil {
+		return Installed{}, err
+	}
+	manifest, err := json.Marshal(man)
+	if err != nil {
+		return Installed{}, err
+	}
+	var srcs []store.PluginSource
+	for _, s := range man.Sources {
+		srcs = append(srcs, store.PluginSource{Key: s.Key, Name: s.Name, Lang: s.Lang, NSFW: s.NSFW, MihonIDs: s.MihonIDs})
+	}
+	res, err := m.cfg.DB.InstallPlugin(ctx, store.PluginRecord{ID: man.ID, RepoID: repoID, Version: man.Version, SHA256: sum, Manifest: manifest}, srcs)
+	if err != nil {
+		os.Remove(path)
+		return Installed{}, err
+	}
+	keep = true
+	m.mu.Lock()
+	prev := m.loaded[man.ID]
+	m.loaded[man.ID] = p
+	m.mu.Unlock()
+	if prev != nil {
+		prev.Close()
+	}
+	if old.SHA256 != "" && old.SHA256 != sum {
+		if err := os.Remove(m.modulePath(old.ID, old.SHA256)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			m.log.Warn("could not remove replaced plugin module", "plugin", man.ID, "err", err)
+		}
+	}
+	m.log.Info("plugin installed", "plugin", man.ID, "version", man.Version, "moved_manga", res.MovedManga)
+	return Installed{Manifest: man, InstallResult: res}, nil
+}
+
+// Uninstall removes a plugin and its module. Its sources and manga stay.
+func (m *Manager) Uninstall(ctx context.Context, id string) error {
+	m.installMu.Lock()
+	defer m.installMu.Unlock()
+	rec, err := m.cfg.DB.Plugin(ctx, id)
+	if err != nil {
+		return err
+	}
+	if err := m.cfg.DB.UninstallPlugin(ctx, id); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	p := m.loaded[id]
+	delete(m.loaded, id)
+	m.mu.Unlock()
+	if p != nil {
+		p.Close()
+	}
+	if err := os.Remove(m.modulePath(rec.ID, rec.SHA256)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		m.log.Warn("could not remove plugin module", "plugin", id, "err", err)
+	}
+	return nil
+}
+
+// AddRepo pins a repository to its key after its index verifies.
+func (m *Manager) AddRepo(ctx context.Context, indexURL, key string) (store.Repo, Index, error) {
+	pub, err := ParsePublicKey(key)
+	if err != nil {
+		return store.Repo{}, Index{}, fmt.Errorf("%w: %v", model.ErrInvalid, err)
+	}
+	u, err := url.Parse(indexURL)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return store.Repo{}, Index{}, fmt.Errorf("%w: repository URL must be http(s)", model.ErrInvalid)
+	}
+	data, ix, err := m.fetchIndex(ctx, indexURL, pub)
+	if err != nil {
+		return store.Repo{}, Index{}, err
+	}
+	repo, err := m.cfg.DB.AddRepo(ctx, indexURL, ix.Name, pub, data)
+	return repo, ix, err
+}
+
+// RefreshRepo fetches and verifies a repository's current index.
+func (m *Manager) RefreshRepo(ctx context.Context, id int64) (store.Repo, Index, error) {
+	repo, err := m.cfg.DB.Repo(ctx, id)
+	if err != nil {
+		return repo, Index{}, err
+	}
+	data, ix, err := m.fetchIndex(ctx, repo.URL, repo.PublicKey)
+	if err != nil {
+		return repo, Index{}, err
+	}
+	if err := m.cfg.DB.SetRepoIndex(ctx, id, ix.Name, data); err != nil {
+		return repo, Index{}, err
+	}
+	repo.Name, repo.Index = ix.Name, data
+	return repo, ix, nil
+}
+
+// StoredIndex parses the last verified index of a repository.
+func StoredIndex(r store.Repo) Index {
+	var ix Index
+	if len(r.Index) > 0 {
+		_ = json.Unmarshal(r.Index, &ix)
+	}
+	return ix
+}
+
+func (m *Manager) fetchIndex(ctx context.Context, indexURL string, pub []byte) ([]byte, Index, error) {
+	data, err := m.fetch(ctx, indexURL, maxIndexSize)
+	if err != nil {
+		return nil, Index{}, err
+	}
+	sig, err := m.fetch(ctx, indexURL+".sig", 4<<10)
+	if err != nil {
+		return nil, Index{}, err
+	}
+	ix, err := VerifyIndex(pub, data, sig)
+	if err != nil {
+		return nil, Index{}, fmt.Errorf("%w: %v", model.ErrInvalid, err)
+	}
+	return data, ix, nil
+}
+
+// FetchError is a failed repository download.
+type FetchError struct {
+	URL string
+	Err error
+}
+
+func (e *FetchError) Error() string { return fmt.Sprintf("fetch %s: %v", e.URL, e.Err) }
+func (e *FetchError) Unwrap() error { return e.Err }
+
+func (m *Manager) fetch(ctx context.Context, u string, limit int64) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, &FetchError{URL: u, Err: err}
+	}
+	resp, err := m.cfg.HTTP.Do(req)
+	if err != nil {
+		return nil, &FetchError{URL: u, Err: err}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, &FetchError{URL: u, Err: fmt.Errorf("HTTP %d", resp.StatusCode)}
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, &FetchError{URL: u, Err: err}
+	}
+	if int64(len(b)) > limit {
+		return nil, &FetchError{URL: u, Err: fmt.Errorf("larger than %d bytes", limit)}
+	}
+	return b, nil
+}
+
+func resolve(base, ref string) (string, error) {
+	b, err := url.Parse(base)
+	if err != nil {
+		return "", err
+	}
+	r, err := url.Parse(ref)
+	if err != nil {
+		return "", fmt.Errorf("%w: bad module URL %q", model.ErrInvalid, ref)
+	}
+	return b.ResolveReference(r).String(), nil
+}
+
+// Manifest returns the stored manifest of an installed plugin.
+func Manifest(rec store.PluginRecord) (plugin.Manifest, error) {
+	var man plugin.Manifest
+	err := json.Unmarshal(rec.Manifest, &man)
+	return man, err
+}
+
+// Describe returns what the installed plugin declares about each served
+// source, by source key, without loading any module.
+func (m *Manager) Describe(ctx context.Context) (map[string]plugin.SourceInfo, error) {
+	recs, err := m.cfg.DB.Plugins(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]plugin.SourceInfo{}
+	for _, rec := range recs {
+		man, err := Manifest(rec)
+		if err != nil {
+			m.log.Warn("stored plugin manifest unreadable", "plugin", rec.ID, "err", err)
+			continue
+		}
+		for _, s := range man.Sources {
+			out[s.Key] = s
+		}
+	}
+	return out, nil
+}
+
+// source resolves a source to the plugin serving it.
+func (m *Manager) source(ctx context.Context, id model.SourceID) (model.Source, *plugin.Plugin, plugin.SourceInfo, error) {
+	src, err := m.cfg.DB.Source(ctx, id)
+	if err != nil {
+		return src, nil, plugin.SourceInfo{}, err
+	}
+	if src.PluginID == "" {
+		return src, nil, plugin.SourceInfo{}, fmt.Errorf("%w: no installed plugin serves %s", model.ErrUnavailable, src.Name)
+	}
+	p, err := m.pluginFor(ctx, src.PluginID)
+	if err != nil {
+		return src, nil, plugin.SourceInfo{}, err
+	}
+	for _, s := range p.Manifest().Sources {
+		if s.Key == src.Key {
+			return src, p, s, nil
+		}
+	}
+	return src, nil, plugin.SourceInfo{}, fmt.Errorf("%w: plugin %s no longer serves %s", model.ErrUnavailable, src.PluginID, src.Key)
+}
+
+type Listing string
+
+const (
+	Popular Listing = "popular"
+	Latest  Listing = "latest"
+	Search  Listing = "search"
+)
+
+type BrowseRequest struct {
+	Listing Listing
+	Page    int // from 1
+	Query   string
+	Filters map[string]string
+}
+
+// Browse lists manga of a source and stores them, returning stored rows.
+func (m *Manager) Browse(ctx context.Context, id model.SourceID, req BrowseRequest) ([]model.Manga, bool, error) {
+	if req.Page < 1 {
+		return nil, false, fmt.Errorf("%w: page starts at 1", model.ErrInvalid)
+	}
+	src, p, info, err := m.source(ctx, id)
+	if err != nil {
+		return nil, false, err
+	}
+	prefs, err := m.cfg.DB.SourceSettings(ctx, src.ID)
+	if err != nil {
+		return nil, false, err
+	}
+	var page plugin.MangaPage
+	switch req.Listing {
+	case Popular:
+		page, err = p.Popular(ctx, src.Key, prefs, req.Page)
+	case Latest:
+		if !info.HasLatest {
+			return nil, false, fmt.Errorf("%w: %s has no latest listing", model.ErrInvalid, src.Name)
+		}
+		page, err = p.Latest(ctx, src.Key, prefs, req.Page)
+	case Search:
+		if err := checkValues(info.Filters, req.Filters); err != nil {
+			return nil, false, err
+		}
+		page, err = p.Search(ctx, src.Key, prefs, plugin.SearchQuery{Query: req.Query, Page: req.Page, Filters: req.Filters})
+	default:
+		return nil, false, fmt.Errorf("%w: unknown listing %q", model.ErrInvalid, req.Listing)
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	infos := make([]model.MangaInfo, 0, len(page.Manga))
+	for _, pm := range page.Manga {
+		infos = append(infos, mangaInfo(pm))
+	}
+	out, err := m.cfg.DB.AddBrowsedManga(ctx, src.ID, infos)
+	return out, page.HasNext, err
+}
+
+func mangaInfo(pm plugin.Manga) model.MangaInfo {
+	return model.MangaInfo{URL: pm.URL, Title: pm.Title, Author: pm.Author, Artist: pm.Artist, Description: pm.Description,
+		Genres: pm.Genres, Status: model.MangaStatus(pm.Status), ThumbnailURL: pm.ThumbnailURL}
+}
+
+func checkValues(fields []plugin.Field, values map[string]string) error {
+	for k, v := range values {
+		f, ok := findField(fields, k)
+		if !ok {
+			return fmt.Errorf("%w: unknown filter %q", model.ErrInvalid, k)
+		}
+		if !f.ValidValue(v) {
+			return fmt.Errorf("%w: invalid value for filter %q", model.ErrInvalid, k)
+		}
+	}
+	return nil
+}
+
+func findField(fields []plugin.Field, key string) (plugin.Field, bool) {
+	for _, f := range fields {
+		if f.Key == key {
+			return f, true
+		}
+	}
+	return plugin.Field{}, false
+}
+
+// Refresh fetches a manga's details and chapter list from its source and
+// merges them into the catalog.
+func (m *Manager) Refresh(ctx context.Context, id model.MangaID) (store.SyncResult, error) {
+	manga, err := m.cfg.DB.Manga(ctx, id)
+	if err != nil {
+		return store.SyncResult{}, err
+	}
+	src, p, _, err := m.source(ctx, manga.SourceID)
+	if err != nil {
+		return store.SyncResult{}, err
+	}
+	prefs, err := m.cfg.DB.SourceSettings(ctx, src.ID)
+	if err != nil {
+		return store.SyncResult{}, err
+	}
+	d, err := p.Details(ctx, src.Key, prefs, manga.URL)
+	if err != nil {
+		return store.SyncResult{}, err
+	}
+	chs, err := p.Chapters(ctx, src.Key, prefs, manga.URL)
+	if err != nil {
+		return store.SyncResult{}, err
+	}
+	info := mangaInfo(d)
+	if err := m.cfg.DB.UpdateMangaDetails(ctx, id, info); err != nil {
+		return store.SyncResult{}, err
+	}
+	title := info.Title
+	if title == "" {
+		title = manga.Title
+	}
+	list := make([]model.ChapterInfo, len(chs))
+	for i, c := range chs {
+		n := -1.0
+		if c.Number != nil && *c.Number >= 0 {
+			n = *c.Number
+		} else {
+			n = chapternum.Parse(title, c.Name)
+		}
+		list[i] = model.ChapterInfo{URL: c.URL, Name: c.Name, Scanlator: c.Scanlator, Number: n, SourceOrder: i, UploadedAt: c.UploadedAt}
+	}
+	return m.cfg.DB.SyncChapters(ctx, id, list)
+}
+
+// Pages asks the source for a chapter's pages. They are not stored: image
+// URLs of many sites expire.
+func (m *Manager) Pages(ctx context.Context, id model.ChapterID) ([]plugin.Page, error) {
+	c, err := m.cfg.DB.Chapter(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	manga, err := m.cfg.DB.Manga(ctx, c.MangaID)
+	if err != nil {
+		return nil, err
+	}
+	src, p, _, err := m.source(ctx, manga.SourceID)
+	if err != nil {
+		return nil, err
+	}
+	prefs, err := m.cfg.DB.SourceSettings(ctx, src.ID)
+	if err != nil {
+		return nil, err
+	}
+	return p.Pages(ctx, src.Key, prefs, c.URL)
+}
+
+// Setting is one preference of a source as an admin sees it. Secret values
+// are never returned; Set tells whether one is stored.
+type Setting struct {
+	plugin.Field
+	Value string
+	Set   bool
+}
+
+// Settings returns a source's preferences with their current values.
+func (m *Manager) Settings(ctx context.Context, id model.SourceID) ([]Setting, error) {
+	info, err := m.declared(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	stored, err := m.cfg.DB.SourceSettings(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Setting, 0, len(info.Preferences))
+	for _, f := range info.Preferences {
+		v, set := stored[f.Key]
+		if !set || !f.ValidValue(v) {
+			v, set = f.Default, false
+		}
+		if f.Type == plugin.FieldSecret {
+			v = ""
+		}
+		out = append(out, Setting{Field: f, Value: v, Set: set})
+	}
+	return out, nil
+}
+
+// SetSettings changes preference values: a nil value resets a key to its
+// default. Keys not mentioned keep their values.
+func (m *Manager) SetSettings(ctx context.Context, id model.SourceID, patch map[string]*string) error {
+	info, err := m.declared(ctx, id)
+	if err != nil {
+		return err
+	}
+	stored, err := m.cfg.DB.SourceSettings(ctx, id)
+	if err != nil {
+		return err
+	}
+	for k, v := range patch {
+		f, ok := findField(info.Preferences, k)
+		if !ok {
+			return fmt.Errorf("%w: unknown preference %q", model.ErrInvalid, k)
+		}
+		if v == nil {
+			delete(stored, k)
+			continue
+		}
+		if !f.ValidValue(*v) {
+			return fmt.Errorf("%w: invalid value for preference %q", model.ErrInvalid, k)
+		}
+		stored[k] = *v
+	}
+	return m.cfg.DB.SetSourceSettings(ctx, id, stored)
+}
+
+// declared returns what the serving plugin's stored manifest says about a
+// source.
+func (m *Manager) declared(ctx context.Context, id model.SourceID) (plugin.SourceInfo, error) {
+	src, err := m.cfg.DB.Source(ctx, id)
+	if err != nil {
+		return plugin.SourceInfo{}, err
+	}
+	if src.PluginID == "" {
+		return plugin.SourceInfo{}, fmt.Errorf("%w: no installed plugin serves %s", model.ErrUnavailable, src.Name)
+	}
+	rec, err := m.cfg.DB.Plugin(ctx, src.PluginID)
+	if err != nil {
+		return plugin.SourceInfo{}, err
+	}
+	man, err := Manifest(rec)
+	if err != nil {
+		return plugin.SourceInfo{}, err
+	}
+	for _, s := range man.Sources {
+		if s.Key == src.Key {
+			return s, nil
+		}
+	}
+	return plugin.SourceInfo{}, fmt.Errorf("%w: plugin %s no longer serves %s", model.ErrUnavailable, src.PluginID, src.Key)
+}
