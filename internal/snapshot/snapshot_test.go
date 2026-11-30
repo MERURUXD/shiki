@@ -176,10 +176,11 @@ func TestScheduleKeepsTheNewest(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("mine"), 0o600)
 	m.Close()
 
-	m, err = snapshot.New(snapshot.Config{Source: s.src, Dir: dir, Every: 30 * time.Millisecond, Keep: 2})
+	m, err = snapshot.New(snapshot.Config{Source: s.src, Dir: dir})
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.SetSchedule(30*time.Millisecond, 2) // switched on while running
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		all, _ := m.List()

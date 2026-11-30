@@ -10,9 +10,11 @@ import (
 	"regexp"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/schedule"
 )
 
 // Backup is an archive in the backups directory.
@@ -40,10 +42,10 @@ type Config struct {
 // Manager makes, lists and removes the server's backups and runs the
 // schedule.
 type Manager struct {
-	cfg    Config
-	mu     sync.Mutex // one backup at a time
-	cancel context.CancelFunc
-	done   chan struct{}
+	cfg   Config
+	mu    sync.Mutex // one backup at a time
+	keep  atomic.Int64
+	sched *schedule.Loop
 }
 
 const stamp = "20060102-150405.000"
@@ -66,56 +68,40 @@ func New(cfg Config) (*Manager, error) {
 			os.RemoveAll(t)
 		}
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	m := &Manager{cfg: cfg, cancel: cancel, done: make(chan struct{})}
-	if cfg.Every > 0 {
-		go m.schedule(ctx)
-	} else {
-		close(m.done)
-	}
+	m := &Manager{cfg: cfg}
+	m.keep.Store(int64(cfg.Keep))
+	// The newest scheduled backup times the next, so restarts do not push
+	// backups back.
+	m.sched = schedule.Start(cfg.Every, m.lastAuto, m.scheduled)
 	return m, nil
 }
 
-// Close stops the schedule and waits for a backup it is making.
-func (m *Manager) Close() {
-	m.cancel()
-	<-m.done
+// SetSchedule changes how often backups are made, zero for never, and
+// how many scheduled ones to keep. A smaller keep prunes after the next
+// scheduled backup.
+func (m *Manager) SetSchedule(every time.Duration, keep int) {
+	if keep > 0 {
+		m.keep.Store(int64(keep))
+	}
+	m.sched.SetEvery(every)
 }
 
-// schedule makes a backup whenever the newest scheduled one is Every old,
-// so restarts do not push backups back.
-func (m *Manager) schedule(ctx context.Context) {
-	defer close(m.done)
-	var failed time.Time
-	for {
-		wait := time.Duration(0)
-		if last, ok := m.lastAuto(); ok {
-			wait = time.Until(last.Add(m.cfg.Every))
+// Close stops the schedule and waits for a backup it is making.
+func (m *Manager) Close() { m.sched.Close() }
+
+func (m *Manager) scheduled(ctx context.Context) error {
+	b, err := m.create(ctx, true)
+	if err != nil {
+		if ctx.Err() == nil {
+			m.cfg.Log.Error("scheduled backup failed", "err", err)
 		}
-		if !failed.IsZero() {
-			wait = max(wait, time.Until(failed.Add(min(m.cfg.Every, time.Hour))))
-		}
-		t := time.NewTimer(max(wait, 0))
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return
-		case <-t.C:
-		}
-		b, err := m.create(ctx, true)
-		if err != nil {
-			if ctx.Err() == nil {
-				m.cfg.Log.Error("scheduled backup failed", "err", err)
-			}
-			failed = time.Now()
-			continue
-		}
-		failed = time.Time{}
-		m.cfg.Log.Info("scheduled backup made", "name", b.Name, "size", b.Size)
-		if err := m.prune(); err != nil {
-			m.cfg.Log.Warn("removing old backups failed", "err", err)
-		}
+		return err
 	}
+	m.cfg.Log.Info("scheduled backup made", "name", b.Name, "size", b.Size)
+	if err := m.prune(); err != nil {
+		m.cfg.Log.Warn("removing old backups failed", "err", err)
+	}
+	return nil
 }
 
 func (m *Manager) lastAuto() (time.Time, bool) {
@@ -204,19 +190,20 @@ func (m *Manager) Delete(name string) error {
 	return os.Remove(filepath.Join(m.cfg.Dir, name))
 }
 
-// prune removes scheduled backups beyond the newest Keep.
+// prune removes scheduled backups beyond the newest keep.
 func (m *Manager) prune() error {
 	all, err := m.List()
 	if err != nil {
 		return err
 	}
+	keep := int(m.keep.Load())
 	var errs []error
 	kept := 0
 	for _, b := range all {
 		if !b.Auto {
 			continue
 		}
-		if kept++; kept > m.cfg.Keep {
+		if kept++; kept > keep {
 			errs = append(errs, os.Remove(filepath.Join(m.cfg.Dir, b.Name)))
 		}
 	}
