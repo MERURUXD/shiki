@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -376,5 +377,42 @@ func TestDownloadsOverAPI(t *testing.T) {
 	}
 	if d := must[api.MangaDetail](t)(reader.Manga(ctx, d.Manga.ID)); d.Chapters[0].Downloaded {
 		t.Fatal("deleted download still marked")
+	}
+}
+
+func TestLibraryUpdateOverAPI(t *testing.T) {
+	ctx := context.Background()
+	admin, reader, _ := pluginServerOver(t, false)
+	if _, err := admin.UploadPlugin(ctx, plugintest.Fiction(t, nil)); err != nil {
+		t.Fatal(err)
+	}
+	srcs, _ := reader.Sources(ctx)
+	page := must[api.BrowsePage](t)(reader.Browse(ctx, srcs[0].ID, api.BrowseRequest{Listing: api.ListingPopular, Page: 1}))
+	if err := reader.AddToLibrary(ctx, page.Manga[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.UpdateLibrary(ctx, api.LibraryUpdateRequest{CategoryID: ptr[int64](42)}); !client.IsCode(err, api.CodeNotFound) {
+		t.Fatalf("unknown category: %v", err)
+	}
+	j := must[api.Job](t)(reader.UpdateLibrary(ctx, api.LibraryUpdateRequest{}))
+	for deadline := time.Now().Add(10 * time.Second); j.State == api.JobRunning; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("library update did not finish")
+		}
+		j = must[api.Job](t)(reader.Job(ctx, j.ID))
+	}
+	var res api.LibraryUpdateResult
+	if err := json.Unmarshal(j.Result, &res); err != nil || j.State != api.JobSucceeded || res.Refreshed != 1 || j.Kind != "library.update" {
+		t.Fatalf("job = %+v, %+v, %v", j, res, err)
+	}
+	if d := must[api.MangaDetail](t)(reader.Manga(ctx, page.Manga[0].ID)); len(d.Chapters) != 2 {
+		t.Fatalf("chapters after update: %d", len(d.Chapters))
+	}
+	// The first chapter list of a manga is not news.
+	if u := must[api.UpdatesPage](t)(reader.Updates(ctx, "", 10)); len(u.Entries) != 0 || u.Next != "" {
+		t.Fatalf("updates = %+v", u)
+	}
+	if _, err := reader.Updates(ctx, "bad", 10); !client.IsCode(err, api.CodeInvalid) {
+		t.Fatalf("bad cursor: %v", err)
 	}
 }

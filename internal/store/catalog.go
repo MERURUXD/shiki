@@ -192,7 +192,7 @@ func (db *DB) SyncChapters(ctx context.Context, manga model.MangaID, chapters []
 			ON CONFLICT (manga_id, url) DO UPDATE SET
 				name = excluded.name, scanlator = excluded.scanlator, number = excluded.number,
 				source_order = excluded.source_order, uploaded_at = excluded.uploaded_at,
-				fetched_at = excluded.fetched_at, missing_since = NULL
+				missing_since = NULL
 			RETURNING id`)
 		if err != nil {
 			return err

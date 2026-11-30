@@ -475,3 +475,23 @@ func (c *Client) Job(ctx context.Context, id string) (api.Job, error) {
 	var v api.Job
 	return v, c.get(ctx, "/api/v1/jobs/"+url.PathEscape(id), &v)
 }
+
+// Updates lists new chapters in the library, newest first.
+func (c *Client) Updates(ctx context.Context, cursor string, limit int) (api.UpdatesPage, error) {
+	q := url.Values{}
+	if cursor != "" {
+		q.Set("cursor", cursor)
+	}
+	if limit > 0 {
+		q.Set("limit", fmt.Sprint(limit))
+	}
+	var v api.UpdatesPage
+	return v, c.get(ctx, "/api/v1/updates?"+q.Encode(), &v)
+}
+
+// UpdateLibrary starts a "library.update" job refreshing the library, or
+// one category of it.
+func (c *Client) UpdateLibrary(ctx context.Context, req api.LibraryUpdateRequest) (api.Job, error) {
+	var v api.Job
+	return v, c.call(ctx, "POST", "/api/v1/library/update", jsonBody(req), &v)
+}

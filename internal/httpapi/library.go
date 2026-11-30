@@ -219,21 +219,44 @@ const (
 	maxHistoryLimit     = 500
 )
 
-func (s *server) history(w http.ResponseWriter, r *http.Request) error {
+// pageQuery reads the limit and cursor of a feed paged newest first by
+// (time, chapter id).
+func pageQuery(r *http.Request) (limit int, at time.Time, chapter model.ChapterID, err error) {
 	q := r.URL.Query()
-	limit := defaultHistoryLimit
+	limit = defaultHistoryLimit
 	if v := q.Get("limit"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 || n > maxHistoryLimit {
-			return badRequest("limit must be 1 to %d", maxHistoryLimit)
+			return 0, at, 0, badRequest("limit must be 1 to %d", maxHistoryLimit)
 		}
 		limit = n
 	}
-	after, err := parseCursor(q.Get("cursor"))
+	v := q.Get("cursor")
+	if v == "" {
+		return limit, at, 0, nil
+	}
+	ms, id, ok := strings.Cut(v, ".")
+	t, err1 := strconv.ParseInt(ms, 10, 64)
+	c, err2 := strconv.ParseInt(id, 10, 64)
+	if !ok || err1 != nil || err2 != nil || t <= 0 {
+		return 0, at, 0, badRequest("bad cursor")
+	}
+	return limit, time.UnixMilli(t), model.ChapterID(c), nil
+}
+
+func cursor(at time.Time, chapter model.ChapterID) string {
+	if at.IsZero() {
+		return ""
+	}
+	return fmt.Sprintf("%d.%d", at.UnixMilli(), chapter)
+}
+
+func (s *server) history(w http.ResponseWriter, r *http.Request) error {
+	limit, at, ch, err := pageQuery(r)
 	if err != nil {
 		return err
 	}
-	entries, next, err := s.DB.History(r.Context(), currentUser(r).ID, after, limit)
+	entries, next, err := s.DB.History(r.Context(), currentUser(r).ID, store.HistoryCursor{ReadAt: at, Chapter: ch}, limit)
 	if err != nil {
 		return err
 	}
@@ -241,24 +264,9 @@ func (s *server) history(w http.ResponseWriter, r *http.Request) error {
 	for i, e := range entries {
 		out.Entries[i] = api.HistoryEntry{Manga: toAPIManga(e.Manga), Chapter: toAPIChapter(e.Chapter, e.State)}
 	}
-	if !next.ReadAt.IsZero() {
-		out.Next = fmt.Sprintf("%d.%d", next.ReadAt.UnixMilli(), next.Chapter)
-	}
+	out.Next = cursor(next.ReadAt, next.Chapter)
 	writeJSON(w, http.StatusOK, out)
 	return nil
-}
-
-func parseCursor(v string) (store.HistoryCursor, error) {
-	if v == "" {
-		return store.HistoryCursor{}, nil
-	}
-	ms, id, ok := strings.Cut(v, ".")
-	t, err1 := strconv.ParseInt(ms, 10, 64)
-	c, err2 := strconv.ParseInt(id, 10, 64)
-	if !ok || err1 != nil || err2 != nil || t <= 0 {
-		return store.HistoryCursor{}, badRequest("bad cursor")
-	}
-	return store.HistoryCursor{ReadAt: time.UnixMilli(t), Chapter: model.ChapterID(c)}, nil
 }
 
 func (s *server) listMeta(w http.ResponseWriter, r *http.Request) error {

@@ -16,6 +16,9 @@ import (
 
 func mergeChapter(ctx context.Context, tx *sql.Tx, from, to int64) error {
 	for _, q := range []string{
+		// The merged chapter was known since the earlier of the two, so a
+		// changed URL does not show as a new chapter.
+		`UPDATE chapter SET fetched_at = min(fetched_at, (SELECT fetched_at FROM chapter WHERE id = ?1)) WHERE id = ?2`,
 		`INSERT INTO chapter_state (user_id, chapter_id, read, bookmarked, last_page, last_read_at, updated_at, residue)
 			SELECT user_id, ?2, read, bookmarked, last_page, last_read_at, updated_at, residue
 			FROM chapter_state WHERE chapter_id = ?1

@@ -320,6 +320,42 @@ type HistoryPage struct {
 	Next    string         `json:"next"`
 }
 
+// UpdateEntry is a chapter that appeared in a manga of the library.
+type UpdateEntry struct {
+	Manga   Manga   `json:"manga"`
+	Chapter Chapter `json:"chapter"`
+}
+
+// UpdatesPage is one page of new chapters, newest first. Chapters count as
+// new when first seen after their manga joined the library, except the
+// first chapter list ever fetched for a manga. Pass Next as the cursor for
+// the following page; it is empty on the last page.
+type UpdatesPage struct {
+	Entries []UpdateEntry `json:"entries"`
+	Next    string        `json:"next"`
+}
+
+// LibraryUpdateRequest starts a library update. CategoryID limits it to
+// one category, 0 meaning manga in no category; omitted updates all.
+type LibraryUpdateRequest struct {
+	CategoryID *int64 `json:"categoryId,omitempty"`
+}
+
+// LibraryUpdateResult is the result of a "library.update" job.
+type LibraryUpdateResult struct {
+	Refreshed   int `json:"refreshed"`
+	NewChapters int `json:"newChapters"`
+	// Unavailable counts manga whose source no installed plugin serves.
+	Unavailable int                    `json:"unavailable"`
+	Failed      []LibraryUpdateFailure `json:"failed"`
+}
+
+type LibraryUpdateFailure struct {
+	MangaID int64  `json:"mangaId"`
+	Title   string `json:"title"`
+	Error   string `json:"error"`
+}
+
 type MetaKey struct {
 	Scope  string `json:"scope"`  // global, manga, chapter or category
 	Target int64  `json:"target"` // 0 for global

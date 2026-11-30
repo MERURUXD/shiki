@@ -33,6 +33,7 @@ type imageSite struct {
 	hits     map[string]int
 	headers  map[string]http.Header
 	pages    int
+	chapters atomic.Int32 // listed as c1, c2, …
 	alwaysNo atomic.Bool
 	// gated holds image requests until gate closes or the request ends.
 	gated atomic.Bool
@@ -48,7 +49,11 @@ func (s *imageSite) handler() http.Handler {
 		fmt.Fprint(w, `{"id":"1","title":"甲","cover":"https://img.fiction.test/cover.png"}`)
 	})
 	mux.HandleFunc("GET api.fiction.test/manga/1/chapters", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"chapters":[{"id":"c1","name":"第1话"}]}`)
+		var chs []string
+		for i := range s.chapters.Load() {
+			chs = append(chs, fmt.Sprintf(`{"id":"c%d","name":"第%d话"}`, i+1, i+1))
+		}
+		fmt.Fprintf(w, `{"chapters":[%s]}`, strings.Join(chs, ","))
 	})
 	mux.HandleFunc("GET api.fiction.test/chapter/{id}", func(w http.ResponseWriter, r *http.Request) {
 		s.lists.Add(1)
@@ -118,6 +123,7 @@ func newImageEnv(t *testing.T, pages int, withCache bool) *imageEnv {
 	t.Cleanup(func() { db.Close() })
 	site := &imageSite{hits: map[string]int{}, headers: map[string]http.Header{}, pages: pages, gate: make(chan struct{})}
 	site.gen.Store(1)
+	site.chapters.Store(1)
 	rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: cacheDir, Transport: plugintest.Site(t, site.handler())})
 	if err != nil {
 		t.Fatal(err)
