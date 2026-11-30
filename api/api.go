@@ -43,6 +43,10 @@ type ServerInfo struct {
 	Version       string `json:"version"`
 	AuthRequired  bool   `json:"authRequired"`
 	SetupRequired bool   `json:"setupRequired"` // no account exists yet
+	// InstanceID names this server's data and stays the same across restarts
+	// and address changes; a full server backup restores it. Clients key what
+	// they keep locally about this server by it.
+	InstanceID string `json:"instanceId"`
 }
 
 type User struct {

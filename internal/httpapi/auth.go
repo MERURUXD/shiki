@@ -64,7 +64,7 @@ func (s *server) info(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	writeJSON(w, http.StatusOK, api.ServerInfo{
-		Name: "Shiki", Version: s.Version,
+		Name: "Shiki", Version: s.Version, InstanceID: s.InstanceID,
 		AuthRequired:  s.LocalUser == nil,
 		SetupRequired: s.LocalUser == nil && len(users) == 0,
 	})

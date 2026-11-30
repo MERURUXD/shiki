@@ -233,3 +233,26 @@ func TestRealTrackersHaveApps(t *testing.T) {
 		}
 	}
 }
+
+func TestInstanceIDNamesTheDataDir(t *testing.T) {
+	read := func(dir string) string {
+		s := open(t, Options{DataDir: dir})
+		defer s.Close()
+		var info api.ServerInfo
+		if err := json.NewDecoder(serve(t, s, "GET", "/api/v1/info", "").Body).Decode(&info); err != nil {
+			t.Fatal(err)
+		}
+		return info.InstanceID
+	}
+	dir := t.TempDir()
+	first := read(dir)
+	if len(first) != 32 || strings.Trim(first, "0123456789abcdef") != "" {
+		t.Fatalf("instance id = %q, want 32 lowercase hex digits", first)
+	}
+	if again := read(dir); again != first {
+		t.Fatalf("instance id changed across restarts: %q then %q", first, again)
+	}
+	if other := read(t.TempDir()); other == first {
+		t.Fatal("two data dirs share an instance id")
+	}
+}

@@ -129,3 +129,10 @@ func (db *DB) DeleteTaskRun(ctx context.Context, name string) error {
 	_, err := db.w.ExecContext(ctx, `DELETE FROM task_run WHERE name = ?`, name)
 	return err
 }
+
+// InstanceID names this server's data; see migration 0012.
+func (db *DB) InstanceID(ctx context.Context) (string, error) {
+	var id string
+	err := db.r.QueryRowContext(ctx, `SELECT id FROM instance`).Scan(&id)
+	return id, err
+}

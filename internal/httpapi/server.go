@@ -23,7 +23,9 @@ type Config struct {
 	// Settings is required.
 	Settings *settings.Service
 	Version  string
-	Log      *slog.Logger
+	// InstanceID is served by /info; see api.ServerInfo.
+	InstanceID string
+	Log        *slog.Logger
 
 	// LocalUser, when set, puts the API in embedded mode: no login, every
 	// request acts as this user. Only for in-process transports.

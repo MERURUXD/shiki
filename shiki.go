@@ -115,7 +115,11 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		s.backups.SetSchedule(set.BackupInterval(), set.BackupKeep)
 		s.updates.SetEvery(set.LibraryUpdateInterval())
 	})
-	cfg := httpapi.Config{DB: db, Settings: s.settings, Version: Version, Log: log, Sources: s.sources, Backups: s.backups,
+	instance, err := db.InstanceID(ctx)
+	if err != nil {
+		return fail(err)
+	}
+	cfg := httpapi.Config{DB: db, InstanceID: instance, Settings: s.settings, Version: Version, Log: log, Sources: s.sources, Backups: s.backups,
 		Tracking: tracking.New(db, log, trackers()...)}
 	if opts.Embedded {
 		u, err := db.EnsureLocalUser(ctx)
