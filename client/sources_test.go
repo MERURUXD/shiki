@@ -402,7 +402,7 @@ func TestLibraryUpdateOverAPI(t *testing.T) {
 		j = must[api.Job](t)(reader.Job(ctx, j.ID))
 	}
 	var res api.LibraryUpdateResult
-	if err := json.Unmarshal(j.Result, &res); err != nil || j.State != api.JobSucceeded || res.Refreshed != 1 || j.Kind != "library.update" {
+	if err := json.Unmarshal(j.Result, &res); err != nil || j.State != api.JobSucceeded || res.Refreshed != 1 || res.NewChapters != 0 || j.Kind != "library.update" {
 		t.Fatalf("job = %+v, %+v, %v", j, res, err)
 	}
 	if d := must[api.MangaDetail](t)(reader.Manga(ctx, page.Manga[0].ID)); len(d.Chapters) != 2 {

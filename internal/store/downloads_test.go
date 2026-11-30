@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"testing"
 
@@ -154,5 +155,30 @@ func TestMergeMovesDownloads(t *testing.T) {
 	chs = chaptersByURL(t, f.db, f.manga)
 	if d, err := f.db.Download(ctx, chs["new/2"].ID); err != nil || d.State != DownloadQueued {
 		t.Fatalf("running download after transfer = %+v, %v", d, err)
+	}
+}
+
+// TestMergeWithDownloadsOnBoth: a finished download wins over one that is
+// not, whichever side it is on.
+func TestMergeWithDownloadsOnBoth(t *testing.T) {
+	ctx := context.Background()
+	for _, doneOnFrom := range []bool{true, false} {
+		f := newFixture(t)
+		from, to := f.chapters[0], f.chapters[1]
+		f.db.EnqueueDownloads(ctx, []model.ChapterID{from, to})
+		done := map[bool]model.ChapterID{true: from, false: to}[doneOnFrom]
+		f.db.StartDownload(ctx, done)
+		f.db.FinishDownload(ctx, done, "done.cbz", 2, 20)
+		err := f.db.tx(ctx, func(tx *sql.Tx) error { return mergeChapter(ctx, tx, int64(from), int64(to)) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := f.db.Download(ctx, to)
+		if err != nil || d.State != DownloadDone || d.File != "done.cbz" {
+			t.Fatalf("done on from=%v: %+v, %v", doneOnFrom, d, err)
+		}
+		if _, err := f.db.Download(ctx, from); !errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("from kept its download: %v", err)
+		}
 	}
 }

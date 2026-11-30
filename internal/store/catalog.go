@@ -155,9 +155,10 @@ func getManga(ctx context.Context, q querier, id model.MangaID) (model.Manga, er
 type SyncResult struct {
 	IDs         []model.ChapterID // per input chapter
 	Added       int
-	Missing     int // newly marked missing
-	Transferred int // new chapters that took over a missing chapter's user data
-	Ambiguous   int // new chapters whose possible predecessor was not unique
+	Missing     int  // newly marked missing
+	Transferred int  // new chapters that took over a missing chapter's user data
+	Ambiguous   int  // new chapters whose possible predecessor was not unique
+	First       bool // the manga had no chapters before: none of them is news
 }
 
 // SyncChapters makes the stored chapter list of a manga match a fresh one
@@ -178,6 +179,7 @@ func (db *DB) SyncChapters(ctx context.Context, manga model.MangaID, chapters []
 		if err != nil {
 			return err
 		}
+		res.First = len(existing) == 0
 		if len(chapters) == 0 {
 			for _, e := range existing {
 				if !e.missing {
