@@ -110,7 +110,11 @@ func (h *Handler) UpdateEveryLibrary(ctx context.Context, ids []model.MangaID) (
 		if err := s.DB.SetLibraryUpdated(ctx, time.Now()); err != nil {
 			return nil, err
 		}
-		return updateResult(rep, 0), nil
+		// Every user sees this job, and the manga are all users' libraries
+		// together: which failed is for the log, not for each user.
+		out := updateResult(rep, 0)
+		out.Failed = []api.LibraryUpdateFailure{}
+		return out, nil
 	})
 	if err == nil && j.State != jobs.Succeeded {
 		err = errors.New(j.Err)
@@ -120,7 +124,7 @@ func (h *Handler) UpdateEveryLibrary(ctx context.Context, ids []model.MangaID) (
 
 func updateResult(rep sources.UpdateReport, skipped int) api.LibraryUpdateResult {
 	out := api.LibraryUpdateResult{Refreshed: rep.Refreshed, NewChapters: rep.NewChapters, Skipped: skipped,
-		Unavailable: rep.Unavailable, Failed: make([]api.LibraryUpdateFailure, len(rep.Failed))}
+		Unavailable: rep.Unavailable, FailedCount: len(rep.Failed), Failed: make([]api.LibraryUpdateFailure, len(rep.Failed))}
 	for i, f := range rep.Failed {
 		out.Failed[i] = api.LibraryUpdateFailure{MangaID: int64(f.Manga.ID), Title: f.Manga.Title, Error: f.Err}
 	}

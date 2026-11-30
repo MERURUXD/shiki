@@ -578,7 +578,7 @@ func TestScheduledUpdateIsShared(t *testing.T) {
 	}
 	var res api.LibraryUpdateResult
 	if err := json.Unmarshal(end.Result, &res); err != nil || end.State != api.JobSucceeded || !end.Shared ||
-		end.Kind != "library.update" || res.Refreshed != 1 {
+		end.Kind != "library.update" || res.Refreshed != 1 || res.Failed == nil || len(res.Failed) != res.FailedCount {
 		t.Fatalf("shared job = %+v, %+v, %v", end, res, err)
 	}
 	if r := <-done; r.err != nil || r.rep.Refreshed != 1 {
