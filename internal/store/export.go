@@ -32,8 +32,16 @@ type ExportManga struct {
 	AddedAt     time.Time
 	Categories  []model.CategoryID
 	Chapters    []ExportChapter
+	Tracks      []ExportTrack // by tracker
 	Meta        map[string]string
 	Residue     []byte
+}
+
+// ExportTrack is a track record with the backup entry it was imported
+// from, if any.
+type ExportTrack struct {
+	model.Track
+	Backup []byte
 }
 
 type ExportChapter struct {
@@ -45,8 +53,8 @@ type ExportChapter struct {
 	Residue      []byte
 }
 
-// ExportUser collects the user's library, the manga they have read or kept
-// imported data for, and all of their categories and meta.
+// ExportUser collects the user's library, the manga they have read, track
+// or kept imported data for, and all of their categories and meta.
 func (db *DB) ExportUser(ctx context.Context, uid model.UserID) (*UserExport, error) {
 	tx, err := db.r.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -103,6 +111,7 @@ func exportedMangaIDs(ctx context.Context, q querier, uid model.UserID) ([]model
 		SELECT manga_id FROM library_entry WHERE user_id = ?1
 		UNION SELECT c.manga_id FROM chapter_state s JOIN chapter c ON c.id = s.chapter_id WHERE s.user_id = ?1
 		UNION SELECT manga_id FROM manga_residue WHERE user_id = ?1
+		UNION SELECT manga_id FROM track WHERE user_id = ?1
 		ORDER BY 1`, uid)
 	if err != nil {
 		return nil, err
@@ -159,6 +168,9 @@ func exportManga(ctx context.Context, tx *sql.Tx, uid model.UserID, id model.Man
 		return m, err
 	}
 	m.Meta = meta[metaTarget{model.MetaManga, int64(id)}]
+	if m.Tracks, err = exportTracks(ctx, tx, uid, id); err != nil {
+		return m, err
+	}
 
 	chapters, err := listChapters(ctx, tx, id)
 	if err != nil {
@@ -176,6 +188,27 @@ func exportManga(ctx context.Context, tx *sql.Tx, uid model.UserID, id model.Man
 		m.Chapters = append(m.Chapters, ec)
 	}
 	return m, nil
+}
+
+func exportTracks(ctx context.Context, q querier, uid model.UserID, manga model.MangaID) ([]ExportTrack, error) {
+	rows, err := q.QueryContext(ctx, `SELECT `+trackColumns+`, backup FROM track
+		WHERE user_id = ? AND manga_id = ? ORDER BY tracker`, uid, manga)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ExportTrack
+	for rows.Next() {
+		var t ExportTrack
+		var started, finished sql.NullInt64
+		if err := rows.Scan(&t.ID, &t.UserID, &t.MangaID, &t.Tracker, &t.RemoteID, &t.LibraryID, &t.Title, &t.URL, &t.Status,
+			&t.LastChapterRead, &t.TotalChapters, &t.Score, &started, &finished, &t.Private, &t.Backup); err != nil {
+			return nil, err
+		}
+		t.StartedAt, t.FinishedAt = fromNullMillis(started), fromNullMillis(finished)
+		out = append(out, t)
+	}
+	return out, rows.Err()
 }
 
 type exportState struct {

@@ -96,8 +96,18 @@ type ImportManga struct {
 	AddedAt    time.Time
 	Categories []model.CategoryID
 	Chapters   []ImportChapter
+	Tracks     []ImportTrack
 	Meta       map[string]string
 	Residue    []byte
+}
+
+// ImportTrack is a track record from a backup, with the entry it was read
+// from. A record the user already has for the manga on the tracker wins,
+// as in Mihon's restore: only a higher last chapter read is taken from the
+// backup.
+type ImportTrack struct {
+	model.Track
+	Backup []byte
 }
 
 type ImportChapter struct {
@@ -181,6 +191,11 @@ func (db *DB) ImportManga(ctx context.Context, uid model.UserID, src model.Sourc
 				return fmt.Errorf("chapter %q: %w", c.Info.URL, err)
 			}
 		}
+		for _, t := range m.Tracks {
+			if err := importTrack(ctx, tx, uid, mid, t); err != nil {
+				return fmt.Errorf("track on %d: %w", t.Tracker, err)
+			}
+		}
 		if err := setMetaTx(ctx, tx, uid, model.MetaManga, int64(mid), m.Meta); err != nil {
 			return err
 		}
@@ -192,6 +207,21 @@ func (db *DB) ImportManga(ctx context.Context, uid model.UserID, src model.Sourc
 		return nil
 	})
 	return mid, err
+}
+
+// importTrack adds the record, or merges it into the user's existing one.
+// An existing record bound to the same entry that has no backup entry yet
+// takes this one, so its unknown fields reach the next export.
+func importTrack(ctx context.Context, tx *sql.Tx, uid model.UserID, mid model.MangaID, t ImportTrack) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO track (user_id, manga_id, tracker, remote_id, library_id, title, url,
+			status, last_chapter_read, total_chapters, score, started_at, finished_at, private, backup)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (user_id, manga_id, tracker) DO UPDATE SET
+			last_chapter_read = max(last_chapter_read, excluded.last_chapter_read),
+			backup = iif(backup IS NULL AND remote_id = excluded.remote_id, excluded.backup, backup)`,
+		uid, mid, t.Tracker, t.RemoteID, t.LibraryID, t.Title, t.URL, t.Status, t.LastChapterRead,
+		t.TotalChapters, t.Score, nullMillis(t.StartedAt), nullMillis(t.FinishedAt), t.Private, nilIfEmpty(t.Backup))
+	return err
 }
 
 // chapterImport holds the per-chapter statements, prepared once per manga:

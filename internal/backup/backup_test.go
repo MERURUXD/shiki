@@ -22,8 +22,8 @@ const (
 )
 
 var (
-	tracking = []byte{0x92, 0x01, 0x04, 0x08, 0x02, 0x10, 0x07} // field 18: a tracker record
-	prefs    = []byte{0xc2, 0x06, 0x02, 0x0a, 0x00}             // field 104
+	unboundEntry = []byte{0x92, 0x01, 0x04, 0x08, 0x02, 0x10, 0x07} // field 18: an AniList entry bound to nothing
+	prefs        = []byte{0xc2, 0x06, 0x02, 0x0a, 0x00}             // field 104
 )
 
 // fictionalBackup is a made-up backup touching every mapped field.
@@ -42,7 +42,7 @@ func fictionalBackup() *mihon.Backup {
 				Description: "Made up.", Genres: []string{"热血", "冒险"}, Status: 1, ThumbnailURL: "https://img.invalid/f.jpg",
 				DateAdded: 1690000000000, Categories: []int64{1, 5}, Favorite: true, Initialized: true,
 				Meta:    map[string]string{"sukimi.reader.mode": "webtoon"},
-				Unknown: tracking,
+				Unknown: unboundEntry,
 				Chapters: []mihon.Chapter{
 					{URL: "fiction/chapter/a", Name: "第1话", Read: true, LastPageRead: 17, DateFetch: 1690000001000,
 						DateUpload: 1680000000000, ChapterNumber: 1, SourceOrder: 1, Meta: map[string]string{"sukimi.pageBookmarks.1": "3"}},
@@ -266,7 +266,7 @@ func TestUsersImportIndependently(t *testing.T) {
 		t.Errorf("bob's chapter = %+v", c)
 	}
 	alice := byKey(e.mustExport(t, e.alice))[[2]any{int64(copyID), "/comic/fiction"}]
-	if !bytes.Equal(alice.Unknown, tracking) {
+	if !bytes.Equal(alice.Unknown, unboundEntry) {
 		t.Error("alice's residue changed by bob's import")
 	}
 }

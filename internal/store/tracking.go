@@ -134,7 +134,8 @@ func (db *DB) Track(ctx context.Context, uid model.UserID, id model.TrackID) (mo
 }
 
 // SaveTrack stores t as the user's only record of its manga on its
-// tracker, replacing an earlier one, and returns it with its id.
+// tracker, replacing an earlier one, and returns it with its id. The
+// imported backup entry is kept unless t is bound to another entry.
 func (db *DB) SaveTrack(ctx context.Context, t model.Track) (model.Track, error) {
 	err := db.tx(ctx, func(tx *sql.Tx) error {
 		var one int
@@ -152,7 +153,8 @@ func (db *DB) SaveTrack(ctx context.Context, t model.Track) (model.Track, error)
 				library_id = excluded.library_id, title = excluded.title, url = excluded.url,
 				status = excluded.status, last_chapter_read = excluded.last_chapter_read,
 				total_chapters = excluded.total_chapters, score = excluded.score,
-				started_at = excluded.started_at, finished_at = excluded.finished_at, private = excluded.private
+				started_at = excluded.started_at, finished_at = excluded.finished_at, private = excluded.private,
+				backup = iif(remote_id = excluded.remote_id, backup, NULL)
 			RETURNING id`,
 			t.UserID, t.MangaID, t.Tracker, t.RemoteID, t.LibraryID, t.Title, t.URL, t.Status, t.LastChapterRead,
 			t.TotalChapters, t.Score, nullMillis(t.StartedAt), nullMillis(t.FinishedAt), t.Private).Scan(&t.ID)
@@ -175,9 +177,9 @@ func (db *DB) DeleteTrack(ctx context.Context, uid model.UserID, id model.TrackI
 // copyTracks gives manga to the user's records of manga from on trackers
 // to has none on yet.
 const copyTracks = `INSERT OR IGNORE INTO track (user_id, manga_id, tracker, remote_id, library_id, title, url,
-		status, last_chapter_read, total_chapters, score, started_at, finished_at, private)
+		status, last_chapter_read, total_chapters, score, started_at, finished_at, private, backup)
 	SELECT user_id, ?3, tracker, remote_id, library_id, title, url,
-		status, last_chapter_read, total_chapters, score, started_at, finished_at, private
+		status, last_chapter_read, total_chapters, score, started_at, finished_at, private, backup
 	FROM track WHERE user_id = ?1 AND manga_id = ?2`
 
 // ReadProgress is how far a user has read a manga.

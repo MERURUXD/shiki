@@ -99,10 +99,13 @@ func Import(ctx context.Context, db *store.DB, uid model.UserID, b *mihon.Backup
 			}
 			sources[m.Source] = src
 		}
-		in, orphans, unknownCats := toImport(m, byOrder, catIDs)
-		rep.OrphanHistory += orphans
-		rep.UnknownCategory += unknownCats
-		if _, err := db.ImportManga(ctx, uid, src, in); err != nil {
+		in, orphans, unknownCats, err := toImport(m, byOrder, catIDs)
+		if err == nil {
+			rep.OrphanHistory += orphans
+			rep.UnknownCategory += unknownCats
+			_, err = db.ImportManga(ctx, uid, src, in)
+		}
+		if err != nil {
 			rep.Failed = append(rep.Failed, Failure{Title: m.Title, URL: m.URL, Err: err.Error()})
 		} else {
 			rep.Manga++
@@ -133,7 +136,11 @@ func globalMeta(kv map[string]string) map[model.MetaKey]string {
 	return out
 }
 
-func toImport(m mihon.Manga, byOrder map[int64]string, catIDs map[string]model.CategoryID) (in store.ImportManga, orphanHistory, unknownCats int) {
+func toImport(m mihon.Manga, byOrder map[int64]string, catIDs map[string]model.CategoryID) (in store.ImportManga, orphanHistory, unknownCats int, err error) {
+	tracks, residue, err := splitTracks(m.Unknown)
+	if err != nil {
+		return in, 0, 0, err
+	}
 	in = store.ImportManga{
 		Info: model.MangaInfo{
 			URL: m.URL, Title: m.Title, Author: m.Author, Artist: m.Artist, Description: m.Description,
@@ -141,8 +148,9 @@ func toImport(m mihon.Manga, byOrder map[int64]string, catIDs map[string]model.C
 		},
 		InLibrary: m.Favorite,
 		AddedAt:   millis(m.DateAdded),
+		Tracks:    tracks,
 		Meta:      m.Meta,
-		Residue:   m.Unknown,
+		Residue:   residue,
 	}
 	for _, order := range m.Categories {
 		id, ok := catIDs[byOrder[order]]
@@ -177,7 +185,7 @@ func toImport(m mihon.Manga, byOrder map[int64]string, catIDs map[string]model.C
 			Residue:      c.Unknown,
 		})
 	}
-	return in, len(history), unknownCats
+	return in, len(history), unknownCats, nil
 }
 
 func millis(ms int64) time.Time {
@@ -216,10 +224,14 @@ func Export(ctx context.Context, db *store.DB, uid model.UserID) (*mihon.Backup,
 			seen[m.MihonSource] = true
 			b.Sources = append(b.Sources, mihon.Source{Name: m.SourceName, SourceID: m.MihonSource})
 		}
+		unknown, err := joinTracks(m.Residue, m.Tracks)
+		if err != nil {
+			return nil, rep, fmt.Errorf("backup: manga %q: %w", m.Title, err)
+		}
 		bm := mihon.Manga{
 			Source: m.MihonSource, URL: m.URL, Title: m.Title, Artist: m.Artist, Author: m.Author,
 			Description: m.Description, Genres: m.Genres, Status: int32(m.Status), ThumbnailURL: m.ThumbnailURL,
-			Favorite: m.InLibrary, Initialized: m.Initialized, Meta: m.Meta, Unknown: m.Residue,
+			Favorite: m.InLibrary, Initialized: m.Initialized, Meta: m.Meta, Unknown: unknown,
 		}
 		if m.InLibrary {
 			bm.DateAdded = m.AddedAt.UnixMilli()
