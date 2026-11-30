@@ -11,6 +11,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/events"
 	"github.com/MERURUXD/shiki/internal/jobs"
 	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/snapshot"
 	"github.com/MERURUXD/shiki/internal/sources"
 	"github.com/MERURUXD/shiki/internal/store"
 )
@@ -31,6 +32,8 @@ type Config struct {
 
 	// Sources serves source plugins; nil disables browsing and plugins.
 	Sources *sources.Manager
+	// Backups makes full server backups; nil disables them.
+	Backups *snapshot.Manager
 
 	AccessTTL  time.Duration // default 15 minutes
 	RefreshTTL time.Duration // default 30 days
@@ -107,6 +110,7 @@ func New(cfg Config) *Handler {
 	s.backupRoutes(user)
 	s.updateRoutes(user)
 	s.statsRoutes(user)
+	s.serverBackupRoutes(admin)
 	s.sourceRoutes(user, admin)
 	s.downloadRoutes(user, admin)
 

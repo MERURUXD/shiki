@@ -1,0 +1,90 @@
+package httpapi
+
+import (
+	"fmt"
+	"net/http"
+
+	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/snapshot"
+)
+
+// Full server backups hold every account's password hash, so only admins
+// see them. Restoring one is done offline (shiki restore).
+func (s *server) serverBackupRoutes(admin route) {
+	admin("GET /api/v1/server-backups", s.listServerBackups)
+	admin("POST /api/v1/server-backups", s.createServerBackup)
+	admin("GET /api/v1/server-backups/{name}", s.downloadServerBackup)
+	admin("DELETE /api/v1/server-backups/{name}", s.deleteServerBackup)
+}
+
+func (s *server) backups() (*snapshot.Manager, error) {
+	if s.Backups == nil {
+		return nil, fmt.Errorf("%w: this server makes no server backups", model.ErrUnavailable)
+	}
+	return s.Backups, nil
+}
+
+func toAPIServerBackup(b snapshot.Backup) api.ServerBackup {
+	return api.ServerBackup{Name: b.Name, Size: b.Size, CreatedAt: b.CreatedAt, Auto: b.Auto}
+}
+
+func (s *server) listServerBackups(w http.ResponseWriter, r *http.Request) error {
+	m, err := s.backups()
+	if err != nil {
+		return err
+	}
+	all, err := m.List()
+	if err != nil {
+		return err
+	}
+	out := make([]api.ServerBackup, len(all))
+	for i, b := range all {
+		out[i] = toAPIServerBackup(b)
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+func (s *server) createServerBackup(w http.ResponseWriter, r *http.Request) error {
+	m, err := s.backups()
+	if err != nil {
+		return err
+	}
+	b, err := m.Create(r.Context())
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusCreated, toAPIServerBackup(b))
+	return nil
+}
+
+func (s *server) downloadServerBackup(w http.ResponseWriter, r *http.Request) error {
+	m, err := s.backups()
+	if err != nil {
+		return err
+	}
+	f, b, err := m.Open(r.PathValue("name"))
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := w.Header()
+	h.Set("Content-Type", "application/zip")
+	h.Set("Content-Disposition", `attachment; filename="`+b.Name+`"`)
+	h.Set("Cache-Control", "no-store")
+	http.ServeContent(w, r, "", b.CreatedAt, f)
+	return nil
+}
+
+func (s *server) deleteServerBackup(w http.ResponseWriter, r *http.Request) error {
+	m, err := s.backups()
+	if err != nil {
+		return err
+	}
+	if err := m.Delete(r.PathValue("name")); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}

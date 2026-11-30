@@ -15,11 +15,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/MERURUXD/shiki/internal/fsutil"
 	"github.com/MERURUXD/shiki/internal/httpapi"
 	"github.com/MERURUXD/shiki/internal/images"
 	"github.com/MERURUXD/shiki/internal/plugin"
+	"github.com/MERURUXD/shiki/internal/snapshot"
 	"github.com/MERURUXD/shiki/internal/sources"
 	"github.com/MERURUXD/shiki/internal/store"
 )
@@ -41,6 +43,12 @@ type Options struct {
 	// ImageCacheSize caps the image cache in bytes; zero means 1 GiB.
 	ImageCacheSize int64
 
+	// BackupEvery makes a full server backup in DataDir/backups on that
+	// schedule; zero, the default, makes none unless an admin asks.
+	BackupEvery time.Duration
+	// BackupKeep is how many scheduled backups to keep; zero means 7.
+	BackupKeep int
+
 	Log *slog.Logger
 }
 
@@ -49,6 +57,7 @@ type Server struct {
 	db      *store.DB
 	plugins *plugin.Runtime
 	sources *sources.Manager
+	backups *snapshot.Manager
 	api     *httpapi.Handler
 }
 
@@ -89,12 +98,18 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	if err != nil {
 		return fail(err)
 	}
-	s.sources, err = sources.New(sources.Config{DB: db, Runtime: s.plugins, Dir: filepath.Join(opts.DataDir, "plugins"), Images: cache,
+	pluginDir := filepath.Join(opts.DataDir, "plugins")
+	s.sources, err = sources.New(sources.Config{DB: db, Runtime: s.plugins, Dir: pluginDir, Images: cache,
 		Downloads: filepath.Join(opts.DataDir, "downloads"), Log: log})
 	if err != nil {
 		return fail(err)
 	}
-	cfg := httpapi.Config{DB: db, Version: Version, Log: log, Sources: s.sources}
+	s.backups, err = snapshot.New(snapshot.Config{Source: snapshot.Source{DB: db, PluginDir: pluginDir, Version: Version},
+		Dir: filepath.Join(opts.DataDir, "backups"), Every: opts.BackupEvery, Keep: opts.BackupKeep, Log: log})
+	if err != nil {
+		return fail(err)
+	}
+	cfg := httpapi.Config{DB: db, Version: Version, Log: log, Sources: s.sources, Backups: s.backups}
 	if opts.Embedded {
 		u, err := db.EnsureLocalUser(ctx)
 		if err != nil {
@@ -153,6 +168,9 @@ func (s *Server) CloseStreams() { s.api.CloseStreams() }
 func (s *Server) Close() error {
 	if s.api != nil {
 		s.api.Close()
+	}
+	if s.backups != nil {
+		s.backups.Close()
 	}
 	if s.sources != nil {
 		s.sources.Close()

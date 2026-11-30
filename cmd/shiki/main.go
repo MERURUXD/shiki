@@ -1,4 +1,7 @@
 // Command shiki runs Shiki as a standalone server.
+//
+//	shiki [flags]                     serve
+//	shiki restore -data DIR ARCHIVE   put a server backup back, offline
 package main
 
 import (
@@ -12,22 +15,50 @@ import (
 	"time"
 
 	"github.com/MERURUXD/shiki"
+	"github.com/MERURUXD/shiki/internal/snapshot"
 )
 
 func main() {
+	run := serve
+	if len(os.Args) > 1 && os.Args[1] == "restore" {
+		run = restore
+	}
 	if err := run(); err != nil {
 		slog.Error("shiki exited", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
+// restore runs with the server stopped: it moves the data directory
+// aside and unpacks the archive in its place.
+func restore() error {
+	fs := flag.NewFlagSet("restore", flag.ExitOnError)
+	dataDir := fs.String("data", "data", "data directory to restore into")
+	fs.Parse(os.Args[2:])
+	if fs.NArg() != 1 {
+		return errors.New("usage: shiki restore -data DIR ARCHIVE")
+	}
+	aside, err := snapshot.Restore(context.Background(), fs.Arg(0), *dataDir)
+	if err != nil {
+		return err
+	}
+	if aside != "" {
+		slog.Info("previous data directory kept", "path", aside)
+	}
+	slog.Info("server backup restored; downloads and the image cache start empty", "data", *dataDir)
+	return nil
+}
+
+func serve() error {
 	addr := flag.String("listen", "127.0.0.1:4580", "HTTP listen address")
 	dataDir := flag.String("data", "data", "data directory")
 	cacheMB := flag.Int64("image-cache-mb", 1024, "image cache size in MiB")
+	backupEvery := flag.Duration("backup-every", 0, "make a full server backup this often, e.g. 24h; 0 for none")
+	backupKeep := flag.Int("backup-keep", 7, "scheduled server backups to keep")
 	flag.Parse()
 
-	srv, err := shiki.New(context.Background(), shiki.Options{DataDir: *dataDir, ImageCacheSize: *cacheMB << 20})
+	srv, err := shiki.New(context.Background(), shiki.Options{DataDir: *dataDir, ImageCacheSize: *cacheMB << 20,
+		BackupEvery: *backupEvery, BackupKeep: *backupKeep})
 	if err != nil {
 		return err
 	}

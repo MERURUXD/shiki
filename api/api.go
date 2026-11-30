@@ -320,6 +320,16 @@ type HistoryPage struct {
 	Next    string         `json:"next"`
 }
 
+// ServerBackup is a full server backup: database and plugin modules,
+// with password hashes and secret source settings but no login sessions.
+// Admins only.
+type ServerBackup struct {
+	Name      string    `json:"name"`
+	Size      int64     `json:"size"`
+	CreatedAt time.Time `json:"createdAt"`
+	Auto      bool      `json:"auto"` // made on schedule and pruned by it
+}
+
 // ReadingSession is a stretch of reading one chapter. A client reports a
 // session under its start time and may send it again as it grows; the
 // longest duration is kept.

@@ -535,3 +535,30 @@ func (c *Client) Stats(ctx context.Context, q StatsQuery) (api.Stats, error) {
 	var out api.Stats
 	return out, c.get(ctx, "/api/v1/stats?"+v.Encode(), &out)
 }
+
+// Admin: full server backups.
+
+func (c *Client) ServerBackups(ctx context.Context) ([]api.ServerBackup, error) {
+	var v []api.ServerBackup
+	return v, c.get(ctx, "/api/v1/server-backups", &v)
+}
+
+func (c *Client) CreateServerBackup(ctx context.Context) (api.ServerBackup, error) {
+	var v api.ServerBackup
+	return v, c.call(ctx, "POST", "/api/v1/server-backups", body{}, &v)
+}
+
+// DownloadServerBackup writes a backup to w.
+func (c *Client) DownloadServerBackup(ctx context.Context, name string, w io.Writer) error {
+	resp, err := c.stream(ctx, "/api/v1/server-backups/"+url.PathEscape(name))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, err = io.Copy(w, resp.Body)
+	return err
+}
+
+func (c *Client) DeleteServerBackup(ctx context.Context, name string) error {
+	return c.call(ctx, "DELETE", "/api/v1/server-backups/"+url.PathEscape(name), body{}, nil)
+}
