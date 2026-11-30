@@ -111,3 +111,29 @@ func TestMigrateManga(t *testing.T) {
 		t.Fatal("bob lost his state")
 	}
 }
+
+// TestMigrateKeepsSkippedChaptersUnread: an old chapter the user left
+// unread keeps its counterpart unread, even below the last chapter read.
+func TestMigrateKeepsSkippedChaptersUnread(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	f.db.SyncChapters(ctx, f.manga, []model.ChapterInfo{
+		{URL: "fiction/1", Name: "1", Number: 1}, {URL: "fiction/2", Name: "2", Number: 2}, {URL: "fiction/3", Name: "3", Number: 3},
+	})
+	old := chaptersByURL(t, f.db, f.manga)
+	f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{old["fiction/1"].ID, old["fiction/3"].ID}, StatePatch{Read: ptr(true)})
+	src, _ := f.db.UpsertSource(ctx, model.Source{Key: "other", Kind: model.SourcePlugin, Name: "Other"})
+	ms, _ := f.db.AddBrowsedManga(ctx, src, []model.MangaInfo{{URL: "/o", Title: "Fiction"}})
+	f.db.SyncChapters(ctx, ms[0].ID, []model.ChapterInfo{
+		{URL: "o/1", Name: "1", Number: 1}, {URL: "o/2", Name: "2", Number: 2}, {URL: "o/2.5", Name: "2.5", Number: 2.5}, {URL: "o/3", Name: "3", Number: 3},
+	})
+	res, err := f.db.MigrateManga(ctx, f.alice, f.manga, ms[0].ID, false)
+	if err != nil || res != (MigrateResult{Matched: 2, MarkedRead: 1}) {
+		t.Fatalf("migrate = %+v, %v", res, err)
+	}
+	chs := chaptersByURL(t, f.db, ms[0].ID)
+	st, _ := f.db.ChapterStates(ctx, f.alice, ms[0].ID)
+	if !st[chs["o/1"].ID].Read || st[chs["o/2"].ID].Read || !st[chs["o/2.5"].ID].Read || !st[chs["o/3"].ID].Read {
+		t.Fatalf("states = %+v", st)
+	}
+}

@@ -29,7 +29,8 @@ type MigrateResult struct {
 // Chapters match by number, never by an unknown (negative) one. A matched
 // target chapter takes read and bookmark (or), page and last read time
 // (max), chapter meta and backup residue it does not have yet; unmatched
-// target chapters up to the highest number read are marked read. Reading
+// target chapters up to the highest number read are marked read, unless
+// the old manga has that number too and the user left it unread. Reading
 // events move to the matched chapter so that statistics count them once.
 // The target joins the library, in from's categories, with the date of the
 // migration, so its chapters do not show as updates. Running it twice
@@ -52,9 +53,11 @@ func (db *DB) MigrateManga(ctx context.Context, uid model.UserID, from, to model
 		if len(target) == 0 {
 			return fmt.Errorf("%w: manga %d has no chapters to migrate to", model.ErrInvalid, to)
 		}
-		byNumber := map[float64][]migrChapter{}
+		byNumber := map[float64][]migrChapter{} // old chapters with data
+		known := map[float64]bool{}             // every old number, with data or not
 		maxRead := -1.0
 		for _, c := range old {
+			known[c.number] = true
 			if c.number >= 0 && c.hasData {
 				byNumber[c.number] = append(byNumber[c.number], c)
 			}
@@ -70,7 +73,9 @@ func (db *DB) MigrateManga(ctx context.Context, uid model.UserID, from, to model
 			}
 			matches := byNumber[c.number]
 			if len(matches) == 0 {
-				if c.number <= maxRead && !c.read {
+				// A chapter the old manga has but the user skipped stays
+				// unread; only chapters it never had are filled in.
+				if !known[c.number] && c.number <= maxRead && !c.read {
 					if _, err := tx.ExecContext(ctx, `INSERT INTO chapter_state (user_id, chapter_id, read, updated_at) VALUES (?1, ?2, 1, ?3)
 						ON CONFLICT (user_id, chapter_id) DO UPDATE SET read = 1, updated_at = ?3`, uid, c.id, t); err != nil {
 						return err
