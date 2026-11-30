@@ -15,26 +15,12 @@ import (
 // lets in. Either way the skip rules apply, and skipped counts the manga
 // they left out.
 func (u User) UpdateTargets(items []store.LibraryItem, cats []model.Category, category *model.CategoryID) (ids []model.MangaID, skipped int) {
-	mode := map[model.CategoryID]model.Inclusion{0: u.UpdateDefaultCategory}
-	for _, c := range cats {
-		mode[c.ID] = c.InUpdate
-	}
-	anyIncluded := false
-	for _, m := range mode {
-		anyIncluded = anyIncluded || m == model.InclusionInclude
-	}
-	has := func(in []model.CategoryID, m model.Inclusion) bool {
-		return slices.ContainsFunc(in, func(id model.CategoryID) bool { return mode[id] == m })
-	}
+	included := inclusion(u.UpdateDefaultCategory, cats, func(c model.Category) model.Inclusion { return c.InUpdate })
 	for _, it := range items {
-		in := it.Categories
-		if len(in) == 0 {
-			in = []model.CategoryID{0}
-		}
 		switch {
-		case category != nil && !slices.Contains(in, *category):
+		case category != nil && !slices.Contains(orDefault(it.Categories), *category):
 			continue
-		case category == nil && (anyIncluded && !has(in, model.InclusionInclude) || has(in, model.InclusionExclude)):
+		case category == nil && !included(it.Categories):
 			continue
 		}
 		read := it.ChapterCount - it.UnreadCount
@@ -47,6 +33,35 @@ func (u User) UpdateTargets(items []store.LibraryItem, cats []model.Category, ca
 		ids = append(ids, it.MangaID)
 	}
 	return ids, skipped
+}
+
+// inclusion returns whether manga in the given categories take part in
+// something by the categories' inclusion for it (mode), def being the
+// inclusion of the default category: if any category is included, only
+// manga in an included one do, and manga in an excluded one never do.
+func inclusion(def model.Inclusion, cats []model.Category, mode func(model.Category) model.Inclusion) func([]model.CategoryID) bool {
+	modes := map[model.CategoryID]model.Inclusion{0: def}
+	for _, c := range cats {
+		modes[c.ID] = mode(c)
+	}
+	anyIncluded := false
+	for _, m := range modes {
+		anyIncluded = anyIncluded || m == model.InclusionInclude
+	}
+	return func(in []model.CategoryID) bool {
+		has := func(m model.Inclusion) bool {
+			return slices.ContainsFunc(orDefault(in), func(id model.CategoryID) bool { return modes[id] == m })
+		}
+		return !has(model.InclusionExclude) && (!anyIncluded || has(model.InclusionInclude))
+	}
+}
+
+// orDefault puts manga in no category in the default one, 0.
+func orDefault(cats []model.CategoryID) []model.CategoryID {
+	if len(cats) == 0 {
+		return []model.CategoryID{0}
+	}
+	return cats
 }
 
 // LibraryUpdateTargets picks what a library update of the user's library,

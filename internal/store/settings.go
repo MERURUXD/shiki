@@ -79,7 +79,16 @@ func querySettings(ctx context.Context, q querier, query string, args ...any) (m
 
 // UserIDs lists every user, the embedded mode's local user included.
 func (db *DB) UserIDs(ctx context.Context) ([]model.UserID, error) {
-	rows, err := db.r.QueryContext(ctx, `SELECT id FROM users ORDER BY id`)
+	return db.userIDs(ctx, `SELECT id FROM users ORDER BY id`)
+}
+
+// Followers lists the users who have the manga in their library.
+func (db *DB) Followers(ctx context.Context, manga model.MangaID) ([]model.UserID, error) {
+	return db.userIDs(ctx, `SELECT user_id FROM library_entry WHERE manga_id = ? ORDER BY user_id`, manga)
+}
+
+func (db *DB) userIDs(ctx context.Context, query string, args ...any) ([]model.UserID, error) {
+	rows, err := db.r.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

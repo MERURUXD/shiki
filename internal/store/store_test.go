@@ -200,37 +200,13 @@ func TestUpgradeKeepsData(t *testing.T) {
 // their backup entry.
 func TestUpgradeKeepsTracks(t *testing.T) {
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "shiki.db")
-	ms, err := loadMigrations()
-	if err != nil {
-		t.Fatal(err)
-	}
-	old, err := sql.Open(driverName, dsn(path, false))
-	if err != nil {
-		t.Fatal(err)
-	}
-	old.SetMaxOpenConns(1)
-	qs := []string{`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL) STRICT`}
-	for _, m := range ms[:9] {
-		qs = append(qs, m.sql, fmt.Sprintf(`INSERT INTO schema_migrations VALUES (%d, 0)`, m.version))
-	}
-	qs = append(qs,
+	db := upgradeFrom(t, 9,
 		`INSERT INTO users (id, name, role, created_at) VALUES (1, 'alice', 'user', 0)`,
 		`INSERT INTO source (id, key, kind, name) VALUES (1, 'fake', 'plugin', 'Fake')`,
 		`INSERT INTO manga (id, source_id, url, title, created_at) VALUES (1, 1, '/m', 'M', 0)`,
 		`INSERT INTO track (user_id, manga_id, tracker, remote_id, status, last_chapter_read, started_at)
 			VALUES (1, 1, 2, 1001, 1, 4.5, 1709337600000)`,
 	)
-	for _, q := range qs {
-		if _, err := old.ExecContext(ctx, q); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := old.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	db := openAt(t, path)
 	tracks, err := db.Tracks(ctx, 1)
 	if err != nil {
 		t.Fatal(err)
@@ -246,4 +222,49 @@ func TestUpgradeKeepsTracks(t *testing.T) {
 	if len(exp.Manga) != 1 || len(exp.Manga[0].Tracks) != 1 || exp.Manga[0].Tracks[0].Backup != nil {
 		t.Fatalf("export after upgrade = %+v", exp.Manga)
 	}
+}
+
+func TestUpgradeKeepsCategories(t *testing.T) {
+	ctx := context.Background()
+	db := upgradeFrom(t, 10,
+		`INSERT INTO users (id, name, role, created_at) VALUES (1, 'alice', 'user', 0)`,
+		`INSERT INTO category (id, user_id, name, sort, in_update) VALUES (1, 1, 'Later', 0, 'exclude')`,
+	)
+	cats, err := db.Categories(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cats) != 1 || cats[0].InUpdate != model.InclusionExclude || cats[0].InDownload != model.InclusionUnset {
+		t.Fatalf("categories after upgrade = %+v", cats)
+	}
+}
+
+// upgradeFrom builds a database at the given version holding rows, then
+// opens it, which upgrades it to the latest.
+func upgradeFrom(t *testing.T, version int, rows ...string) *DB {
+	t.Helper()
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "shiki.db")
+	ms, err := loadMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := sql.Open(driverName, dsn(path, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.SetMaxOpenConns(1)
+	qs := []string{`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL) STRICT`}
+	for _, m := range ms[:version] {
+		qs = append(qs, m.sql, fmt.Sprintf(`INSERT INTO schema_migrations VALUES (%d, 0)`, m.version))
+	}
+	for _, q := range append(qs, rows...) {
+		if _, err := old.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return openAt(t, path)
 }

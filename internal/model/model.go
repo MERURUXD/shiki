@@ -152,16 +152,20 @@ type ChapterState struct {
 }
 
 type Category struct {
-	ID       CategoryID
-	Name     string
-	Sort     int
-	Flags    int64
-	InUpdate Inclusion
+	ID    CategoryID
+	Name  string
+	Sort  int
+	Flags int64
+	// InUpdate is whether its manga take part in updates of the whole
+	// library, InDownload whether their new chapters download by
+	// themselves.
+	InUpdate   Inclusion
+	InDownload Inclusion
 }
 
-// Inclusion says whether a category's manga take part in updates of the
-// whole library: if any category is included, only manga in an included
-// one do, and manga in an excluded one never do.
+// Inclusion says whether a category's manga take part in something: if any
+// category is included, only manga in an included one do, and manga in an
+// excluded one never do.
 type Inclusion string
 
 const (

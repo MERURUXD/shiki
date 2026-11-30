@@ -88,16 +88,40 @@ type User struct {
 	UpdateSkipCompleted bool `json:"updateSkipCompleted"`
 	UpdateSkipUnread    bool `json:"updateSkipUnread"`
 	UpdateSkipUnstarted bool `json:"updateSkipUnstarted"`
+
+	// AutoDownload downloads the new chapters a refresh finds in manga of
+	// the user's library that the categories' download inclusion lets in;
+	// DownloadDefaultCategory is that inclusion for manga in no category.
+	// The rest follow Suwayomi: AutoDownloadSkipUnread leaves out manga
+	// with other unread chapters, AutoDownloadLimit (0 for none) caps how
+	// many chapter numbers download, oldest first, and
+	// AutoDownloadIgnoreReuploads leaves out chapters numbered below the
+	// latest one listed before.
+	AutoDownload                bool            `json:"autoDownload"`
+	DownloadDefaultCategory     model.Inclusion `json:"downloadDefaultCategory"`
+	AutoDownloadSkipUnread      bool            `json:"autoDownloadSkipUnread"`
+	AutoDownloadLimit           int             `json:"autoDownloadLimit"`
+	AutoDownloadIgnoreReuploads bool            `json:"autoDownloadIgnoreReuploads"`
 }
 
-// DefaultUser turns on the skip rules, as Mihon's defaults do.
+// DefaultUser turns on the update skip rules, as Mihon's defaults do, and
+// leaves automatic downloads off with Suwayomi's defaults.
 func DefaultUser() User {
-	return User{UpdateDefaultCategory: model.InclusionUnset, UpdateSkipCompleted: true, UpdateSkipUnread: true, UpdateSkipUnstarted: true}
+	return User{UpdateDefaultCategory: model.InclusionUnset, UpdateSkipCompleted: true, UpdateSkipUnread: true, UpdateSkipUnstarted: true,
+		DownloadDefaultCategory: model.InclusionUnset, AutoDownloadSkipUnread: true}
 }
+
+// MaxAutoDownloadLimit bounds AutoDownloadLimit.
+const MaxAutoDownloadLimit = 1000
 
 func (u User) Validate() error {
-	if !u.UpdateDefaultCategory.Valid() {
+	switch {
+	case !u.UpdateDefaultCategory.Valid():
 		return invalid("updateDefaultCategory must be unset, include or exclude")
+	case !u.DownloadDefaultCategory.Valid():
+		return invalid("downloadDefaultCategory must be unset, include or exclude")
+	case u.AutoDownloadLimit < 0 || u.AutoDownloadLimit > MaxAutoDownloadLimit:
+		return invalid("autoDownloadLimit must be 0 (no limit) to %d", MaxAutoDownloadLimit)
 	}
 	return nil
 }

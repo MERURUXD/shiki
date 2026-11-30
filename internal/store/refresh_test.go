@@ -252,3 +252,52 @@ func TestMergeCoversEveryReference(t *testing.T) {
 		}
 	}
 }
+
+// TestSyncReportsNews: New holds the added chapters that are news, oldest
+// first, and LatestBefore the highest number listed before the sync.
+func TestSyncReportsNews(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	if err := f.db.PatchChapterStates(ctx, f.alice, f.chapters[:1], StatePatch{Read: ptr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	ids := func(urls ...string) []model.ChapterID {
+		chs := chaptersByURL(t, f.db, f.manga)
+		var out []model.ChapterID
+		for _, u := range urls {
+			out = append(out, chs[u].ID)
+		}
+		return out
+	}
+	res, err := f.db.SyncChapters(ctx, f.manga, []model.ChapterInfo{
+		{URL: "fiction/5", Number: 5},
+		{URL: "fiction/4b", Number: 4, Scanlator: "B", SourceOrder: 1},
+		{URL: "fiction/4", Number: 4, SourceOrder: 2},
+		{URL: "fiction/2", Number: 2, SourceOrder: 3},
+		{URL: "moved/1", Number: 1, SourceOrder: 4}, // takes over fiction/1: not news
+	})
+	if err != nil || res.First || res.Transferred != 1 || res.LatestBefore != 2 ||
+		!slices.Equal(res.New, ids("fiction/4", "fiction/4b", "fiction/5")) {
+		t.Fatalf("sync = %+v, %v", res, err)
+	}
+
+	// A chapter the source dropped no longer counts as listed.
+	list := []model.ChapterInfo{{URL: "fiction/4", Number: 4}, {URL: "fiction/2", Number: 2, SourceOrder: 1}}
+	if _, err := f.db.SyncChapters(ctx, f.manga, list); err != nil {
+		t.Fatal(err)
+	}
+	res, err = f.db.SyncChapters(ctx, f.manga, append([]model.ChapterInfo{{URL: "fiction/4.5", Number: 4.5}}, list...))
+	if err != nil || res.LatestBefore != 4 || !slices.Equal(res.New, ids("fiction/4.5")) {
+		t.Fatalf("after a dropped chapter: %+v, %v", res, err)
+	}
+
+	// A manga's first chapter list is no news.
+	ms, err := f.db.AddBrowsedManga(ctx, mustManga(t, f.db, f.manga).SourceID, []model.MangaInfo{{URL: "/comic/other", Title: "Other"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err = f.db.SyncChapters(ctx, ms[0].ID, []model.ChapterInfo{{URL: "other/1", Number: 1}})
+	if err != nil || !res.First || res.Added != 1 || res.New != nil || res.LatestBefore != -1 {
+		t.Fatalf("first list = %+v, %v", res, err)
+	}
+}

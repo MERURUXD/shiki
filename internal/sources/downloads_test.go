@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/settings"
 	"github.com/MERURUXD/shiki/internal/sources"
 	"github.com/MERURUXD/shiki/internal/store"
 )
@@ -260,4 +261,44 @@ func TestRefreshMovesARunningDownload(t *testing.T) {
 	e.chapter = chs[0].ID
 	d := e.waitState(t, store.DownloadDone)
 	waitFor(t, "only the successor's file", func() bool { return slices.Equal(e.files(t), []string{d.File}) })
+}
+
+// TestRefreshQueuesNewChapters: the chapters a refresh finds download when
+// a follower's settings pick them, and only those.
+func TestRefreshQueuesNewChapters(t *testing.T) {
+	e := newImageEnv(t, 1, false)
+	set, err := settings.Open(e.ctx, e.db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.cfg.NewChapterDownloads = set.NewChapterDownloads
+	e.restart(t)
+	local, err := e.db.EnsureLocalUser(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := true
+	if err := e.db.AddToLibrary(e.ctx, local.ID, e.manga); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.db.PatchChapterStates(e.ctx, local.ID, []model.ChapterID{e.chapter}, store.StatePatch{Read: &read}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := set.UpdateUser(e.ctx, local.ID, func(u *settings.User) { u.AutoDownload = true }); err != nil {
+		t.Fatal(err)
+	}
+	e.site.chapters.Store(3)
+	res, err := e.m.Refresh(e.ctx, e.manga)
+	if err != nil || len(res.New) != 2 {
+		t.Fatalf("refresh = %+v, %v", res, err)
+	}
+	for _, id := range res.New {
+		waitFor(t, "the new chapter's download", func() bool {
+			d, err := e.db.Download(e.ctx, id)
+			return err == nil && d.State == store.DownloadDone
+		})
+	}
+	if _, err := e.db.Download(e.ctx, e.chapter); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("the read chapter was queued: %v", err)
+	}
 }

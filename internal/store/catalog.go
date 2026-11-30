@@ -1,11 +1,13 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/MERURUXD/shiki/internal/model"
 )
@@ -159,6 +161,12 @@ type SyncResult struct {
 	Transferred int  // new chapters that took over a missing chapter's user data
 	Ambiguous   int  // new chapters whose possible predecessor was not unique
 	First       bool // the manga had no chapters before: none of them is news
+	// New lists the chapters that are news: added, taking over no missing
+	// chapter, and not part of the first list. Oldest first.
+	New []model.ChapterID
+	// LatestBefore is the highest chapter number the source listed before
+	// this sync, -1 if it listed none with a number.
+	LatestBefore float64
 }
 
 // SyncChapters makes the stored chapter list of a manga match a fresh one
@@ -179,7 +187,12 @@ func (db *DB) SyncChapters(ctx context.Context, manga model.MangaID, chapters []
 		if err != nil {
 			return err
 		}
-		res.First = len(existing) == 0
+		res.First, res.LatestBefore = len(existing) == 0, -1
+		for _, e := range existing {
+			if !e.missing {
+				res.LatestBefore = max(res.LatestBefore, e.number)
+			}
+		}
 		if len(chapters) == 0 {
 			for _, e := range existing {
 				if !e.missing {
@@ -223,7 +236,7 @@ func (db *DB) SyncChapters(ctx context.Context, manga model.MangaID, chapters []
 			seen[c.URL] = id
 			res.IDs = append(res.IDs, id)
 			if _, ok := existing[c.URL]; !ok {
-				added = append(added, syncChapter{id: int64(id), number: c.Number, scanlator: c.Scanlator})
+				added = append(added, syncChapter{id: int64(id), number: c.Number, scanlator: c.Scanlator, order: c.SourceOrder})
 				res.Added++
 			}
 		}
@@ -246,7 +259,16 @@ func (db *DB) SyncChapters(ctx context.Context, manga model.MangaID, chapters []
 				gone = append(gone, e)
 			}
 		}
-		return reconcile(ctx, tx, added, gone, &res)
+		fresh, err := reconcile(ctx, tx, added, gone, &res)
+		if err != nil || res.First {
+			return err
+		}
+		// Sources list newest first.
+		slices.SortStableFunc(fresh, func(a, b syncChapter) int { return cmp.Compare(b.order, a.order) })
+		for _, c := range fresh {
+			res.New = append(res.New, model.ChapterID(c.id))
+		}
+		return nil
 	})
 	if err != nil {
 		return SyncResult{}, err
@@ -258,6 +280,7 @@ type syncChapter struct {
 	id        int64
 	number    float64
 	scanlator string
+	order     int // only for added chapters
 	missing   bool
 }
 
@@ -285,8 +308,9 @@ func successor(a, b syncChapter) bool {
 }
 
 // reconcile moves user data from missing chapters (gone, all carrying data)
-// to new chapters (added) where the pairing is unambiguous both ways.
-func reconcile(ctx context.Context, tx *sql.Tx, added, gone []syncChapter, res *SyncResult) error {
+// to new chapters (added) where the pairing is unambiguous both ways, and
+// returns the added chapters that took over none.
+func reconcile(ctx context.Context, tx *sql.Tx, added, gone []syncChapter, res *SyncResult) (fresh []syncChapter, err error) {
 	for _, a := range added {
 		var match []syncChapter
 		for _, g := range gone {
@@ -295,6 +319,7 @@ func reconcile(ctx context.Context, tx *sql.Tx, added, gone []syncChapter, res *
 			}
 		}
 		if len(match) == 0 {
+			fresh = append(fresh, a)
 			continue
 		}
 		rivals := 0
@@ -307,17 +332,18 @@ func reconcile(ctx context.Context, tx *sql.Tx, added, gone []syncChapter, res *
 		}
 		if len(match) > 1 || rivals > 1 {
 			res.Ambiguous++
+			fresh = append(fresh, a)
 			continue
 		}
 		if err := mergeChapter(ctx, tx, match[0].id, a.id); err != nil {
-			return err
+			return nil, err
 		}
 		if _, err := deleteChapterIfUnreferenced(ctx, tx, match[0].id); err != nil {
-			return err
+			return nil, err
 		}
 		res.Transferred++
 	}
-	return nil
+	return fresh, nil
 }
 
 // Chapter returns one chapter.

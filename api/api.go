@@ -236,6 +236,10 @@ type Category struct {
 	// included, an update of the whole library refreshes only manga in an
 	// included one, and never manga in an excluded one.
 	IncludeInUpdate string `json:"includeInUpdate"`
+	// IncludeInDownload is unset, include or exclude, likewise picking
+	// whose new chapters download automatically for users who turned
+	// that on.
+	IncludeInDownload string `json:"includeInDownload"`
 }
 
 type CategoryRequest struct {
@@ -244,9 +248,10 @@ type CategoryRequest struct {
 
 // CategoryPatch changes the given fields of a category.
 type CategoryPatch struct {
-	Name            *string `json:"name,omitempty"`
-	Flags           *int64  `json:"flags,omitempty"`
-	IncludeInUpdate *string `json:"includeInUpdate,omitempty"`
+	Name              *string `json:"name,omitempty"`
+	Flags             *int64  `json:"flags,omitempty"`
+	IncludeInUpdate   *string `json:"includeInUpdate,omitempty"`
+	IncludeInDownload *string `json:"includeInDownload,omitempty"`
 }
 
 type CategoryOrder struct {
@@ -490,14 +495,39 @@ type UserSettings struct {
 	UpdateSkipCompleted bool `json:"updateSkipCompleted"`
 	UpdateSkipUnread    bool `json:"updateSkipUnread"`
 	UpdateSkipUnstarted bool `json:"updateSkipUnstarted"`
+
+	// AutoDownload (default false) queues the new chapters any refresh
+	// finds (a library update, scheduled or not, or a single manga's) in
+	// manga of the caller's library that the categories'
+	// IncludeInDownload lets in. Chapters of a manga's first chapter list
+	// and chapters that took over a vanished one are not new.
+	AutoDownload bool `json:"autoDownload"`
+	// DownloadDefaultCategory is IncludeInDownload for manga in no
+	// category.
+	DownloadDefaultCategory string `json:"downloadDefaultCategory"`
+	// AutoDownloadSkipUnread (default true) downloads nothing for a manga
+	// with unread chapters besides the new ones.
+	AutoDownloadSkipUnread bool `json:"autoDownloadSkipUnread"`
+	// AutoDownloadLimit caps how many chapter numbers download per
+	// refresh, oldest first, 0 (the default) to 1000 with 0 for no cap.
+	// Chapters sharing a number (one per scanlator) download together.
+	AutoDownloadLimit int `json:"autoDownloadLimit"`
+	// AutoDownloadIgnoreReuploads (default false) leaves out new chapters
+	// numbered below the highest number the source listed before.
+	AutoDownloadIgnoreReuploads bool `json:"autoDownloadIgnoreReuploads"`
 }
 
 // UserSettingsPatch changes the given settings of the caller.
 type UserSettingsPatch struct {
-	UpdateDefaultCategory *string `json:"updateDefaultCategory,omitempty"`
-	UpdateSkipCompleted   *bool   `json:"updateSkipCompleted,omitempty"`
-	UpdateSkipUnread      *bool   `json:"updateSkipUnread,omitempty"`
-	UpdateSkipUnstarted   *bool   `json:"updateSkipUnstarted,omitempty"`
+	UpdateDefaultCategory       *string `json:"updateDefaultCategory,omitempty"`
+	UpdateSkipCompleted         *bool   `json:"updateSkipCompleted,omitempty"`
+	UpdateSkipUnread            *bool   `json:"updateSkipUnread,omitempty"`
+	UpdateSkipUnstarted         *bool   `json:"updateSkipUnstarted,omitempty"`
+	AutoDownload                *bool   `json:"autoDownload,omitempty"`
+	DownloadDefaultCategory     *string `json:"downloadDefaultCategory,omitempty"`
+	AutoDownloadSkipUnread      *bool   `json:"autoDownloadSkipUnread,omitempty"`
+	AutoDownloadLimit           *int    `json:"autoDownloadLimit,omitempty"`
+	AutoDownloadIgnoreReuploads *bool   `json:"autoDownloadIgnoreReuploads,omitempty"`
 }
 
 type MetaKey struct {

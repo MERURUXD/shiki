@@ -43,6 +43,9 @@ type Config struct {
 	// changes; zero means 3.
 	DownloadsAtOnce     int
 	UpdateSourcesAtOnce int
+	// NewChapterDownloads picks which of the chapters a refresh found
+	// (res.New) to download; nil downloads none.
+	NewChapterDownloads func(ctx context.Context, manga model.MangaID, res store.SyncResult) ([]model.ChapterID, error)
 	Log                 *slog.Logger
 }
 
@@ -580,7 +583,28 @@ func (m *Manager) Refresh(ctx context.Context, id model.MangaID) (store.SyncResu
 		}
 		list[i] = model.ChapterInfo{URL: c.URL, Name: c.Name, Scanlator: c.Scanlator, Number: n, SourceOrder: i, UploadedAt: c.UploadedAt}
 	}
-	return m.cfg.DB.SyncChapters(ctx, id, list)
+	res, err := m.cfg.DB.SyncChapters(ctx, id, list)
+	if err == nil {
+		m.downloadNew(ctx, id, res)
+	}
+	return res, err
+}
+
+// downloadNew queues the new chapters NewChapterDownloads picks. A chapter
+// is new only in the refresh that found it, so this goes on when the
+// caller gives up, and its failures only reach the log.
+func (m *Manager) downloadNew(ctx context.Context, manga model.MangaID, res store.SyncResult) {
+	if m.cfg.NewChapterDownloads == nil || m.downloadsEnabled() != nil || len(res.New) == 0 {
+		return
+	}
+	ctx = context.WithoutCancel(ctx)
+	ids, err := m.cfg.NewChapterDownloads(ctx, manga, res)
+	if err == nil && len(ids) > 0 {
+		_, err = m.EnqueueDownloads(ctx, ids)
+	}
+	if err != nil {
+		m.log.Warn("queueing new chapters failed", "manga", manga, "err", err)
+	}
 }
 
 // Pages asks the source for a chapter's pages. They are not stored: image

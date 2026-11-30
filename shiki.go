@@ -99,7 +99,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	pluginDir := filepath.Join(opts.DataDir, "plugins")
 	s.sources, err = sources.New(sources.Config{DB: db, Runtime: s.plugins, Dir: pluginDir, Images: cache,
 		Downloads: filepath.Join(opts.DataDir, "downloads"), DownloadsAtOnce: set.DownloadsAtOnce,
-		UpdateSourcesAtOnce: set.UpdateSourcesAtOnce, Log: log})
+		UpdateSourcesAtOnce: set.UpdateSourcesAtOnce, NewChapterDownloads: s.settings.NewChapterDownloads, Log: log})
 	if err != nil {
 		return fail(err)
 	}

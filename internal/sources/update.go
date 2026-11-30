@@ -111,9 +111,7 @@ func (m *Manager) UpdateManga(ctx context.Context, ids []model.MangaID, progress
 					switch {
 					case err == nil:
 						rep.Refreshed++
-						if !res.First { // as the updates feed counts
-							rep.NewChapters += res.Added - res.Transferred
-						}
+						rep.NewChapters += len(res.New)
 					case ctx.Err() != nil:
 					case errors.Is(err, model.ErrUnavailable):
 						rep.Unavailable++

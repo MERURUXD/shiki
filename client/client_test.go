@@ -308,8 +308,18 @@ func TestSettings(t *testing.T) {
 		}
 
 		mine := must[api.UserSettings](t)(c.Settings(ctx))
-		if !mine.UpdateSkipUnread || mine.UpdateDefaultCategory != "unset" {
+		if !mine.UpdateSkipUnread || mine.UpdateDefaultCategory != "unset" || mine.AutoDownload || !mine.AutoDownloadSkipUnread ||
+			mine.DownloadDefaultCategory != "unset" || mine.AutoDownloadLimit != 0 || mine.AutoDownloadIgnoreReuploads {
 			t.Fatalf("own defaults = %+v", mine)
+		}
+		mine = must[api.UserSettings](t)(c.UpdateSettings(ctx, api.UserSettingsPatch{AutoDownload: ptr(true), AutoDownloadLimit: ptr(5),
+			AutoDownloadSkipUnread: ptr(false), AutoDownloadIgnoreReuploads: ptr(true), DownloadDefaultCategory: ptr("include")}))
+		if !mine.AutoDownload || mine.AutoDownloadLimit != 5 || mine.AutoDownloadSkipUnread || !mine.AutoDownloadIgnoreReuploads ||
+			mine.DownloadDefaultCategory != "include" || !mine.UpdateSkipUnread {
+			t.Fatalf("download settings = %+v", mine)
+		}
+		if _, err := c.UpdateSettings(ctx, api.UserSettingsPatch{AutoDownloadLimit: ptr(-1)}); !client.IsCode(err, api.CodeInvalid) {
+			t.Fatalf("negative limit: %v", err)
 		}
 		mine = must[api.UserSettings](t)(c.UpdateSettings(ctx, api.UserSettingsPatch{UpdateSkipUnread: ptr(false), UpdateDefaultCategory: ptr("exclude")}))
 		if mine.UpdateSkipUnread || mine.UpdateDefaultCategory != "exclude" || !mine.UpdateSkipCompleted {
@@ -320,16 +330,21 @@ func TestSettings(t *testing.T) {
 		}
 
 		cat := must[api.Category](t)(c.CreateCategory(ctx, "Later"))
-		if cat.IncludeInUpdate != "unset" {
+		if cat.IncludeInUpdate != "unset" || cat.IncludeInDownload != "unset" {
 			t.Fatalf("new category = %+v", cat)
 		}
 		if cat = must[api.Category](t)(c.UpdateCategory(ctx, cat.ID, api.CategoryPatch{IncludeInUpdate: ptr("exclude")})); cat.IncludeInUpdate != "exclude" {
 			t.Fatalf("patched category = %+v", cat)
 		}
-		if _, err := c.UpdateCategory(ctx, cat.ID, api.CategoryPatch{IncludeInUpdate: ptr("never")}); !client.IsCode(err, api.CodeInvalid) {
-			t.Fatalf("bad inclusion: %v", err)
+		if cat = must[api.Category](t)(c.UpdateCategory(ctx, cat.ID, api.CategoryPatch{IncludeInDownload: ptr("include")})); cat.IncludeInDownload != "include" || cat.IncludeInUpdate != "exclude" {
+			t.Fatalf("patched category = %+v", cat)
 		}
-		if cats := must[[]api.Category](t)(c.Categories(ctx)); len(cats) != 1 || cats[0].IncludeInUpdate != "exclude" {
+		for _, p := range []api.CategoryPatch{{IncludeInUpdate: ptr("never")}, {IncludeInDownload: ptr("never")}} {
+			if _, err := c.UpdateCategory(ctx, cat.ID, p); !client.IsCode(err, api.CodeInvalid) {
+				t.Fatalf("bad inclusion: %v", err)
+			}
+		}
+		if cats := must[[]api.Category](t)(c.Categories(ctx)); len(cats) != 1 || cats[0].IncludeInUpdate != "exclude" || cats[0].IncludeInDownload != "include" {
 			t.Fatalf("categories = %+v", cats)
 		}
 

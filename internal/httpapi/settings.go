@@ -61,6 +61,11 @@ func (s *server) patchUserSettings(w http.ResponseWriter, r *http.Request) error
 		set(&c.UpdateSkipCompleted, p.UpdateSkipCompleted)
 		set(&c.UpdateSkipUnread, p.UpdateSkipUnread)
 		set(&c.UpdateSkipUnstarted, p.UpdateSkipUnstarted)
+		set(&c.AutoDownload, p.AutoDownload)
+		set(&c.DownloadDefaultCategory, (*model.Inclusion)(p.DownloadDefaultCategory))
+		set(&c.AutoDownloadSkipUnread, p.AutoDownloadSkipUnread)
+		set(&c.AutoDownloadLimit, p.AutoDownloadLimit)
+		set(&c.AutoDownloadIgnoreReuploads, p.AutoDownloadIgnoreReuploads)
 	})
 	if err != nil {
 		return err
@@ -92,5 +97,11 @@ func toAPIUserSettings(u settings.User) api.UserSettings {
 		UpdateSkipCompleted:   u.UpdateSkipCompleted,
 		UpdateSkipUnread:      u.UpdateSkipUnread,
 		UpdateSkipUnstarted:   u.UpdateSkipUnstarted,
+
+		AutoDownload:                u.AutoDownload,
+		DownloadDefaultCategory:     string(u.DownloadDefaultCategory),
+		AutoDownloadSkipUnread:      u.AutoDownloadSkipUnread,
+		AutoDownloadLimit:           u.AutoDownloadLimit,
+		AutoDownloadIgnoreReuploads: u.AutoDownloadIgnoreReuploads,
 	}
 }
