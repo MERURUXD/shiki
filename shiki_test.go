@@ -148,3 +148,48 @@ func TestShutdownEndsEventStreams(t *testing.T) {
 		t.Fatalf("shutdown: %v", err)
 	}
 }
+
+// TestSettingsApplyAtOnceAndPersist: an admin's change takes effect without
+// a restart and is still in force after one.
+func TestSettingsApplyAtOnceAndPersist(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, Options{DataDir: dir, Embedded: true})
+	closed := false
+	t.Cleanup(func() {
+		if !closed {
+			s.Close()
+		}
+	})
+	if rec := serve(t, s, "PATCH", "/api/v1/server/settings", `{"backupIntervalHours": 24}`); rec.Code != http.StatusOK {
+		t.Fatalf("patch: %d %s", rec.Code, rec.Body)
+	}
+	// None was made before, so one is made at once.
+	waitFor(t, "a scheduled backup", func() bool {
+		all, _ := filepath.Glob(filepath.Join(dir, "backups", "shiki-auto-*.zip"))
+		return len(all) == 1
+	})
+	s.Close()
+	closed = true
+
+	s = open(t, Options{DataDir: dir, Embedded: true})
+	defer s.Close()
+	var got api.ServerSettings
+	json.NewDecoder(serve(t, s, "GET", "/api/v1/server/settings", "").Body).Decode(&got)
+	if got.BackupIntervalHours != 24 {
+		t.Fatalf("after restart: %+v", got)
+	}
+	// A restart does not make another before the period is up.
+	time.Sleep(100 * time.Millisecond)
+	if all, _ := filepath.Glob(filepath.Join(dir, "backups", "shiki-auto-*.zip")); len(all) != 1 {
+		t.Fatalf("backups after restart: %v", all)
+	}
+}
+
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !ok(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("no %s", what)
+		}
+	}
+}

@@ -52,13 +52,9 @@ func restore() error {
 func serve() error {
 	addr := flag.String("listen", "127.0.0.1:4580", "HTTP listen address")
 	dataDir := flag.String("data", "data", "data directory")
-	cacheMB := flag.Int64("image-cache-mb", 1024, "image cache size in MiB")
-	backupEvery := flag.Duration("backup-every", 0, "make a full server backup this often, e.g. 24h; 0 for none")
-	backupKeep := flag.Int("backup-keep", 7, "scheduled server backups to keep")
 	flag.Parse()
 
-	srv, err := shiki.New(context.Background(), shiki.Options{DataDir: *dataDir, ImageCacheSize: *cacheMB << 20,
-		BackupEvery: *backupEvery, BackupKeep: *backupKeep})
+	srv, err := shiki.New(context.Background(), shiki.Options{DataDir: *dataDir})
 	if err != nil {
 		return err
 	}

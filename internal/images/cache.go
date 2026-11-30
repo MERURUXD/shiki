@@ -71,6 +71,9 @@ type Cache struct {
 	mu       sync.Mutex
 	size     int64
 	evicting bool
+	// lowered says the cap dropped during an eviction, which may have
+	// aimed at the old one, so another pass is due.
+	lowered bool
 }
 
 // Open opens or creates the cache in dir, holding at most max bytes.
@@ -215,6 +218,24 @@ func (c *Cache) remove(p string) {
 	}
 }
 
+// SetMax changes the cap, evicting before it returns if the cache is over
+// it.
+func (c *Cache) SetMax(max int64) {
+	c.mu.Lock()
+	c.max = max
+	if c.evicting {
+		c.lowered = true
+		c.mu.Unlock()
+		return
+	}
+	over := c.size > c.max
+	c.evicting = over
+	c.mu.Unlock()
+	if over {
+		c.evict()
+	}
+}
+
 // Size is the bytes the cache currently holds.
 func (c *Cache) Size() int64 {
 	c.mu.Lock()
@@ -223,14 +244,23 @@ func (c *Cache) Size() int64 {
 }
 
 // evict removes the least recently used files until the cache is at 90%
-// of its cap. Files that cannot be removed, such as ones being served on
-// Windows, are skipped.
+// of its cap, again if the cap was lowered meanwhile. Files that cannot be
+// removed, such as ones being served on Windows, are skipped.
 func (c *Cache) evict() {
-	defer func() {
+	for {
+		c.evictOnce()
 		c.mu.Lock()
-		c.evicting = false
+		again := c.lowered
+		c.lowered = false
+		c.evicting = again
 		c.mu.Unlock()
-	}()
+		if !again {
+			return
+		}
+	}
+}
+
+func (c *Cache) evictOnce() {
 	type entry struct {
 		path string
 		at   time.Time
@@ -249,7 +279,9 @@ func (c *Cache) evict() {
 		return nil
 	})
 	slices.SortFunc(all, func(a, b entry) int { return a.at.Compare(b.at) })
+	c.mu.Lock()
 	target := c.max / 10 * 9
+	c.mu.Unlock()
 	for _, e := range all {
 		if total <= target {
 			break

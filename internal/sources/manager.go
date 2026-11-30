@@ -39,7 +39,11 @@ type Config struct {
 	Images *images.Cache
 	// Downloads holds downloaded chapters; empty disables downloading.
 	Downloads string
-	Log       *slog.Logger
+	// DownloadsAtOnce and UpdateSourcesAtOnce start the limits SetLimits
+	// changes; zero means 3.
+	DownloadsAtOnce     int
+	UpdateSourcesAtOnce int
+	Log                 *slog.Logger
 }
 
 const (
@@ -72,7 +76,8 @@ type Manager struct {
 	lists         map[model.ChapterID]pageList
 	prefetchSlots chan struct{}
 
-	dl downloads
+	dl            downloads
+	updateSources atomic.Int64
 }
 
 func New(cfg Config) (*Manager, error) {
@@ -92,6 +97,7 @@ func New(cfg Config) (*Manager, error) {
 		dl: downloads{dir: cfg.Downloads, wake: make(chan struct{}, 1),
 			running: map[model.ChapterID]context.CancelFunc{}, progress: map[model.ChapterID][2]int{}}}
 	m.fetches.Go, m.listFlight.Go = m.background, m.background
+	m.SetLimits(cfg.DownloadsAtOnce, cfg.UpdateSourcesAtOnce)
 	if m.dl.dir != "" {
 		if err := m.startDownloads(); err != nil {
 			m.Close()

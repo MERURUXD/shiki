@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/images"
@@ -23,9 +24,6 @@ import (
 )
 
 const (
-	// maxDownloads is how many chapters download at once, never two of
-	// one source: the queue is the only throttle on image requests.
-	maxDownloads = 3
 	// progressEvery spaces progress reports of one download.
 	progressEvery = 250 * time.Millisecond
 	retryAfter    = 10 * time.Second
@@ -46,6 +44,9 @@ type DownloadProgress struct {
 type downloads struct {
 	dir  string
 	wake chan struct{}
+	// atOnce is how many chapters download at once, never two of one
+	// source: the queue is the only throttle on image requests.
+	atOnce atomic.Int64
 
 	mu       sync.Mutex
 	running  map[model.ChapterID]context.CancelFunc
@@ -203,14 +204,32 @@ func (m *Manager) Queue(ctx context.Context) ([]QueuedDownload, error) {
 	return out, nil
 }
 
-// dispatch starts queued downloads, at most maxDownloads at once and one
-// per source, until the manager closes.
+// SetLimits changes how many chapters download at once and how many
+// sources a library update asks at once; zero leaves a limit as it is.
+// Lowering the download limit lets running downloads finish.
+func (m *Manager) SetLimits(downloads, updateSources int) {
+	if downloads > 0 {
+		m.dl.atOnce.Store(int64(downloads))
+		m.wakeDownloads()
+	} else if m.dl.atOnce.Load() == 0 {
+		m.dl.atOnce.Store(3)
+	}
+	if updateSources > 0 {
+		m.updateSources.Store(int64(updateSources))
+	} else if m.updateSources.Load() == 0 {
+		m.updateSources.Store(3)
+	}
+}
+
+// dispatch starts queued downloads, at most atOnce at once and one per
+// source, until the manager closes.
 func (m *Manager) dispatch() {
 	busy := map[model.SourceID]bool{}
 	finished := make(chan model.SourceID)
 	running := 0
 	var retry <-chan time.Time // after a database error
 	for {
+		maxDownloads := int(m.dl.atOnce.Load())
 		if running < maxDownloads {
 			queue, err := m.cfg.DB.Downloads(m.ctx, store.DownloadQueued)
 			if err != nil && m.ctx.Err() == nil {

@@ -435,6 +435,36 @@ type LibraryUpdateFailure struct {
 	Error   string `json:"error"`
 }
 
+// ServerSettings are the server-wide settings, which only an admin may
+// read and change. Changes take effect without a restart: at once, except
+// that running library updates and downloads finish as they started.
+type ServerSettings struct {
+	// BackupIntervalHours makes a full server backup that often, timed
+	// from the newest scheduled one; 0 (the default) for none.
+	BackupIntervalHours int `json:"backupIntervalHours"`
+	// BackupKeep is how many scheduled backups to keep (default 7).
+	BackupKeep int `json:"backupKeep"`
+	// UpdateSourcesAtOnce is how many sources a library update asks at
+	// once, 1 to 10 (default 3), from the next update on; one source's
+	// manga go one by one.
+	UpdateSourcesAtOnce int `json:"updateSourcesAtOnce"`
+	// DownloadsAtOnce is how many chapters download at once, 1 to 10
+	// (default 3), never two of one source. Lowering it lets running
+	// downloads finish.
+	DownloadsAtOnce int `json:"downloadsAtOnce"`
+	// ImageCacheMiB caps the image cache, at least 64 (default 1024).
+	ImageCacheMiB int `json:"imageCacheMiB"`
+}
+
+// ServerSettingsPatch changes the given server settings, all or none.
+type ServerSettingsPatch struct {
+	BackupIntervalHours *int `json:"backupIntervalHours,omitempty"`
+	BackupKeep          *int `json:"backupKeep,omitempty"`
+	UpdateSourcesAtOnce *int `json:"updateSourcesAtOnce,omitempty"`
+	DownloadsAtOnce     *int `json:"downloadsAtOnce,omitempty"`
+	ImageCacheMiB       *int `json:"imageCacheMiB,omitempty"`
+}
+
 type MetaKey struct {
 	Scope  string `json:"scope"`  // global, manga, chapter or category
 	Target int64  `json:"target"` // 0 for global

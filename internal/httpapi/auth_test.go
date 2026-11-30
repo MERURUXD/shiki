@@ -18,6 +18,7 @@ import (
 
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/internal/auth"
+	"github.com/MERURUXD/shiki/internal/settings"
 	"github.com/MERURUXD/shiki/internal/store"
 )
 
@@ -60,7 +61,11 @@ func newEnv(t *testing.T, mutate func(*Config)) *env {
 	}
 	t.Cleanup(func() { db.Close() })
 	e := &env{t: t, db: db, log: &syncBuffer{}}
-	cfg := Config{DB: db, Version: "test", SetupToken: testSetupToken, Log: slog.New(slog.NewTextHandler(e.log, nil))}
+	set, err := settings.Open(context.Background(), db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{DB: db, Settings: set, Version: "test", SetupToken: testSetupToken, Log: slog.New(slog.NewTextHandler(e.log, nil))}
 	if mutate != nil {
 		mutate(&cfg)
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -121,6 +122,15 @@ func TestEvictionDropsLeastRecentlyUsed(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, ".tmp-123")); !os.IsNotExist(err) {
 		t.Fatal("temporary file left")
 	}
+
+	// A lower cap evicts at once, oldest first.
+	again.SetMax(2000)
+	if again.Size() > 2000/10*9 {
+		t.Fatalf("size %d after lowering the cap", again.Size())
+	}
+	if _, err := os.Stat(again.path("newest")); err != nil {
+		t.Fatal("lowering the cap dropped the newest entry")
+	}
 }
 
 func TestOpenEntrySurvivesReplacement(t *testing.T) {
@@ -223,5 +233,29 @@ func TestFlightStopped(t *testing.T) {
 	g := Flight[int]{Go: func(func()) bool { return false }}
 	if _, err := g.Do(context.Background(), "k", func() (int, error) { return 1, nil }); !errors.Is(err, ErrStopped) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// TestCapLoweredDuringEvictionIsMet: an eviction already under way may aim
+// at the old cap, so a lower one set meanwhile gets another pass.
+func TestCapLoweredDuringEvictionIsMet(t *testing.T) {
+	c, _ := Open(t.TempDir(), 10000)
+	for i := range 5 {
+		if err := c.Put(fmt.Sprint(i), "image/webp", bytes.Repeat([]byte{1}, 1000)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.mu.Lock()
+	c.evicting = true // as if a Put were evicting right now
+	c.mu.Unlock()
+	c.SetMax(2000)
+	c.evict() // that eviction going on
+	if c.Size() > 2000 {
+		t.Fatalf("size %d after the cap dropped to 2000", c.Size())
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.evicting || c.lowered {
+		t.Fatal("eviction state left set")
 	}
 }

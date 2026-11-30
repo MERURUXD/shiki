@@ -496,6 +496,19 @@ func (c *Client) UpdateLibrary(ctx context.Context, req api.LibraryUpdateRequest
 	return v, c.call(ctx, "POST", "/api/v1/library/update", jsonBody(req), &v)
 }
 
+// ServerSettings needs an admin.
+func (c *Client) ServerSettings(ctx context.Context) (api.ServerSettings, error) {
+	var v api.ServerSettings
+	return v, c.get(ctx, "/api/v1/server/settings", &v)
+}
+
+// UpdateServerSettings changes the given server settings, all or none,
+// and returns them all. It needs an admin.
+func (c *Client) UpdateServerSettings(ctx context.Context, p api.ServerSettingsPatch) (api.ServerSettings, error) {
+	var v api.ServerSettings
+	return v, c.call(ctx, "PATCH", "/api/v1/server/settings", jsonBody(p), &v)
+}
+
 // Migrate moves the caller's data on a manga to another one, typically the
 // same series on another source.
 func (c *Client) Migrate(ctx context.Context, manga int64, req api.MigrateRequest) (api.MigrateResult, error) {

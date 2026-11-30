@@ -14,6 +14,7 @@ import (
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/client"
 	"github.com/MERURUXD/shiki/internal/httpapi"
+	"github.com/MERURUXD/shiki/internal/settings"
 	"github.com/MERURUXD/shiki/internal/store"
 )
 
@@ -26,7 +27,11 @@ func apiServer(t *testing.T, accessTTL time.Duration) (http.Handler, *client.Cli
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	h := httpapi.New(httpapi.Config{DB: db, SetupToken: "tok", AccessTTL: accessTTL})
+	set, err := settings.Open(context.Background(), db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := httpapi.New(httpapi.Config{DB: db, Settings: set, SetupToken: "tok", AccessTTL: accessTTL})
 	t.Cleanup(h.Close)
 	c := client.NewInProcess(h)
 	if _, err := c.Setup(context.Background(), "admin", "admin-pass-1", "tok"); err != nil {

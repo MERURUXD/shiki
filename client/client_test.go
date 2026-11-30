@@ -283,3 +283,41 @@ func TestAccounts(t *testing.T) {
 		}
 	})
 }
+
+func TestSettings(t *testing.T) {
+	transports(t, func(t *testing.T, connect func() *client.Client, login func(*client.Client)) {
+		ctx := context.Background()
+		c := connect()
+		if login != nil {
+			login(c)
+		}
+		// The embedded mode's local user is an admin too.
+		def := must[api.ServerSettings](t)(c.ServerSettings(ctx))
+		if def.BackupIntervalHours != 0 || def.DownloadsAtOnce != 3 || def.BackupKeep != 7 {
+			t.Fatalf("defaults = %+v", def)
+		}
+		set := must[api.ServerSettings](t)(c.UpdateServerSettings(ctx, api.ServerSettingsPatch{DownloadsAtOnce: ptr(5), BackupKeep: ptr(3)}))
+		if set.DownloadsAtOnce != 5 || set.BackupKeep != 3 || set.ImageCacheMiB != def.ImageCacheMiB {
+			t.Fatalf("updated = %+v", set)
+		}
+		if _, err := c.UpdateServerSettings(ctx, api.ServerSettingsPatch{BackupKeep: ptr(4), ImageCacheMiB: ptr(1)}); !client.IsCode(err, api.CodeInvalid) {
+			t.Fatalf("tiny image cache: %v", err)
+		}
+		if got := must[api.ServerSettings](t)(c.ServerSettings(ctx)); got != set {
+			t.Fatalf("a refused change applied: %+v", got)
+		}
+
+		if login == nil {
+			return
+		}
+		must[api.User](t)(c.CreateUser(ctx, api.CreateUserRequest{Name: "reader", Password: "reader-pass", Role: "user"}))
+		r := connect()
+		must[api.Session](t)(r.Login(ctx, "reader", "reader-pass"))
+		if _, err := r.ServerSettings(ctx); !client.IsCode(err, api.CodeForbidden) {
+			t.Fatalf("user reads server settings: %v", err)
+		}
+		if _, err := r.UpdateServerSettings(ctx, api.ServerSettingsPatch{DownloadsAtOnce: ptr(1)}); !client.IsCode(err, api.CodeForbidden) {
+			t.Fatalf("user changes server settings: %v", err)
+		}
+	})
+}

@@ -8,11 +8,6 @@ import (
 	"github.com/MERURUXD/shiki/internal/model"
 )
 
-// updateSources is how many sources a library update asks at once. Manga
-// of one source are refreshed one after another, so no site sees more
-// than one request at a time from an update.
-const updateSources = 3
-
 // UpdateFailure is a manga a library update could not refresh.
 type UpdateFailure struct {
 	Manga model.Manga
@@ -67,7 +62,10 @@ func (m *Manager) UpdateManga(ctx context.Context, ids []model.MangaID, progress
 		progress(0, total)
 	}
 
-	sem := make(chan struct{}, updateSources)
+	// Manga of one source are refreshed one after another, so no site sees
+	// more than one request at a time from an update. The parallelism is
+	// read once, so a change applies from the next update on.
+	sem := make(chan struct{}, m.updateSources.Load())
 	var wg sync.WaitGroup
 	for _, src := range order {
 		wg.Add(1)

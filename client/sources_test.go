@@ -23,6 +23,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/images"
 	"github.com/MERURUXD/shiki/internal/plugin"
 	"github.com/MERURUXD/shiki/internal/plugin/plugintest"
+	"github.com/MERURUXD/shiki/internal/settings"
 	"github.com/MERURUXD/shiki/internal/sources"
 	"github.com/MERURUXD/shiki/internal/store"
 )
@@ -85,7 +86,11 @@ func pluginServerOver(t *testing.T, tcp bool) (admin, reader *client.Client, rt 
 		t.Fatal(err)
 	}
 	t.Cleanup(m.Close)
-	h := httpapi.New(httpapi.Config{DB: db, SetupToken: "tok", Sources: m})
+	set, err := settings.Open(ctx, db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := httpapi.New(httpapi.Config{DB: db, Settings: set, SetupToken: "tok", Sources: m})
 	t.Cleanup(h.Close)
 	newClient := func() *client.Client { return client.NewInProcess(h) }
 	if tcp {

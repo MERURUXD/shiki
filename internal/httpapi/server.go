@@ -11,15 +11,18 @@ import (
 	"github.com/MERURUXD/shiki/internal/events"
 	"github.com/MERURUXD/shiki/internal/jobs"
 	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/settings"
 	"github.com/MERURUXD/shiki/internal/snapshot"
 	"github.com/MERURUXD/shiki/internal/sources"
 	"github.com/MERURUXD/shiki/internal/store"
 )
 
 type Config struct {
-	DB      *store.DB
-	Version string
-	Log     *slog.Logger
+	DB *store.DB
+	// Settings is required.
+	Settings *settings.Service
+	Version  string
+	Log      *slog.Logger
 
 	// LocalUser, when set, puts the API in embedded mode: no login, every
 	// request acts as this user. Only for in-process transports.
@@ -63,6 +66,9 @@ func (h *Handler) Close() {
 }
 
 func New(cfg Config) *Handler {
+	if cfg.DB == nil || cfg.Settings == nil {
+		panic("httpapi: Config.DB and Config.Settings are required")
+	}
 	if cfg.AccessTTL == 0 {
 		cfg.AccessTTL = 15 * time.Minute
 	}
@@ -110,6 +116,7 @@ func New(cfg Config) *Handler {
 	s.backupRoutes(user)
 	s.updateRoutes(user)
 	s.statsRoutes(user)
+	s.settingsRoutes(admin)
 	s.serverBackupRoutes(admin)
 	s.sourceRoutes(user, admin)
 	s.downloadRoutes(user, admin)

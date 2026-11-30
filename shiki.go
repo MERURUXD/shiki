@@ -15,12 +15,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/MERURUXD/shiki/internal/fsutil"
 	"github.com/MERURUXD/shiki/internal/httpapi"
 	"github.com/MERURUXD/shiki/internal/images"
 	"github.com/MERURUXD/shiki/internal/plugin"
+	"github.com/MERURUXD/shiki/internal/settings"
 	"github.com/MERURUXD/shiki/internal/snapshot"
 	"github.com/MERURUXD/shiki/internal/sources"
 	"github.com/MERURUXD/shiki/internal/store"
@@ -29,7 +29,8 @@ import (
 // Version is set at build time with -ldflags "-X github.com/MERURUXD/shiki.Version=…".
 var Version = "dev"
 
-// Options configures a Server.
+// Options configures a Server. Everything else, such as the backup
+// schedule, is a server setting an admin changes through the API.
 type Options struct {
 	// DataDir holds the database, image cache and downloads. It is created
 	// if missing.
@@ -40,25 +41,17 @@ type Options struct {
 	// package client); never serve it on a network listener.
 	Embedded bool
 
-	// ImageCacheSize caps the image cache in bytes; zero means 1 GiB.
-	ImageCacheSize int64
-
-	// BackupEvery makes a full server backup in DataDir/backups on that
-	// schedule; zero, the default, makes none unless an admin asks.
-	BackupEvery time.Duration
-	// BackupKeep is how many scheduled backups to keep; zero means 7.
-	BackupKeep int
-
 	Log *slog.Logger
 }
 
 // Server owns all state of one Shiki instance.
 type Server struct {
-	db      *store.DB
-	plugins *plugin.Runtime
-	sources *sources.Manager
-	backups *snapshot.Manager
-	api     *httpapi.Handler
+	db       *store.DB
+	settings *settings.Service
+	plugins  *plugin.Runtime
+	sources  *sources.Manager
+	backups  *snapshot.Manager
+	api      *httpapi.Handler
 }
 
 // SetupTokenFile is the file in DataDir holding the one-time token that
@@ -87,29 +80,36 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		s.Close()
 		return nil, err
 	}
+	if s.settings, err = settings.Open(ctx, db, log); err != nil {
+		return fail(err)
+	}
+	set := s.settings.Server()
 	s.plugins, err = plugin.NewRuntime(ctx, plugin.Config{CacheDir: filepath.Join(opts.DataDir, "cache", "wazero"), Log: log})
 	if err != nil {
 		return fail(err)
 	}
-	if opts.ImageCacheSize <= 0 {
-		opts.ImageCacheSize = 1 << 30
-	}
-	cache, err := images.Open(filepath.Join(opts.DataDir, "cache", "images"), opts.ImageCacheSize)
+	cache, err := images.Open(filepath.Join(opts.DataDir, "cache", "images"), set.ImageCacheBytes())
 	if err != nil {
 		return fail(err)
 	}
 	pluginDir := filepath.Join(opts.DataDir, "plugins")
 	s.sources, err = sources.New(sources.Config{DB: db, Runtime: s.plugins, Dir: pluginDir, Images: cache,
-		Downloads: filepath.Join(opts.DataDir, "downloads"), Log: log})
+		Downloads: filepath.Join(opts.DataDir, "downloads"), DownloadsAtOnce: set.DownloadsAtOnce,
+		UpdateSourcesAtOnce: set.UpdateSourcesAtOnce, Log: log})
 	if err != nil {
 		return fail(err)
 	}
 	s.backups, err = snapshot.New(snapshot.Config{Source: snapshot.Source{DB: db, PluginDir: pluginDir, Version: Version},
-		Dir: filepath.Join(opts.DataDir, "backups"), Every: opts.BackupEvery, Keep: opts.BackupKeep, Log: log})
+		Dir: filepath.Join(opts.DataDir, "backups"), Every: set.BackupInterval(), Keep: set.BackupKeep, Log: log})
 	if err != nil {
 		return fail(err)
 	}
-	cfg := httpapi.Config{DB: db, Version: Version, Log: log, Sources: s.sources, Backups: s.backups}
+	s.settings.OnServerChange(func(set settings.Server) {
+		cache.SetMax(set.ImageCacheBytes())
+		s.sources.SetLimits(set.DownloadsAtOnce, set.UpdateSourcesAtOnce)
+		s.backups.SetSchedule(set.BackupInterval(), set.BackupKeep)
+	})
+	cfg := httpapi.Config{DB: db, Settings: s.settings, Version: Version, Log: log, Sources: s.sources, Backups: s.backups}
 	if opts.Embedded {
 		u, err := db.EnsureLocalUser(ctx)
 		if err != nil {

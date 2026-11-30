@@ -77,11 +77,13 @@ func New(cfg Config) (*Manager, error) {
 }
 
 // SetSchedule changes how often backups are made, zero for never, and
-// how many scheduled ones to keep. A smaller keep prunes after the next
-// scheduled backup.
+// how many scheduled ones to keep. A smaller keep removes the surplus at
+// once.
 func (m *Manager) SetSchedule(every time.Duration, keep int) {
-	if keep > 0 {
-		m.keep.Store(int64(keep))
+	if keep > 0 && int64(keep) < m.keep.Swap(int64(keep)) {
+		if err := m.prune(); err != nil {
+			m.cfg.Log.Warn("removing old backups failed", "err", err)
+		}
 	}
 	m.sched.SetEvery(every)
 }
@@ -204,7 +206,10 @@ func (m *Manager) prune() error {
 			continue
 		}
 		if kept++; kept > keep {
-			errs = append(errs, os.Remove(filepath.Join(m.cfg.Dir, b.Name)))
+			// Another prune may have got there first.
+			if err := os.Remove(filepath.Join(m.cfg.Dir, b.Name)); !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, err)
+			}
 		}
 	}
 	return errors.Join(errs...)

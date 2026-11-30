@@ -1,0 +1,182 @@
+// Package settings holds the settings the server itself acts on, which an
+// admin changes at runtime.
+//
+// A setting is stored as one JSON value under its JSON field name, and only
+// while it differs from the default, so renaming a field needs a migration
+// and a default changed in a later version reaches everyone who left it.
+package settings
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"reflect"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/store"
+)
+
+// Server is the server-wide settings.
+type Server struct {
+	// BackupIntervalHours makes a full server backup that often; 0 for
+	// none.
+	BackupIntervalHours int `json:"backupIntervalHours"`
+	// BackupKeep is how many scheduled backups to keep.
+	BackupKeep int `json:"backupKeep"`
+	// UpdateSourcesAtOnce is how many sources a library update asks at
+	// once; the manga of one source are always refreshed one by one.
+	UpdateSourcesAtOnce int `json:"updateSourcesAtOnce"`
+	// DownloadsAtOnce is how many chapters download at once, never two of
+	// one source.
+	DownloadsAtOnce int `json:"downloadsAtOnce"`
+	// ImageCacheMiB caps the image cache.
+	ImageCacheMiB int `json:"imageCacheMiB"`
+}
+
+func DefaultServer() Server {
+	return Server{BackupKeep: 7, UpdateSourcesAtOnce: 3, DownloadsAtOnce: 3, ImageCacheMiB: 1024}
+}
+
+func (s Server) Validate() error {
+	switch {
+	case s.BackupIntervalHours < 0 || s.BackupIntervalHours > 24*365:
+		return invalid("backupIntervalHours must be 0 (off) to 8760")
+	case s.BackupKeep < 1 || s.BackupKeep > 1000:
+		return invalid("backupKeep must be 1 to 1000")
+	case s.UpdateSourcesAtOnce < 1 || s.UpdateSourcesAtOnce > 10:
+		return invalid("updateSourcesAtOnce must be 1 to 10")
+	case s.DownloadsAtOnce < 1 || s.DownloadsAtOnce > 10:
+		return invalid("downloadsAtOnce must be 1 to 10")
+	case s.ImageCacheMiB < 64 || s.ImageCacheMiB > 1<<20:
+		return invalid("imageCacheMiB must be 64 to 1048576")
+	}
+	return nil
+}
+
+func (s Server) BackupInterval() time.Duration {
+	return time.Duration(s.BackupIntervalHours) * time.Hour
+}
+
+func (s Server) ImageCacheBytes() int64 { return int64(s.ImageCacheMiB) << 20 }
+
+func invalid(format string, args ...any) error {
+	return fmt.Errorf("%w: "+format, append([]any{model.ErrInvalid}, args...)...)
+}
+
+// Service reads and changes settings. Changes are validated as a whole and
+// stored before they take effect, so a change applies entirely or not at
+// all.
+type Service struct {
+	db  *store.DB
+	log *slog.Logger
+
+	// change serializes changes, so they are stored and applied in order;
+	// applying one may take a while (evicting images), and reads do not
+	// wait for it.
+	change   sync.Mutex
+	onServer func(Server)
+	server   atomic.Pointer[Server]
+}
+
+// Open loads the server settings.
+func Open(ctx context.Context, db *store.DB, log *slog.Logger) (*Service, error) {
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	s := &Service{db: db, log: log}
+	stored, err := db.ServerSettings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cur := decode(DefaultServer(), stored, Server.Validate, log)
+	s.server.Store(&cur)
+	return s, nil
+}
+
+// OnServerChange sets the function that applies changed server settings.
+// Set it before the settings can change; it must not fail.
+func (s *Service) OnServerChange(fn func(Server)) {
+	s.change.Lock()
+	s.onServer = fn
+	s.change.Unlock()
+}
+
+func (s *Service) Server() Server { return *s.server.Load() }
+
+// UpdateServer changes the server settings with change, stores and applies
+// them, and returns the result once they are in effect.
+func (s *Service) UpdateServer(ctx context.Context, change func(*Server)) (Server, error) {
+	s.change.Lock()
+	defer s.change.Unlock()
+	cur := s.Server()
+	next := cur
+	change(&next)
+	if err := next.Validate(); err != nil {
+		return cur, err
+	}
+	if next == cur {
+		return next, nil
+	}
+	if err := s.db.ReplaceServerSettings(ctx, encode(DefaultServer(), next)); err != nil {
+		return cur, err
+	}
+	s.server.Store(&next)
+	if s.onServer != nil {
+		s.onServer(next)
+	}
+	return next, nil
+}
+
+// decode lays the stored values over def one key at a time. A key no field
+// has, a value that does not parse, or one that fails validation (left by
+// another version) is ignored, so a bad value never stops the server.
+func decode[T any](def T, stored map[string]string, validate func(T) error, log *slog.Logger) T {
+	cur := def
+	for k, v := range stored {
+		next := cur
+		obj, _ := json.Marshal(map[string]json.RawMessage{k: json.RawMessage(v)})
+		dec := json.NewDecoder(bytes.NewReader(obj))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&next); err != nil {
+			log.Warn("ignoring a stored setting", "key", k, "err", err)
+			continue
+		}
+		if err := validate(next); err != nil {
+			log.Warn("ignoring a stored setting", "key", k, "err", err)
+			continue
+		}
+		cur = next
+	}
+	return cur
+}
+
+// encode returns the fields of v that differ from def, as JSON values.
+func encode[T any](def, v T) map[string]string {
+	out := map[string]string{}
+	dv, vv := reflect.ValueOf(def), reflect.ValueOf(v)
+	for i := range vv.NumField() {
+		if reflect.DeepEqual(dv.Field(i).Interface(), vv.Field(i).Interface()) {
+			continue
+		}
+		name := jsonName(vv.Type().Field(i))
+		b, err := json.Marshal(vv.Field(i).Interface())
+		if err != nil {
+			panic(err) // settings are plain values
+		}
+		out[name] = string(b)
+	}
+	return out
+}
+
+func jsonName(f reflect.StructField) string {
+	name := f.Tag.Get("json")
+	if name == "" {
+		panic("settings: field " + f.Name + " has no JSON name")
+	}
+	return name
+}

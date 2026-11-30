@@ -207,6 +207,11 @@ func TestScheduleKeepsTheNewest(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "notes.txt")); err != nil {
 		t.Fatal("pruning removed a file that is not a backup")
 	}
+	// Keeping fewer removes the surplus at once, even with the schedule off.
+	m.SetSchedule(0, 1)
+	if all, _ := m.List(); len(all) != 2 || !all[0].Auto || all[1].Name != manual.Name {
+		t.Fatalf("after keeping one: %+v", all)
+	}
 	if err := m.Delete("../shiki.db"); !errors.Is(err, model.ErrNotFound) {
 		t.Fatalf("delete outside the backups: %v", err)
 	}
