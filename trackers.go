@@ -2,18 +2,18 @@ package shiki
 
 import "github.com/MERURUXD/shiki/internal/tracking"
 
-// Shiki's apps on the trackers. Until one is registered its tracker takes
-// only tokens users paste; the AniList token page and Bangumi's personal
-// access tokens give those.
+// Shiki's apps on the trackers. A client app cannot keep a secret, so the
+// Bangumi one sits here in the open, as Suwayomi's does; it only names the
+// app, and every login still needs the user's own consent on Bangumi.
+// The redirects are the ones registered with the apps: AniList shows the
+// token on its own page for the user to paste, and Bangumi sends the code
+// to a listener the client runs on this address.
 const (
-	aniListClientID = ""
-	bangumiClientID = ""
+	aniListClientID = "58554"
+	bangumiClientID = "bgm77566b0d509e77ff4"
+	bangumiSecret   = "1c96f6b55eef729871259f18d365bbd2"
 	bangumiRedirect = "http://127.0.0.1:4581/tracker/bangumi"
 )
-
-// bangumiSecret goes with bangumiClientID; where it comes from is not
-// settled yet.
-var bangumiSecret = ""
 
 // trackers are the real trackers. Tests build their own against local
 // stand-ins (package trackingtest), so nothing here is reached from tests.

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -219,5 +220,16 @@ func TestFailedScheduledUpdateIsRetriedSoon(t *testing.T) {
 	s.undoTaskRun(time.Time{}, false)
 	if at, ok := s.lastScheduledUpdate(); ok {
 		t.Fatalf("a run that never succeeded is remembered at %v", at)
+	}
+}
+
+// TestRealTrackersHaveApps: both trackers log in through Shiki's apps,
+// with the redirects registered there. Nothing is sent anywhere.
+func TestRealTrackersHaveApps(t *testing.T) {
+	for _, tr := range trackers() {
+		u, err := url.Parse(tr.AuthURL())
+		if err != nil || u.Scheme != "https" || u.Query().Get("client_id") == "" {
+			t.Errorf("%s: auth URL %q", tr.Info().Name, tr.AuthURL())
+		}
 	}
 }
