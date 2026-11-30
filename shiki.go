@@ -20,6 +20,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/httpapi"
 	"github.com/MERURUXD/shiki/internal/images"
 	"github.com/MERURUXD/shiki/internal/plugin"
+	"github.com/MERURUXD/shiki/internal/schedule"
 	"github.com/MERURUXD/shiki/internal/settings"
 	"github.com/MERURUXD/shiki/internal/snapshot"
 	"github.com/MERURUXD/shiki/internal/sources"
@@ -29,8 +30,8 @@ import (
 // Version is set at build time with -ldflags "-X github.com/MERURUXD/shiki.Version=…".
 var Version = "dev"
 
-// Options configures a Server. Everything else, such as the backup
-// schedule, is a server setting an admin changes through the API.
+// Options configures a Server. Everything else, such as backup and update
+// schedules, is a server setting an admin changes through the API.
 type Options struct {
 	// DataDir holds the database, image cache and downloads. It is created
 	// if missing.
@@ -47,10 +48,12 @@ type Options struct {
 // Server owns all state of one Shiki instance.
 type Server struct {
 	db       *store.DB
+	log      *slog.Logger
 	settings *settings.Service
 	plugins  *plugin.Runtime
 	sources  *sources.Manager
 	backups  *snapshot.Manager
+	updates  *schedule.Loop
 	api      *httpapi.Handler
 }
 
@@ -75,7 +78,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{db: db}
+	s := &Server{db: db, log: log}
 	fail := func(err error) (*Server, error) {
 		s.Close()
 		return nil, err
@@ -104,10 +107,12 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	if err != nil {
 		return fail(err)
 	}
+	s.updates = schedule.Start(set.LibraryUpdateInterval(), s.lastScheduledUpdate, s.scheduledUpdate)
 	s.settings.OnServerChange(func(set settings.Server) {
 		cache.SetMax(set.ImageCacheBytes())
 		s.sources.SetLimits(set.DownloadsAtOnce, set.UpdateSourcesAtOnce)
 		s.backups.SetSchedule(set.BackupInterval(), set.BackupKeep)
+		s.updates.SetEvery(set.LibraryUpdateInterval())
 	})
 	cfg := httpapi.Config{DB: db, Settings: s.settings, Version: Version, Log: log, Sources: s.sources, Backups: s.backups}
 	if opts.Embedded {
@@ -168,6 +173,9 @@ func (s *Server) CloseStreams() { s.api.CloseStreams() }
 func (s *Server) Close() error {
 	if s.api != nil {
 		s.api.Close()
+	}
+	if s.updates != nil {
+		s.updates.Close()
 	}
 	if s.backups != nil {
 		s.backups.Close()

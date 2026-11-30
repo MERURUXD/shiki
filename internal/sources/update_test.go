@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -44,5 +45,25 @@ func TestUpdateMangaGoesOnPastFailures(t *testing.T) {
 	cancel()
 	if _, err := e.m.UpdateManga(ctx, []model.MangaID{e.manga}, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled update: %v", err)
+	}
+}
+
+// TestOverlappingUpdatesTakeTurnsPerSource: two updates running at once
+// (say a user's and the scheduled one) never refresh one source's manga
+// at the same time.
+func TestOverlappingUpdatesTakeTurnsPerSource(t *testing.T) {
+	e := newImageEnv(t, 1, false)
+	e.site.slowDetail.Store(true)
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Go(func() {
+			if rep, err := e.m.UpdateManga(e.ctx, []model.MangaID{e.manga}, nil); err != nil || rep.Refreshed != 1 {
+				t.Errorf("update = %+v, %v", rep, err)
+			}
+		})
+	}
+	wg.Wait()
+	if n := e.site.maxInDet.Load(); n != 1 {
+		t.Fatalf("%d refreshes of one source at once", n)
 	}
 }

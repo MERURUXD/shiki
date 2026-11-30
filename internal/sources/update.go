@@ -8,6 +8,25 @@ import (
 	"github.com/MERURUXD/shiki/internal/model"
 )
 
+// lockSourceUpdate waits until no other library update is refreshing
+// src's manga, so that however many updates overlap (a user's and the
+// scheduled one, or two users'), a site sees one refresh at a time.
+func (m *Manager) lockSourceUpdate(ctx context.Context, src model.SourceID) (unlock func(), ok bool) {
+	m.updatingMu.Lock()
+	lock, found := m.updating[src]
+	if !found {
+		lock = make(chan struct{}, 1)
+		m.updating[src] = lock
+	}
+	m.updatingMu.Unlock()
+	select {
+	case lock <- struct{}{}:
+		return func() { <-lock }, true
+	case <-ctx.Done():
+		return nil, false
+	}
+}
+
 // UpdateFailure is a manga a library update could not refresh.
 type UpdateFailure struct {
 	Manga model.Manga
@@ -62,15 +81,21 @@ func (m *Manager) UpdateManga(ctx context.Context, ids []model.MangaID, progress
 		progress(0, total)
 	}
 
-	// Manga of one source are refreshed one after another, so no site sees
-	// more than one request at a time from an update. The parallelism is
-	// read once, so a change applies from the next update on.
+	// The parallelism is read once, so a change applies from the next
+	// update on.
 	sem := make(chan struct{}, m.updateSources.Load())
 	var wg sync.WaitGroup
 	for _, src := range order {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			// Taken before a slot, so waiting for another update does not
+			// hold one.
+			unlock, ok := m.lockSourceUpdate(ctx, src)
+			if !ok {
+				return
+			}
+			defer unlock()
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():

@@ -293,7 +293,7 @@ func TestSettings(t *testing.T) {
 		}
 		// The embedded mode's local user is an admin too.
 		def := must[api.ServerSettings](t)(c.ServerSettings(ctx))
-		if def.BackupIntervalHours != 0 || def.DownloadsAtOnce != 3 || def.BackupKeep != 7 {
+		if def.BackupIntervalHours != 0 || def.LibraryUpdateIntervalHours != 0 || def.DownloadsAtOnce != 3 || def.BackupKeep != 7 {
 			t.Fatalf("defaults = %+v", def)
 		}
 		set := must[api.ServerSettings](t)(c.UpdateServerSettings(ctx, api.ServerSettingsPatch{DownloadsAtOnce: ptr(5), BackupKeep: ptr(3)}))

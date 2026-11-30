@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
 )
@@ -74,4 +75,48 @@ func querySettings(ctx context.Context, q querier, query string, args ...any) (m
 		out[k] = v
 	}
 	return out, rows.Err()
+}
+
+// UserIDs lists every user, the embedded mode's local user included.
+func (db *DB) UserIDs(ctx context.Context) ([]model.UserID, error) {
+	rows, err := db.r.QueryContext(ctx, `SELECT id FROM users ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.UserID
+	for rows.Next() {
+		var id model.UserID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// TaskRun reports when the named server task last started.
+func (db *DB) TaskRun(ctx context.Context, name string) (time.Time, bool, error) {
+	var at int64
+	err := db.r.QueryRowContext(ctx, `SELECT last_at FROM task_run WHERE name = ?`, name).Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return fromMillis(at), true, nil
+}
+
+// SetTaskRun records that the named server task started at.
+func (db *DB) SetTaskRun(ctx context.Context, name string, at time.Time) error {
+	_, err := db.w.ExecContext(ctx, `INSERT INTO task_run (name, last_at) VALUES (?, ?)
+		ON CONFLICT DO UPDATE SET last_at = excluded.last_at`, name, at.UnixMilli())
+	return err
+}
+
+// DeleteTaskRun forgets that the named server task ever ran.
+func (db *DB) DeleteTaskRun(ctx context.Context, name string) error {
+	_, err := db.w.ExecContext(ctx, `DELETE FROM task_run WHERE name = ?`, name)
+	return err
 }

@@ -160,13 +160,19 @@ func TestSettingsApplyAtOnceAndPersist(t *testing.T) {
 			s.Close()
 		}
 	})
-	if rec := serve(t, s, "PATCH", "/api/v1/server/settings", `{"backupIntervalHours": 24}`); rec.Code != http.StatusOK {
+	if rec := serve(t, s, "PATCH", "/api/v1/server/settings", `{"backupIntervalHours": 24, "libraryUpdateIntervalHours": 12}`); rec.Code != http.StatusOK {
 		t.Fatalf("patch: %d %s", rec.Code, rec.Body)
 	}
-	// None was made before, so one is made at once.
+	// Neither ran before, so both run at once.
 	waitFor(t, "a scheduled backup", func() bool {
 		all, _ := filepath.Glob(filepath.Join(dir, "backups", "shiki-auto-*.zip"))
 		return len(all) == 1
+	})
+	var updated time.Time
+	waitFor(t, "a scheduled library update", func() bool {
+		at, ok, _ := s.db.TaskRun(context.Background(), libraryUpdateTask)
+		updated = at
+		return ok
 	})
 	s.Close()
 	closed = true
@@ -175,13 +181,16 @@ func TestSettingsApplyAtOnceAndPersist(t *testing.T) {
 	defer s.Close()
 	var got api.ServerSettings
 	json.NewDecoder(serve(t, s, "GET", "/api/v1/server/settings", "").Body).Decode(&got)
-	if got.BackupIntervalHours != 24 {
+	if got.BackupIntervalHours != 24 || got.LibraryUpdateIntervalHours != 12 {
 		t.Fatalf("after restart: %+v", got)
 	}
-	// A restart does not make another before the period is up.
+	// A restart does not run either again before its period is up.
 	time.Sleep(100 * time.Millisecond)
 	if all, _ := filepath.Glob(filepath.Join(dir, "backups", "shiki-auto-*.zip")); len(all) != 1 {
 		t.Fatalf("backups after restart: %v", all)
+	}
+	if at, _, _ := s.db.TaskRun(context.Background(), libraryUpdateTask); !at.Equal(updated) {
+		t.Fatalf("library updated again at %v", at)
 	}
 }
 
@@ -191,5 +200,24 @@ func waitFor(t *testing.T, what string, ok func() bool) {
 		if time.Now().After(deadline) {
 			t.Fatalf("no %s", what)
 		}
+	}
+}
+
+// TestFailedScheduledUpdateIsRetriedSoon: a run that fails puts back the
+// time of the previous one, so the schedule retries within the hour
+// instead of a full period later.
+func TestFailedScheduledUpdateIsRetriedSoon(t *testing.T) {
+	s := open(t, Options{DataDir: t.TempDir(), Embedded: true})
+	defer s.Close()
+	ctx := context.Background()
+	prev := time.Now().Add(-48 * time.Hour).Truncate(time.Millisecond)
+	s.db.SetTaskRun(ctx, libraryUpdateTask, time.Now())
+	s.undoTaskRun(prev, true)
+	if at, ok := s.lastScheduledUpdate(); !ok || !at.Equal(prev) {
+		t.Fatalf("last run %v %v, want %v", at, ok, prev)
+	}
+	s.undoTaskRun(time.Time{}, false)
+	if at, ok := s.lastScheduledUpdate(); ok {
+		t.Fatalf("a run that never succeeded is remembered at %v", at)
 	}
 }

@@ -78,6 +78,8 @@ type Manager struct {
 
 	dl            downloads
 	updateSources atomic.Int64
+	updatingMu    sync.Mutex
+	updating      map[model.SourceID]chan struct{} // one library update per source at a time
 }
 
 func New(cfg Config) (*Manager, error) {
@@ -93,7 +95,7 @@ func New(cfg Config) (*Manager, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{cfg: cfg, log: cfg.Log, loaded: map[string]*plugin.Plugin{},
 		ctx: ctx, cancel: cancel, cache: cfg.Images, images: cfg.Runtime.ImageClient(),
-		lists: map[model.ChapterID]pageList{}, prefetchSlots: make(chan struct{}, 4),
+		lists: map[model.ChapterID]pageList{}, prefetchSlots: make(chan struct{}, 4), updating: map[model.SourceID]chan struct{}{},
 		dl: downloads{dir: cfg.Downloads, wake: make(chan struct{}, 1),
 			running: map[model.ChapterID]context.CancelFunc{}, progress: map[model.ChapterID][2]int{}}}
 	m.fetches.Go, m.listFlight.Go = m.background, m.background

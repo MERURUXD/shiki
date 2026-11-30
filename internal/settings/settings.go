@@ -29,6 +29,9 @@ type Server struct {
 	BackupIntervalHours int `json:"backupIntervalHours"`
 	// BackupKeep is how many scheduled backups to keep.
 	BackupKeep int `json:"backupKeep"`
+	// LibraryUpdateIntervalHours updates every user's library that often;
+	// 0 for never.
+	LibraryUpdateIntervalHours int `json:"libraryUpdateIntervalHours"`
 	// UpdateSourcesAtOnce is how many sources a library update asks at
 	// once; the manga of one source are always refreshed one by one.
 	UpdateSourcesAtOnce int `json:"updateSourcesAtOnce"`
@@ -43,12 +46,18 @@ func DefaultServer() Server {
 	return Server{BackupKeep: 7, UpdateSourcesAtOnce: 3, DownloadsAtOnce: 3, ImageCacheMiB: 1024}
 }
 
+// MinLibraryUpdateInterval keeps scheduled updates from hammering sites.
+const MinLibraryUpdateInterval = 6
+
 func (s Server) Validate() error {
 	switch {
 	case s.BackupIntervalHours < 0 || s.BackupIntervalHours > 24*365:
 		return invalid("backupIntervalHours must be 0 (off) to 8760")
 	case s.BackupKeep < 1 || s.BackupKeep > 1000:
 		return invalid("backupKeep must be 1 to 1000")
+	case s.LibraryUpdateIntervalHours != 0 &&
+		(s.LibraryUpdateIntervalHours < MinLibraryUpdateInterval || s.LibraryUpdateIntervalHours > 24*365):
+		return invalid("libraryUpdateIntervalHours must be 0 (off) or %d to 8760", MinLibraryUpdateInterval)
 	case s.UpdateSourcesAtOnce < 1 || s.UpdateSourcesAtOnce > 10:
 		return invalid("updateSourcesAtOnce must be 1 to 10")
 	case s.DownloadsAtOnce < 1 || s.DownloadsAtOnce > 10:
@@ -61,6 +70,10 @@ func (s Server) Validate() error {
 
 func (s Server) BackupInterval() time.Duration {
 	return time.Duration(s.BackupIntervalHours) * time.Hour
+}
+
+func (s Server) LibraryUpdateInterval() time.Duration {
+	return time.Duration(s.LibraryUpdateIntervalHours) * time.Hour
 }
 
 func (s Server) ImageCacheBytes() int64 { return int64(s.ImageCacheMiB) << 20 }

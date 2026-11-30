@@ -70,3 +70,28 @@ func (s *Service) LibraryUpdateTargets(ctx context.Context, uid model.UserID, ca
 	ids, skipped := u.UpdateTargets(items, cats, category)
 	return ids, skipped, nil
 }
+
+// ScheduledUpdateTargets is what a scheduled update refreshes: every
+// manga some user's update of their whole library would. Manga are shared,
+// so each is refreshed once however many users follow it.
+func (s *Service) ScheduledUpdateTargets(ctx context.Context) ([]model.MangaID, error) {
+	users, err := s.db.UserIDs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[model.MangaID]bool{}
+	var out []model.MangaID
+	for _, uid := range users {
+		ids, _, err := s.LibraryUpdateTargets(ctx, uid, nil)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range ids {
+			if !seen[id] {
+				seen[id] = true
+				out = append(out, id)
+			}
+		}
+	}
+	return out, nil
+}

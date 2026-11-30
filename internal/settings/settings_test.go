@@ -178,3 +178,53 @@ func TestUpdateTargets(t *testing.T) {
 		})
 	}
 }
+
+func TestScheduledUpdateTargetsJoinEveryLibrary(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	s, _ := Open(ctx, db, nil)
+	local, _ := db.EnsureLocalUser(ctx)
+	alice, _ := db.CreateUser(ctx, "alice", model.RoleUser, "")
+	src, _ := db.UpsertSource(ctx, model.Source{Key: "fake", Kind: model.SourcePlugin, Name: "Fake", Lang: "zh"})
+	ms, err := db.AddBrowsedManga(ctx, src, []model.MangaInfo{{URL: "/a", Title: "A"}, {URL: "/b", Title: "B"}, {URL: "/c", Title: "C"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b, c := ms[0].ID, ms[1].ID, ms[2].ID
+	for _, e := range []struct {
+		uid   model.UserID
+		manga model.MangaID
+	}{{local.ID, a}, {local.ID, b}, {alice.ID, b}, {alice.ID, c}} {
+		if err := db.AddToLibrary(ctx, e.uid, e.manga); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Alice keeps C out of her updates; nobody else follows it.
+	later, _ := db.CreateCategory(ctx, alice.ID, "Later")
+	db.SetMangaCategories(ctx, alice.ID, c, []model.CategoryID{later.ID})
+	ex := model.InclusionExclude
+	if _, err := db.UpdateCategory(ctx, alice.ID, later.ID, store.CategoryPatch{InUpdate: &ex}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ScheduledUpdateTargets(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, []model.MangaID{a, b}) {
+		t.Fatalf("targets = %v, want %v", got, []model.MangaID{a, b})
+	}
+	if _, _, err := s.LibraryUpdateTargets(ctx, alice.ID, &[]model.CategoryID{9999}[0]); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("unknown category: %v", err)
+	}
+}
+
+func TestLibraryUpdateIntervalHasAFloor(t *testing.T) {
+	for hours, ok := range map[int]bool{0: true, 1: false, MinLibraryUpdateInterval - 1: false, MinLibraryUpdateInterval: true, 24 * 365: true, 24*365 + 1: false} {
+		c := DefaultServer()
+		c.LibraryUpdateIntervalHours = hours
+		if err := c.Validate(); (err == nil) != ok {
+			t.Errorf("%d hours: %v", hours, err)
+		}
+	}
+}

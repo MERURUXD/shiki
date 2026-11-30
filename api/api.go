@@ -453,9 +453,13 @@ type ServerSettings struct {
 	BackupIntervalHours int `json:"backupIntervalHours"`
 	// BackupKeep is how many scheduled backups to keep (default 7).
 	BackupKeep int `json:"backupKeep"`
+	// LibraryUpdateIntervalHours updates every user's library that often,
+	// at least 6; 0 (the default) for never. Each user's IncludeInUpdate
+	// and skip settings pick what of their library takes part.
+	LibraryUpdateIntervalHours int `json:"libraryUpdateIntervalHours"`
 	// UpdateSourcesAtOnce is how many sources a library update asks at
 	// once, 1 to 10 (default 3), from the next update on; one source's
-	// manga go one by one.
+	// manga go one by one, also across updates running at the same time.
 	UpdateSourcesAtOnce int `json:"updateSourcesAtOnce"`
 	// DownloadsAtOnce is how many chapters download at once, 1 to 10
 	// (default 3), never two of one source. Lowering it lets running
@@ -467,11 +471,12 @@ type ServerSettings struct {
 
 // ServerSettingsPatch changes the given server settings, all or none.
 type ServerSettingsPatch struct {
-	BackupIntervalHours *int `json:"backupIntervalHours,omitempty"`
-	BackupKeep          *int `json:"backupKeep,omitempty"`
-	UpdateSourcesAtOnce *int `json:"updateSourcesAtOnce,omitempty"`
-	DownloadsAtOnce     *int `json:"downloadsAtOnce,omitempty"`
-	ImageCacheMiB       *int `json:"imageCacheMiB,omitempty"`
+	BackupIntervalHours        *int `json:"backupIntervalHours,omitempty"`
+	BackupKeep                 *int `json:"backupKeep,omitempty"`
+	LibraryUpdateIntervalHours *int `json:"libraryUpdateIntervalHours,omitempty"`
+	UpdateSourcesAtOnce        *int `json:"updateSourcesAtOnce,omitempty"`
+	DownloadsAtOnce            *int `json:"downloadsAtOnce,omitempty"`
+	ImageCacheMiB              *int `json:"imageCacheMiB,omitempty"`
 }
 
 // UserSettings are the caller's own settings that the server acts on.

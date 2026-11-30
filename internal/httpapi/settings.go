@@ -28,6 +28,7 @@ func (s *server) patchServerSettings(w http.ResponseWriter, r *http.Request) err
 	out, err := s.Settings.UpdateServer(r.Context(), func(c *settings.Server) {
 		set(&c.BackupIntervalHours, p.BackupIntervalHours)
 		set(&c.BackupKeep, p.BackupKeep)
+		set(&c.LibraryUpdateIntervalHours, p.LibraryUpdateIntervalHours)
 		set(&c.UpdateSourcesAtOnce, p.UpdateSourcesAtOnce)
 		set(&c.DownloadsAtOnce, p.DownloadsAtOnce)
 		set(&c.ImageCacheMiB, p.ImageCacheMiB)
@@ -76,11 +77,12 @@ func set[T any](dst *T, v *T) {
 
 func toAPIServerSettings(c settings.Server) api.ServerSettings {
 	return api.ServerSettings{
-		BackupIntervalHours: c.BackupIntervalHours,
-		BackupKeep:          c.BackupKeep,
-		UpdateSourcesAtOnce: c.UpdateSourcesAtOnce,
-		DownloadsAtOnce:     c.DownloadsAtOnce,
-		ImageCacheMiB:       c.ImageCacheMiB,
+		BackupIntervalHours:        c.BackupIntervalHours,
+		BackupKeep:                 c.BackupKeep,
+		LibraryUpdateIntervalHours: c.LibraryUpdateIntervalHours,
+		UpdateSourcesAtOnce:        c.UpdateSourcesAtOnce,
+		DownloadsAtOnce:            c.DownloadsAtOnce,
+		ImageCacheMiB:              c.ImageCacheMiB,
 	}
 }
 

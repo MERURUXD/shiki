@@ -34,7 +34,11 @@ type imageSite struct {
 	headers  map[string]http.Header
 	pages    int
 	chapters atomic.Int32 // listed as c1, c2, …
-	alwaysNo atomic.Bool
+	// slowDetail makes details take a while and records the most
+	// requests for them in flight at once.
+	slowDetail         atomic.Bool
+	inDetail, maxInDet atomic.Int32
+	alwaysNo           atomic.Bool
 	// gated holds image requests until gate closes or the request ends.
 	gated atomic.Bool
 	gate  chan struct{}
@@ -46,6 +50,13 @@ func (s *imageSite) handler() http.Handler {
 		fmt.Fprint(w, `{"items":[{"id":"1","title":"甲","cover":"https://img.fiction.test/cover.png"}]}`)
 	})
 	mux.HandleFunc("GET api.fiction.test/manga/1", func(w http.ResponseWriter, r *http.Request) {
+		if s.slowDetail.Load() {
+			n := s.inDetail.Add(1)
+			defer s.inDetail.Add(-1)
+			for m := s.maxInDet.Load(); n > m && !s.maxInDet.CompareAndSwap(m, n); m = s.maxInDet.Load() {
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
 		fmt.Fprint(w, `{"id":"1","title":"甲","cover":"https://img.fiction.test/cover.png"}`)
 	})
 	mux.HandleFunc("GET api.fiction.test/manga/1/chapters", func(w http.ResponseWriter, r *http.Request) {
