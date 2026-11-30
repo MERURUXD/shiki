@@ -112,6 +112,17 @@ func TestInstallMergesCollidingManga(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Alice tracks both; on the same tracker the destination's record wins.
+	for _, tr := range []model.Track{
+		{UserID: f.alice, MangaID: foreignManga, Tracker: model.TrackerAniList, RemoteID: 5},
+		{UserID: f.alice, MangaID: foreignManga, Tracker: model.TrackerBangumi, RemoteID: 8},
+		{UserID: f.alice, MangaID: ms[0].ID, Tracker: model.TrackerAniList, RemoteID: 7},
+	} {
+		if _, err := f.db.SaveTrack(ctx, tr); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	res, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.1.0"}, []PluginSource{{Key: "site", Name: "站点", MihonIDs: []int64{42}}})
 	if err != nil || res.MergedManga != 1 {
 		t.Fatalf("update = %+v, %v", res, err)
@@ -134,6 +145,10 @@ func TestInstallMergesCollidingManga(t *testing.T) {
 	}
 	if lib, _ := f.db.LibraryItems(ctx, f.alice); !containsManga(lib, m.ID) {
 		t.Fatal("alice's library entry not moved")
+	}
+	tracks, _ := f.db.Tracks(ctx, f.alice)
+	if len(tracks) != 2 || tracks[0].MangaID != m.ID || tracks[0].RemoteID != 7 || tracks[1].MangaID != m.ID || tracks[1].RemoteID != 8 {
+		t.Fatalf("tracks = %+v", tracks)
 	}
 }
 

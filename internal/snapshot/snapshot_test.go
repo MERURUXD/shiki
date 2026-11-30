@@ -48,6 +48,10 @@ func newServer(t *testing.T) *server {
 	if err := os.WriteFile(filepath.Join(dir, "plugins", "fiction-0123456789abcdef.wasm"), []byte("\x00asm fiction"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := db.SaveTrackerLogin(ctx, u.ID, model.TrackerLogin{Tracker: model.TrackerAniList, RemoteUser: "1",
+		Username: "admin", AccessToken: "tracker-access-secret", RefreshToken: "tracker-refresh-secret"}); err != nil {
+		t.Fatal(err)
+	}
 	return &server{dir: dir, db: db, src: snapshot.Source{DB: db, PluginDir: filepath.Join(dir, "plugins"), Version: "test"}}
 }
 
@@ -80,6 +84,9 @@ func TestWriteAndRestore(t *testing.T) {
 	// Not even in free pages of the file.
 	if raw, _ := os.ReadFile(filepath.Join(target, "shiki.db")); bytes.Contains(raw, []byte("access-digest")) || bytes.Contains(raw, []byte("refresh-digest")) {
 		t.Fatal("the restored database holds a session token")
+	}
+	if raw, _ := os.ReadFile(filepath.Join(target, "shiki.db")); bytes.Contains(raw, []byte("tracker-access-secret")) || bytes.Contains(raw, []byte("tracker-refresh-secret")) {
+		t.Fatal("the restored database holds tracker credentials")
 	}
 	if b, err := os.ReadFile(filepath.Join(target, "plugins", "fiction-0123456789abcdef.wasm")); err != nil || string(b) != "\x00asm fiction" {
 		t.Fatalf("plugin module: %q, %v", b, err)

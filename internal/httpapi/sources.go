@@ -16,6 +16,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/plugin"
 	"github.com/MERURUXD/shiki/internal/sources"
 	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/tracking"
 )
 
 // maxModuleUpload bounds an uploaded plugin module.
@@ -470,6 +471,7 @@ func upstreamError(err error) (status int, msg string, ok bool) {
 	var pe *plugin.Error
 	var fe *sources.FetchError
 	var ie *sources.ImageError
+	var te *tracking.Error
 	switch {
 	case errors.As(err, &pe) && pe.Code == "timeout":
 		return http.StatusGatewayTimeout, pe.Error(), true
@@ -479,6 +481,11 @@ func upstreamError(err error) (status int, msg string, ok bool) {
 		return http.StatusBadGateway, fe.Error(), true
 	case errors.As(err, &ie):
 		return http.StatusBadGateway, ie.Error(), true
+	case errors.As(err, &te):
+		return http.StatusBadGateway, te.Error(), true
+	case errors.Is(err, tracking.ErrExpired):
+		// Not a 401: that would read as the caller's own session failing.
+		return http.StatusBadGateway, err.Error(), true
 	}
 	return 0, "", false
 }

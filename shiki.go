@@ -25,6 +25,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/snapshot"
 	"github.com/MERURUXD/shiki/internal/sources"
 	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/tracking"
 )
 
 // Version is set at build time with -ldflags "-X github.com/MERURUXD/shiki.Version=…".
@@ -114,7 +115,8 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		s.backups.SetSchedule(set.BackupInterval(), set.BackupKeep)
 		s.updates.SetEvery(set.LibraryUpdateInterval())
 	})
-	cfg := httpapi.Config{DB: db, Settings: s.settings, Version: Version, Log: log, Sources: s.sources, Backups: s.backups}
+	cfg := httpapi.Config{DB: db, Settings: s.settings, Version: Version, Log: log, Sources: s.sources, Backups: s.backups,
+		Tracking: tracking.New(db, log, trackers()...)}
 	if opts.Embedded {
 		u, err := db.EnsureLocalUser(ctx)
 		if err != nil {

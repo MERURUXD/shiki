@@ -125,6 +125,9 @@ func mergeManga(ctx context.Context, tx *sql.Tx, from, to int64) error {
 		`INSERT OR IGNORE INTO manga_residue (user_id, manga_id, data)
 			SELECT user_id, ?2, data FROM manga_residue WHERE manga_id = ?1`,
 		`DELETE FROM manga_residue WHERE manga_id = ?1`,
+		// The destination's own record on a tracker wins.
+		`UPDATE OR IGNORE track SET manga_id = ?2 WHERE manga_id = ?1`,
+		`DELETE FROM track WHERE manga_id = ?1`,
 		`UPDATE OR IGNORE user_meta SET target_id = ?2 WHERE scope = 'manga' AND target_id = ?1`,
 		`DELETE FROM user_meta WHERE scope = 'manga' AND target_id = ?1`,
 		// Shared metadata: keep the destination's, fill its gaps.

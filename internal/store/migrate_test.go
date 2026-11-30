@@ -36,6 +36,11 @@ func TestMigrateManga(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	started := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
+	if _, err := f.db.SaveTrack(ctx, model.Track{UserID: f.alice, MangaID: f.manga, Tracker: model.TrackerAniList,
+		RemoteID: 1001, LibraryID: 55, Status: 1, LastChapterRead: 1, Score: 80, StartedAt: started}); err != nil {
+		t.Fatal(err)
+	}
 	src, _ := f.db.UpsertSource(ctx, model.Source{Key: "other", Kind: model.SourcePlugin, Name: "Other"})
 	ms, _ := f.db.AddBrowsedManga(ctx, src, []model.MangaInfo{{URL: "/o", Title: "Fiction"}})
 	to := ms[0].ID
@@ -98,6 +103,15 @@ func TestMigrateManga(t *testing.T) {
 	}
 	if u := updateURLs(t, f.db, f.alice); len(u) != 0 {
 		t.Fatalf("migrated chapters show as updates: %v", u)
+	}
+
+	// Tracking goes along and stays on the old manga too.
+	if tr, _ := f.db.Tracks(ctx, f.alice, to); len(tr) != 1 || tr[0].RemoteID != 1001 || tr[0].LibraryID != 55 ||
+		tr[0].Score != 80 || !tr[0].StartedAt.Equal(started) {
+		t.Fatalf("tracks on the new manga = %+v", tr)
+	}
+	if tr, _ := f.db.Tracks(ctx, f.alice, f.manga); len(tr) != 1 {
+		t.Fatalf("tracks on the old manga = %+v", tr)
 	}
 
 	// Bob is untouched.

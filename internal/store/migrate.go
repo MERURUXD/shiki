@@ -102,6 +102,7 @@ func (db *DB) MigrateManga(ctx context.Context, uid model.UserID, from, to model
 				SELECT user_id, scope, ?3, key, value FROM user_meta WHERE user_id = ?1 AND scope = 'manga' AND target_id = ?2`,
 			`INSERT OR IGNORE INTO manga_residue (user_id, manga_id, data)
 				SELECT user_id, ?3, data FROM manga_residue WHERE user_id = ?1 AND manga_id = ?2`,
+			copyTracks,
 			`INSERT INTO library_entry (user_id, manga_id, added_at) VALUES (?1, ?3, ?4) ON CONFLICT DO NOTHING`,
 			`INSERT OR IGNORE INTO category_manga (user_id, category_id, manga_id)
 				SELECT user_id, category_id, ?3 FROM category_manga WHERE user_id = ?1 AND manga_id = ?2`,

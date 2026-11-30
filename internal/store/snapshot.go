@@ -32,8 +32,10 @@ func plainDSN(path string, readOnly bool) string {
 }
 
 // Snapshot writes a consistent copy of the database to path, which must
-// not exist. Login sessions are left out, overwritten in the file and not
-// merely unlinked, so a restored copy cannot revive a revoked session.
+// not exist. Login sessions and tracker logins are left out, overwritten in
+// the file and not merely unlinked, so a restored copy cannot revive a
+// revoked session and carries no tracker credentials; users log in to
+// their trackers again.
 // Password hashes and secret source settings stay: a server restored from
 // it must keep its accounts and sources.
 func (db *DB) Snapshot(ctx context.Context, path string) error {
@@ -45,6 +47,9 @@ func (db *DB) Snapshot(ctx context.Context, path string) error {
 		return err
 	}
 	_, err = c.ExecContext(ctx, `DELETE FROM token`)
+	if err == nil {
+		_, err = c.ExecContext(ctx, `DELETE FROM tracker_login`)
+	}
 	if err == nil {
 		_, err = c.ExecContext(ctx, `VACUUM`)
 	}

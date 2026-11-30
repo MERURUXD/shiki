@@ -619,3 +619,105 @@ type Event struct {
 	Job      *Job              `json:"job,omitempty"`
 	Download *DownloadProgress `json:"download,omitempty"`
 }
+
+// Tracker is a tracker (AniList, Bangumi...) as the caller sees it. Ids are
+// Mihon's tracker ids.
+type Tracker struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+	// AuthURL is where the user logs in; the URL the tracker sends them
+	// back to goes to Login as CallbackURL. Empty when the server has no
+	// app registered with the tracker: then only a pasted token works.
+	AuthURL  string `json:"authUrl"`
+	LoggedIn bool   `json:"loggedIn"`
+	// TokenExpired: the tracker no longer takes the login; log in again.
+	TokenExpired bool   `json:"tokenExpired"`
+	Username     string `json:"username"`
+	// Scores are the scores the caller can give, lowest first, in the
+	// caller's own scoring format on the tracker.
+	Scores               []string        `json:"scores"`
+	Statuses             []TrackerStatus `json:"statuses"`
+	SupportsPrivate      bool            `json:"supportsPrivate"`
+	SupportsReadingDates bool            `json:"supportsReadingDates"`
+	SupportsDeletion     bool            `json:"supportsDeletion"`
+}
+
+type TrackerStatus struct {
+	Value int    `json:"value"`
+	Name  string `json:"name"`
+}
+
+// TrackerLogin carries exactly one of the URL the tracker sent the user
+// back to after AuthURL, or a token the user got from the tracker.
+type TrackerLogin struct {
+	CallbackURL string `json:"callbackUrl,omitempty"`
+	Token       string `json:"token,omitempty"`
+}
+
+// TrackSearchResult is an entry a manga can be bound to.
+type TrackSearchResult struct {
+	RemoteID         int64   `json:"remoteId"`
+	Title            string  `json:"title"`
+	CoverURL         string  `json:"coverUrl"`
+	Summary          string  `json:"summary"`
+	PublishingStatus string  `json:"publishingStatus"`
+	PublishingType   string  `json:"publishingType"`
+	StartDate        string  `json:"startDate"` // as the tracker gives it, often YYYY-MM-DD
+	URL              string  `json:"url"`
+	TotalChapters    int     `json:"totalChapters"`
+	Score            float64 `json:"score"` // the tracker's average, -1 if unknown
+}
+
+type TrackSearchResults struct {
+	Results []TrackSearchResult `json:"results"`
+}
+
+// Track binds one of the caller's manga to an entry on a tracker.
+type Track struct {
+	ID              int64   `json:"id"`
+	MangaID         int64   `json:"mangaId"`
+	TrackerID       int64   `json:"trackerId"`
+	RemoteID        int64   `json:"remoteId"`
+	Title           string  `json:"title"`
+	URL             string  `json:"url"`
+	Status          int     `json:"status"`
+	LastChapterRead float64 `json:"lastChapterRead"`
+	TotalChapters   int     `json:"totalChapters"` // 0 if unknown
+	// Score is on the tracker's own scale; DisplayScore is it as one of
+	// the tracker's Scores.
+	Score        float64 `json:"score"`
+	DisplayScore string  `json:"displayScore"`
+	// StartDate and FinishDate are calendar days, YYYY-MM-DD, or "" when
+	// unknown. Days the server works out itself (binding, finishing) are
+	// on its own clock.
+	StartDate  string `json:"startDate"`
+	FinishDate string `json:"finishDate"`
+	Private    bool   `json:"private"`
+}
+
+type Tracks struct {
+	Tracks []Track `json:"tracks"`
+}
+
+// TrackBind binds a manga to RemoteID on a tracker, taking over the entry
+// on the caller's list or adding it, then brings it up to the chapters
+// read. Private omitted keeps what the tracker has.
+type TrackBind struct {
+	TrackerID int64 `json:"trackerId"`
+	RemoteID  int64 `json:"remoteId"`
+	Private   *bool `json:"private,omitempty"`
+}
+
+// TrackPatch changes a track record and the tracker's entry with it;
+// omitted fields stay. Setting LastChapterRead to the last chapter
+// completes the entry, as setting the completed status fills progress.
+type TrackPatch struct {
+	Status          *int     `json:"status,omitempty"`
+	LastChapterRead *float64 `json:"lastChapterRead,omitempty"`
+	// Score is one of the tracker's Scores.
+	Score *string `json:"score,omitempty"`
+	// StartDate and FinishDate are YYYY-MM-DD, or "" to clear the date.
+	StartDate  *string `json:"startDate,omitempty"`
+	FinishDate *string `json:"finishDate,omitempty"`
+	Private    *bool   `json:"private,omitempty"`
+}

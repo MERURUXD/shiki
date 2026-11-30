@@ -15,6 +15,9 @@ type (
 	MangaID    int64
 	ChapterID  int64
 	CategoryID int64
+	TrackID    int64
+	// TrackerID is Mihon's id for a tracker, so backups map one to one.
+	TrackerID int64
 )
 
 // Role is a user's permission level.
@@ -182,4 +185,43 @@ type MetaKey struct {
 	Scope    MetaScope
 	TargetID int64 // 0 for MetaGlobal
 	Key      string
+}
+
+// Trackers Shiki can talk to, by Mihon's ids.
+const (
+	TrackerAniList TrackerID = 2
+	TrackerBangumi TrackerID = 5
+)
+
+// Track binds a user's manga to an entry on a tracker. Score is on the
+// tracker's own scale. StartedAt and FinishedAt are calendar days, held as
+// their UTC midnight; zero is unknown.
+type Track struct {
+	ID              TrackID
+	UserID          UserID
+	MangaID         MangaID
+	Tracker         TrackerID
+	RemoteID        int64
+	LibraryID       int64 // the user's list entry on the tracker, 0 if unknown
+	Title           string
+	URL             string
+	Status          int
+	LastChapterRead float64
+	TotalChapters   int
+	Score           float64
+	StartedAt       time.Time
+	FinishedAt      time.Time
+	Private         bool
+}
+
+// TrackerLogin is a user's credentials for a tracker.
+type TrackerLogin struct {
+	Tracker      TrackerID
+	RemoteUser   string // what the tracker's API calls the user by
+	Username     string
+	AccessToken  string
+	RefreshToken string
+	ExpiresAt    time.Time // zero if unknown
+	Expired      bool      // the tracker refused the token
+	ScoreFormat  string
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/snapshot"
 	"github.com/MERURUXD/shiki/internal/sources"
 	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/tracking"
 )
 
 type Config struct {
@@ -37,6 +38,8 @@ type Config struct {
 	Sources *sources.Manager
 	// Backups makes full server backups; nil disables them.
 	Backups *snapshot.Manager
+	// Tracking talks to trackers; nil disables tracking.
+	Tracking *tracking.Service
 
 	AccessTTL  time.Duration // default 15 minutes
 	RefreshTTL time.Duration // default 30 days
@@ -120,6 +123,9 @@ func New(cfg Config) *Handler {
 	s.serverBackupRoutes(admin)
 	s.sourceRoutes(user, admin)
 	s.downloadRoutes(user, admin)
+	if s.Tracking != nil {
+		s.trackingRoutes(user)
+	}
 
 	return &Handler{Handler: jsonFallback(mux), s: s}
 }

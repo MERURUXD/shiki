@@ -588,3 +588,63 @@ func (c *Client) DownloadServerBackup(ctx context.Context, name string, w io.Wri
 func (c *Client) DeleteServerBackup(ctx context.Context, name string) error {
 	return c.call(ctx, "DELETE", "/api/v1/server-backups/"+url.PathEscape(name), body{}, nil)
 }
+
+// Trackers lists the trackers with the caller's login to each.
+func (c *Client) Trackers(ctx context.Context) ([]api.Tracker, error) {
+	var v []api.Tracker
+	return v, c.get(ctx, "/api/v1/trackers", &v)
+}
+
+// LoginTracker logs the caller in to a tracker with the URL it sent them
+// back to, or a token they pasted.
+func (c *Client) LoginTracker(ctx context.Context, tracker int64, req api.TrackerLogin) (api.Tracker, error) {
+	var v api.Tracker
+	return v, c.call(ctx, "POST", fmt.Sprintf("/api/v1/trackers/%d/login", tracker), jsonBody(req), &v)
+}
+
+// LogoutTracker forgets the caller's login; their track records stay.
+func (c *Client) LogoutTracker(ctx context.Context, tracker int64) error {
+	return c.call(ctx, "POST", fmt.Sprintf("/api/v1/trackers/%d/logout", tracker), body{}, nil)
+}
+
+// SearchTracker looks entries up on a tracker; "id:<n>" finds one by id.
+func (c *Client) SearchTracker(ctx context.Context, tracker int64, query string) ([]api.TrackSearchResult, error) {
+	var v api.TrackSearchResults
+	err := c.get(ctx, fmt.Sprintf("/api/v1/trackers/%d/search?", tracker)+url.Values{"q": {query}}.Encode(), &v)
+	return v.Results, err
+}
+
+// Tracks lists the caller's track records of the given manga, or of all.
+func (c *Client) Tracks(ctx context.Context, manga ...int64) ([]api.Track, error) {
+	q := url.Values{}
+	for _, id := range manga {
+		q.Add("manga", fmt.Sprint(id))
+	}
+	var v api.Tracks
+	err := c.get(ctx, "/api/v1/tracks?"+q.Encode(), &v)
+	return v.Tracks, err
+}
+
+// BindTrack binds a manga to an entry on a tracker.
+func (c *Client) BindTrack(ctx context.Context, manga int64, req api.TrackBind) (api.Track, error) {
+	var v api.Track
+	return v, c.call(ctx, "POST", fmt.Sprintf("/api/v1/manga/%d/tracks", manga), jsonBody(req), &v)
+}
+
+// UpdateTrack changes a track record and the tracker's entry with it.
+func (c *Client) UpdateTrack(ctx context.Context, id int64, p api.TrackPatch) (api.Track, error) {
+	var v api.Track
+	return v, c.call(ctx, "PATCH", fmt.Sprintf("/api/v1/tracks/%d", id), jsonBody(p), &v)
+}
+
+// RefreshTrack takes the tracker's entry over the record.
+func (c *Client) RefreshTrack(ctx context.Context, id int64) (api.Track, error) {
+	var v api.Track
+	return v, c.call(ctx, "POST", fmt.Sprintf("/api/v1/tracks/%d/refresh", id), body{}, &v)
+}
+
+// UnbindTrack forgets a track record; deleteRemote also removes the entry
+// from the caller's list on trackers that allow it.
+func (c *Client) UnbindTrack(ctx context.Context, id int64, deleteRemote bool) error {
+	return c.call(ctx, "DELETE", fmt.Sprintf("/api/v1/tracks/%d?remote=%t", id, deleteRemote), body{}, nil)
+}

@@ -1,0 +1,152 @@
+package client_test
+
+import (
+	"context"
+	"encoding/json"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/client"
+	"github.com/MERURUXD/shiki/internal/httpapi"
+	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/settings"
+	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/tracking"
+	"github.com/MERURUXD/shiki/internal/tracking/trackingtest"
+)
+
+func TestTracking(t *testing.T) {
+	for _, tcp := range []bool{false, true} {
+		t.Run(map[bool]string{false: "in-process", true: "tcp"}[tcp], func(t *testing.T) { testTracking(t, tcp) })
+	}
+}
+
+func testTracking(t *testing.T, tcp bool) {
+	ctx := context.Background()
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "shiki.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	set, err := settings.Open(ctx, db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	al, bgm := trackingtest.NewAniList(t), trackingtest.NewBangumi(t)
+	h := httpapi.New(httpapi.Config{DB: db, Settings: set, SetupToken: "tok",
+		Tracking: tracking.New(db, nil, tracking.NewAniList(al.Config()), tracking.NewBangumi(bgm.Config()))})
+	t.Cleanup(h.Close)
+	newClient := func() *client.Client { return client.NewInProcess(h) }
+	if tcp {
+		srv := httptest.NewServer(h)
+		t.Cleanup(srv.Close)
+		newClient = func() *client.Client { return client.New(srv.URL, nil) }
+	}
+	admin := newClient()
+	if _, err := admin.Setup(ctx, "admin", "admin-pass-1", "tok"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.CreateUser(ctx, api.CreateUserRequest{Name: "reader", Password: "reader-pass", Role: "user"}); err != nil {
+		t.Fatal(err)
+	}
+	reader := newClient()
+	if _, err := reader.Login(ctx, "reader", "reader-pass"); err != nil {
+		t.Fatal(err)
+	}
+	src, _ := db.UpsertSource(ctx, model.Source{Key: "fake", Kind: model.SourcePlugin, Name: "Fake", Lang: "zh"})
+	ms, _ := db.AddBrowsedManga(ctx, src, []model.MangaInfo{{URL: "/m", Title: "Fictional Moon"}})
+	manga := int64(ms[0].ID)
+
+	trackers := must[[]api.Tracker](t)(reader.Trackers(ctx))
+	if len(trackers) != 2 || trackers[0].ID != 2 || trackers[1].ID != 5 || trackers[0].LoggedIn || trackers[0].AuthURL == "" ||
+		!trackers[0].SupportsDeletion || trackers[1].SupportsReadingDates || len(trackers[1].Statuses) != 5 {
+		t.Fatalf("trackers = %+v", trackers)
+	}
+	if _, err := reader.LoginTracker(ctx, 2, api.TrackerLogin{}); !client.IsCode(err, api.CodeInvalid) {
+		t.Fatalf("login with nothing: %v", err)
+	}
+	if _, err := reader.LoginTracker(ctx, 99, api.TrackerLogin{Token: "x"}); !client.IsCode(err, api.CodeNotFound) {
+		t.Fatalf("unknown tracker: %v", err)
+	}
+	if _, err := reader.BindTrack(ctx, manga, api.TrackBind{TrackerID: 2, RemoteID: 1001}); !client.IsCode(err, api.CodeInvalid) {
+		t.Fatalf("bind before login: %v", err)
+	}
+	tr := must[api.Tracker](t)(reader.LoginTracker(ctx, 2, api.TrackerLogin{Token: "al-token"}))
+	if raw, _ := json.Marshal(tr); !tr.LoggedIn || strings.Contains(string(raw), "al-token") {
+		t.Fatalf("login reply %s", raw)
+	}
+	// Search works without a login too.
+	res := must[[]api.TrackSearchResult](t)(reader.SearchTracker(ctx, 5, "虚构"))
+	if len(res) != 1 || res[0].RemoteID != 2001 || res[0].Title != "虚构之月" {
+		t.Fatalf("search = %+v", res)
+	}
+
+	bound := must[api.Track](t)(reader.BindTrack(ctx, manga, api.TrackBind{TrackerID: 2, RemoteID: 1001}))
+	if bound.MangaID != manga || bound.TrackerID != 2 || bound.Status != 5 || bound.StartDate != "" || bound.DisplayScore != "0" {
+		t.Fatalf("bound = %+v", bound) // nothing read: planned
+	}
+	eight, ch := "8", 4.0
+	up := must[api.Track](t)(reader.UpdateTrack(ctx, bound.ID, api.TrackPatch{Score: &eight, LastChapterRead: &ch}))
+	if up.DisplayScore != "8" || up.Score != 80 || up.Status != 1 || up.LastChapterRead != 4 {
+		t.Fatalf("updated = %+v", up)
+	}
+	if e, _ := al.Entry(1001); e.Score != 80 || e.Progress != 4 || e.Status != "CURRENT" {
+		t.Fatalf("remote = %+v", e)
+	}
+	// Reading dates are days.
+	start, none, bad := "2024-03-02", "", "2024-03-02T10:00:00Z"
+	if up := must[api.Track](t)(reader.UpdateTrack(ctx, bound.ID, api.TrackPatch{StartDate: &start})); up.StartDate != start {
+		t.Fatalf("start date = %q", up.StartDate)
+	}
+	if e, _ := al.Entry(1001); e.Started != [3]int{2024, 3, 2} {
+		t.Fatalf("remote start = %v", e.Started)
+	}
+	if _, err := reader.UpdateTrack(ctx, bound.ID, api.TrackPatch{StartDate: &bad}); !client.IsCode(err, api.CodeInvalid) {
+		t.Fatalf("an instant for a day: %v", err)
+	}
+	if up := must[api.Track](t)(reader.UpdateTrack(ctx, bound.ID, api.TrackPatch{StartDate: &none})); up.StartDate != "" {
+		t.Fatalf("cleared start date = %q", up.StartDate)
+	}
+	if got := must[[]api.Track](t)(reader.Tracks(ctx, manga)); len(got) != 1 || got[0].ID != bound.ID {
+		t.Fatalf("tracks of the manga = %+v", got)
+	}
+	if _, err := reader.Tracks(ctx, -1); !client.IsCode(err, api.CodeInvalid) {
+		t.Fatalf("bad manga id: %v", err)
+	}
+
+	// Records are the caller's own.
+	if got := must[[]api.Track](t)(admin.Tracks(ctx)); len(got) != 0 {
+		t.Fatalf("admin sees %+v", got)
+	}
+	if _, err := admin.RefreshTrack(ctx, bound.ID); !client.IsCode(err, api.CodeNotFound) {
+		t.Fatalf("admin refreshes the reader's record: %v", err)
+	}
+
+	// A token revoked on the tracker shows as expired, not as the
+	// caller's own session failing.
+	al.SetToken("revoked")
+	if _, err := reader.RefreshTrack(ctx, bound.ID); !client.IsCode(err, api.CodeUpstream) {
+		t.Fatalf("refresh with a revoked token: %v", err)
+	}
+	if trackers := must[[]api.Tracker](t)(reader.Trackers(ctx)); !trackers[0].TokenExpired {
+		t.Fatalf("trackers = %+v", trackers)
+	}
+	al.SetToken("al-token")
+	must[api.Tracker](t)(reader.LoginTracker(ctx, 2, api.TrackerLogin{Token: "al-token"}))
+
+	if err := reader.UnbindTrack(ctx, bound.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := al.Entry(1001); ok {
+		t.Fatal("the remote entry stayed")
+	}
+	if err := reader.LogoutTracker(ctx, 2); err != nil {
+		t.Fatal(err)
+	}
+	if trackers := must[[]api.Tracker](t)(reader.Trackers(ctx)); trackers[0].LoggedIn {
+		t.Fatalf("after logout = %+v", trackers[0])
+	}
+}
