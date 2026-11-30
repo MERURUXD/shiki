@@ -165,6 +165,9 @@ const (
 
 // Manga is what a source knows about a title. List results may fill only
 // URL, Title and ThumbnailURL; Details fills everything it can.
+// WebURL is the title's page on the site for a reader to open in a
+// browser, an absolute http or https URL; leave it empty when URL is not
+// one already.
 type Manga struct {
 	URL          string   `json:"url"`
 	Title        string   `json:"title"`
@@ -174,6 +177,7 @@ type Manga struct {
 	Genres       []string `json:"genres,omitempty"`
 	Status       Status   `json:"status,omitempty"`
 	ThumbnailURL string   `json:"thumbnailUrl,omitempty"`
+	WebURL       string   `json:"webUrl,omitempty"`
 }
 
 type Chapter struct {

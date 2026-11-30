@@ -243,6 +243,9 @@ type Manga struct {
 	Genres       []string `json:"genres"`
 	Status       int      `json:"status"`       // Mihon numbering
 	ThumbnailURL string   `json:"thumbnailUrl"` // as the source gives it
+	// WebURL is the manga's page on its site, an absolute http or https
+	// URL to open in a browser; empty when the source does not say.
+	WebURL string `json:"webUrl,omitempty"`
 	// Cover is the opaque server path of the cover image, empty when the
 	// manga has none. It changes when the source's cover does.
 	Cover       string `json:"cover"`

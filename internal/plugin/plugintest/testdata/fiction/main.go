@@ -69,6 +69,7 @@ type item struct {
 	Desc   string   `json:"desc"`
 	Genres []string `json:"genres"`
 	Status int      `json:"status"`
+	Web    string   `json:"web"`
 }
 
 type list struct {
@@ -158,7 +159,7 @@ func (s source) Details(env *sdk.Env, mangaURL string) (sdk.Manga, error) {
 		return sdk.Manga{}, err
 	}
 	return sdk.Manga{URL: mangaURL, Title: it.Title, Author: it.Author, Description: it.Desc, Genres: it.Genres,
-		Status: sdk.Status(it.Status), ThumbnailURL: it.Cover}, nil
+		Status: sdk.Status(it.Status), ThumbnailURL: it.Cover, WebURL: it.Web}, nil
 }
 
 func (s source) Chapters(env *sdk.Env, mangaURL string) ([]sdk.Chapter, error) {

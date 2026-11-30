@@ -521,7 +521,17 @@ func (m *Manager) Browse(ctx context.Context, id model.SourceID, req BrowseReque
 
 func mangaInfo(pm plugin.Manga) model.MangaInfo {
 	return model.MangaInfo{URL: pm.URL, Title: pm.Title, Author: pm.Author, Artist: pm.Artist, Description: pm.Description,
-		Genres: pm.Genres, Status: model.MangaStatus(pm.Status), ThumbnailURL: pm.ThumbnailURL}
+		Genres: pm.Genres, Status: model.MangaStatus(pm.Status), ThumbnailURL: pm.ThumbnailURL, WebURL: webURL(pm.WebURL)}
+}
+
+// webURL keeps a plugin's web URL only if it is safe for a client to open
+// in a browser: an absolute http or https URL with a host.
+func webURL(s string) string {
+	u, err := url.Parse(s)
+	if err != nil || len(s) > 2048 || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return ""
+	}
+	return u.String()
 }
 
 func checkValues(fields []plugin.Field, values map[string]string) error {

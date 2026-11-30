@@ -34,13 +34,13 @@ func fillFromList(col, empty string) string {
 }
 
 var browseUpsert = `INSERT INTO manga
-	(source_id, url, title, author, artist, description, genres, status, thumbnail_url, created_at)
-	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	(source_id, url, title, author, artist, description, genres, status, thumbnail_url, web_url, created_at)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT (source_id, url) DO UPDATE SET ` +
 	fillFromList("title", "''") + `, ` + fillFromList("author", "''") + `, ` +
 	fillFromList("artist", "''") + `, ` + fillFromList("description", "''") + `, ` +
 	fillFromList("genres", "'[]'") + `, ` + fillFromList("status", "0") + `, ` +
-	fillFromList("thumbnail_url", "''") + `
+	fillFromList("thumbnail_url", "''") + `, ` + fillFromList("web_url", "''") + `
 	RETURNING id`
 
 // AddBrowsedManga stores manga from a source listing and returns them as
@@ -58,7 +58,7 @@ func (db *DB) AddBrowsedManga(ctx context.Context, src model.SourceID, list []mo
 			}
 			var id model.MangaID
 			err = tx.QueryRowContext(ctx, browseUpsert, src, m.URL, m.Title, m.Author, m.Artist, m.Description,
-				string(genres), m.Status, m.ThumbnailURL, now()).Scan(&id)
+				string(genres), m.Status, m.ThumbnailURL, m.WebURL, now()).Scan(&id)
 			if isForeignKeyViolation(err) {
 				return fmt.Errorf("%w: source %d", model.ErrNotFound, src)
 			}
@@ -80,7 +80,7 @@ func (db *DB) AddBrowsedManga(ctx context.Context, src model.SourceID, list []mo
 }
 
 // UpdateMangaDetails stores a details fetch: every field is replaced, except
-// that an empty title or thumbnail keeps the stored one.
+// that an empty title, thumbnail or web URL keeps the stored one.
 func (db *DB) UpdateMangaDetails(ctx context.Context, id model.MangaID, m model.MangaInfo) error {
 	genres, err := json.Marshal(nonNil(m.Genres))
 	if err != nil {
@@ -90,8 +90,9 @@ func (db *DB) UpdateMangaDetails(ctx context.Context, id model.MangaID, m model.
 		title = CASE WHEN ?1 <> '' THEN ?1 ELSE title END,
 		author = ?2, artist = ?3, description = ?4, genres = ?5, status = ?6,
 		thumbnail_url = CASE WHEN ?7 <> '' THEN ?7 ELSE thumbnail_url END,
+		web_url = CASE WHEN ?10 <> '' THEN ?10 ELSE web_url END,
 		initialized = 1, fetched_at = ?8
-		WHERE id = ?9`, m.Title, m.Author, m.Artist, m.Description, string(genres), m.Status, m.ThumbnailURL, now(), id)
+		WHERE id = ?9`, m.Title, m.Author, m.Artist, m.Description, string(genres), m.Status, m.ThumbnailURL, now(), id, m.WebURL)
 	if err != nil {
 		return err
 	}
@@ -113,7 +114,7 @@ type querier interface {
 
 // mangaColumns are the columns scanManga reads, for a query aliasing manga as m.
 const mangaColumns = `m.id, m.source_id, m.url, m.title, m.author, m.artist, m.description, m.genres,
-	m.status, m.thumbnail_url, m.initialized, m.created_at, m.fetched_at`
+	m.status, m.thumbnail_url, m.web_url, m.initialized, m.created_at, m.fetched_at`
 
 // mangaScan collects mangaColumns from a row; call finish after Scan.
 type mangaScan struct {
@@ -126,7 +127,7 @@ type mangaScan struct {
 func (s *mangaScan) dest() []any {
 	m := s.m
 	return []any{&m.ID, &m.SourceID, &m.URL, &m.Title, &m.Author, &m.Artist, &m.Description, &s.genres,
-		&m.Status, &m.ThumbnailURL, &m.Initialized, &s.created, &s.fetched}
+		&m.Status, &m.ThumbnailURL, &m.WebURL, &m.Initialized, &s.created, &s.fetched}
 }
 
 func (s *mangaScan) finish() error {

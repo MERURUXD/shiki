@@ -44,7 +44,7 @@ func toAPIManga(m model.Manga) api.Manga {
 	return api.Manga{
 		ID: int64(m.ID), SourceID: int64(m.SourceID), URL: m.URL, Title: m.Title,
 		Author: m.Author, Artist: m.Artist, Description: m.Description, Genres: genres,
-		Status: int(m.Status), ThumbnailURL: m.ThumbnailURL, Cover: coverPath(m), Initialized: m.Initialized,
+		Status: int(m.Status), ThumbnailURL: m.ThumbnailURL, WebURL: m.WebURL, Cover: coverPath(m), Initialized: m.Initialized,
 	}
 }
 

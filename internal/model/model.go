@@ -113,6 +113,7 @@ type MangaInfo struct {
 	Genres       []string
 	Status       MangaStatus
 	ThumbnailURL string
+	WebURL       string // an absolute http(s) URL, or ""
 	Initialized  bool
 }
 

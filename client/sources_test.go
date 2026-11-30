@@ -62,7 +62,7 @@ func pluginHandler(t *testing.T, tcp bool) (admin, reader *client.Client, rt *pl
 		http.Error(w, "down", http.StatusInternalServerError)
 	})
 	site.HandleFunc("GET /manga/1", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"id":"1","title":"甲","author":"某人","status":2,"cover":"https://img.fiction.test/img/cover.png"}`)
+		fmt.Fprint(w, `{"id":"1","title":"甲","author":"某人","status":2,"cover":"https://img.fiction.test/img/cover.png","web":"https://fiction.test/comic/1"}`)
 	})
 	site.HandleFunc("GET /manga/1/chapters", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"chapters":[{"id":"2","name":"第2话"},{"id":"1","name":"第1话"}]}`)
@@ -191,7 +191,8 @@ func TestPluginsAndBrowsing(t *testing.T) {
 	}
 
 	d := must[api.MangaDetail](t)(reader.RefreshManga(ctx, page.Manga[0].ID))
-	if d.Manga.Author != "某人" || !d.Manga.Initialized || len(d.Chapters) != 2 || d.Chapters[0].Number != 2 || !d.Source.Available || d.Source.IconURL != srcs[0].IconURL {
+	if d.Manga.Author != "某人" || !d.Manga.Initialized || len(d.Chapters) != 2 || d.Chapters[0].Number != 2 || !d.Source.Available || d.Source.IconURL != srcs[0].IconURL ||
+		d.Manga.WebURL != "https://fiction.test/comic/1" {
 		t.Fatalf("refresh = %+v", d)
 	}
 	pages := must[[]api.Page](t)(reader.Pages(ctx, d.Chapters[0].ID))

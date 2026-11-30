@@ -79,6 +79,7 @@ type Manga struct {
 	Genres       []string `json:"genres,omitempty"`
 	Status       int      `json:"status,omitempty"`
 	ThumbnailURL string   `json:"thumbnailUrl,omitempty"`
+	WebURL       string   `json:"webUrl,omitempty"`
 }
 
 type Chapter struct {

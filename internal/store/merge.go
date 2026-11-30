@@ -137,7 +137,8 @@ func mergeManga(ctx context.Context, tx *sql.Tx, from, to int64) error {
 			description = CASE WHEN manga.description = '' THEN f.description ELSE manga.description END,
 			genres = CASE WHEN manga.genres = '[]' THEN f.genres ELSE manga.genres END,
 			status = CASE WHEN manga.status = 0 THEN f.status ELSE manga.status END,
-			thumbnail_url = CASE WHEN manga.thumbnail_url = '' THEN f.thumbnail_url ELSE manga.thumbnail_url END
+			thumbnail_url = CASE WHEN manga.thumbnail_url = '' THEN f.thumbnail_url ELSE manga.thumbnail_url END,
+			web_url = CASE WHEN manga.web_url = '' THEN f.web_url ELSE manga.web_url END
 			FROM (SELECT * FROM manga WHERE id = ?1) AS f WHERE manga.id = ?2`,
 		`DELETE FROM manga WHERE id = ?1`,
 	} {
