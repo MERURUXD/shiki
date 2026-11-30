@@ -262,13 +262,40 @@ type CategoryOrder struct {
 	IDs []int64 `json:"ids"`
 }
 
+// MangaSummary is what a list of manga shows of each one for the caller.
+// Chapter counts and the latest chapter times leave out chapters the source
+// no longer lists; reading times include them.
+type MangaSummary struct {
+	Manga           Manga      `json:"manga"`
+	InLibrary       bool       `json:"inLibrary"`
+	ChapterCount    int        `json:"chapterCount"`
+	UnreadCount     int        `json:"unreadCount"`
+	DownloadedCount int        `json:"downloadedCount"`
+	LastReadAt      *time.Time `json:"lastReadAt"`
+	// LastReadChapter is the chapter read most recently, nil if none was.
+	LastReadChapter *ChapterRef `json:"lastReadChapter"`
+	// LatestFetchedAt is when the newest chapter was first seen.
+	LatestFetchedAt *time.Time `json:"latestFetchedAt"`
+	// LatestUploadedAt is the newest chapter date the source gave.
+	LatestUploadedAt *time.Time `json:"latestUploadedAt"`
+}
+
+// ChapterRef names a chapter without its contents.
+type ChapterRef struct {
+	ID     int64   `json:"id"`
+	Name   string  `json:"name"`
+	Number float64 `json:"number"` // -1 when unknown
+}
+
 type LibraryEntry struct {
-	Manga        Manga      `json:"manga"`
-	AddedAt      time.Time  `json:"addedAt"`
-	Categories   []int64    `json:"categories"` // empty: default category
-	ChapterCount int        `json:"chapterCount"`
-	UnreadCount  int        `json:"unreadCount"`
-	LastReadAt   *time.Time `json:"lastReadAt"`
+	MangaSummary
+	AddedAt    time.Time `json:"addedAt"`
+	Categories []int64   `json:"categories"` // empty: default category
+}
+
+// MangaSummariesRequest asks for the summaries of up to 10 000 manga.
+type MangaSummariesRequest struct {
+	IDs []int64 `json:"ids"`
 }
 
 type Library struct {

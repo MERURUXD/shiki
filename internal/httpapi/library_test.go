@@ -80,6 +80,17 @@ func TestLibraryAndProgress(t *testing.T) {
 	if eb := byID[b]; eb.UnreadCount != 2 || eb.LastReadAt != nil || eb.Categories == nil || len(eb.Categories) != 0 {
 		t.Fatalf("beta entry = %+v", eb)
 	}
+	if c := ea.LastReadChapter; !ea.InLibrary || c == nil || c.ID != ach[0] || c.Name != "第1话" || c.Number != 1 || ea.LatestFetchedAt == nil || ea.DownloadedCount != 0 {
+		t.Fatalf("alpha summary fields = %+v", ea.MangaSummary)
+	}
+
+	// Summaries come in the order asked, unknown ids left out, for any manga.
+	var sums []api.MangaSummary
+	e.want(200, "POST", "/api/v1/manga/summaries", reader, api.MangaSummariesRequest{IDs: []int64{b, 999, a}}, &sums)
+	if len(sums) != 2 || sums[0].Manga.ID != b || sums[1].Manga.ID != a || sums[1].UnreadCount != 2 || sums[1].LastReadChapter == nil {
+		t.Fatalf("summaries = %+v", sums)
+	}
+	e.want(400, "POST", "/api/v1/manga/summaries", reader, api.MangaSummariesRequest{IDs: make([]int64, maxBatch+1)}, nil)
 
 	var d api.MangaDetail
 	e.want(200, "GET", fmt.Sprintf("/api/v1/manga/%d", a), reader, nil, &d)
@@ -98,6 +109,10 @@ func TestLibraryAndProgress(t *testing.T) {
 	e.want(200, "GET", fmt.Sprintf("/api/v1/manga/%d", a), reader, nil, &d)
 	if d.InLibrary || !d.Chapters[0].State.Read {
 		t.Fatalf("after removal: inLibrary=%v state=%+v", d.InLibrary, d.Chapters[0].State)
+	}
+	e.want(200, "POST", "/api/v1/manga/summaries", reader, api.MangaSummariesRequest{IDs: []int64{a}}, &sums)
+	if len(sums) != 1 || sums[0].InLibrary || sums[0].UnreadCount != 2 {
+		t.Fatalf("summary after removal = %+v", sums)
 	}
 
 	// Another user shares the catalog but none of the personal data.

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -28,30 +29,82 @@ func (db *DB) readTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	return fn(tx)
 }
 
-// LibraryItem is a library entry with what a library view shows of it.
-// Counts leave out chapters the source no longer lists.
-type LibraryItem struct {
-	model.LibraryEntry
-	Manga        model.Manga
-	ChapterCount int
-	UnreadCount  int
-	LastReadAt   time.Time // zero if never read
+// MangaSummary is what a list of manga shows of each one for a user.
+// Chapter counts and the latest chapter times leave out chapters the source
+// no longer lists; reading times include them.
+type MangaSummary struct {
+	Manga            model.Manga
+	InLibrary        bool
+	ChapterCount     int
+	UnreadCount      int
+	DownloadedCount  int
+	LastReadAt       time.Time // zero if never read
+	LastReadChapter  *ChapterRef
+	LatestFetchedAt  time.Time // zero without chapters
+	LatestUploadedAt time.Time // zero unless the source dates a chapter
 }
 
-// LibraryItems lists the user's library with chapter counts, newest first.
+// ChapterRef names a chapter without its contents.
+type ChapterRef struct {
+	ID     model.ChapterID
+	Name   string
+	Number float64
+}
+
+// LibraryItem is a library entry with what a library view shows of it.
+type LibraryItem struct {
+	model.LibraryEntry
+	MangaSummary
+}
+
+// summaryQuery selects mangaColumns, the MangaSummary fields and then cols
+// for manga m of user ?1, joined as from says. The CROSS JOIN keeps SQLite
+// walking one manga's chapters to find the last read one; left to itself it
+// walks the user's whole reading history by time for every manga.
+func summaryQuery(cols, from string) string {
+	return `SELECT ` + mangaColumns + `,
+		EXISTS (SELECT 1 FROM library_entry le WHERE le.user_id = ?1 AND le.manga_id = m.id),
+		(SELECT count(*) FROM chapter c WHERE c.manga_id = m.id AND c.missing_since IS NULL),
+		(SELECT count(*) FROM chapter c
+			LEFT JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
+			WHERE c.manga_id = m.id AND c.missing_since IS NULL AND coalesce(s.read, 0) = 0),
+		(SELECT count(*) FROM chapter c JOIN download d ON d.chapter_id = c.id
+			WHERE c.manga_id = m.id AND c.missing_since IS NULL AND d.state = 'done'),
+		(SELECT max(s.last_read_at) FROM chapter c
+			JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
+			WHERE c.manga_id = m.id),
+		lc.id, lc.name, lc.number,
+		(SELECT max(c.fetched_at) FROM chapter c WHERE c.manga_id = m.id AND c.missing_since IS NULL),
+		(SELECT max(c.uploaded_at) FROM chapter c WHERE c.manga_id = m.id AND c.missing_since IS NULL)` + cols + `
+		FROM ` + from + `
+		LEFT JOIN chapter lc ON lc.id = (SELECT c.id FROM chapter c
+			CROSS JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
+			WHERE c.manga_id = m.id AND s.last_read_at IS NOT NULL
+			ORDER BY s.last_read_at DESC, c.id DESC LIMIT 1)`
+}
+
+func scanSummary(row interface{ Scan(...any) error }, sum *MangaSummary, extra ...any) error {
+	var lastRead, fetched, uploaded, lastID sql.NullInt64
+	var lastName sql.NullString
+	var lastNumber sql.NullFloat64
+	dest := append([]any{&sum.InLibrary, &sum.ChapterCount, &sum.UnreadCount, &sum.DownloadedCount, &lastRead,
+		&lastID, &lastName, &lastNumber, &fetched, &uploaded}, extra...)
+	if err := scanManga(row, &sum.Manga, dest...); err != nil {
+		return err
+	}
+	sum.LastReadAt, sum.LatestFetchedAt, sum.LatestUploadedAt = fromNullMillis(lastRead), fromNullMillis(fetched), fromNullMillis(uploaded)
+	if lastID.Valid {
+		sum.LastReadChapter = &ChapterRef{ID: model.ChapterID(lastID.Int64), Name: lastName.String, Number: lastNumber.Float64}
+	}
+	return nil
+}
+
+// LibraryItems lists the user's library, newest first.
 func (db *DB) LibraryItems(ctx context.Context, uid model.UserID) ([]LibraryItem, error) {
 	var out []LibraryItem
 	err := db.readTx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT `+mangaColumns+`, e.added_at,
-			(SELECT count(*) FROM chapter c WHERE c.manga_id = m.id AND c.missing_since IS NULL),
-			(SELECT count(*) FROM chapter c
-				LEFT JOIN chapter_state s ON s.user_id = e.user_id AND s.chapter_id = c.id
-				WHERE c.manga_id = m.id AND c.missing_since IS NULL AND coalesce(s.read, 0) = 0),
-			(SELECT max(s.last_read_at) FROM chapter c
-				JOIN chapter_state s ON s.user_id = e.user_id AND s.chapter_id = c.id
-				WHERE c.manga_id = m.id)
-			FROM library_entry e JOIN manga m ON m.id = e.manga_id
-			WHERE e.user_id = ?
+		rows, err := tx.QueryContext(ctx, summaryQuery(`, e.added_at`,
+			`library_entry e JOIN manga m ON m.id = e.manga_id AND e.user_id = ?1`)+`
 			ORDER BY e.added_at DESC, e.manga_id`, uid)
 		if err != nil {
 			return err
@@ -61,11 +114,10 @@ func (db *DB) LibraryItems(ctx context.Context, uid model.UserID) ([]LibraryItem
 		for rows.Next() {
 			var it LibraryItem
 			var added int64
-			var lastRead sql.NullInt64
-			if err := scanManga(rows, &it.Manga, &added, &it.ChapterCount, &it.UnreadCount, &lastRead); err != nil {
+			if err := scanSummary(rows, &it.MangaSummary, &added); err != nil {
 				return err
 			}
-			it.MangaID, it.AddedAt, it.LastReadAt = it.Manga.ID, fromMillis(added), fromNullMillis(lastRead)
+			it.MangaID, it.AddedAt = it.Manga.ID, fromMillis(added)
 			index[it.MangaID] = len(out)
 			out = append(out, it)
 		}
@@ -92,6 +144,39 @@ func (db *DB) LibraryItems(ctx context.Context, uid model.UserID) ([]LibraryItem
 		return links.Err()
 	})
 	return out, err
+}
+
+// MangaSummaries summarizes the given manga for the user, in the order
+// asked, skipping ids that name no manga.
+func (db *DB) MangaSummaries(ctx context.Context, uid model.UserID, ids []model.MangaID) ([]MangaSummary, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	list, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.r.QueryContext(ctx, summaryQuery(`, w.key`,
+		`json_each(?2) w JOIN manga m ON m.id = w.value`)+`
+		ORDER BY w.key`, uid, string(list))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]MangaSummary, 0, len(ids))
+	seen := map[model.MangaID]bool{}
+	for rows.Next() {
+		var sum MangaSummary
+		var pos int
+		if err := scanSummary(rows, &sum, &pos); err != nil {
+			return nil, err
+		}
+		if !seen[sum.Manga.ID] {
+			seen[sum.Manga.ID] = true
+			out = append(out, sum)
+		}
+	}
+	return out, rows.Err()
 }
 
 // MangaView is one manga as a user sees it.

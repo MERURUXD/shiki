@@ -31,6 +31,7 @@ func (s *server) libraryRoutes(user route) {
 	user("DELETE /api/v1/categories/{id}", s.deleteCategory)
 
 	user("GET /api/v1/manga/{id}", s.manga)
+	user("POST /api/v1/manga/summaries", s.mangaSummaries)
 	user("PATCH /api/v1/chapters/state", s.patchChapters)
 	user("GET /api/v1/history", s.history)
 
@@ -52,16 +53,52 @@ func (s *server) library(w http.ResponseWriter, r *http.Request) error {
 	out := api.Library{Categories: toAPICategories(cats), Entries: make([]api.LibraryEntry, len(items))}
 	for i, it := range items {
 		out.Entries[i] = api.LibraryEntry{
-			Manga:        toAPIManga(it.Manga),
+			MangaSummary: toAPISummary(it.MangaSummary),
 			AddedAt:      it.AddedAt,
 			Categories:   ids(it.Categories),
-			ChapterCount: it.ChapterCount,
-			UnreadCount:  it.UnreadCount,
-			LastReadAt:   optTime(it.LastReadAt),
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
 	return nil
+}
+
+// mangaSummaries summarizes manga by id, in the order asked; unknown ids are
+// left out. Lists outside the library (read-later, stats) use it.
+func (s *server) mangaSummaries(w http.ResponseWriter, r *http.Request) error {
+	var req api.MangaSummariesRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	if len(req.IDs) > maxBatch {
+		return badRequest("ids must list at most %d manga", maxBatch)
+	}
+	sums, err := s.DB.MangaSummaries(r.Context(), currentUser(r).ID, typed[model.MangaID](req.IDs))
+	if err != nil {
+		return err
+	}
+	out := make([]api.MangaSummary, len(sums))
+	for i, sum := range sums {
+		out[i] = toAPISummary(sum)
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+func toAPISummary(sum store.MangaSummary) api.MangaSummary {
+	out := api.MangaSummary{
+		Manga:            toAPIManga(sum.Manga),
+		InLibrary:        sum.InLibrary,
+		ChapterCount:     sum.ChapterCount,
+		UnreadCount:      sum.UnreadCount,
+		DownloadedCount:  sum.DownloadedCount,
+		LastReadAt:       optTime(sum.LastReadAt),
+		LatestFetchedAt:  optTime(sum.LatestFetchedAt),
+		LatestUploadedAt: optTime(sum.LatestUploadedAt),
+	}
+	if c := sum.LastReadChapter; c != nil {
+		out.LastReadChapter = &api.ChapterRef{ID: int64(c.ID), Name: c.Name, Number: c.Number}
+	}
+	return out
 }
 
 func (s *server) addToLibrary(w http.ResponseWriter, r *http.Request) error {

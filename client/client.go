@@ -362,6 +362,13 @@ func (c *Client) Manga(ctx context.Context, id int64) (api.MangaDetail, error) {
 	return v, c.get(ctx, fmt.Sprintf("/api/v1/manga/%d", id), &v)
 }
 
+// MangaSummaries summarizes up to 10 000 manga for the caller, in the order
+// asked; ids that name no manga are left out.
+func (c *Client) MangaSummaries(ctx context.Context, ids ...int64) ([]api.MangaSummary, error) {
+	var v []api.MangaSummary
+	return v, c.call(ctx, "POST", "/api/v1/manga/summaries", jsonBody(api.MangaSummariesRequest{IDs: ids}), &v)
+}
+
 func (c *Client) PatchChapters(ctx context.Context, p api.PatchChapters) error {
 	return c.call(ctx, "PATCH", "/api/v1/chapters/state", jsonBody(p), nil)
 }
