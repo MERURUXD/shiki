@@ -232,6 +232,10 @@ type Category struct {
 	Name  string `json:"name"`
 	Sort  int    `json:"sort"`
 	Flags int64  `json:"flags"`
+	// IncludeInUpdate is unset, include or exclude: if any category is
+	// included, an update of the whole library refreshes only manga in an
+	// included one, and never manga in an excluded one.
+	IncludeInUpdate string `json:"includeInUpdate"`
 }
 
 type CategoryRequest struct {
@@ -240,8 +244,9 @@ type CategoryRequest struct {
 
 // CategoryPatch changes the given fields of a category.
 type CategoryPatch struct {
-	Name  *string `json:"name,omitempty"`
-	Flags *int64  `json:"flags,omitempty"`
+	Name            *string `json:"name,omitempty"`
+	Flags           *int64  `json:"flags,omitempty"`
+	IncludeInUpdate *string `json:"includeInUpdate,omitempty"`
 }
 
 type CategoryOrder struct {
@@ -415,7 +420,9 @@ type UpdatesPage struct {
 }
 
 // LibraryUpdateRequest starts a library update. CategoryID limits it to
-// one category, 0 meaning manga in no category; omitted updates all.
+// one category, 0 meaning manga in no category; omitted updates the
+// manga the categories' IncludeInUpdate lets in. The caller's skip
+// settings apply either way.
 type LibraryUpdateRequest struct {
 	CategoryID *int64 `json:"categoryId,omitempty"`
 }
@@ -424,6 +431,8 @@ type LibraryUpdateRequest struct {
 type LibraryUpdateResult struct {
 	Refreshed   int `json:"refreshed"`
 	NewChapters int `json:"newChapters"`
+	// Skipped counts manga the caller's skip settings left out.
+	Skipped int `json:"skipped"`
 	// Unavailable counts manga whose source no installed plugin serves.
 	Unavailable int                    `json:"unavailable"`
 	Failed      []LibraryUpdateFailure `json:"failed"`
@@ -463,6 +472,27 @@ type ServerSettingsPatch struct {
 	UpdateSourcesAtOnce *int `json:"updateSourcesAtOnce,omitempty"`
 	DownloadsAtOnce     *int `json:"downloadsAtOnce,omitempty"`
 	ImageCacheMiB       *int `json:"imageCacheMiB,omitempty"`
+}
+
+// UserSettings are the caller's own settings that the server acts on.
+// Settings only a client reads belong in meta.
+type UserSettings struct {
+	// UpdateDefaultCategory is IncludeInUpdate for manga in no category.
+	UpdateDefaultCategory string `json:"updateDefaultCategory"`
+	// Library updates skip manga that are completed, that have unread
+	// chapters, or that have chapters none of which was read. All three
+	// default to true, as in Mihon.
+	UpdateSkipCompleted bool `json:"updateSkipCompleted"`
+	UpdateSkipUnread    bool `json:"updateSkipUnread"`
+	UpdateSkipUnstarted bool `json:"updateSkipUnstarted"`
+}
+
+// UserSettingsPatch changes the given settings of the caller.
+type UserSettingsPatch struct {
+	UpdateDefaultCategory *string `json:"updateDefaultCategory,omitempty"`
+	UpdateSkipCompleted   *bool   `json:"updateSkipCompleted,omitempty"`
+	UpdateSkipUnread      *bool   `json:"updateSkipUnread,omitempty"`
+	UpdateSkipUnstarted   *bool   `json:"updateSkipUnstarted,omitempty"`
 }
 
 type MetaKey struct {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -81,5 +82,99 @@ func TestStoredSettingsThatNoLongerFitAreIgnored(t *testing.T) {
 	want.BackupKeep = 12
 	if s.Server() != want {
 		t.Fatalf("loaded %+v, want %+v", s.Server(), want)
+	}
+}
+
+func TestUserSettingsArePerUser(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	s, _ := Open(ctx, db, nil)
+	alice, _ := db.CreateUser(ctx, "alice", model.RoleUser, "")
+	bob, _ := db.CreateUser(ctx, "bob", model.RoleUser, "")
+
+	got, err := s.UpdateUser(ctx, alice.ID, func(u *User) {
+		u.UpdateSkipUnread = false
+		u.UpdateDefaultCategory = model.InclusionExclude
+	})
+	if err != nil || got.UpdateSkipUnread || got.UpdateDefaultCategory != model.InclusionExclude {
+		t.Fatalf("update = %+v, %v", got, err)
+	}
+	if u, _ := s.User(ctx, alice.ID); u != got {
+		t.Fatalf("read back %+v", u)
+	}
+	if u, _ := s.User(ctx, bob.ID); u != DefaultUser() {
+		t.Fatalf("bob's settings changed: %+v", u)
+	}
+	if _, err := s.UpdateUser(ctx, alice.ID, func(u *User) { u.UpdateDefaultCategory = "sometimes" }); !errors.Is(err, model.ErrInvalid) {
+		t.Fatalf("bad inclusion: %v", err)
+	}
+	for _, change := range []func(*User){func(u *User) { u.UpdateSkipUnread = false }, func(*User) {}} {
+		if _, err := s.UpdateUser(ctx, 999, change); !errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("unknown user: %v", err)
+		}
+	}
+
+	if err := db.DeleteUser(ctx, alice.ID); err != nil {
+		t.Fatal(err)
+	}
+	if stored, _ := db.UserSettings(ctx, alice.ID); len(stored) != 0 {
+		t.Fatalf("settings outlived their user: %v", stored)
+	}
+}
+
+func TestUpdateTargets(t *testing.T) {
+	const (
+		reading model.CategoryID = 1
+		done    model.CategoryID = 2
+		later   model.CategoryID = 3
+	)
+	item := func(id model.MangaID, chapters, unread int, status model.MangaStatus, cats ...model.CategoryID) store.LibraryItem {
+		it := store.LibraryItem{ChapterCount: chapters, UnreadCount: unread}
+		it.MangaID, it.Categories = id, cats
+		it.Manga.ID, it.Manga.Status = id, status
+		return it
+	}
+	items := []store.LibraryItem{
+		item(1, 10, 0, model.StatusOngoing, reading),       // caught up
+		item(2, 10, 3, model.StatusOngoing, reading),       // unread chapters
+		item(3, 10, 10, model.StatusOngoing, later),        // not started
+		item(4, 10, 0, model.StatusCompleted, done),        // completed
+		item(5, 0, 0, model.StatusOngoing),                 // never fetched, no category
+		item(6, 10, 0, model.StatusOngoing, reading, done), // in two categories
+	}
+	all := User{UpdateDefaultCategory: model.InclusionUnset}
+	cats := func(modes ...model.Inclusion) []model.Category {
+		var out []model.Category
+		for i, m := range modes {
+			out = append(out, model.Category{ID: model.CategoryID(i + 1), InUpdate: m})
+		}
+		return out
+	}
+	unset := cats("unset", "unset", "unset")
+	cat := func(id model.CategoryID) *model.CategoryID { return &id }
+	tests := []struct {
+		name     string
+		user     User
+		cats     []model.Category
+		category *model.CategoryID
+		want     []model.MangaID
+		skipped  int
+	}{
+		{"everything", all, unset, nil, []model.MangaID{1, 2, 3, 4, 5, 6}, 0},
+		{"Mihon's skip rules", DefaultUser(), unset, nil, []model.MangaID{1, 5, 6}, 3},
+		{"included category only", all, cats("include", "unset", "unset"), nil, []model.MangaID{1, 2, 6}, 0},
+		{"excluded category wins", all, cats("include", "exclude", "unset"), nil, []model.MangaID{1, 2}, 0},
+		{"default category excluded", User{UpdateDefaultCategory: model.InclusionExclude}, unset, nil, []model.MangaID{1, 2, 3, 4, 6}, 0},
+		{"default category included", User{UpdateDefaultCategory: model.InclusionInclude}, unset, nil, []model.MangaID{5}, 0},
+		{"one category ignores inclusion", DefaultUser(), cats("exclude", "exclude", "exclude"), cat(reading), []model.MangaID{1, 6}, 1},
+		{"no category", all, unset, cat(0), []model.MangaID{5}, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, skipped := tt.user.UpdateTargets(items, tt.cats, tt.category)
+			if !slices.Equal(got, tt.want) || skipped != tt.skipped {
+				t.Fatalf("got %v skipped %d, want %v skipped %d", got, skipped, tt.want, tt.skipped)
+			}
+		})
 	}
 }

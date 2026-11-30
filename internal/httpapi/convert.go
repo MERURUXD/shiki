@@ -77,7 +77,7 @@ func toAPIChapter(c model.Chapter, st model.ChapterState) api.Chapter {
 }
 
 func toAPICategory(c model.Category) api.Category {
-	return api.Category{ID: int64(c.ID), Name: c.Name, Sort: c.Sort, Flags: c.Flags}
+	return api.Category{ID: int64(c.ID), Name: c.Name, Sort: c.Sort, Flags: c.Flags, IncludeInUpdate: string(c.InUpdate)}
 }
 
 func toAPICategories(cs []model.Category) []api.Category {

@@ -2,9 +2,7 @@ package httpapi
 
 import (
 	"context"
-	"fmt"
 	"net/http"
-	"slices"
 
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/internal/model"
@@ -66,35 +64,17 @@ func (s *server) updateLibrary(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	uid := currentUser(r).ID
-	ctx := r.Context()
-	if req.CategoryID != nil && *req.CategoryID != 0 {
-		cats, err := s.DB.Categories(ctx, uid)
-		if err != nil {
-			return err
-		}
-		if !slices.ContainsFunc(cats, func(c model.Category) bool { return int64(c.ID) == *req.CategoryID }) {
-			return fmt.Errorf("%w: no category %d", model.ErrNotFound, *req.CategoryID)
-		}
-	}
-	lib, err := s.DB.Library(ctx, uid)
+	ids, skipped, err := s.Settings.LibraryUpdateTargets(r.Context(), uid, (*model.CategoryID)(req.CategoryID))
 	if err != nil {
 		return err
-	}
-	var ids []model.MangaID
-	for _, e := range lib {
-		if req.CategoryID == nil ||
-			(*req.CategoryID == 0 && len(e.Categories) == 0) ||
-			slices.Contains(e.Categories, model.CategoryID(*req.CategoryID)) {
-			ids = append(ids, e.MangaID)
-		}
 	}
 	j, err := s.jobs.Start(uid, jobLibraryUpdate, func(ctx context.Context, progress func(int, int)) (any, error) {
 		rep, err := m.UpdateManga(ctx, ids, progress)
 		if err != nil {
 			return nil, err
 		}
-		out := api.LibraryUpdateResult{Refreshed: rep.Refreshed, NewChapters: rep.NewChapters, Unavailable: rep.Unavailable,
-			Failed: make([]api.LibraryUpdateFailure, len(rep.Failed))}
+		out := api.LibraryUpdateResult{Refreshed: rep.Refreshed, NewChapters: rep.NewChapters, Skipped: skipped,
+			Unavailable: rep.Unavailable, Failed: make([]api.LibraryUpdateFailure, len(rep.Failed))}
 		for i, f := range rep.Failed {
 			out.Failed[i] = api.LibraryUpdateFailure{MangaID: int64(f.Manga.ID), Title: f.Manga.Title, Error: f.Err}
 		}

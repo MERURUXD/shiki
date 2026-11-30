@@ -509,6 +509,19 @@ func (c *Client) UpdateServerSettings(ctx context.Context, p api.ServerSettingsP
 	return v, c.call(ctx, "PATCH", "/api/v1/server/settings", jsonBody(p), &v)
 }
 
+// Settings returns the caller's own settings.
+func (c *Client) Settings(ctx context.Context) (api.UserSettings, error) {
+	var v api.UserSettings
+	return v, c.get(ctx, "/api/v1/me/settings", &v)
+}
+
+// UpdateSettings changes the given settings of the caller and returns them
+// all.
+func (c *Client) UpdateSettings(ctx context.Context, p api.UserSettingsPatch) (api.UserSettings, error) {
+	var v api.UserSettings
+	return v, c.call(ctx, "PATCH", "/api/v1/me/settings", jsonBody(p), &v)
+}
+
 // Migrate moves the caller's data on a manga to another one, typically the
 // same series on another source.
 func (c *Client) Migrate(ctx context.Context, manga int64, req api.MigrateRequest) (api.MigrateResult, error) {

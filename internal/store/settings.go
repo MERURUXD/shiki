@@ -3,6 +3,10 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
+
+	"github.com/MERURUXD/shiki/internal/model"
 )
 
 // ServerSettings returns the stored server settings, key to JSON value.
@@ -19,6 +23,35 @@ func (db *DB) ReplaceServerSettings(ctx context.Context, values map[string]strin
 		}
 		for k, v := range values {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO server_setting (key, value) VALUES (?, ?)`, k, v); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// UserSettings returns the user's stored settings, key to JSON value.
+func (db *DB) UserSettings(ctx context.Context, uid model.UserID) (map[string]string, error) {
+	return querySettings(ctx, db.r, `SELECT key, value FROM user_setting WHERE user_id = ?`, uid)
+}
+
+// ReplaceUserSettings makes values the whole set of the user's stored
+// settings.
+func (db *DB) ReplaceUserSettings(ctx context.Context, uid model.UserID, values map[string]string) error {
+	return db.tx(ctx, func(tx *sql.Tx) error {
+		var one int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM users WHERE id = ?`, uid).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: user %d", model.ErrNotFound, uid)
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM user_setting WHERE user_id = ?`, uid); err != nil {
+			return err
+		}
+		for k, v := range values {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO user_setting (user_id, key, value) VALUES (?, ?, ?)`, uid, k, v); err != nil {
 				return err
 			}
 		}

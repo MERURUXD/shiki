@@ -4,12 +4,15 @@ import (
 	"net/http"
 
 	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/settings"
 )
 
-func (s *server) settingsRoutes(admin route) {
+func (s *server) settingsRoutes(user, admin route) {
 	admin("GET /api/v1/server/settings", s.serverSettings)
 	admin("PATCH /api/v1/server/settings", s.patchServerSettings)
+	user("GET /api/v1/me/settings", s.userSettings)
+	user("PATCH /api/v1/me/settings", s.patchUserSettings)
 }
 
 func (s *server) serverSettings(w http.ResponseWriter, _ *http.Request) error {
@@ -36,6 +39,35 @@ func (s *server) patchServerSettings(w http.ResponseWriter, r *http.Request) err
 	return nil
 }
 
+func (s *server) userSettings(w http.ResponseWriter, r *http.Request) error {
+	u, err := s.Settings.User(r.Context(), currentUser(r).ID)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, toAPIUserSettings(u))
+	return nil
+}
+
+func (s *server) patchUserSettings(w http.ResponseWriter, r *http.Request) error {
+	var p api.UserSettingsPatch
+	if err := decodeJSON(w, r, &p); err != nil {
+		return err
+	}
+	out, err := s.Settings.UpdateUser(r.Context(), currentUser(r).ID, func(c *settings.User) {
+		if p.UpdateDefaultCategory != nil {
+			c.UpdateDefaultCategory = model.Inclusion(*p.UpdateDefaultCategory)
+		}
+		set(&c.UpdateSkipCompleted, p.UpdateSkipCompleted)
+		set(&c.UpdateSkipUnread, p.UpdateSkipUnread)
+		set(&c.UpdateSkipUnstarted, p.UpdateSkipUnstarted)
+	})
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, toAPIUserSettings(out))
+	return nil
+}
+
 func set[T any](dst *T, v *T) {
 	if v != nil {
 		*dst = *v
@@ -49,5 +81,14 @@ func toAPIServerSettings(c settings.Server) api.ServerSettings {
 		UpdateSourcesAtOnce: c.UpdateSourcesAtOnce,
 		DownloadsAtOnce:     c.DownloadsAtOnce,
 		ImageCacheMiB:       c.ImageCacheMiB,
+	}
+}
+
+func toAPIUserSettings(u settings.User) api.UserSettings {
+	return api.UserSettings{
+		UpdateDefaultCategory: string(u.UpdateDefaultCategory),
+		UpdateSkipCompleted:   u.UpdateSkipCompleted,
+		UpdateSkipUnread:      u.UpdateSkipUnread,
+		UpdateSkipUnstarted:   u.UpdateSkipUnstarted,
 	}
 }

@@ -136,7 +136,11 @@ func (s *server) updateCategory(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
 	}
-	c, err := s.DB.UpdateCategory(r.Context(), currentUser(r).ID, model.CategoryID(id), store.CategoryPatch{Name: req.Name, Flags: req.Flags})
+	p := store.CategoryPatch{Name: req.Name, Flags: req.Flags}
+	if req.IncludeInUpdate != nil {
+		p.InUpdate = (*model.Inclusion)(req.IncludeInUpdate)
+	}
+	c, err := s.DB.UpdateCategory(r.Context(), currentUser(r).ID, model.CategoryID(id), p)
 	if err != nil {
 		return err
 	}

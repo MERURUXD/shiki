@@ -414,6 +414,38 @@ func TestLibraryUpdateOverAPI(t *testing.T) {
 	if _, err := reader.Updates(ctx, "bad", 10); !client.IsCode(err, api.CodeInvalid) {
 		t.Fatalf("bad cursor: %v", err)
 	}
+
+	update := func(req api.LibraryUpdateRequest) api.LibraryUpdateResult {
+		t.Helper()
+		j := waitJob(t, reader, must[api.Job](t)(reader.UpdateLibrary(ctx, req)))
+		var res api.LibraryUpdateResult
+		if err := json.Unmarshal(j.Result, &res); err != nil || j.State != api.JobSucceeded {
+			t.Fatalf("job = %+v, %v", j, err)
+		}
+		return res
+	}
+	// Now it is a completed series with chapters, none read, which Mihon's
+	// defaults skip.
+	if res := update(api.LibraryUpdateRequest{}); res.Refreshed != 0 || res.Skipped != 1 {
+		t.Fatalf("with default skips: %+v", res)
+	}
+	must[api.UserSettings](t)(reader.UpdateSettings(ctx, api.UserSettingsPatch{UpdateSkipCompleted: ptr(false), UpdateSkipUnread: ptr(false), UpdateSkipUnstarted: ptr(false)}))
+	if res := update(api.LibraryUpdateRequest{}); res.Refreshed != 1 || res.Skipped != 0 {
+		t.Fatalf("without skips: %+v", res)
+	}
+	// An excluded category keeps it out of whole-library updates, but not
+	// out of an update of that category.
+	cat := must[api.Category](t)(reader.CreateCategory(ctx, "Paused"))
+	must[api.Category](t)(reader.UpdateCategory(ctx, cat.ID, api.CategoryPatch{IncludeInUpdate: ptr("exclude")}))
+	if err := reader.SetMangaCategories(ctx, page.Manga[0].ID, []int64{cat.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if res := update(api.LibraryUpdateRequest{}); res.Refreshed != 0 || res.Skipped != 0 {
+		t.Fatalf("excluded: %+v", res)
+	}
+	if res := update(api.LibraryUpdateRequest{CategoryID: &cat.ID}); res.Refreshed != 1 {
+		t.Fatalf("the excluded category itself: %+v", res)
+	}
 }
 
 func waitJob(t *testing.T, c *client.Client, j api.Job) api.Job {

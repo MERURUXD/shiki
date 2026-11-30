@@ -1,5 +1,6 @@
-// Package settings holds the settings the server itself acts on, which an
-// admin changes at runtime.
+// Package settings holds the settings the server itself acts on: server
+// settings an admin changes at runtime, and each user's personal ones.
+// Settings a client keeps for itself belong in user meta instead.
 //
 // A setting is stored as one JSON value under its JSON field name, and only
 // while it differs from the default, so renaming a field needs a migration
@@ -64,6 +65,30 @@ func (s Server) BackupInterval() time.Duration {
 
 func (s Server) ImageCacheBytes() int64 { return int64(s.ImageCacheMiB) << 20 }
 
+// User is one user's personal settings.
+type User struct {
+	// UpdateDefaultCategory is IncludeInUpdate for manga in no category.
+	UpdateDefaultCategory model.Inclusion `json:"updateDefaultCategory"`
+	// Library updates skip manga that are completed, that have unread
+	// chapters, or that have chapters none of which was read, as Mihon's
+	// update restrictions do.
+	UpdateSkipCompleted bool `json:"updateSkipCompleted"`
+	UpdateSkipUnread    bool `json:"updateSkipUnread"`
+	UpdateSkipUnstarted bool `json:"updateSkipUnstarted"`
+}
+
+// DefaultUser turns on the skip rules, as Mihon's defaults do.
+func DefaultUser() User {
+	return User{UpdateDefaultCategory: model.InclusionUnset, UpdateSkipCompleted: true, UpdateSkipUnread: true, UpdateSkipUnstarted: true}
+}
+
+func (u User) Validate() error {
+	if !u.UpdateDefaultCategory.Valid() {
+		return invalid("updateDefaultCategory must be unset, include or exclude")
+	}
+	return nil
+}
+
 func invalid(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{model.ErrInvalid}, args...)...)
 }
@@ -81,6 +106,9 @@ type Service struct {
 	change   sync.Mutex
 	onServer func(Server)
 	server   atomic.Pointer[Server]
+	// userChange serializes changes to personal settings, each a read,
+	// a merge and a write.
+	userChange sync.Mutex
 }
 
 // Open loads the server settings.
@@ -128,6 +156,34 @@ func (s *Service) UpdateServer(ctx context.Context, change func(*Server)) (Serve
 	s.server.Store(&next)
 	if s.onServer != nil {
 		s.onServer(next)
+	}
+	return next, nil
+}
+
+func (s *Service) User(ctx context.Context, uid model.UserID) (User, error) {
+	stored, err := s.db.UserSettings(ctx, uid)
+	if err != nil {
+		return User{}, err
+	}
+	return decode(DefaultUser(), stored, User.Validate, s.log), nil
+}
+
+// UpdateUser changes the user's settings with change, stores them, and
+// returns the result.
+func (s *Service) UpdateUser(ctx context.Context, uid model.UserID, change func(*User)) (User, error) {
+	s.userChange.Lock()
+	defer s.userChange.Unlock()
+	cur, err := s.User(ctx, uid)
+	if err != nil {
+		return User{}, err
+	}
+	next := cur
+	change(&next)
+	if err := next.Validate(); err != nil {
+		return cur, err
+	}
+	if err := s.db.ReplaceUserSettings(ctx, uid, encode(DefaultUser(), next)); err != nil {
+		return cur, err
 	}
 	return next, nil
 }

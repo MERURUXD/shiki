@@ -307,6 +307,32 @@ func TestSettings(t *testing.T) {
 			t.Fatalf("a refused change applied: %+v", got)
 		}
 
+		mine := must[api.UserSettings](t)(c.Settings(ctx))
+		if !mine.UpdateSkipUnread || mine.UpdateDefaultCategory != "unset" {
+			t.Fatalf("own defaults = %+v", mine)
+		}
+		mine = must[api.UserSettings](t)(c.UpdateSettings(ctx, api.UserSettingsPatch{UpdateSkipUnread: ptr(false), UpdateDefaultCategory: ptr("exclude")}))
+		if mine.UpdateSkipUnread || mine.UpdateDefaultCategory != "exclude" || !mine.UpdateSkipCompleted {
+			t.Fatalf("own settings = %+v", mine)
+		}
+		if _, err := c.UpdateSettings(ctx, api.UserSettingsPatch{UpdateDefaultCategory: ptr("often")}); !client.IsCode(err, api.CodeInvalid) {
+			t.Fatalf("bad inclusion: %v", err)
+		}
+
+		cat := must[api.Category](t)(c.CreateCategory(ctx, "Later"))
+		if cat.IncludeInUpdate != "unset" {
+			t.Fatalf("new category = %+v", cat)
+		}
+		if cat = must[api.Category](t)(c.UpdateCategory(ctx, cat.ID, api.CategoryPatch{IncludeInUpdate: ptr("exclude")})); cat.IncludeInUpdate != "exclude" {
+			t.Fatalf("patched category = %+v", cat)
+		}
+		if _, err := c.UpdateCategory(ctx, cat.ID, api.CategoryPatch{IncludeInUpdate: ptr("never")}); !client.IsCode(err, api.CodeInvalid) {
+			t.Fatalf("bad inclusion: %v", err)
+		}
+		if cats := must[[]api.Category](t)(c.Categories(ctx)); len(cats) != 1 || cats[0].IncludeInUpdate != "exclude" {
+			t.Fatalf("categories = %+v", cats)
+		}
+
 		if login == nil {
 			return
 		}
@@ -318,6 +344,9 @@ func TestSettings(t *testing.T) {
 		}
 		if _, err := r.UpdateServerSettings(ctx, api.ServerSettingsPatch{DownloadsAtOnce: ptr(1)}); !client.IsCode(err, api.CodeForbidden) {
 			t.Fatalf("user changes server settings: %v", err)
+		}
+		if theirs := must[api.UserSettings](t)(r.Settings(ctx)); !theirs.UpdateSkipUnread || theirs.UpdateDefaultCategory != "unset" {
+			t.Fatalf("another user's settings leaked: %+v", theirs)
 		}
 	})
 }

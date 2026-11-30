@@ -68,7 +68,7 @@ func (db *DB) CreateCategory(ctx context.Context, uid model.UserID, name string)
 	if name == "" {
 		return model.Category{}, fmt.Errorf("%w: category name is required", model.ErrInvalid)
 	}
-	c := model.Category{Name: name}
+	c := model.Category{Name: name, InUpdate: model.InclusionUnset}
 	err := db.w.QueryRowContext(ctx, `INSERT INTO category (user_id, name, sort)
 		VALUES (?1, ?2, (SELECT coalesce(max(sort), -1) + 1 FROM category WHERE user_id = ?1))
 		RETURNING id, sort`, uid, name).Scan(&c.ID, &c.Sort)
@@ -82,7 +82,7 @@ func (db *DB) CreateCategory(ctx context.Context, uid model.UserID, name string)
 }
 
 func (db *DB) Categories(ctx context.Context, uid model.UserID) ([]model.Category, error) {
-	rows, err := db.r.QueryContext(ctx, `SELECT id, name, sort, flags FROM category WHERE user_id = ? ORDER BY sort, id`, uid)
+	rows, err := db.r.QueryContext(ctx, `SELECT id, name, sort, flags, in_update FROM category WHERE user_id = ? ORDER BY sort, id`, uid)
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +90,7 @@ func (db *DB) Categories(ctx context.Context, uid model.UserID) ([]model.Categor
 	var out []model.Category
 	for rows.Next() {
 		var c model.Category
-		if err := rows.Scan(&c.ID, &c.Name, &c.Sort, &c.Flags); err != nil {
+		if err := rows.Scan(&c.ID, &c.Name, &c.Sort, &c.Flags, &c.InUpdate); err != nil {
 			return nil, err
 		}
 		out = append(out, c)
@@ -157,8 +157,9 @@ func anySlice[T any](s []T) []any {
 
 // CategoryPatch changes the given fields of a category; nil fields stay.
 type CategoryPatch struct {
-	Name  *string
-	Flags *int64
+	Name     *string
+	Flags    *int64
+	InUpdate *model.Inclusion
 }
 
 func (db *DB) UpdateCategory(ctx context.Context, uid model.UserID, id model.CategoryID, p CategoryPatch) (model.Category, error) {
@@ -174,9 +175,18 @@ func (db *DB) UpdateCategory(ctx context.Context, uid model.UserID, id model.Cat
 	if p.Flags != nil {
 		flags = *p.Flags
 	}
+	var inUpdate any
+	if p.InUpdate != nil {
+		if !p.InUpdate.Valid() {
+			return model.Category{}, fmt.Errorf("%w: includeInUpdate %q", model.ErrInvalid, *p.InUpdate)
+		}
+		inUpdate = string(*p.InUpdate)
+	}
 	c := model.Category{ID: id}
-	err := db.w.QueryRowContext(ctx, `UPDATE category SET name = coalesce(?, name), flags = coalesce(?, flags)
-		WHERE user_id = ? AND id = ? RETURNING name, sort, flags`, name, flags, uid, id).Scan(&c.Name, &c.Sort, &c.Flags)
+	err := db.w.QueryRowContext(ctx, `UPDATE category SET name = coalesce(?, name), flags = coalesce(?, flags),
+		in_update = coalesce(?, in_update)
+		WHERE user_id = ? AND id = ? RETURNING name, sort, flags, in_update`, name, flags, inUpdate, uid, id).
+		Scan(&c.Name, &c.Sort, &c.Flags, &c.InUpdate)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return c, fmt.Errorf("%w: category %d", model.ErrNotFound, id)

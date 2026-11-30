@@ -149,10 +149,26 @@ type ChapterState struct {
 }
 
 type Category struct {
-	ID    CategoryID
-	Name  string
-	Sort  int
-	Flags int64
+	ID       CategoryID
+	Name     string
+	Sort     int
+	Flags    int64
+	InUpdate Inclusion
+}
+
+// Inclusion says whether a category's manga take part in updates of the
+// whole library: if any category is included, only manga in an included
+// one do, and manga in an excluded one never do.
+type Inclusion string
+
+const (
+	InclusionUnset   Inclusion = "unset"
+	InclusionInclude Inclusion = "include"
+	InclusionExclude Inclusion = "exclude"
+)
+
+func (i Inclusion) Valid() bool {
+	return i == InclusionUnset || i == InclusionInclude || i == InclusionExclude
 }
 
 type LibraryEntry struct {
