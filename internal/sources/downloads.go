@@ -1,0 +1,446 @@
+package sources
+
+import (
+	"archive/zip"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/MERURUXD/shiki/internal/images"
+	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/store"
+)
+
+const (
+	// maxDownloads is how many chapters download at once, never two of
+	// one source: the queue is the only throttle on image requests.
+	maxDownloads = 3
+	// progressEvery spaces progress reports of one download.
+	progressEvery = 250 * time.Millisecond
+	retryAfter    = 10 * time.Second
+)
+
+// DownloadProgress reports a running download's state; Done and Total
+// count pages. A zero ChapterID says the queue changed as a whole, so a
+// batch of thousands is one report and not thousands.
+type DownloadProgress struct {
+	ChapterID model.ChapterID
+	State     store.DownloadState
+	Done      int
+	Total     int
+	Error     string
+}
+
+// downloads is the download side of the manager.
+type downloads struct {
+	dir  string
+	wake chan struct{}
+
+	mu       sync.Mutex
+	running  map[model.ChapterID]context.CancelFunc
+	progress map[model.ChapterID][2]int
+	notify   func(DownloadProgress)
+}
+
+// OnDownload sets the function told about every download change. It must
+// not block.
+func (m *Manager) OnDownload(fn func(DownloadProgress)) {
+	m.dl.mu.Lock()
+	m.dl.notify = fn
+	m.dl.mu.Unlock()
+}
+
+func (m *Manager) report(p DownloadProgress) {
+	m.dl.mu.Lock()
+	fn := m.dl.notify
+	m.dl.mu.Unlock()
+	if fn != nil {
+		fn(p)
+	}
+}
+
+func (m *Manager) downloadsEnabled() error {
+	if m.dl.dir == "" {
+		return fmt.Errorf("%w: this server does not download", model.ErrUnavailable)
+	}
+	return nil
+}
+
+// startDownloads recovers the queue after a restart and starts the
+// workers. The database is the truth: interrupted downloads are queued
+// again, a finished download whose file is gone is forgotten, and files no
+// download claims are removed.
+func (m *Manager) startDownloads() error {
+	if err := os.MkdirAll(m.dl.dir, 0o755); err != nil {
+		return err
+	}
+	ctx := m.ctx
+	if err := m.cfg.DB.RequeueInterrupted(ctx); err != nil {
+		return err
+	}
+	done, err := m.cfg.DB.Downloads(ctx, store.DownloadDone)
+	if err != nil {
+		return err
+	}
+	keep := map[string]bool{}
+	var lost []model.ChapterID
+	for _, d := range done {
+		if _, err := os.Stat(filepath.Join(m.dl.dir, d.File)); err != nil {
+			m.log.Warn("downloaded chapter file is gone; forgetting the download", "chapter", d.ChapterID)
+			lost = append(lost, d.ChapterID)
+			continue
+		}
+		keep[d.File] = true
+	}
+	if _, err := m.cfg.DB.RemoveDownloads(ctx, lost, true); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(m.dl.dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if !e.IsDir() && !keep[e.Name()] {
+			if err := os.Remove(filepath.Join(m.dl.dir, e.Name())); err != nil {
+				m.log.Warn("removing a leftover download file failed", "file", e.Name(), "err", err)
+			}
+		}
+	}
+	m.background(m.dispatch)
+	return nil
+}
+
+func (m *Manager) wakeDownloads() {
+	select {
+	case m.dl.wake <- struct{}{}:
+	default:
+	}
+}
+
+// EnqueueDownloads queues chapters for download.
+func (m *Manager) EnqueueDownloads(ctx context.Context, ids []model.ChapterID) (int, error) {
+	if err := m.downloadsEnabled(); err != nil {
+		return 0, err
+	}
+	n, err := m.cfg.DB.EnqueueDownloads(ctx, ids)
+	if err == nil && n > 0 {
+		m.report(DownloadProgress{})
+		m.wakeDownloads()
+	}
+	return n, err
+}
+
+// RemoveDownloads cancels queued, running and failed downloads of the
+// chapters, and with withDone also deletes finished ones and their files.
+func (m *Manager) RemoveDownloads(ctx context.Context, ids []model.ChapterID, withDone bool) error {
+	if err := m.downloadsEnabled(); err != nil {
+		return err
+	}
+	gone, err := m.cfg.DB.RemoveDownloads(ctx, ids, withDone)
+	if err != nil {
+		return err
+	}
+	for _, d := range gone {
+		m.dl.mu.Lock()
+		if cancel, ok := m.dl.running[d.ChapterID]; ok {
+			cancel()
+		}
+		m.dl.mu.Unlock()
+		if d.File != "" {
+			// Windows keeps a file that is being read; the next start
+			// sweeps it.
+			if err := os.Remove(filepath.Join(m.dl.dir, d.File)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				m.log.Warn("removing a download file failed; it goes at the next start", "chapter", d.ChapterID, "err", err)
+			}
+		}
+	}
+	if len(gone) > 0 {
+		m.report(DownloadProgress{})
+	}
+	return nil
+}
+
+// QueuedDownload is a download that is not done, with its live progress.
+type QueuedDownload struct {
+	store.Download
+	Done int // pages so far, while downloading
+}
+
+// Queue lists downloads that are not done, in queue order.
+func (m *Manager) Queue(ctx context.Context) ([]QueuedDownload, error) {
+	if err := m.downloadsEnabled(); err != nil {
+		return nil, err
+	}
+	ds, err := m.cfg.DB.Downloads(ctx, store.DownloadQueued, store.DownloadDownloading, store.DownloadFailed)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]QueuedDownload, len(ds))
+	m.dl.mu.Lock()
+	for i, d := range ds {
+		out[i] = QueuedDownload{Download: d}
+		if p, ok := m.dl.progress[d.ChapterID]; ok {
+			out[i].Done, out[i].Pages = p[0], p[1]
+		}
+	}
+	m.dl.mu.Unlock()
+	return out, nil
+}
+
+// dispatch starts queued downloads, at most maxDownloads at once and one
+// per source, until the manager closes.
+func (m *Manager) dispatch() {
+	busy := map[model.SourceID]bool{}
+	finished := make(chan model.SourceID)
+	running := 0
+	var retry <-chan time.Time // after a database error
+	for {
+		if running < maxDownloads {
+			queue, err := m.cfg.DB.Downloads(m.ctx, store.DownloadQueued)
+			if err != nil && m.ctx.Err() == nil {
+				m.log.Error("reading the download queue failed", "err", err)
+				retry = time.After(retryAfter)
+			}
+			for _, d := range queue {
+				if running >= maxDownloads {
+					break
+				}
+				if busy[d.SourceID] {
+					continue
+				}
+				ok, err := m.cfg.DB.StartDownload(m.ctx, d.ChapterID)
+				if err != nil && m.ctx.Err() == nil {
+					m.log.Error("starting a download failed", "chapter", d.ChapterID, "err", err)
+					retry = time.After(retryAfter)
+				}
+				if !ok {
+					continue // cancelled meanwhile
+				}
+				ctx, cancel := context.WithCancel(m.ctx)
+				m.dl.mu.Lock()
+				m.dl.running[d.ChapterID] = cancel
+				m.dl.mu.Unlock()
+				busy[d.SourceID] = true
+				running++
+				started := m.background(func() {
+					m.download(ctx, d)
+					m.dl.mu.Lock()
+					delete(m.dl.running, d.ChapterID)
+					delete(m.dl.progress, d.ChapterID)
+					m.dl.mu.Unlock()
+					cancel()
+					select {
+					case finished <- d.SourceID:
+					case <-m.ctx.Done():
+					}
+				})
+				if !started {
+					cancel()
+					return
+				}
+			}
+		}
+		select {
+		case <-m.ctx.Done():
+			return
+		case src := <-finished:
+			busy[src] = false
+			running--
+		case <-m.dl.wake:
+		case <-retry:
+			retry = nil
+		}
+	}
+}
+
+// download fetches every page of a chapter into a stored (uncompressed)
+// CBZ, so a page can be served as it is. A chapter is all or nothing: on
+// any failure no file stays behind.
+func (m *Manager) download(ctx context.Context, d store.Download) {
+	id := d.ChapterID
+	m.report(DownloadProgress{ChapterID: id, State: store.DownloadDownloading})
+	file, pages, size, err := m.writeChapter(ctx, id)
+	if err == nil {
+		var ok bool
+		ok, err = m.cfg.DB.FinishDownload(m.ctx, id, file, pages, size)
+		if err == nil && ok {
+			m.report(DownloadProgress{ChapterID: id, State: store.DownloadDone, Done: pages, Total: pages})
+			return
+		}
+		// Cancelled while finishing, or the record failed: the file has no
+		// row and must go.
+		os.Remove(filepath.Join(m.dl.dir, file))
+	}
+	switch {
+	case m.ctx.Err() != nil:
+		// Shutting down: the row stays "downloading" and is queued again
+		// at the next start.
+	case ctx.Err() != nil:
+		// Cancelled; RemoveDownloads deleted the row and reported it.
+	default:
+		m.log.Warn("download failed", "chapter", id, "err", err)
+		if ok, ferr := m.cfg.DB.FailDownload(m.ctx, id, err.Error()); ferr == nil && ok {
+			m.report(DownloadProgress{ChapterID: id, State: store.DownloadFailed, Error: err.Error()})
+		}
+	}
+}
+
+func (m *Manager) writeChapter(ctx context.Context, id model.ChapterID) (file string, pages int, size int64, err error) {
+	c, err := m.cfg.DB.Chapter(ctx, id)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	list, err := m.pageList(ctx, c, false)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	n := len(list.pages)
+	if n == 0 {
+		return "", 0, 0, errors.New("the source lists no pages")
+	}
+	tmp, err := os.CreateTemp(m.dl.dir, ".tmp-*")
+	if err != nil {
+		return "", 0, 0, err
+	}
+	defer func() {
+		if err != nil {
+			tmp.Close()
+			os.Remove(tmp.Name())
+		}
+	}()
+	zw := zip.NewWriter(tmp)
+	last := time.Time{}
+	for i := range n {
+		f, err := m.downloadPage(ctx, c, i)
+		if err != nil {
+			return "", 0, 0, err
+		}
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: fmt.Sprintf("%04d%s", i+1, extension(f.contentType)), Method: zip.Store, Modified: time.Now()})
+		if err != nil {
+			return "", 0, 0, err
+		}
+		if _, err := w.Write(f.data); err != nil {
+			return "", 0, 0, err
+		}
+		m.dl.mu.Lock()
+		m.dl.progress[id] = [2]int{i + 1, n}
+		m.dl.mu.Unlock()
+		if time.Since(last) >= progressEvery {
+			last = time.Now()
+			m.report(DownloadProgress{ChapterID: id, State: store.DownloadDownloading, Done: i + 1, Total: n})
+		}
+	}
+	if err = zw.Close(); err != nil {
+		return "", 0, 0, err
+	}
+	if err = tmp.Sync(); err != nil {
+		return "", 0, 0, err
+	}
+	info, err := tmp.Stat()
+	if err != nil {
+		return "", 0, 0, err
+	}
+	if err = tmp.Close(); err != nil {
+		return "", 0, 0, err
+	}
+	var r [6]byte
+	rand.Read(r[:])
+	file = fmt.Sprintf("%d-%s.cbz", id, hex.EncodeToString(r[:]))
+	if err = os.Rename(tmp.Name(), filepath.Join(m.dl.dir, file)); err != nil {
+		return "", 0, 0, err
+	}
+	return file, n, info.Size(), nil
+}
+
+// downloadPage takes a page from the cache when a reader put it there, or
+// fetches it without filling the cache: a long queue would otherwise evict
+// what readers are using.
+func (m *Manager) downloadPage(ctx context.Context, c model.Chapter, index int) (fetched, error) {
+	key := pageKey(c, index)
+	if im := m.cached(key); im != nil {
+		defer im.Close()
+		data, err := io.ReadAll(im.Body)
+		if err == nil {
+			return fetched{im.ContentType, data}, nil
+		}
+	}
+	return m.fetches.Do(ctx, key, func() (fetched, error) { return m.fetchPage(c, index, false) })
+}
+
+var imageExt = map[string]string{"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
+	"image/gif": ".gif", "image/avif": ".avif", "image/bmp": ".bmp"}
+
+func extension(contentType string) string {
+	if ext, ok := imageExt[contentType]; ok {
+		return ext
+	}
+	return ".img"
+}
+
+// downloadOf returns a chapter's finished download whose file is in place.
+func (m *Manager) downloadOf(ctx context.Context, id model.ChapterID) (store.Download, bool, error) {
+	if m.dl.dir == "" {
+		return store.Download{}, false, nil
+	}
+	d, err := m.cfg.DB.Download(ctx, id)
+	if errors.Is(err, model.ErrNotFound) || (err == nil && d.State != store.DownloadDone) {
+		return store.Download{}, false, nil
+	}
+	if err != nil {
+		return store.Download{}, false, err
+	}
+	if _, err := os.Stat(filepath.Join(m.dl.dir, d.File)); err != nil {
+		m.log.Warn("downloaded chapter file is gone; reading from the source", "chapter", id)
+		return store.Download{}, false, nil
+	}
+	return d, true, nil
+}
+
+// downloadedPage reads one page out of a chapter's CBZ. The whole entry
+// is read and the file closed at once, so a delete on Windows is not kept
+// waiting by a slow reader.
+func (m *Manager) downloadedPage(d store.Download, index int) (*images.Image, error) {
+	zr, err := zip.OpenReader(filepath.Join(m.dl.dir, d.File))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	files := zr.File // in page order, as written
+	if index >= len(files) {
+		return nil, fmt.Errorf("%w: chapter %d has %d pages", model.ErrNotFound, d.ChapterID, len(files))
+	}
+	rc, err := files[index].Open()
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	data, err := io.ReadAll(io.LimitReader(rc, maxImage+1))
+	if err != nil {
+		return nil, err
+	}
+	// The sniffer misses some formats, such as AVIF; the name keeps the
+	// type the page was fetched with.
+	ct := http.DetectContentType(data)
+	if !strings.HasPrefix(ct, "image/") {
+		ct = ""
+		for t, ext := range imageExt {
+			if ext == path.Ext(files[index].Name) {
+				ct = t
+			}
+		}
+	}
+	if ct == "" {
+		return nil, fmt.Errorf("page %d of chapter %d is not an image", index+1, d.ChapterID)
+	}
+	return images.FromBytes(ct, data, d.CompletedAt), nil
+}

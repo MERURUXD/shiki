@@ -224,7 +224,7 @@ func TestSyncLeavesAmbiguousMatches(t *testing.T) {
 func TestMergeCoversEveryReference(t *testing.T) {
 	db := openTest(t)
 	handled := map[string][]string{
-		"chapter":           {"chapter_state", "read_event"},
+		"chapter":           {"chapter_state", "read_event", "download"},
 		"manga":             {"chapter", "library_entry", "manga_residue"},
 		"library_entry":     {"category_manga"},
 		"source":            {"manga", "source_alias", "source_setting"},

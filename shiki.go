@@ -89,7 +89,8 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	if err != nil {
 		return fail(err)
 	}
-	s.sources, err = sources.New(sources.Config{DB: db, Runtime: s.plugins, Dir: filepath.Join(opts.DataDir, "plugins"), Images: cache, Log: log})
+	s.sources, err = sources.New(sources.Config{DB: db, Runtime: s.plugins, Dir: filepath.Join(opts.DataDir, "plugins"), Images: cache,
+		Downloads: filepath.Join(opts.DataDir, "downloads"), Log: log})
 	if err != nil {
 		return fail(err)
 	}

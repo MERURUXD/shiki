@@ -50,10 +50,20 @@ func (b *Bus) drop(s *sub) {
 
 // Publish sends ev to the user's subscribers without blocking.
 func (b *Bus) Publish(user model.UserID, ev api.Event) {
+	b.send(ev, func(s *sub) bool { return s.user == user })
+}
+
+// Broadcast sends ev to every subscriber without blocking, for events
+// about shared data.
+func (b *Bus) Broadcast(ev api.Event) {
+	b.send(ev, func(*sub) bool { return true })
+}
+
+func (b *Bus) send(ev api.Event, to func(*sub) bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for s := range b.subs {
-		if s.user != user {
+		if !to(s) {
 			continue
 		}
 		select {

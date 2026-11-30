@@ -1,0 +1,196 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/MERURUXD/shiki/internal/model"
+)
+
+type DownloadState string
+
+const (
+	DownloadQueued      DownloadState = "queued"
+	DownloadDownloading DownloadState = "downloading"
+	DownloadDone        DownloadState = "done"
+	DownloadFailed      DownloadState = "failed"
+)
+
+// Download is one queued or finished chapter download, with enough of the
+// chapter to show it.
+type Download struct {
+	ChapterID   model.ChapterID
+	MangaID     model.MangaID
+	SourceID    model.SourceID
+	MangaTitle  string
+	ChapterName string
+	State       DownloadState
+	Position    int64
+	File        string // set once done
+	Pages       int
+	Size        int64
+	Tries       int
+	Error       string
+	QueuedAt    time.Time
+	CompletedAt time.Time
+}
+
+const downloadColumns = `d.chapter_id, c.manga_id, m.source_id, m.title, c.name, d.state, d.position, d.file,
+	d.pages, d.size, d.tries, d.error, d.queued_at, d.completed_at`
+
+const downloadFrom = ` FROM download d JOIN chapter c ON c.id = d.chapter_id JOIN manga m ON m.id = c.manga_id`
+
+func scanDownload(row interface{ Scan(...any) error }) (Download, error) {
+	var d Download
+	var queued int64
+	var completed sql.NullInt64
+	err := row.Scan(&d.ChapterID, &d.MangaID, &d.SourceID, &d.MangaTitle, &d.ChapterName, &d.State, &d.Position, &d.File,
+		&d.Pages, &d.Size, &d.Tries, &d.Error, &queued, &completed)
+	d.QueuedAt, d.CompletedAt = fromMillis(queued), fromNullMillis(completed)
+	return d, err
+}
+
+// EnqueueDownloads queues chapters for download, after everything already
+// queued. Chapters already queued, downloading or done stay as they are;
+// failed ones are queued again. It returns how many were queued. An
+// unknown chapter fails the whole batch.
+func (db *DB) EnqueueDownloads(ctx context.Context, ids []model.ChapterID) (int, error) {
+	n := 0
+	err := db.tx(ctx, func(tx *sql.Tx) error {
+		var pos int64
+		if err := tx.QueryRowContext(ctx, `SELECT coalesce(max(position), 0) FROM download`).Scan(&pos); err != nil {
+			return err
+		}
+		at := now()
+		for _, id := range ids {
+			var exists bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM chapter WHERE id = ?)`, id).Scan(&exists); err != nil {
+				return err
+			}
+			if !exists {
+				return fmt.Errorf("%w: chapter %d", model.ErrNotFound, id)
+			}
+			pos++
+			res, err := tx.ExecContext(ctx, `INSERT INTO download (chapter_id, state, position, queued_at) VALUES (?1, 'queued', ?2, ?3)
+				ON CONFLICT (chapter_id) DO UPDATE SET state = 'queued', position = ?2, queued_at = ?3, error = ''
+				WHERE state = 'failed'`, id, pos, at)
+			if err != nil {
+				return err
+			}
+			if k, _ := res.RowsAffected(); k > 0 {
+				n++
+			}
+		}
+		return nil
+	})
+	return n, err
+}
+
+// Downloads lists downloads in the given states, or all, in queue order.
+func (db *DB) Downloads(ctx context.Context, states ...DownloadState) ([]Download, error) {
+	q := `SELECT ` + downloadColumns + downloadFrom
+	var args []any
+	if len(states) > 0 {
+		q += ` WHERE d.state IN (?` + strings.Repeat(",?", len(states)-1) + `)`
+		for _, s := range states {
+			args = append(args, string(s))
+		}
+	}
+	rows, err := db.r.QueryContext(ctx, q+` ORDER BY d.position`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Download
+	for rows.Next() {
+		d, err := scanDownload(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// Download returns the download of a chapter.
+func (db *DB) Download(ctx context.Context, id model.ChapterID) (Download, error) {
+	d, err := scanDownload(db.r.QueryRowContext(ctx, `SELECT `+downloadColumns+downloadFrom+` WHERE d.chapter_id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return d, fmt.Errorf("%w: no download of chapter %d", model.ErrNotFound, id)
+	}
+	return d, err
+}
+
+// setDownload changes a download that is in state from; it reports false
+// when the row is gone or in another state, such as after a cancel.
+func (db *DB) setDownload(ctx context.Context, id model.ChapterID, from DownloadState, set string, args ...any) (bool, error) {
+	var ok bool
+	err := db.tx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE download SET `+set+` WHERE chapter_id = ? AND state = ?`,
+			append(args, id, string(from))...)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		ok = n > 0
+		return err
+	})
+	return ok, err
+}
+
+// StartDownload marks a queued download as running.
+func (db *DB) StartDownload(ctx context.Context, id model.ChapterID) (bool, error) {
+	return db.setDownload(ctx, id, DownloadQueued, `state = 'downloading', tries = tries + 1`)
+}
+
+// FinishDownload records a running download as done in file.
+func (db *DB) FinishDownload(ctx context.Context, id model.ChapterID, file string, pages int, size int64) (bool, error) {
+	return db.setDownload(ctx, id, DownloadDownloading, `state = 'done', file = ?, pages = ?, size = ?, error = '', completed_at = ?`,
+		file, pages, size, now())
+}
+
+// FailDownload records why a running download failed.
+func (db *DB) FailDownload(ctx context.Context, id model.ChapterID, msg string) (bool, error) {
+	return db.setDownload(ctx, id, DownloadDownloading, `state = 'failed', error = ?`, msg)
+}
+
+// RemoveDownloads deletes the downloads of chapters, finished ones only
+// when withDone is set, and returns what it deleted. Files are the
+// caller's to remove.
+func (db *DB) RemoveDownloads(ctx context.Context, ids []model.ChapterID, withDone bool) ([]Download, error) {
+	var out []Download
+	err := db.tx(ctx, func(tx *sql.Tx) error {
+		out = out[:0]
+		for _, id := range ids {
+			d, err := scanDownload(tx.QueryRowContext(ctx, `SELECT `+downloadColumns+downloadFrom+` WHERE d.chapter_id = ?`, id))
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if d.State == DownloadDone && !withDone {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM download WHERE chapter_id = ?`, id); err != nil {
+				return err
+			}
+			out = append(out, d)
+		}
+		return nil
+	})
+	return out, err
+}
+
+// RequeueInterrupted puts downloads that were running when Shiki stopped
+// back in the queue, in their old places.
+func (db *DB) RequeueInterrupted(ctx context.Context) error {
+	return db.tx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE download SET state = 'queued' WHERE state = 'downloading'`)
+		return err
+	})
+}

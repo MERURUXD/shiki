@@ -33,7 +33,10 @@ type imageSite struct {
 	hits     map[string]int
 	headers  map[string]http.Header
 	pages    int
-	alwaysNo bool
+	alwaysNo atomic.Bool
+	// gated holds image requests until gate closes or the request ends.
+	gated atomic.Bool
+	gate  chan struct{}
 }
 
 func (s *imageSite) handler() http.Handler {
@@ -61,10 +64,17 @@ func (s *imageSite) handler() http.Handler {
 		s.hits[f]++
 		s.headers[f] = r.Header.Clone()
 		s.mu.Unlock()
+		if s.gated.Load() {
+			select {
+			case <-s.gate:
+			case <-r.Context().Done():
+				return
+			}
+		}
 		switch {
 		case f == "page.html":
 			fmt.Fprint(w, "<html><body>blocked</body></html>")
-		case s.alwaysNo, r.URL.Query().Has("gen") && r.URL.Query().Get("gen") != fmt.Sprint(s.gen.Load()):
+		case s.alwaysNo.Load(), r.URL.Query().Has("gen") && r.URL.Query().Get("gen") != fmt.Sprint(s.gen.Load()):
 			http.Error(w, "expired", http.StatusForbidden)
 		default:
 			w.Write(png(f))
@@ -87,6 +97,7 @@ func (s *imageSite) hit(f string) int {
 
 type imageEnv struct {
 	*env
+	cfg     sources.Config
 	site    *imageSite
 	cache   *images.Cache
 	chapter model.ChapterID
@@ -105,7 +116,7 @@ func newImageEnv(t *testing.T, pages int, withCache bool) *imageEnv {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	site := &imageSite{hits: map[string]int{}, headers: map[string]http.Header{}, pages: pages}
+	site := &imageSite{hits: map[string]int{}, headers: map[string]http.Header{}, pages: pages, gate: make(chan struct{})}
 	site.gen.Store(1)
 	rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: cacheDir, Transport: plugintest.Site(t, site.handler())})
 	if err != nil {
@@ -118,12 +129,13 @@ func newImageEnv(t *testing.T, pages int, withCache bool) *imageEnv {
 			t.Fatal(err)
 		}
 	}
-	m, err := sources.New(sources.Config{DB: db, Runtime: rt, Dir: filepath.Join(dir, "plugins"), Images: cache})
+	cfg := sources.Config{DB: db, Runtime: rt, Dir: filepath.Join(dir, "plugins"), Images: cache, Downloads: filepath.Join(dir, "downloads")}
+	m, err := sources.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(m.Close)
-	e := &imageEnv{env: &env{ctx: ctx, db: db, rt: rt, m: m, dir: dir}, site: site, cache: cache}
+	e := &imageEnv{env: &env{ctx: ctx, db: db, rt: rt, m: m, dir: dir}, cfg: cfg, site: site, cache: cache}
 	if _, err := m.InstallFile(ctx, plugintest.Fiction(t, nil)); err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +235,7 @@ func TestExpiredPageURLsRefreshTheList(t *testing.T) {
 
 	// A site that keeps refusing fails after one fresh list, and the
 	// error tells what failed without the signed URL.
-	e.site.alwaysNo = true
+	e.site.alwaysNo.Store(true)
 	e.site.gen.Store(3)
 	_, err := e.m.PageImage(e.ctx, e.chapter, 0)
 	var ie *sources.ImageError

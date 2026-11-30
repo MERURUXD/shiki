@@ -285,6 +285,7 @@ type Chapter struct {
 	FetchedAt   time.Time    `json:"fetchedAt"`
 	Missing     bool         `json:"missing"` // no longer listed by the source
 	PageCount   int          `json:"pageCount"`
+	Downloaded  bool         `json:"downloaded"`
 	State       ChapterState `json:"state"`
 }
 
@@ -381,11 +382,60 @@ type Job struct {
 	Result json.RawMessage `json:"result,omitempty"`
 }
 
+// Download states.
+const (
+	DownloadQueued      = "queued"
+	DownloadDownloading = "downloading"
+	DownloadDone        = "done"
+	DownloadFailed      = "failed"
+)
+
+// Download is a chapter in the download queue. Downloads are shared by
+// every user, like the chapters.
+type Download struct {
+	ChapterID   int64     `json:"chapterId"`
+	MangaID     int64     `json:"mangaId"`
+	SourceID    int64     `json:"sourceId"`
+	MangaTitle  string    `json:"mangaTitle"`
+	ChapterName string    `json:"chapterName"`
+	State       string    `json:"state"`
+	Done        int       `json:"done"`  // pages so far, while downloading
+	Pages       int       `json:"pages"` // known once the download starts
+	Tries       int       `json:"tries"`
+	Error       string    `json:"error,omitempty"`
+	QueuedAt    time.Time `json:"queuedAt"`
+}
+
+// DownloadRequest names chapters to queue, cancel or delete.
+type DownloadRequest struct {
+	ChapterIDs []int64 `json:"chapterIds"`
+}
+
+// DownloadEnqueued says how many chapters were newly queued; the rest were
+// already queued or downloaded.
+type DownloadEnqueued struct {
+	Queued int `json:"queued"`
+}
+
+// DownloadProgress is the payload of a download event. A zero ChapterID
+// means the queue changed as a whole: reload it.
+type DownloadProgress struct {
+	ChapterID int64  `json:"chapterId,omitempty"`
+	State     string `json:"state,omitempty"`
+	Done      int    `json:"done,omitempty"`
+	Total     int    `json:"total,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
 // Event types sent on /api/v1/events.
-const EventJob = "job"
+const (
+	EventJob      = "job"
+	EventDownload = "download" // sent to every user
+)
 
 // Event is the data of one server-sent event; its SSE event name is Type.
 type Event struct {
-	Type string `json:"type"`
-	Job  *Job   `json:"job,omitempty"`
+	Type     string            `json:"type"`
+	Job      *Job              `json:"job,omitempty"`
+	Download *DownloadProgress `json:"download,omitempty"`
 }

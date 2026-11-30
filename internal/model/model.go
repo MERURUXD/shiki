@@ -135,6 +135,7 @@ type Chapter struct {
 	FetchedAt    time.Time
 	MissingSince time.Time // zero while the source still lists it
 	PageCount    int       // 0 when unknown
+	Downloaded   bool      // a finished download exists
 }
 
 // ChapterState is one user's reading state of one chapter.

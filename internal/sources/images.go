@@ -57,6 +57,7 @@ type fetched struct {
 }
 
 type pageList struct {
+	url   string        // the chapter URL the list is for
 	pages []plugin.Page // headers already merged with the source's
 	at    time.Time
 }
@@ -146,46 +147,77 @@ func (m *Manager) store(key string, f fetched) {
 	}
 }
 
-func pageKey(id model.ChapterID, index int) string { return fmt.Sprintf("page/%d/%d", id, index) }
+// pageKey names a cached page by chapter id and URL: SQLite may hand the
+// id of a deleted chapter to a new one, which must not see the old pages.
+func pageKey(c model.Chapter, index int) string {
+	return fmt.Sprintf("page/%d/%s/%d", c.ID, c.URL, index)
+}
 
-// PageImage returns page index of a chapter, from the cache or the source,
-// and warms the cache with the pages after it.
+// PageCount returns how many pages a chapter has, from its download or
+// else from the source.
+func (m *Manager) PageCount(ctx context.Context, id model.ChapterID) (int, error) {
+	if d, ok, err := m.downloadOf(ctx, id); err != nil || ok {
+		return d.Pages, err
+	}
+	c, err := m.cfg.DB.Chapter(ctx, id)
+	if err != nil {
+		return 0, err
+	}
+	l, err := m.pageList(ctx, c, false)
+	return len(l.pages), err
+}
+
+// PageImage returns page index of a chapter: from its download, which
+// needs neither plugin nor network, or else from the cache or the source,
+// warming the cache with the pages after it.
 func (m *Manager) PageImage(ctx context.Context, id model.ChapterID, index int) (*images.Image, error) {
 	if index < 0 {
 		return nil, fmt.Errorf("%w: no page %d", model.ErrNotFound, index)
 	}
-	key := pageKey(id, index)
-	if im := m.cached(key); im != nil {
-		m.prefetch(id, index)
-		return im, nil
+	if d, ok, err := m.downloadOf(ctx, id); err != nil {
+		return nil, err
+	} else if ok {
+		return m.downloadedPage(d, index)
 	}
-	f, err := m.fetches.Do(ctx, key, func() (fetched, error) { return m.fetchPage(id, index) })
+	c, err := m.cfg.DB.Chapter(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	m.prefetch(id, index)
+	key := pageKey(c, index)
+	if im := m.cached(key); im != nil {
+		m.prefetch(c, index)
+		return im, nil
+	}
+	f, err := m.fetches.Do(ctx, key, func() (fetched, error) { return m.fetchPage(c, index, true) })
+	if err != nil {
+		return nil, err
+	}
+	m.prefetch(c, index)
 	return images.FromBytes(f.contentType, f.data, time.Now()), nil
 }
 
-// fetchPage downloads and caches one page. It runs under the manager's
-// lifetime, not a request's: others may be waiting for the same page.
-func (m *Manager) fetchPage(id model.ChapterID, index int) (fetched, error) {
+// fetchPage downloads one page, caching it when keep is set. It runs under
+// the manager's lifetime, not a request's: others may be waiting for the
+// same page.
+func (m *Manager) fetchPage(c model.Chapter, index int, keep bool) (fetched, error) {
 	ctx, cancel := context.WithTimeout(m.ctx, fetchTimeout)
 	defer cancel()
 	start := time.Now()
-	what := fmt.Sprintf("page %d of chapter %d", index+1, id)
-	list, err := m.pageList(ctx, id, false)
+	what := fmt.Sprintf("page %d of chapter %d", index+1, c.ID)
+	list, err := m.pageList(ctx, c, false)
 	if err != nil {
 		return fetched{}, err
 	}
 	for {
 		if index >= len(list.pages) {
-			return fetched{}, fmt.Errorf("%w: chapter %d has %d pages", model.ErrNotFound, id, len(list.pages))
+			return fetched{}, fmt.Errorf("%w: chapter %d has %d pages", model.ErrNotFound, c.ID, len(list.pages))
 		}
 		pg := list.pages[index]
 		f, err := m.fetchImage(ctx, what, pg.URL, pg.Headers)
 		if err == nil {
-			m.store(pageKey(id, index), f)
+			if keep {
+				m.store(pageKey(c, index), f)
+			}
 			return f, nil
 		}
 		// Image URLs may have expired since the list was fetched; a list
@@ -193,25 +225,28 @@ func (m *Manager) fetchPage(id model.ChapterID, index int) (fetched, error) {
 		if ctx.Err() != nil || !list.at.Before(start) {
 			return fetched{}, err
 		}
-		if list, err = m.pageList(ctx, id, true); err != nil {
+		if list, err = m.pageList(ctx, c, true); err != nil {
 			return fetched{}, err
 		}
 	}
 }
 
 // pageList returns the chapter's pages, reusing a recent list unless
-// fresh is set, and records the page count.
-func (m *Manager) pageList(ctx context.Context, id model.ChapterID, fresh bool) (pageList, error) {
+// fresh is set, and records the page count. The fetch runs under the
+// manager's lifetime, so one caller giving up does not fail the others.
+func (m *Manager) pageList(ctx context.Context, c model.Chapter, fresh bool) (pageList, error) {
 	if !fresh {
 		m.listMu.Lock()
-		l, ok := m.lists[id]
+		l, ok := m.lists[c.ID]
 		m.listMu.Unlock()
-		if ok && time.Since(l.at) < pageListTTL {
+		if ok && l.url == c.URL && time.Since(l.at) < pageListTTL {
 			return l, nil
 		}
 	}
-	return m.listFlight.Do(ctx, fmt.Sprint(id), func() (pageList, error) {
-		pages, info, err := m.sourcePages(ctx, id)
+	return m.listFlight.Do(ctx, fmt.Sprintf("%d/%s", c.ID, c.URL), func() (pageList, error) {
+		ctx, cancel := context.WithTimeout(m.ctx, fetchTimeout)
+		defer cancel()
+		pages, info, err := m.sourcePages(ctx, c)
 		if err != nil {
 			return pageList{}, err
 		}
@@ -223,36 +258,52 @@ func (m *Manager) pageList(ctx context.Context, id model.ChapterID, fresh bool) 
 			maps.Copy(h, pages[i].Headers)
 			pages[i].Headers = h
 		}
-		l := pageList{pages: pages, at: time.Now()}
+		l := pageList{url: c.URL, pages: pages, at: time.Now()}
 		m.listMu.Lock()
 		for k, old := range m.lists {
 			if time.Since(old.at) >= pageListTTL {
 				delete(m.lists, k)
 			}
 		}
-		m.lists[id] = l
+		m.lists[c.ID] = l
 		m.listMu.Unlock()
-		if err := m.cfg.DB.SetChapterPageCount(ctx, id, len(pages)); err != nil {
-			m.log.Warn("recording page count failed", "chapter", id, "err", err)
+		if err := m.cfg.DB.SetChapterPageCount(ctx, c.ID, len(pages)); err != nil {
+			m.log.Warn("recording page count failed", "chapter", c.ID, "err", err)
 		}
 		return l, nil
 	})
 }
 
+// background runs fn on its own goroutine unless the manager is closing.
+// Close waits for it.
+func (m *Manager) background(fn func()) bool {
+	m.bgMu.Lock()
+	defer m.bgMu.Unlock()
+	if m.closing {
+		return false
+	}
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		fn()
+	}()
+	return true
+}
+
 // prefetch warms the cache with the pages after index, in the background
 // and only while few prefetches run; it never delays the reader.
-func (m *Manager) prefetch(id model.ChapterID, index int) {
+func (m *Manager) prefetch(c model.Chapter, index int) {
 	if m.cache == nil {
 		return
 	}
 	m.listMu.Lock()
-	l, ok := m.lists[id]
+	l, ok := m.lists[c.ID]
 	m.listMu.Unlock()
-	if !ok {
+	if !ok || l.url != c.URL {
 		return
 	}
 	for j := index + 1; j <= index+prefetchAhead && j < len(l.pages); j++ {
-		key := pageKey(id, j)
+		key := pageKey(c, j)
 		if m.cache.Has(key) {
 			continue
 		}
@@ -261,13 +312,16 @@ func (m *Manager) prefetch(id model.ChapterID, index int) {
 		default:
 			return
 		}
-		m.wg.Add(1)
-		go func() {
-			defer func() { <-m.prefetchSlots; m.wg.Done() }()
-			if _, err := m.fetches.Do(m.ctx, key, func() (fetched, error) { return m.fetchPage(id, j) }); err != nil && m.ctx.Err() == nil {
-				m.log.Debug("prefetch failed", "chapter", id, "page", j, "err", err)
+		started := m.background(func() {
+			defer func() { <-m.prefetchSlots }()
+			if _, err := m.fetches.Do(m.ctx, key, func() (fetched, error) { return m.fetchPage(c, j, true) }); err != nil && m.ctx.Err() == nil {
+				m.log.Debug("prefetch failed", "chapter", c.ID, "page", j, "err", err)
 			}
-		}()
+		})
+		if !started {
+			<-m.prefetchSlots
+			return
+		}
 	}
 }
 

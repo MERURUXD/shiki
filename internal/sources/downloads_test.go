@@ -1,0 +1,236 @@
+package sources_test
+
+import (
+	"archive/zip"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/sources"
+	"github.com/MERURUXD/shiki/internal/store"
+)
+
+// restart closes the manager and opens a new one on the same data, as a
+// restart of Shiki would.
+func (e *imageEnv) restart(t *testing.T) {
+	t.Helper()
+	e.m.Close()
+	m, err := sources.New(e.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	e.m = m
+}
+
+func (e *imageEnv) download(t *testing.T) store.Download {
+	t.Helper()
+	d, err := e.db.Download(e.ctx, e.chapter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func (e *imageEnv) waitState(t *testing.T, want store.DownloadState) store.Download {
+	t.Helper()
+	var d store.Download
+	waitFor(t, "download "+string(want), func() bool {
+		var err error
+		d, err = e.db.Download(e.ctx, e.chapter)
+		return err == nil && d.State == want
+	})
+	return d
+}
+
+func (e *imageEnv) files(t *testing.T) []string {
+	t.Helper()
+	entries, err := os.ReadDir(e.cfg.Downloads)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, f := range entries {
+		out = append(out, f.Name())
+	}
+	return out
+}
+
+type reports struct {
+	mu  sync.Mutex
+	all []sources.DownloadProgress
+}
+
+func (r *reports) add(p sources.DownloadProgress) {
+	r.mu.Lock()
+	r.all = append(r.all, p)
+	r.mu.Unlock()
+}
+
+func (r *reports) states(id model.ChapterID) []store.DownloadState {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []store.DownloadState
+	for _, p := range r.all {
+		if p.ChapterID == id && (len(out) == 0 || out[len(out)-1] != p.State) {
+			out = append(out, p.State)
+		}
+	}
+	return out
+}
+
+// TestDownloadedChapterNeedsNoPlugin: a finished download is read from its
+// file, with the plugin gone and nothing asked of the site.
+func TestDownloadedChapterNeedsNoPlugin(t *testing.T) {
+	e := newImageEnv(t, 3, true)
+	var rep reports
+	e.m.OnDownload(rep.add)
+	if n, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil || n != 1 {
+		t.Fatalf("enqueue = %d, %v", n, err)
+	}
+	d := e.waitState(t, store.DownloadDone)
+	if d.Pages != 3 || d.Size == 0 || !strings.HasPrefix(d.File, fmt.Sprint(e.chapter)+"-") {
+		t.Fatalf("download = %+v", d)
+	}
+	if got := rep.states(e.chapter); !slices.Equal(got, []store.DownloadState{store.DownloadDownloading, store.DownloadDone}) {
+		t.Fatalf("reported %v", got)
+	}
+	if e.cache.Size() != 0 {
+		t.Fatal("the download filled the reader cache")
+	}
+	zr, err := zip.OpenReader(filepath.Join(e.cfg.Downloads, d.File))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range zr.File {
+		if f.Method != zip.Store {
+			t.Errorf("%s is compressed", f.Name)
+		}
+	}
+	zr.Close()
+	if c, _ := e.db.Chapter(e.ctx, e.chapter); !c.Downloaded {
+		t.Fatal("chapter not marked downloaded")
+	}
+	if q, _ := e.m.Queue(e.ctx); len(q) != 0 {
+		t.Fatalf("queue = %+v", q)
+	}
+
+	if err := e.m.Uninstall(e.ctx, "fiction"); err != nil {
+		t.Fatal(err)
+	}
+	before := e.site.hit("p0.png")
+	if n, err := e.m.PageCount(e.ctx, e.chapter); err != nil || n != 3 {
+		t.Fatalf("page count = %d, %v", n, err)
+	}
+	for i := range 3 {
+		body, ct := readImage(t)(e.m.PageImage(e.ctx, e.chapter, i))
+		if body != string(png(fmt.Sprintf("p%d.png", i))) || ct != "image/png" {
+			t.Fatalf("page %d = %q %s", i, body, ct)
+		}
+	}
+	if _, err := e.m.PageImage(e.ctx, e.chapter, 3); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("page past the end: %v", err)
+	}
+	if e.site.hit("p0.png") != before {
+		t.Fatal("a downloaded page was fetched")
+	}
+
+	if err := e.m.RemoveDownloads(e.ctx, []model.ChapterID{e.chapter}, false); err != nil {
+		t.Fatal(err)
+	}
+	if e.download(t).State != store.DownloadDone {
+		t.Fatal("cancel removed a finished download")
+	}
+	if err := e.m.RemoveDownloads(e.ctx, []model.ChapterID{e.chapter}, true); err != nil {
+		t.Fatal(err)
+	}
+	if f := e.files(t); len(f) != 0 {
+		t.Fatalf("left after delete: %v", f)
+	}
+}
+
+// TestFailedDownloadLeavesNoFile: a chapter is all or nothing.
+func TestFailedDownloadLeavesNoFile(t *testing.T) {
+	e := newImageEnv(t, 3, true)
+	e.site.alwaysNo.Store(true)
+	e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter})
+	d := e.waitState(t, store.DownloadFailed)
+	if d.Error == "" || strings.Contains(d.Error, "fiction.test") {
+		t.Fatalf("error %q", d.Error)
+	}
+	if f := e.files(t); len(f) != 0 {
+		t.Fatalf("left after failure: %v", f)
+	}
+	if c, _ := e.db.Chapter(e.ctx, e.chapter); c.Downloaded {
+		t.Fatal("failed chapter marked downloaded")
+	}
+
+	e.site.alwaysNo.Store(false)
+	if n, _ := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); n != 1 {
+		t.Fatal("failed download not queued again")
+	}
+	if d := e.waitState(t, store.DownloadDone); d.Tries != 2 {
+		t.Fatalf("tries = %d", d.Tries)
+	}
+}
+
+// TestCancelStopsARunningDownload: the row goes at once, and the file
+// being written never appears.
+func TestCancelStopsARunningDownload(t *testing.T) {
+	e := newImageEnv(t, 3, true)
+	e.site.gated.Store(true)
+	t.Cleanup(func() { close(e.site.gate) })
+	e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter})
+	waitFor(t, "the first page request", func() bool { return e.site.hit("p0.png") > 0 })
+	if q, _ := e.m.Queue(e.ctx); len(q) != 1 || q[0].State != store.DownloadDownloading {
+		t.Fatalf("queue = %+v", q)
+	}
+	if err := e.m.RemoveDownloads(e.ctx, []model.ChapterID{e.chapter}, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.db.Download(e.ctx, e.chapter); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("download after cancel: %v", err)
+	}
+	waitFor(t, "the partial file to go", func() bool { return len(e.files(t)) == 0 })
+}
+
+// TestDownloadsSurviveRestart: the database is the truth. A download cut
+// off by a stop starts again, a finished one whose file is gone is
+// forgotten, and files nothing claims are swept.
+func TestDownloadsSurviveRestart(t *testing.T) {
+	e := newImageEnv(t, 2, false)
+	e.m.Close()
+	// As left by a stop in the middle of a download.
+	e.db.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter})
+	e.db.StartDownload(e.ctx, e.chapter)
+	for _, f := range []string{".tmp-123", "999-abcdef.cbz"} {
+		if err := os.WriteFile(filepath.Join(e.cfg.Downloads, f), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.restart(t)
+	d := e.waitState(t, store.DownloadDone)
+	if f := e.files(t); !slices.Equal(f, []string{d.File}) {
+		t.Fatalf("files = %v, want only %s", f, d.File)
+	}
+
+	e.m.Close()
+	if err := os.Remove(filepath.Join(e.cfg.Downloads, d.File)); err != nil {
+		t.Fatal(err)
+	}
+	e.restart(t)
+	if _, err := e.db.Download(e.ctx, e.chapter); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("download with a lost file: %v", err)
+	}
+	// The chapter reads from the source again.
+	body, _ := readImage(t)(e.m.PageImage(e.ctx, e.chapter, 1))
+	if body != string(png("p1.png")) {
+		t.Fatalf("page 1 = %q", body)
+	}
+}

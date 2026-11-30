@@ -336,7 +336,8 @@ func (db *DB) Chapters(ctx context.Context, manga model.MangaID) ([]model.Chapte
 // chapterColumns are the columns scanChapter reads, for a query aliasing
 // chapter as c.
 const chapterColumns = `c.id, c.manga_id, c.url, c.name, c.scanlator, c.number, c.source_order,
-	c.uploaded_at, c.fetched_at, c.missing_since, coalesce(c.page_count, 0)`
+	c.uploaded_at, c.fetched_at, c.missing_since, coalesce(c.page_count, 0),
+	EXISTS (SELECT 1 FROM download d WHERE d.chapter_id = c.id AND d.state = 'done')`
 
 type chapterScan struct {
 	c                 *model.Chapter
@@ -347,7 +348,7 @@ type chapterScan struct {
 func (s *chapterScan) dest() []any {
 	c := s.c
 	return []any{&c.ID, &c.MangaID, &c.URL, &c.Name, &c.Scanlator, &c.Number, &c.SourceOrder,
-		&s.uploaded, &s.fetched, &s.missing, &c.PageCount}
+		&s.uploaded, &s.fetched, &s.missing, &c.PageCount, &c.Downloaded}
 }
 
 func (s *chapterScan) finish() {

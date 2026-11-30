@@ -185,3 +185,43 @@ func TestFlight(t *testing.T) {
 		}
 	}
 }
+
+// TestFlightLeaderMayLeave: the caller that started a call can give up
+// without failing the others waiting for it.
+func TestFlightLeaderMayLeave(t *testing.T) {
+	var g Flight[int]
+	release := make(chan struct{})
+	started := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	leader := make(chan error)
+	go func() {
+		_, err := g.Do(ctx, "k", func() (int, error) {
+			close(started)
+			<-release
+			return 7, nil
+		})
+		leader <- err
+	}()
+	<-started
+	waiter := make(chan int)
+	go func() {
+		v, _ := g.Do(context.Background(), "k", func() (int, error) { return 0, errors.New("second call") })
+		waiter <- v
+	}()
+	time.Sleep(20 * time.Millisecond) // let the waiter join the call
+	cancel()
+	if err := <-leader; !errors.Is(err, context.Canceled) {
+		t.Fatalf("leader: %v", err)
+	}
+	close(release)
+	if v := <-waiter; v != 7 {
+		t.Fatalf("waiter got %d", v)
+	}
+}
+
+func TestFlightStopped(t *testing.T) {
+	g := Flight[int]{Go: func(func()) bool { return false }}
+	if _, err := g.Do(context.Background(), "k", func() (int, error) { return 1, nil }); !errors.Is(err, ErrStopped) {
+		t.Fatalf("err = %v", err)
+	}
+}

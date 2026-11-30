@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/client"
@@ -77,7 +78,8 @@ func pluginServerOver(t *testing.T, tcp bool) (admin, reader *client.Client, rt 
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := sources.New(sources.Config{DB: db, Runtime: rt, Dir: filepath.Join(dir, "plugins"), Images: imgs})
+	m, err := sources.New(sources.Config{DB: db, Runtime: rt, Dir: filepath.Join(dir, "plugins"), Images: imgs,
+		Downloads: filepath.Join(dir, "downloads")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,5 +322,59 @@ func TestImagesOverTransports(t *testing.T) {
 				t.Fatal("opened an absolute URL")
 			}
 		})
+	}
+}
+
+func TestDownloadsOverAPI(t *testing.T) {
+	ctx := context.Background()
+	admin, reader, _ := pluginServerOver(t, false)
+	if _, err := admin.UploadPlugin(ctx, plugintest.Fiction(t, nil)); err != nil {
+		t.Fatal(err)
+	}
+	srcs, _ := reader.Sources(ctx)
+	page := must[api.BrowsePage](t)(reader.Browse(ctx, srcs[0].ID, api.BrowseRequest{Listing: api.ListingPopular, Page: 1}))
+	d := must[api.MangaDetail](t)(reader.RefreshManga(ctx, page.Manga[0].ID))
+	ch := d.Chapters[0].ID
+
+	evCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	events := must[<-chan api.Event](t)(admin.Events(evCtx)) // another user sees shared downloads
+	if n, err := reader.EnqueueDownloads(ctx, ch); err != nil || n != 1 {
+		t.Fatalf("enqueue = %d, %v", n, err)
+	}
+	if _, err := reader.EnqueueDownloads(ctx, 999_999); !client.IsCode(err, api.CodeNotFound) {
+		t.Fatalf("unknown chapter: %v", err)
+	}
+	if _, err := reader.EnqueueDownloads(ctx); !client.IsCode(err, api.CodeInvalid) {
+		t.Fatalf("empty batch: %v", err)
+	}
+	for done := false; !done; {
+		select {
+		case ev := <-events:
+			done = ev.Type == api.EventDownload && ev.Download.ChapterID == ch && ev.Download.State == api.DownloadDone
+		case <-time.After(10 * time.Second):
+			t.Fatal("no done event")
+		}
+	}
+	if q := must[[]api.Download](t)(reader.Downloads(ctx)); len(q) != 0 {
+		t.Fatalf("queue = %+v", q)
+	}
+	if d := must[api.MangaDetail](t)(reader.Manga(ctx, d.Manga.ID)); !d.Chapters[0].Downloaded {
+		t.Fatal("chapter not downloaded")
+	}
+	if _, body := readAll(t)(reader.Open(ctx, fmt.Sprintf("/api/v1/chapters/%d/pages/0", ch), "")); body != "\x89PNG\r\n\x1a\n1.png" {
+		t.Fatalf("downloaded page %q", body)
+	}
+	if err := reader.DeleteDownloads(ctx, ch); !client.IsCode(err, api.CodeForbidden) {
+		t.Fatalf("reader deleted a download: %v", err)
+	}
+	if err := reader.CancelDownloads(ctx, ch); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.DeleteDownloads(ctx, ch); err != nil {
+		t.Fatal(err)
+	}
+	if d := must[api.MangaDetail](t)(reader.Manga(ctx, d.Manga.ID)); d.Chapters[0].Downloaded {
+		t.Fatal("deleted download still marked")
 	}
 }

@@ -33,6 +33,10 @@ func mergeChapter(ctx context.Context, tx *sql.Tx, from, to int64) error {
 		`DELETE FROM read_event WHERE chapter_id = ?1`,
 		`UPDATE OR IGNORE user_meta SET target_id = ?2 WHERE scope = 'chapter' AND target_id = ?1`,
 		`DELETE FROM user_meta WHERE scope = 'chapter' AND target_id = ?1`,
+		// A download moves along unless the destination has one; a dropped
+		// download's file is swept at the next start.
+		`UPDATE OR IGNORE download SET chapter_id = ?2 WHERE chapter_id = ?1`,
+		`DELETE FROM download WHERE chapter_id = ?1`,
 	} {
 		if _, err := tx.ExecContext(ctx, q, from, to); err != nil {
 			return err
@@ -47,7 +51,8 @@ func chapterReferenced(ctx context.Context, tx *sql.Tx, id int64) (bool, error) 
 	err := tx.QueryRowContext(ctx, `SELECT
 		EXISTS (SELECT 1 FROM chapter_state WHERE chapter_id = ?1) OR
 		EXISTS (SELECT 1 FROM read_event WHERE chapter_id = ?1) OR
-		EXISTS (SELECT 1 FROM user_meta WHERE scope = 'chapter' AND target_id = ?1)`, id).Scan(&n)
+		EXISTS (SELECT 1 FROM user_meta WHERE scope = 'chapter' AND target_id = ?1) OR
+		EXISTS (SELECT 1 FROM download WHERE chapter_id = ?1)`, id).Scan(&n)
 	return n != 0, err
 }
 

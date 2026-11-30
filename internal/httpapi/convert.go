@@ -71,7 +71,7 @@ func toAPIChapter(c model.Chapter, st model.ChapterState) api.Chapter {
 	return api.Chapter{
 		ID: int64(c.ID), MangaID: int64(c.MangaID), URL: c.URL, Name: c.Name, Scanlator: c.Scanlator,
 		Number: c.Number, SourceOrder: c.SourceOrder, UploadedAt: optTime(c.UploadedAt),
-		FetchedAt: c.FetchedAt.UTC(), Missing: !c.MissingSince.IsZero(), PageCount: c.PageCount,
+		FetchedAt: c.FetchedAt.UTC(), Missing: !c.MissingSince.IsZero(), PageCount: c.PageCount, Downloaded: c.Downloaded,
 		State: api.ChapterState{Read: st.Read, Bookmarked: st.Bookmarked, LastPage: st.LastPage, LastReadAt: optTime(st.LastReadAt)},
 	}
 }

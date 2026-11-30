@@ -74,6 +74,9 @@ func New(cfg Config) *Handler {
 		aj := s.toAPIJob(j)
 		s.bus.Publish(j.Owner, api.Event{Type: api.EventJob, Job: &aj})
 	}
+	if s.Sources != nil {
+		s.Sources.OnDownload(s.publishDownload)
+	}
 
 	mux := http.NewServeMux()
 	public := func(pattern string, fn func(http.ResponseWriter, *http.Request) error) {
@@ -103,6 +106,7 @@ func New(cfg Config) *Handler {
 	s.libraryRoutes(user)
 	s.backupRoutes(user)
 	s.sourceRoutes(user, admin)
+	s.downloadRoutes(user, admin)
 
 	return &Handler{Handler: jsonFallback(mux), s: s}
 }

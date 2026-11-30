@@ -36,7 +36,9 @@ type Config struct {
 	HTTP *http.Client
 	// Images caches covers and pages; nil fetches them every time.
 	Images *images.Cache
-	Log    *slog.Logger
+	// Downloads holds downloaded chapters; empty disables downloading.
+	Downloads string
+	Log       *slog.Logger
 }
 
 const (
@@ -57,6 +59,8 @@ type Manager struct {
 	// work, which wg tracks.
 	ctx           context.Context
 	cancel        context.CancelFunc
+	bgMu          sync.Mutex
+	closing       bool
 	wg            sync.WaitGroup
 	cache         *images.Cache
 	images        *http.Client
@@ -65,6 +69,8 @@ type Manager struct {
 	listMu        sync.Mutex
 	lists         map[model.ChapterID]pageList
 	prefetchSlots chan struct{}
+
+	dl downloads
 }
 
 func New(cfg Config) (*Manager, error) {
@@ -78,14 +84,27 @@ func New(cfg Config) (*Manager, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Manager{cfg: cfg, log: cfg.Log, loaded: map[string]*plugin.Plugin{},
+	m := &Manager{cfg: cfg, log: cfg.Log, loaded: map[string]*plugin.Plugin{},
 		ctx: ctx, cancel: cancel, cache: cfg.Images, images: cfg.Runtime.ImageClient(),
-		lists: map[model.ChapterID]pageList{}, prefetchSlots: make(chan struct{}, 4)}, nil
+		lists: map[model.ChapterID]pageList{}, prefetchSlots: make(chan struct{}, 4),
+		dl: downloads{dir: cfg.Downloads, wake: make(chan struct{}, 1),
+			running: map[model.ChapterID]context.CancelFunc{}, progress: map[model.ChapterID][2]int{}}}
+	m.fetches.Go, m.listFlight.Go = m.background, m.background
+	if m.dl.dir != "" {
+		if err := m.startDownloads(); err != nil {
+			m.Close()
+			return nil, fmt.Errorf("downloads: %w", err)
+		}
+	}
+	return m, nil
 }
 
 // Close stops background work and unloads every plugin. The runtime and
 // the image cache belong to the caller.
 func (m *Manager) Close() {
+	m.bgMu.Lock()
+	m.closing = true
+	m.bgMu.Unlock()
 	m.cancel()
 	m.wg.Wait()
 	m.mu.Lock()
@@ -556,17 +575,7 @@ func (m *Manager) Refresh(ctx context.Context, id model.MangaID) (store.SyncResu
 
 // Pages asks the source for a chapter's pages. They are not stored: image
 // URLs of many sites expire.
-// PageCount returns how many pages a chapter has, asking the source.
-func (m *Manager) PageCount(ctx context.Context, id model.ChapterID) (int, error) {
-	l, err := m.pageList(ctx, id, false)
-	return len(l.pages), err
-}
-
-func (m *Manager) sourcePages(ctx context.Context, id model.ChapterID) ([]plugin.Page, plugin.SourceInfo, error) {
-	c, err := m.cfg.DB.Chapter(ctx, id)
-	if err != nil {
-		return nil, plugin.SourceInfo{}, err
-	}
+func (m *Manager) sourcePages(ctx context.Context, c model.Chapter) ([]plugin.Page, plugin.SourceInfo, error) {
 	manga, err := m.cfg.DB.Manga(ctx, c.MangaID)
 	if err != nil {
 		return nil, plugin.SourceInfo{}, err
