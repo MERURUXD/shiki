@@ -102,6 +102,9 @@ func (e *Env) GetJSON(url string, header map[string]string, v any) error {
 // Pref returns a preference value, or its default when unset.
 func (e *Env) Pref(key string) string { return e.prefs[key] }
 
+// PrefMulti returns the values of a FieldMulti preference.
+func (e *Env) PrefMulti(key string) []string { return ParseMulti(e.prefs[key]) }
+
 // Logf writes to Shiki's log, attributed to the source. Never log
 // preference values or tokens.
 func (e *Env) Logf(format string, args ...any) {

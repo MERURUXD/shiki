@@ -55,7 +55,8 @@ func (s *server) manager() (*sources.Manager, error) {
 func toAPIFields(fs []plugin.Field) []api.Field {
 	var out []api.Field
 	for _, f := range fs {
-		af := api.Field{Key: f.Key, Type: string(f.Type), Name: f.Name, Summary: f.Summary, Default: f.Default}
+		af := api.Field{Key: f.Key, Type: string(f.Type), Name: f.Name, Summary: f.Summary, Default: f.Default,
+			Fields: toAPIFields(f.Fields)}
 		for _, o := range f.Options {
 			af.Options = append(af.Options, api.Option{Value: o.Value, Name: o.Name})
 		}

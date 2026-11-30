@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"maps"
 	"net/netip"
 	"testing"
 )
@@ -34,7 +35,28 @@ func TestManifestValidate(t *testing.T) {
 		"bad default": func(m *Manifest) {
 			m.Sources[0].Preferences = []Field{{Key: "k", Type: FieldSelect, Default: "x", Options: []Option{{Value: "a"}}}}
 		},
-		"unknown type": func(m *Manifest) { m.Sources[0].Preferences = []Field{{Key: "k", Type: "slider"}} },
+		"unknown type":  func(m *Manifest) { m.Sources[0].Preferences = []Field{{Key: "k", Type: "slider"}} },
+		"tristate pref": func(m *Manifest) { m.Sources[0].Preferences = []Field{{Key: "k", Type: FieldTriState}} },
+		"group pref":    func(m *Manifest) { m.Sources[0].Preferences = []Field{{Type: FieldGroup}} },
+		"keyless value": func(m *Manifest) { m.Sources[0].Filters = []Field{{Type: FieldToggle}} },
+		"dup in group": func(m *Manifest) {
+			m.Sources[0].Filters = []Field{{Key: "k", Type: FieldText}, {Type: FieldGroup, Fields: []Field{{Key: "k", Type: FieldText}}}}
+		},
+		"deep groups": func(m *Manifest) {
+			m.Sources[0].Filters = []Field{{Type: FieldGroup, Fields: []Field{{Type: FieldGroup, Fields: []Field{{Type: FieldGroup}}}}}}
+		},
+		"fields off group": func(m *Manifest) {
+			m.Sources[0].Filters = []Field{{Key: "k", Type: FieldText, Fields: []Field{{Key: "j", Type: FieldText}}}}
+		},
+		"dup option": func(m *Manifest) {
+			m.Sources[0].Filters = []Field{{Key: "k", Type: FieldMulti, Options: []Option{{Value: "a"}, {Value: "a"}}}}
+		},
+		"bad multi default": func(m *Manifest) {
+			m.Sources[0].Filters = []Field{{Key: "k", Type: FieldMulti, Default: `["x"]`, Options: []Option{{Value: "a"}}}}
+		},
+		"bad sort default": func(m *Manifest) {
+			m.Sources[0].Filters = []Field{{Key: "k", Type: FieldSort, Default: "a:up", Options: []Option{{Value: "a"}}}}
+		},
 		"header name":  func(m *Manifest) { m.Sources[0].ImageHeaders = map[string]string{"Bad Name": "x"} },
 		"header value": func(m *Manifest) { m.Sources[0].ImageHeaders = map[string]string{"Referer": "a\r\nX-Evil: 1"} },
 		"host header":  func(m *Manifest) { m.Sources[0].ImageHeaders = map[string]string{"host": "x"} },
@@ -48,6 +70,57 @@ func TestManifestValidate(t *testing.T) {
 	m := good()
 	if err := m.Validate(); err != nil {
 		t.Fatal(err)
+	}
+	opts := []Option{{Value: "a:b"}, {Value: "c"}}
+	m.Sources[0].Filters = []Field{
+		{Type: FieldHeader, Name: "标题"}, {Type: FieldSeparator},
+		{Key: "tri", Type: FieldTriState},
+		{Key: "order", Type: FieldSort, Options: opts},
+		{Type: FieldGroup, Name: "更多", Fields: []Field{
+			{Key: "tags", Type: FieldMulti, Options: opts},
+			{Type: FieldGroup, Fields: []Field{{Key: "on", Type: FieldToggle}}},
+		}},
+	}
+	m.Sources[0].Preferences = []Field{{Key: "langs", Type: FieldMulti, Options: opts, Default: `["c"]`}}
+	if err := m.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	fs := m.Sources[0].Filters
+	if fs[2].Default != "ignore" || fs[3].Default != "" || fs[4].Fields[0].Default != "[]" || fs[4].Fields[1].Fields[0].Default != "false" {
+		t.Fatalf("defaults not filled: %+v", fs)
+	}
+	got := WithDefaults(fs, map[string]string{"order": "a:b:asc"})
+	want := map[string]string{"tri": "ignore", "order": "a:b:asc", "tags": "[]", "on": "false"}
+	if !maps.Equal(got, want) {
+		t.Fatalf("with defaults = %v, want %v", got, want)
+	}
+	if p := effectivePrefs(m.Sources[0], map[string]string{"langs": `["x"]`, "gone": "1"}); !maps.Equal(p, map[string]string{"langs": `["c"]`}) {
+		t.Fatalf("prefs = %v", p)
+	}
+}
+
+func TestFieldValues(t *testing.T) {
+	opts := []Option{{Value: "a:b"}, {Value: "c"}}
+	for _, c := range []struct {
+		f     Field
+		ok    []string
+		wrong []string
+	}{
+		{Field{Type: FieldTriState}, []string{"ignore", "include", "exclude"}, []string{"", "Include", "on"}},
+		{Field{Type: FieldSort, Options: opts}, []string{"", "a:b:asc", "c:desc"}, []string{"c", "a:asc", "c:up", "x:asc"}},
+		{Field{Type: FieldMulti, Options: opts}, []string{"[]", `["c"]`, `["c","a:b"]`}, []string{"", "null", `["c","c"]`, `["x"]`, `"c"`, "c"}},
+		{Field{Type: FieldGroup}, nil, []string{""}},
+	} {
+		for _, v := range c.ok {
+			if !c.f.ValidValue(v) {
+				t.Errorf("%s %q refused", c.f.Type, v)
+			}
+		}
+		for _, v := range c.wrong {
+			if c.f.ValidValue(v) {
+				t.Errorf("%s %q accepted", c.f.Type, v)
+			}
+		}
 	}
 }
 

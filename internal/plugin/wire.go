@@ -34,6 +34,13 @@ const (
 	FieldText   FieldType = "text"
 	FieldToggle FieldType = "toggle"
 	FieldSecret FieldType = "secret"
+	FieldMulti  FieldType = "multi"
+	// Filters only.
+	FieldTriState  FieldType = "tristate"
+	FieldSort      FieldType = "sort"
+	FieldGroup     FieldType = "group"
+	FieldHeader    FieldType = "header"
+	FieldSeparator FieldType = "separator"
 )
 
 type Field struct {
@@ -43,6 +50,7 @@ type Field struct {
 	Summary string    `json:"summary,omitempty"`
 	Options []Option  `json:"options,omitempty"`
 	Default string    `json:"default,omitempty"`
+	Fields  []Field   `json:"fields,omitempty"`
 }
 
 type Option struct {

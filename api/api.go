@@ -106,14 +106,28 @@ type Source struct {
 	Filters   []Field `json:"filters,omitempty"`
 }
 
-// Field is a search filter or a source preference.
+// Field is a search filter or a source preference. Values are strings
+// keyed by Key, one flat map even for fields in groups:
+//
+//   - select: one option value
+//   - text, secret: any text; a secret preference reads back empty
+//   - toggle: "true" or "false"
+//   - multi: a JSON array of distinct option values, such as ["zh","en"]
+//
+// Filters may also be:
+//
+//   - tristate: "ignore", "include" or "exclude"
+//   - sort: "<option value>:asc" or ":desc", or "" for the site's order
+//   - group: Fields shown together under Name; no value of its own
+//   - header (a heading) and separator (a line): no value, maybe no key
 type Field struct {
-	Key     string   `json:"key"`
-	Type    string   `json:"type"` // select, text, toggle, secret
-	Name    string   `json:"name"`
+	Key     string   `json:"key,omitempty"`
+	Type    string   `json:"type"`
+	Name    string   `json:"name,omitempty"`
 	Summary string   `json:"summary,omitempty"`
 	Options []Option `json:"options,omitempty"`
 	Default string   `json:"default,omitempty"`
+	Fields  []Field  `json:"fields,omitempty"`
 }
 
 type Option struct {

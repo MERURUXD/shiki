@@ -500,7 +500,8 @@ func (m *Manager) Browse(ctx context.Context, id model.SourceID, req BrowseReque
 		if err := checkValues(info.Filters, req.Filters); err != nil {
 			return nil, false, err
 		}
-		page, err = p.Search(ctx, src.Key, prefs, plugin.SearchQuery{Query: req.Query, Page: req.Page, Filters: req.Filters})
+		page, err = p.Search(ctx, src.Key, prefs, plugin.SearchQuery{Query: req.Query, Page: req.Page,
+			Filters: plugin.WithDefaults(info.Filters, req.Filters)})
 	default:
 		return nil, false, fmt.Errorf("%w: unknown listing %q", model.ErrInvalid, req.Listing)
 	}
@@ -533,8 +534,9 @@ func checkValues(fields []plugin.Field, values map[string]string) error {
 	return nil
 }
 
+// findField finds the field of a key that takes a value, in a group or not.
 func findField(fields []plugin.Field, key string) (plugin.Field, bool) {
-	for _, f := range fields {
+	for _, f := range plugin.ValueFields(fields) {
 		if f.Key == key {
 			return f, true
 		}

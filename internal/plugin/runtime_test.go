@@ -117,6 +117,14 @@ func TestRealPlugin(t *testing.T) {
 	if err != nil || page.Manga[0].Title != "勇者|new" {
 		t.Fatalf("search = %+v, %v", page, err)
 	}
+	if g := s.Filters[3]; g.Type != plugin.FieldGroup || len(g.Fields) != 2 || g.Fields[1].Default != "[]" || s.Filters[1].Default != "ignore" {
+		t.Fatalf("structured filters = %+v", s.Filters)
+	}
+	page, err = p.Search(ctx, "fiction", nil, plugin.SearchQuery{Query: "filters", Page: 1,
+		Filters: map[string]string{"done": "include", "order": "num:asc", "tags": `["b"]`}})
+	if want := `done=include order={num true}/true tags=["b"] langs=["zh"]`; err != nil || page.Manga[0].Title != want {
+		t.Fatalf("structured values = %+v, %v; want %s", page, err, want)
+	}
 	if _, err := p.Latest(ctx, "fiction", nil, 1); !errors.Is(err, plugin.ErrUnsupported) {
 		t.Fatalf("latest: %v", err)
 	}

@@ -69,7 +69,9 @@ type SourceInfo struct {
 	Preferences  []Field           `json:"preferences,omitempty"`
 }
 
-// FieldType is the kind of a filter or preference.
+// FieldType is the kind of a filter or preference. Values travel as
+// strings; Parse and Format functions in this package read and write the
+// structured ones.
 type FieldType string
 
 const (
@@ -79,21 +81,40 @@ const (
 	// FieldSecret is a text preference Shiki never shows back, such as a
 	// token. Not valid for filters.
 	FieldSecret FieldType = "secret"
+	// FieldMulti is any number of Options, as FormatMulti writes them;
+	// default none.
+	FieldMulti FieldType = "multi"
+
+	// The rest are only valid for filters.
+
+	// FieldTriState is "ignore" (the default), "include" or "exclude"; see
+	// TriState.
+	FieldTriState FieldType = "tristate"
+	// FieldSort is one of Options in either direction, as FormatSort
+	// writes it, or "" for the site's own order (the default).
+	FieldSort FieldType = "sort"
+	// FieldGroup shows Fields together under Name. It has no value; its
+	// fields have their own keys, unique across the whole list.
+	FieldGroup FieldType = "group"
+	// FieldHeader and FieldSeparator only lay out the filters: a heading
+	// of Name, and a line. They have no value and need no key.
+	FieldHeader    FieldType = "header"
+	FieldSeparator FieldType = "separator"
 )
 
 // Field is a search filter or a source preference. Values travel as strings
 // keyed by Key; an unset field has its Default.
 type Field struct {
-	Key     string    `json:"key"`
+	Key     string    `json:"key,omitempty"`
 	Type    FieldType `json:"type"`
-	Name    string    `json:"name"`
+	Name    string    `json:"name,omitempty"`
 	Summary string    `json:"summary,omitempty"`
 	Options []Option  `json:"options,omitempty"`
 	Default string    `json:"default,omitempty"`
+	Fields  []Field   `json:"fields,omitempty"` // of a group
 }
 
-// defaultValue is Default, or what Shiki uses in its place: a select's
-// first option, "false" for a toggle.
+// defaultValue is Default, or what Shiki uses in its place.
 func (f Field) defaultValue() string {
 	switch {
 	case f.Default != "":
@@ -102,6 +123,10 @@ func (f Field) defaultValue() string {
 		return f.Options[0].Value
 	case f.Type == FieldToggle:
 		return "false"
+	case f.Type == FieldMulti:
+		return FormatMulti()
+	case f.Type == FieldTriState:
+		return string(TriIgnore)
 	}
 	return ""
 }

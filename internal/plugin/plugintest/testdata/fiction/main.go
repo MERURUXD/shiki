@@ -43,10 +43,20 @@ func (source) Info() sdk.SourceInfo {
 	return sdk.SourceInfo{
 		Key: sourceKey, Name: "虚构漫画", Lang: "zh", MihonIDs: ids, Hosts: []string{"api.fiction.test"}, RateLimit: 50,
 		ImageHeaders: map[string]string{"X-Fiction": "1", "Referer": "https://fiction.test/"},
-		Filters:      []sdk.Field{{Key: "sort", Type: sdk.FieldSelect, Name: "排序", Options: []sdk.Option{{Value: "hot", Name: "热度"}, {Value: "new", Name: "更新"}}}},
+		Filters: []sdk.Field{
+			{Key: "sort", Type: sdk.FieldSelect, Name: "排序", Options: []sdk.Option{{Value: "hot", Name: "热度"}, {Value: "new", Name: "更新"}}},
+			{Key: "done", Type: sdk.FieldTriState, Name: "已完结"},
+			{Key: "order", Type: sdk.FieldSort, Name: "顺序", Options: []sdk.Option{{Value: "num", Name: "编号"}}},
+			{Type: sdk.FieldGroup, Name: "更多", Fields: []sdk.Field{
+				{Type: sdk.FieldHeader, Name: "题材"},
+				{Key: "tags", Type: sdk.FieldMulti, Name: "标签", Options: []sdk.Option{{Value: "a", Name: "甲"}, {Value: "b", Name: "乙"}}},
+			}},
+		},
 		Preferences: []sdk.Field{
 			{Key: "mirror", Type: sdk.FieldSelect, Name: "线路", Options: []sdk.Option{{Value: "a", Name: "A"}, {Value: "b", Name: "B"}}},
 			{Key: "token", Type: sdk.FieldSecret, Name: "令牌"},
+			{Key: "langs", Type: sdk.FieldMulti, Name: "语言", Options: []sdk.Option{{Value: "zh", Name: "中文"}, {Value: "en", Name: "英文"}},
+				Default: sdk.FormatMulti("zh")},
 		},
 	}
 }
@@ -120,6 +130,11 @@ func (s source) Search(env *sdk.Env, q sdk.SearchQuery) (sdk.MangaPage, error) {
 		return sdk.MangaPage{Manga: []sdk.Manga{{URL: "/pref", Title: "=" + env.Pref(arg)}}}, nil
 	case "bad":
 		return sdk.MangaPage{Manga: []sdk.Manga{{Title: "no url"}}}, nil
+	case "filters": // what the structured filters and preferences read as
+		order, sorted := sdk.ParseSort(q.Filter("order"))
+		title := fmt.Sprintf("done=%s order=%v/%v tags=%q langs=%q", sdk.ParseTriState(q.Filter("done")), order, sorted,
+			sdk.ParseMulti(q.Filter("tags")), env.PrefMulti("langs"))
+		return sdk.MangaPage{Manga: []sdk.Manga{{URL: "/filters", Title: title}}}, nil
 	}
 	v := url.Values{"q": {q.Query}, "page": {strconv.Itoa(q.Page)}, "sort": {q.Filters["sort"]}}
 	return s.list(env, api+"/search?"+v.Encode())

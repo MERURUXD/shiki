@@ -136,10 +136,33 @@ func TestPluginsAndBrowsing(t *testing.T) {
 	}
 
 	srcs := must[[]api.Source](t)(reader.Sources(ctx))
-	if len(srcs) != 1 || !srcs[0].Available || srcs[0].Plugin != "fiction" || len(srcs[0].Filters) != 1 || srcs[0].Filters[0].Default != "hot" {
+	if len(srcs) != 1 || !srcs[0].Available || srcs[0].Plugin != "fiction" || len(srcs[0].Filters) != 4 || srcs[0].Filters[0].Default != "hot" {
 		t.Fatalf("sources = %+v", srcs)
 	}
+	if g := srcs[0].Filters[3]; g.Type != "group" || len(g.Fields) != 2 || g.Fields[1].Key != "tags" || len(g.Fields[1].Options) != 2 {
+		t.Fatalf("filter group = %+v", g)
+	}
 	src := srcs[0].ID
+	// The plugin gets every filter, with defaults for those not sent; a
+	// filter in a group is set by its own key.
+	search := func(filters map[string]string) (string, error) {
+		p, err := reader.Browse(ctx, src, api.BrowseRequest{Listing: api.ListingSearch, Page: 1, Query: "filters", Filters: filters})
+		if err != nil {
+			return "", err
+		}
+		return p.Manga[0].Title, nil
+	}
+	if got, err := search(nil); err != nil || got != `done=ignore order={ false}/false tags=[] langs=["zh"]` {
+		t.Fatalf("default filters = %q, %v", got, err)
+	}
+	if got, err := search(map[string]string{"tags": `["b","a"]`, "order": "num:desc"}); err != nil || got != `done=ignore order={num false}/true tags=["b" "a"] langs=["zh"]` {
+		t.Fatalf("set filters = %q, %v", got, err)
+	}
+	for _, bad := range []map[string]string{{"tags": `["c"]`}, {"done": "yes"}, {"order": "num"}} {
+		if _, err := search(bad); !client.IsCode(err, api.CodeInvalid) {
+			t.Fatalf("filters %v: %v", bad, err)
+		}
+	}
 	page := must[api.BrowsePage](t)(reader.Browse(ctx, src, api.BrowseRequest{Listing: api.ListingPopular, Page: 1}))
 	if len(page.Manga) != 1 || page.Manga[0].Title != "甲" || page.HasNext {
 		t.Fatalf("browse = %+v", page)
@@ -170,8 +193,18 @@ func TestPluginsAndBrowsing(t *testing.T) {
 		t.Fatal(err)
 	}
 	set := must[[]api.Setting](t)(admin.SourceSettings(ctx, src))
-	if len(set) != 2 || set[1].Key != "token" || !set[1].Set || set[1].Value != "" || set[0].Value != "a" {
+	if len(set) != 3 || set[1].Key != "token" || !set[1].Set || set[1].Value != "" || set[0].Value != "a" || set[2].Value != `["zh"]` {
 		t.Fatalf("settings = %+v", set)
+	}
+	langs, bad := `["en","zh"]`, `["fr"]`
+	if err := admin.SetSourceSettings(ctx, src, map[string]*string{"langs": &bad}); !client.IsCode(err, api.CodeInvalid) {
+		t.Fatalf("unknown option: %v", err)
+	}
+	if err := admin.SetSourceSettings(ctx, src, map[string]*string{"langs": &langs}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := search(nil); err != nil || !strings.HasSuffix(got, `langs=["en" "zh"]`) {
+		t.Fatalf("multi preference = %q, %v", got, err)
 	}
 
 	if err := admin.UninstallPlugin(ctx, "fiction"); err != nil {

@@ -302,7 +302,7 @@ func TestSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := e.m.Settings(e.ctx, src)
-	if err != nil || len(got) != 2 || got[0].Value != "b" || !got[0].Set || got[1].Value != "" || !got[1].Set {
+	if err != nil || len(got) != 3 || got[0].Value != "b" || !got[0].Set || got[1].Value != "" || !got[1].Set {
 		t.Fatalf("settings = %+v, %v", got, err)
 	}
 	manga, _, err := e.m.Browse(e.ctx, src, sources.BrowseRequest{Listing: sources.Popular, Page: 1})

@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -51,7 +52,8 @@ func (v Version) Compare(w Version) int { return slices.Compare(v[:], w[:]) }
 func (v Version) String() string { return fmt.Sprintf("%d.%d.%d", v[0], v[1], v[2]) }
 
 // Validate checks a manifest and fills defaults: a select without a default
-// takes its first option, a toggle defaults to "false".
+// takes its first option, a toggle "false", a multi none and a tri-state
+// "ignore".
 func (m *Manifest) Validate() error {
 	if m.ABI < MinABI || m.ABI > MaxABI {
 		return fmt.Errorf("plugin ABI %d not supported (host runs %d–%d)", m.ABI, MinABI, MaxABI)
@@ -97,57 +99,141 @@ func (m *Manifest) Validate() error {
 	return nil
 }
 
+// maxGroupDepth is how deep groups of filters nest.
+const maxGroupDepth = 3
+
 func validateFields(fs []Field, prefs bool) error {
-	seen := map[string]bool{}
+	return validateLevel(fs, prefs, map[string]bool{}, 1)
+}
+
+// validateLevel checks one level of fields. Keys are unique across every
+// level, so values stay one flat map.
+func validateLevel(fs []Field, prefs bool, seen map[string]bool, depth int) error {
 	for i := range fs {
 		f := &fs[i]
-		if f.Key == "" || seen[f.Key] {
-			return fmt.Errorf("invalid or duplicate key %q", f.Key)
+		name := f.Key
+		if name == "" {
+			name = fmt.Sprintf("%s %q", f.Type, f.Name)
 		}
-		seen[f.Key] = true
+		if f.Key != "" || f.HasValue() {
+			if f.Key == "" || seen[f.Key] {
+				return fmt.Errorf("invalid or duplicate key %q", f.Key)
+			}
+			seen[f.Key] = true
+		}
+		if len(f.Fields) > 0 && f.Type != FieldGroup {
+			return fmt.Errorf("%s: only a group has fields", name)
+		}
 		switch f.Type {
-		case FieldSelect:
-			if len(f.Options) == 0 {
-				return fmt.Errorf("%s: select without options", f.Key)
-			}
-			if f.Default == "" {
-				f.Default = f.Options[0].Value
-			}
-			if !f.HasOption(f.Default) {
-				return fmt.Errorf("%s: default %q is not an option", f.Key, f.Default)
-			}
-		case FieldToggle:
-			if f.Default == "" {
-				f.Default = "false"
-			}
-			if f.Default != "true" && f.Default != "false" {
-				return fmt.Errorf("%s: toggle default must be true or false", f.Key)
-			}
-		case FieldText:
 		case FieldSecret:
 			if !prefs {
-				return fmt.Errorf("%s: secret is only valid for preferences", f.Key)
+				return fmt.Errorf("%s: secret is only valid for preferences", name)
+			}
+		case FieldTriState, FieldSort, FieldGroup, FieldHeader, FieldSeparator:
+			if prefs {
+				return fmt.Errorf("%s: %s is only valid for filters", name, f.Type)
+			}
+		}
+		switch f.Type {
+		case FieldSelect, FieldMulti, FieldSort:
+			if len(f.Options) == 0 {
+				return fmt.Errorf("%s: %s without options", name, f.Type)
+			}
+			if values := map[string]bool{}; slices.ContainsFunc(f.Options, func(o Option) bool {
+				dup := values[o.Value]
+				values[o.Value] = true
+				return dup
+			}) {
+				return fmt.Errorf("%s: duplicate option", name)
+			}
+		}
+		switch f.Type {
+		case FieldGroup:
+			if depth >= maxGroupDepth {
+				return fmt.Errorf("%s: groups nest at most %d deep", name, maxGroupDepth)
+			}
+			if err := validateLevel(f.Fields, prefs, seen, depth+1); err != nil {
+				return err
+			}
+		case FieldText, FieldSecret, FieldHeader, FieldSeparator:
+		case FieldSelect, FieldToggle, FieldMulti, FieldTriState, FieldSort:
+			if f.Default == "" {
+				f.Default = f.zero()
+			}
+			if (f.Default != "" || f.Type != FieldSort) && !f.ValidValue(f.Default) {
+				return fmt.Errorf("%s: invalid default %q", name, f.Default)
 			}
 		default:
-			return fmt.Errorf("%s: unknown type %q", f.Key, f.Type)
+			return fmt.Errorf("%s: unknown type %q", name, f.Type)
 		}
 	}
 	return nil
 }
 
-// effectivePrefs returns every preference of s: stored values that are
-// still valid, defaults for the rest. Values of keys the source no longer
-// declares are dropped.
-func effectivePrefs(s SourceInfo, stored map[string]string) map[string]string {
-	out := make(map[string]string, len(s.Preferences))
-	for _, f := range s.Preferences {
-		if v, ok := stored[f.Key]; ok && f.ValidValue(v) {
+// zero is what a field without a Default defaults to.
+func (f Field) zero() string {
+	switch f.Type {
+	case FieldSelect:
+		return f.Options[0].Value
+	case FieldToggle:
+		return "false"
+	case FieldMulti:
+		return "[]"
+	case FieldTriState:
+		return "ignore"
+	}
+	return ""
+}
+
+// HasValue reports whether the field takes a value; groups, headers and
+// separators only lay out the others.
+func (f Field) HasValue() bool {
+	switch f.Type {
+	case FieldGroup, FieldHeader, FieldSeparator:
+		return false
+	}
+	return true
+}
+
+// ValueFields returns the fields that take a value, out of their groups.
+func ValueFields(fs []Field) []Field {
+	var out []Field
+	for _, f := range fs {
+		switch {
+		case f.Type == FieldGroup:
+			out = append(out, ValueFields(f.Fields)...)
+		case f.HasValue():
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// WithDefaults returns values, which must be valid, completed with the
+// default of every field they leave out.
+func WithDefaults(fs []Field, values map[string]string) map[string]string {
+	out := map[string]string{}
+	for _, f := range ValueFields(fs) {
+		if v, ok := values[f.Key]; ok {
 			out[f.Key] = v
 		} else {
 			out[f.Key] = f.Default
 		}
 	}
 	return out
+}
+
+// effectivePrefs returns every preference of s: stored values that are
+// still valid, defaults for the rest. Values of keys the source no longer
+// declares are dropped.
+func effectivePrefs(s SourceInfo, stored map[string]string) map[string]string {
+	valid := map[string]string{}
+	for _, f := range ValueFields(s.Preferences) {
+		if v, ok := stored[f.Key]; ok && f.ValidValue(v) {
+			valid[f.Key] = v
+		}
+	}
+	return WithDefaults(s.Preferences, valid)
 }
 
 func (f Field) HasOption(v string) bool {
@@ -161,8 +247,35 @@ func (f Field) ValidValue(v string) bool {
 		return f.HasOption(v)
 	case FieldToggle:
 		return v == "true" || v == "false"
+	case FieldTriState:
+		return v == "ignore" || v == "include" || v == "exclude"
+	case FieldSort:
+		by, dir, ok := cutLast(v, ":")
+		return v == "" || ok && (dir == "asc" || dir == "desc") && f.HasOption(by)
+	case FieldMulti:
+		var vs []string
+		if len(v) > 4096 || json.Unmarshal([]byte(v), &vs) != nil || vs == nil {
+			return false
+		}
+		seen := map[string]bool{}
+		for _, x := range vs {
+			if seen[x] || !f.HasOption(x) {
+				return false
+			}
+			seen[x] = true
+		}
+		return true
+	case FieldGroup, FieldHeader, FieldSeparator:
+		return false
 	}
 	return len(v) <= 4096
+}
+
+func cutLast(s, sep string) (before, after string, found bool) {
+	if i := strings.LastIndex(s, sep); i >= 0 {
+		return s[:i], s[i+len(sep):], true
+	}
+	return s, "", false
 }
 
 // ValidHeaders checks request headers a plugin asks Shiki to send. Headers
