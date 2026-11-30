@@ -11,6 +11,7 @@ import (
 	"strconv"
 
 	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/images"
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/plugin"
 	"github.com/MERURUXD/shiki/internal/sources"
@@ -25,6 +26,8 @@ func (s *server) sourceRoutes(user, admin route) {
 	user("POST /api/v1/sources/{id}/browse", s.browse)
 	user("POST /api/v1/manga/{id}/refresh", s.refreshManga)
 	user("GET /api/v1/chapters/{id}/pages", s.pages)
+	user("GET /api/v1/chapters/{id}/pages/{index}", s.pageImage)
+	user("GET /api/v1/manga/{id}/cover", s.cover)
 
 	admin("GET /api/v1/sources/{id}/settings", s.sourceSettings)
 	admin("PATCH /api/v1/sources/{id}/settings", s.setSourceSettings)
@@ -135,16 +138,66 @@ func (s *server) pages(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	ps, err := m.Pages(r.Context(), model.ChapterID(id))
+	n, err := m.PageCount(r.Context(), model.ChapterID(id))
 	if err != nil {
 		return err
 	}
-	out := make([]api.Page, len(ps))
-	for i, p := range ps {
-		out[i] = api.Page{Index: i, URL: p.URL, Headers: p.Headers}
+	out := make([]api.Page, n)
+	for i := range out {
+		out[i] = api.Page{Index: i, URL: pagePath(model.ChapterID(id), i)}
 	}
 	writeJSON(w, http.StatusOK, out)
 	return nil
+}
+
+func (s *server) pageImage(w http.ResponseWriter, r *http.Request) error {
+	m, err := s.manager()
+	if err != nil {
+		return err
+	}
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	index, err := strconv.Atoi(r.PathValue("index"))
+	if err != nil || index < 0 {
+		return badRequest("bad page index")
+	}
+	im, err := m.PageImage(r.Context(), model.ChapterID(id), index)
+	if err != nil {
+		return err
+	}
+	serveImage(w, r, im)
+	return nil
+}
+
+func (s *server) cover(w http.ResponseWriter, r *http.Request) error {
+	m, err := s.manager()
+	if err != nil {
+		return err
+	}
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	im, err := m.Cover(r.Context(), model.MangaID(id))
+	if err != nil {
+		return err
+	}
+	serveImage(w, r, im)
+	return nil
+}
+
+// serveImage answers with an image, honouring If-None-Match and ranges.
+// The type is the sniffed one and nosniff keeps browsers to it.
+func serveImage(w http.ResponseWriter, r *http.Request, im *images.Image) {
+	defer im.Close()
+	h := w.Header()
+	h.Set("Content-Type", im.ContentType)
+	h.Set("ETag", im.ETag)
+	h.Set("Cache-Control", "private, max-age=86400")
+	h.Set("X-Content-Type-Options", "nosniff")
+	http.ServeContent(w, r, "", im.ModTime, im.Body)
 }
 
 func (s *server) sourceSettings(w http.ResponseWriter, r *http.Request) error {
@@ -416,6 +469,7 @@ func (s *server) uninstallPlugin(w http.ResponseWriter, r *http.Request) error {
 func upstreamError(err error) (status int, msg string, ok bool) {
 	var pe *plugin.Error
 	var fe *sources.FetchError
+	var ie *sources.ImageError
 	switch {
 	case errors.As(err, &pe) && pe.Code == "timeout":
 		return http.StatusGatewayTimeout, pe.Error(), true
@@ -423,6 +477,8 @@ func upstreamError(err error) (status int, msg string, ok bool) {
 		return http.StatusBadGateway, pe.Error(), true
 	case errors.As(err, &fe):
 		return http.StatusBadGateway, fe.Error(), true
+	case errors.As(err, &ie):
+		return http.StatusBadGateway, ie.Error(), true
 	}
 	return 0, "", false
 }

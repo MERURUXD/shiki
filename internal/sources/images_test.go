@@ -1,0 +1,313 @@
+package sources_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/MERURUXD/shiki/internal/images"
+	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/plugin"
+	"github.com/MERURUXD/shiki/internal/plugin/plugintest"
+	"github.com/MERURUXD/shiki/internal/sources"
+	"github.com/MERURUXD/shiki/internal/store"
+)
+
+func png(name string) []byte { return []byte("\x89PNG\r\n\x1a\n" + name) }
+
+// imageSite fakes a site whose page URLs carry a generation that expires
+// when gen moves on, like signed CDN links.
+type imageSite struct {
+	gen      atomic.Int32
+	lists    atomic.Int32
+	mu       sync.Mutex
+	hits     map[string]int
+	headers  map[string]http.Header
+	pages    int
+	alwaysNo bool
+}
+
+func (s *imageSite) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET api.fiction.test/list", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"items":[{"id":"1","title":"甲","cover":"https://img.fiction.test/cover.png"}]}`)
+	})
+	mux.HandleFunc("GET api.fiction.test/manga/1", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"id":"1","title":"甲","cover":"https://img.fiction.test/cover.png"}`)
+	})
+	mux.HandleFunc("GET api.fiction.test/manga/1/chapters", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"chapters":[{"id":"c1","name":"第1话"}]}`)
+	})
+	mux.HandleFunc("GET api.fiction.test/chapter/c1", func(w http.ResponseWriter, r *http.Request) {
+		s.lists.Add(1)
+		var urls []string
+		for i := range s.pages {
+			urls = append(urls, fmt.Sprintf(`"https://img.fiction.test/p%d.png?gen=%d"`, i, s.gen.Load()))
+		}
+		fmt.Fprintf(w, `{"images":[%s]}`, strings.Join(urls, ","))
+	})
+	mux.HandleFunc("GET img.fiction.test/{file}", func(w http.ResponseWriter, r *http.Request) {
+		f := r.PathValue("file")
+		s.mu.Lock()
+		s.hits[f]++
+		s.headers[f] = r.Header.Clone()
+		s.mu.Unlock()
+		switch {
+		case f == "page.html":
+			fmt.Fprint(w, "<html><body>blocked</body></html>")
+		case s.alwaysNo, r.URL.Query().Has("gen") && r.URL.Query().Get("gen") != fmt.Sprint(s.gen.Load()):
+			http.Error(w, "expired", http.StatusForbidden)
+		default:
+			w.Write(png(f))
+		}
+	})
+	return mux
+}
+
+func (s *imageSite) header(f string) http.Header {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.headers[f]
+}
+
+func (s *imageSite) hit(f string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hits[f]
+}
+
+type imageEnv struct {
+	*env
+	site    *imageSite
+	cache   *images.Cache
+	chapter model.ChapterID
+	manga   model.MangaID
+}
+
+// newImageEnv installs the fiction plugin against imageSite and refreshes
+// one manga with one chapter of the given pages. withCache false leaves
+// the manager without a cache, which also turns prefetch off.
+func newImageEnv(t *testing.T, pages int, withCache bool) *imageEnv {
+	t.Helper()
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "shiki.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	site := &imageSite{hits: map[string]int{}, headers: map[string]http.Header{}, pages: pages}
+	site.gen.Store(1)
+	rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: cacheDir, Transport: plugintest.Site(t, site.handler())})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { rt.Close(ctx) })
+	var cache *images.Cache
+	if withCache {
+		if cache, err = images.Open(filepath.Join(dir, "images"), 1<<20); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m, err := sources.New(sources.Config{DB: db, Runtime: rt, Dir: filepath.Join(dir, "plugins"), Images: cache})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	e := &imageEnv{env: &env{ctx: ctx, db: db, rt: rt, m: m, dir: dir}, site: site, cache: cache}
+	if _, err := m.InstallFile(ctx, plugintest.Fiction(t, nil)); err != nil {
+		t.Fatal(err)
+	}
+	list, _, err := m.Browse(ctx, e.sourceID(t, "fiction"), sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.manga = list[0].ID
+	if _, err := m.Refresh(ctx, e.manga); err != nil {
+		t.Fatal(err)
+	}
+	chs, _ := db.Chapters(ctx, e.manga)
+	e.chapter = chs[0].ID
+	return e
+}
+
+func readImage(t *testing.T) func(*images.Image, error) (string, string) {
+	return func(im *images.Image, err error) (string, string) {
+		t.Helper()
+		return readImageOK(t, im, err)
+	}
+}
+
+func readImageOK(t *testing.T, im *images.Image, err error) (string, string) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer im.Close()
+	b, err := io.ReadAll(im.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if im.ETag != images.ETag(b) {
+		t.Errorf("etag %s does not match the bytes", im.ETag)
+	}
+	return string(b), im.ContentType
+}
+
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !ok(); {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestPageImagesAreCachedAndPrefetched(t *testing.T) {
+	e := newImageEnv(t, 5, true)
+	body, ct := readImage(t)(e.m.PageImage(e.ctx, e.chapter, 0))
+	if body != string(png("p0.png")) || ct != "image/png" {
+		t.Fatalf("page 0 = %q %s", body, ct)
+	}
+	h := e.site.header("p0.png")
+	// Page headers win over the source's image headers, which fill in the
+	// rest; nothing of Shiki's caller reaches the site.
+	if h.Get("Referer") != "https://api.fiction.test/" || h.Get("X-Fiction") != "1" || h.Get("Authorization") != "" || h.Get("Cookie") != "" {
+		t.Fatalf("image request headers %v", h)
+	}
+	if c, _ := e.db.Chapter(e.ctx, e.chapter); c.PageCount != 5 {
+		t.Fatalf("page count %d", c.PageCount)
+	}
+	waitFor(t, "prefetch of pages 1-3", func() bool {
+		return e.site.hit("p1.png") == 1 && e.site.hit("p2.png") == 1 && e.site.hit("p3.png") == 1
+	})
+	if e.site.hit("p4.png") != 0 {
+		t.Fatal("prefetched past the window")
+	}
+	waitFor(t, "prefetched pages cached", func() bool { return e.cache.Size() > 0 })
+	for i := range 4 {
+		body, _ := readImage(t)(e.m.PageImage(e.ctx, e.chapter, i))
+		if body != string(png(fmt.Sprintf("p%d.png", i))) {
+			t.Fatalf("page %d = %q", i, body)
+		}
+	}
+	if e.site.hit("p0.png") != 1 || e.site.hit("p1.png") != 1 {
+		t.Fatal("cached pages were fetched again")
+	}
+	if e.site.lists.Load() != 1 {
+		t.Fatalf("page list fetched %d times", e.site.lists.Load())
+	}
+	if _, err := e.m.PageImage(e.ctx, e.chapter, 9); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("page past the end: %v", err)
+	}
+}
+
+func TestExpiredPageURLsRefreshTheList(t *testing.T) {
+	e := newImageEnv(t, 2, false)
+	readImage(t)(e.m.PageImage(e.ctx, e.chapter, 0))
+	e.site.gen.Store(2) // the URLs handed out so far expire
+	body, _ := readImage(t)(e.m.PageImage(e.ctx, e.chapter, 1))
+	if body != string(png("p1.png")) || e.site.lists.Load() != 2 || e.site.hit("p1.png") != 2 {
+		t.Fatalf("page 1 = %q after %d lists, %d hits", body, e.site.lists.Load(), e.site.hit("p1.png"))
+	}
+
+	// A site that keeps refusing fails after one fresh list, and the
+	// error tells what failed without the signed URL.
+	e.site.alwaysNo = true
+	e.site.gen.Store(3)
+	_, err := e.m.PageImage(e.ctx, e.chapter, 0)
+	var ie *sources.ImageError
+	if !errors.As(err, &ie) || ie.Status != http.StatusForbidden || e.site.lists.Load() != 3 {
+		t.Fatalf("refused page: %v after %d lists", err, e.site.lists.Load())
+	}
+	if msg := err.Error(); strings.Contains(msg, "gen=") || strings.Contains(msg, "fiction.test") {
+		t.Fatalf("error leaks the image URL: %s", msg)
+	}
+}
+
+func TestCovers(t *testing.T) {
+	e := newImageEnv(t, 1, true)
+	body, ct := readImage(t)(e.m.Cover(e.ctx, e.manga))
+	if body != string(png("cover.png")) || ct != "image/png" || e.site.header("cover.png").Get("X-Fiction") != "1" {
+		t.Fatalf("cover = %q %s, headers %v", body, ct, e.site.header("cover.png"))
+	}
+	readImage(t)(e.m.Cover(e.ctx, e.manga))
+	if e.site.hit("cover.png") != 1 {
+		t.Fatal("cover fetched twice")
+	}
+
+	// A cover that is not an image is refused and not cached.
+	set := func(u string) model.MangaID {
+		ms, err := e.db.AddBrowsedManga(e.ctx, e.sourceID(t, "fiction"), []model.MangaInfo{{URL: "/m/" + u, Title: "封面 " + u, ThumbnailURL: u}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ms[0].ID
+	}
+	html := set("https://img.fiction.test/page.html")
+	for range 2 {
+		if _, err := e.m.Cover(e.ctx, html); err == nil || !strings.Contains(err.Error(), "not an image") {
+			t.Fatalf("html cover: %v", err)
+		}
+	}
+	if e.site.hit("page.html") != 2 {
+		t.Fatal("a refused cover was cached")
+	}
+	for _, u := range []string{"file:///etc/passwd", "ftp://img.fiction.test/x.png", "/relative.png"} {
+		if _, err := e.m.Cover(e.ctx, set(u)); err == nil {
+			t.Errorf("cover %q was fetched", u)
+		}
+	}
+	if _, err := e.m.Cover(e.ctx, set("")); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("manga without cover: %v", err)
+	}
+}
+
+// TestImageDialGuard uses the production transport: image URLs come from
+// plugins and imported backups, so they must not reach local addresses.
+func TestImageDialGuard(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "shiki.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	var reached atomic.Bool
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached.Store(true)
+		w.Write(png("secret"))
+	}))
+	defer local.Close()
+	rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: cacheDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close(ctx)
+	m, err := sources.New(sources.Config{DB: db, Runtime: rt, Dir: filepath.Join(dir, "plugins")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if _, err := m.InstallFile(ctx, plugintest.Fiction(t, nil)); err != nil {
+		t.Fatal(err)
+	}
+	all, _ := db.Sources(ctx)
+	ms, err := db.AddBrowsedManga(ctx, all[0].ID, []model.MangaInfo{{URL: "/m/x", Title: "x", ThumbnailURL: local.URL + "/c.png"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Cover(ctx, ms[0].ID); err == nil || reached.Load() {
+		t.Fatalf("loopback cover fetched: %v, reached %v", err, reached.Load())
+	}
+}

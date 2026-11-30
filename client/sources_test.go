@@ -6,16 +6,19 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/client"
 	"github.com/MERURUXD/shiki/internal/httpapi"
+	"github.com/MERURUXD/shiki/internal/images"
 	"github.com/MERURUXD/shiki/internal/plugin"
 	"github.com/MERURUXD/shiki/internal/plugin/plugintest"
 	"github.com/MERURUXD/shiki/internal/sources"
@@ -26,6 +29,13 @@ import (
 // fake site, and returns an admin client and a regular user's client.
 func pluginServer(t *testing.T) (admin, reader *client.Client, rt *plugin.Runtime) {
 	t.Helper()
+	return pluginServerOver(t, false)
+}
+
+// pluginServerOver is pluginServer over TCP when tcp is set, in process
+// otherwise.
+func pluginServerOver(t *testing.T, tcp bool) (admin, reader *client.Client, rt *plugin.Runtime) {
+	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
 	db, err := store.Open(ctx, filepath.Join(dir, "shiki.db"))
@@ -35,19 +45,23 @@ func pluginServer(t *testing.T) (admin, reader *client.Client, rt *plugin.Runtim
 	t.Cleanup(func() { db.Close() })
 	site := http.NewServeMux()
 	site.HandleFunc("GET /list", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"items":[{"id":"1","title":"甲"}],"more":false}`)
+		fmt.Fprint(w, `{"items":[{"id":"1","title":"甲","cover":"https://img.fiction.test/img/cover.png"}],"more":false}`)
 	})
 	site.HandleFunc("GET /search", func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "down", http.StatusInternalServerError)
 	})
 	site.HandleFunc("GET /manga/1", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"id":"1","title":"甲","author":"某人","status":2}`)
+		fmt.Fprint(w, `{"id":"1","title":"甲","author":"某人","status":2,"cover":"https://img.fiction.test/img/cover.png"}`)
 	})
 	site.HandleFunc("GET /manga/1/chapters", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"chapters":[{"id":"2","name":"第2话"},{"id":"1","name":"第1话"}]}`)
 	})
 	site.HandleFunc("GET /chapter/{id}", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"images":["https://img.fiction.test/1.jpg"]}`)
+		fmt.Fprint(w, `{"images":["https://img.fiction.test/img/1.png"]}`)
+	})
+	site.HandleFunc("GET /img/{f}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain") // the bytes decide
+		fmt.Fprint(w, "\x89PNG\r\n\x1a\n"+r.PathValue("f"))
 	})
 	cache, err := os.MkdirTemp("", "shiki-client-test")
 	if err != nil {
@@ -59,21 +73,31 @@ func pluginServer(t *testing.T) (admin, reader *client.Client, rt *plugin.Runtim
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { rt.Close(ctx) })
-	m, err := sources.New(sources.Config{DB: db, Runtime: rt, Dir: filepath.Join(dir, "plugins")})
+	imgs, err := images.Open(filepath.Join(dir, "images"), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := sources.New(sources.Config{DB: db, Runtime: rt, Dir: filepath.Join(dir, "plugins"), Images: imgs})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(m.Close)
 	h := httpapi.New(httpapi.Config{DB: db, SetupToken: "tok", Sources: m})
 	t.Cleanup(h.Close)
-	admin = client.NewInProcess(h)
+	newClient := func() *client.Client { return client.NewInProcess(h) }
+	if tcp {
+		srv := httptest.NewServer(h)
+		t.Cleanup(srv.Close)
+		newClient = func() *client.Client { return client.New(srv.URL, nil) }
+	}
+	admin = newClient()
 	if _, err := admin.Setup(ctx, "admin", "admin-pass-1", "tok"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := admin.CreateUser(ctx, api.CreateUserRequest{Name: "reader", Password: "reader-pass", Role: "user"}); err != nil {
 		t.Fatal(err)
 	}
-	reader = client.NewInProcess(h)
+	reader = newClient()
 	if _, err := reader.Login(ctx, "reader", "reader-pass"); err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +142,7 @@ func TestPluginsAndBrowsing(t *testing.T) {
 		t.Fatalf("refresh = %+v", d)
 	}
 	pages := must[[]api.Page](t)(reader.Pages(ctx, d.Chapters[0].ID))
-	if len(pages) != 1 || pages[0].Index != 0 || pages[0].Headers["Referer"] == "" {
+	if len(pages) != 1 || pages[0].Index != 0 || pages[0].URL != fmt.Sprintf("/api/v1/chapters/%d/pages/0", d.Chapters[0].ID) {
 		t.Fatalf("pages = %+v", pages)
 	}
 
@@ -233,5 +257,68 @@ func TestSourcesWithoutPlugins(t *testing.T) {
 	}
 	if _, err := admin.Browse(ctx, 1, api.BrowseRequest{Listing: api.ListingPopular, Page: 1}); !client.IsCode(err, api.CodeUnavailable) {
 		t.Fatalf("browse without support: %v", err)
+	}
+}
+
+func readAll(t *testing.T) func(*http.Response, error) (*http.Response, string) {
+	return func(resp *http.Response, err error) (*http.Response, string) {
+		t.Helper()
+		return readResponse(t, resp, err)
+	}
+}
+
+func readResponse(t *testing.T, resp *http.Response, err error) (*http.Response, string) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp, string(b)
+}
+
+func TestImagesOverTransports(t *testing.T) {
+	for _, tcp := range []bool{false, true} {
+		t.Run(map[bool]string{false: "in-process", true: "tcp"}[tcp], func(t *testing.T) {
+			ctx := context.Background()
+			admin, reader, _ := pluginServerOver(t, tcp)
+			if _, err := admin.UploadPlugin(ctx, plugintest.Fiction(t, nil)); err != nil {
+				t.Fatal(err)
+			}
+			srcs, _ := reader.Sources(ctx)
+			page := must[api.BrowsePage](t)(reader.Browse(ctx, srcs[0].ID, api.BrowseRequest{Listing: api.ListingPopular, Page: 1}))
+			cover := page.Manga[0].Cover
+			if !strings.HasPrefix(cover, fmt.Sprintf("/api/v1/manga/%d/cover?v=", page.Manga[0].ID)) {
+				t.Fatalf("cover path %q", cover)
+			}
+			resp, body := readAll(t)(reader.Open(ctx, cover, ""))
+			if resp.StatusCode != http.StatusOK || body != "\x89PNG\r\n\x1a\ncover.png" || resp.Header.Get("Content-Type") != "image/png" ||
+				resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+				t.Fatalf("cover: %d %q %v", resp.StatusCode, body, resp.Header)
+			}
+
+			d := must[api.MangaDetail](t)(reader.RefreshManga(ctx, page.Manga[0].ID))
+			pages := must[[]api.Page](t)(reader.Pages(ctx, d.Chapters[0].ID))
+			resp, body = readAll(t)(reader.Open(ctx, pages[0].URL, ""))
+			etag := resp.Header.Get("ETag")
+			if resp.StatusCode != http.StatusOK || body != "\x89PNG\r\n\x1a\n1.png" || etag == "" {
+				t.Fatalf("page: %d %q %v", resp.StatusCode, body, resp.Header)
+			}
+			if resp, body := readAll(t)(reader.Open(ctx, pages[0].URL, etag)); resp.StatusCode != http.StatusNotModified || body != "" {
+				t.Fatalf("revalidation: %d %q", resp.StatusCode, body)
+			}
+			if d := must[api.MangaDetail](t)(reader.Manga(ctx, d.Manga.ID)); d.Chapters[0].PageCount != 1 {
+				t.Fatalf("page count %d", d.Chapters[0].PageCount)
+			}
+			if _, err := reader.Open(ctx, fmt.Sprintf("/api/v1/chapters/%d/pages/5", d.Chapters[0].ID), ""); !client.IsCode(err, api.CodeNotFound) {
+				t.Fatalf("missing page: %v", err)
+			}
+			if _, err := reader.Open(ctx, "https://img.fiction.test/img/1.png", ""); err == nil {
+				t.Fatal("opened an absolute URL")
+			}
+		})
 	}
 }

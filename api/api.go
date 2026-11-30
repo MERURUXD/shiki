@@ -139,12 +139,11 @@ type BrowsePage struct {
 	HasNext bool    `json:"hasNext"`
 }
 
-// Page is one image of a chapter as the source lists it. Until Shiki proxies
-// images, URL points at the site and Headers must accompany the request.
+// Page is one image of a chapter. URL is an opaque server path; fetch it
+// like any other request. Images carry strong ETags.
 type Page struct {
-	Index   int               `json:"index"`
-	URL     string            `json:"url"`
-	Headers map[string]string `json:"headers,omitempty"`
+	Index int    `json:"index"`
+	URL   string `json:"url"`
 }
 
 // Setting is a source preference with its value. Secret values are never
@@ -220,9 +219,12 @@ type Manga struct {
 	Artist       string   `json:"artist"`
 	Description  string   `json:"description"`
 	Genres       []string `json:"genres"`
-	Status       int      `json:"status"` // Mihon numbering
-	ThumbnailURL string   `json:"thumbnailUrl"`
-	Initialized  bool     `json:"initialized"`
+	Status       int      `json:"status"`       // Mihon numbering
+	ThumbnailURL string   `json:"thumbnailUrl"` // as the source gives it
+	// Cover is the opaque server path of the cover image, empty when the
+	// manga has none. It changes when the source's cover does.
+	Cover       string `json:"cover"`
+	Initialized bool   `json:"initialized"`
 }
 
 type Category struct {

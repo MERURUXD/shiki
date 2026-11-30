@@ -42,7 +42,8 @@ func (source) Info() sdk.SourceInfo {
 	}
 	return sdk.SourceInfo{
 		Key: sourceKey, Name: "虚构漫画", Lang: "zh", MihonIDs: ids, Hosts: []string{"api.fiction.test"}, RateLimit: 50,
-		Filters: []sdk.Field{{Key: "sort", Type: sdk.FieldSelect, Name: "排序", Options: []sdk.Option{{Value: "hot", Name: "热度"}, {Value: "new", Name: "更新"}}}},
+		ImageHeaders: map[string]string{"X-Fiction": "1", "Referer": "https://fiction.test/"},
+		Filters:      []sdk.Field{{Key: "sort", Type: sdk.FieldSelect, Name: "排序", Options: []sdk.Option{{Value: "hot", Name: "热度"}, {Value: "new", Name: "更新"}}}},
 		Preferences: []sdk.Field{
 			{Key: "mirror", Type: sdk.FieldSelect, Name: "线路", Options: []sdk.Option{{Value: "a", Name: "A"}, {Value: "b", Name: "B"}}},
 			{Key: "token", Type: sdk.FieldSecret, Name: "令牌"},

@@ -386,3 +386,11 @@ func nonNil[T any](s []T) []T {
 	}
 	return s
 }
+
+// SetChapterPageCount records how many pages a chapter has.
+func (db *DB) SetChapterPageCount(ctx context.Context, id model.ChapterID, n int) error {
+	return db.tx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE chapter SET page_count = ? WHERE id = ? AND page_count IS NOT ?`, n, id, n)
+		return err
+	})
+}

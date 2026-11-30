@@ -24,9 +24,10 @@ func main() {
 func run() error {
 	addr := flag.String("listen", "127.0.0.1:4580", "HTTP listen address")
 	dataDir := flag.String("data", "data", "data directory")
+	cacheMB := flag.Int64("image-cache-mb", 1024, "image cache size in MiB")
 	flag.Parse()
 
-	srv, err := shiki.New(context.Background(), shiki.Options{DataDir: *dataDir})
+	srv, err := shiki.New(context.Background(), shiki.Options{DataDir: *dataDir, ImageCacheSize: *cacheMB << 20})
 	if err != nil {
 		return err
 	}

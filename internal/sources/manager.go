@@ -20,6 +20,7 @@ import (
 
 	"github.com/MERURUXD/shiki/internal/chapternum"
 	"github.com/MERURUXD/shiki/internal/fsutil"
+	"github.com/MERURUXD/shiki/internal/images"
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/plugin"
 	"github.com/MERURUXD/shiki/internal/store"
@@ -33,7 +34,9 @@ type Config struct {
 	// HTTP fetches repository files. Repositories are added by an admin,
 	// so these requests are not restricted like plugin requests.
 	HTTP *http.Client
-	Log  *slog.Logger
+	// Images caches covers and pages; nil fetches them every time.
+	Images *images.Cache
+	Log    *slog.Logger
 }
 
 const (
@@ -49,6 +52,19 @@ type Manager struct {
 
 	mu     sync.Mutex // guards loaded; held while a module loads
 	loaded map[string]*plugin.Plugin
+
+	// Images. ctx lives as long as the manager and bounds background
+	// work, which wg tracks.
+	ctx           context.Context
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+	cache         *images.Cache
+	images        *http.Client
+	fetches       images.Flight[fetched]
+	listFlight    images.Flight[pageList]
+	listMu        sync.Mutex
+	lists         map[model.ChapterID]pageList
+	prefetchSlots chan struct{}
 }
 
 func New(cfg Config) (*Manager, error) {
@@ -61,11 +77,17 @@ func New(cfg Config) (*Manager, error) {
 	if err := os.MkdirAll(cfg.Dir, 0o700); err != nil {
 		return nil, err
 	}
-	return &Manager{cfg: cfg, log: cfg.Log, loaded: map[string]*plugin.Plugin{}}, nil
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Manager{cfg: cfg, log: cfg.Log, loaded: map[string]*plugin.Plugin{},
+		ctx: ctx, cancel: cancel, cache: cfg.Images, images: cfg.Runtime.ImageClient(),
+		lists: map[model.ChapterID]pageList{}, prefetchSlots: make(chan struct{}, 4)}, nil
 }
 
-// Close unloads every plugin. The runtime belongs to the caller.
+// Close stops background work and unloads every plugin. The runtime and
+// the image cache belong to the caller.
 func (m *Manager) Close() {
+	m.cancel()
+	m.wg.Wait()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for id, p := range m.loaded {
@@ -534,24 +556,31 @@ func (m *Manager) Refresh(ctx context.Context, id model.MangaID) (store.SyncResu
 
 // Pages asks the source for a chapter's pages. They are not stored: image
 // URLs of many sites expire.
-func (m *Manager) Pages(ctx context.Context, id model.ChapterID) ([]plugin.Page, error) {
+// PageCount returns how many pages a chapter has, asking the source.
+func (m *Manager) PageCount(ctx context.Context, id model.ChapterID) (int, error) {
+	l, err := m.pageList(ctx, id, false)
+	return len(l.pages), err
+}
+
+func (m *Manager) sourcePages(ctx context.Context, id model.ChapterID) ([]plugin.Page, plugin.SourceInfo, error) {
 	c, err := m.cfg.DB.Chapter(ctx, id)
 	if err != nil {
-		return nil, err
+		return nil, plugin.SourceInfo{}, err
 	}
 	manga, err := m.cfg.DB.Manga(ctx, c.MangaID)
 	if err != nil {
-		return nil, err
+		return nil, plugin.SourceInfo{}, err
 	}
-	src, p, _, err := m.source(ctx, manga.SourceID)
+	src, p, info, err := m.source(ctx, manga.SourceID)
 	if err != nil {
-		return nil, err
+		return nil, plugin.SourceInfo{}, err
 	}
 	prefs, err := m.cfg.DB.SourceSettings(ctx, src.ID)
 	if err != nil {
-		return nil, err
+		return nil, plugin.SourceInfo{}, err
 	}
-	return p.Pages(ctx, src.Key, prefs, c.URL)
+	pages, err := p.Pages(ctx, src.Key, prefs, c.URL)
+	return pages, info, err
 }
 
 // Setting is one preference of a source as an admin sees it. Secret values

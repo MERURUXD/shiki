@@ -18,6 +18,7 @@ import (
 
 	"github.com/MERURUXD/shiki/internal/fsutil"
 	"github.com/MERURUXD/shiki/internal/httpapi"
+	"github.com/MERURUXD/shiki/internal/images"
 	"github.com/MERURUXD/shiki/internal/plugin"
 	"github.com/MERURUXD/shiki/internal/sources"
 	"github.com/MERURUXD/shiki/internal/store"
@@ -36,6 +37,9 @@ type Options struct {
 	// login. The handler must then be reachable only in process (see
 	// package client); never serve it on a network listener.
 	Embedded bool
+
+	// ImageCacheSize caps the image cache in bytes; zero means 1 GiB.
+	ImageCacheSize int64
 
 	Log *slog.Logger
 }
@@ -78,7 +82,14 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	if err != nil {
 		return fail(err)
 	}
-	s.sources, err = sources.New(sources.Config{DB: db, Runtime: s.plugins, Dir: filepath.Join(opts.DataDir, "plugins"), Log: log})
+	if opts.ImageCacheSize <= 0 {
+		opts.ImageCacheSize = 1 << 30
+	}
+	cache, err := images.Open(filepath.Join(opts.DataDir, "cache", "images"), opts.ImageCacheSize)
+	if err != nil {
+		return fail(err)
+	}
+	s.sources, err = sources.New(sources.Config{DB: db, Runtime: s.plugins, Dir: filepath.Join(opts.DataDir, "plugins"), Images: cache, Log: log})
 	if err != nil {
 		return fail(err)
 	}

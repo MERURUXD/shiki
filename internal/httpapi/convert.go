@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"fmt"
 	"slices"
 	"time"
 
@@ -42,8 +44,22 @@ func toAPIManga(m model.Manga) api.Manga {
 	return api.Manga{
 		ID: int64(m.ID), SourceID: int64(m.SourceID), URL: m.URL, Title: m.Title,
 		Author: m.Author, Artist: m.Artist, Description: m.Description, Genres: genres,
-		Status: int(m.Status), ThumbnailURL: m.ThumbnailURL, Initialized: m.Initialized,
+		Status: int(m.Status), ThumbnailURL: m.ThumbnailURL, Cover: coverPath(m), Initialized: m.Initialized,
 	}
+}
+
+// coverPath versions the cover path by the source's cover URL, so clients
+// may cache it for long and still see a new cover.
+func coverPath(m model.Manga) string {
+	if m.ThumbnailURL == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(m.ThumbnailURL))
+	return fmt.Sprintf("/api/v1/manga/%d/cover?v=%x", m.ID, sum[:6])
+}
+
+func pagePath(chapter model.ChapterID, index int) string {
+	return fmt.Sprintf("/api/v1/chapters/%d/pages/%d", chapter, index)
 }
 
 func toAPISource(s model.Source) api.Source {

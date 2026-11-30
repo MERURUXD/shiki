@@ -154,6 +154,7 @@ func (c *Client) sessionChanged(s api.Session) {
 type body struct {
 	r           func() io.Reader // nil: no body; called again for a retry
 	contentType string
+	header      http.Header
 }
 
 func jsonBody(v any) body {
@@ -196,6 +197,9 @@ func (c *Client) do(ctx context.Context, method, path, token string, in body) (*
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, r)
 	if err != nil {
 		return nil, err
+	}
+	for k, v := range in.header {
+		req.Header[k] = v
 	}
 	if in.contentType != "" {
 		req.Header.Set("Content-Type", in.contentType)
@@ -428,11 +432,16 @@ func (c *Client) ExportBackup(ctx context.Context, w io.Writer) (skipped int, er
 
 // stream sends an authenticated GET and returns the open response.
 func (c *Client) stream(ctx context.Context, path string) (*http.Response, error) {
+	return c.streamWith(ctx, path, nil)
+}
+
+func (c *Client) streamWith(ctx context.Context, path string, h http.Header) (*http.Response, error) {
 	tok, err := c.token(ctx)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.do(ctx, "GET", path, tok, body{})
+	in := body{header: h}
+	resp, err := c.do(ctx, "GET", path, tok, in)
 	if !IsCode(err, api.CodeUnauthorized) || tok == "" {
 		return resp, err
 	}
@@ -440,7 +449,21 @@ func (c *Client) stream(ctx context.Context, path string) (*http.Response, error
 	if !ok {
 		return nil, err
 	}
-	return c.do(ctx, "GET", path, retry, body{})
+	return c.do(ctx, "GET", path, retry, in)
+}
+
+// Open fetches a server path the API handed out, such as a page or cover
+// image, and returns the open response for the caller to read and close.
+// With etag set the server may answer 304 Not Modified with no body.
+func (c *Client) Open(ctx context.Context, path, etag string) (*http.Response, error) {
+	if !strings.HasPrefix(path, "/") {
+		return nil, fmt.Errorf("client: %q is not a server path", path)
+	}
+	var h http.Header
+	if etag != "" {
+		h = http.Header{"If-None-Match": {etag}}
+	}
+	return c.streamWith(ctx, path, h)
 }
 
 func (c *Client) Jobs(ctx context.Context) ([]api.Job, error) {

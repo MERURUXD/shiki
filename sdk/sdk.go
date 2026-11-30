@@ -58,11 +58,15 @@ type SourceInfo struct {
 	// Hosts lists the hosts the source contacts, shown to the admin.
 	Hosts []string `json:"hosts,omitempty"`
 	// RateLimit is the most requests per second Shiki sends for this source;
-	// zero means Shiki's default.
-	RateLimit   float64 `json:"rateLimit,omitempty"`
-	HasLatest   bool    `json:"hasLatest,omitempty"`
-	Filters     []Field `json:"filters,omitempty"`
-	Preferences []Field `json:"preferences,omitempty"`
+	// zero means Shiki's default. Image downloads are not limited.
+	RateLimit float64 `json:"rateLimit,omitempty"`
+	// ImageHeaders are sent with every cover and page image request of the
+	// source, under the headers a Page carries itself; a Referer the image
+	// host checks belongs here.
+	ImageHeaders map[string]string `json:"imageHeaders,omitempty"`
+	HasLatest    bool              `json:"hasLatest,omitempty"`
+	Filters      []Field           `json:"filters,omitempty"`
+	Preferences  []Field           `json:"preferences,omitempty"`
 }
 
 // FieldType is the kind of a filter or preference.

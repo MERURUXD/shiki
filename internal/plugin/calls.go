@@ -66,6 +66,9 @@ func (p *Plugin) Pages(ctx context.Context, source string, prefs map[string]stri
 		if u, err := url.Parse(pg.URL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return nil, p.invalid(fmt.Sprintf("page URL %q", pg.URL))
 		}
+		if err := ValidHeaders(pg.Headers); err != nil {
+			return nil, p.invalid("page " + err.Error())
+		}
 	}
 	return out, nil
 }

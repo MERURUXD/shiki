@@ -35,6 +35,9 @@ func TestManifestValidate(t *testing.T) {
 			m.Sources[0].Preferences = []Field{{Key: "k", Type: FieldSelect, Default: "x", Options: []Option{{Value: "a"}}}}
 		},
 		"unknown type": func(m *Manifest) { m.Sources[0].Preferences = []Field{{Key: "k", Type: "slider"}} },
+		"header name":  func(m *Manifest) { m.Sources[0].ImageHeaders = map[string]string{"Bad Name": "x"} },
+		"header value": func(m *Manifest) { m.Sources[0].ImageHeaders = map[string]string{"Referer": "a\r\nX-Evil: 1"} },
+		"host header":  func(m *Manifest) { m.Sources[0].ImageHeaders = map[string]string{"host": "x"} },
 	} {
 		m := good()
 		mut(&m)

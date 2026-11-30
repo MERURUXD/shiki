@@ -212,9 +212,8 @@ func TestRepoInstallUpdateUninstall(t *testing.T) {
 	if !m.Initialized || m.Author != "某人" || len(chs) != 3 || chs[0].URL != "/c/c3" || chs[0].Number != 3 || chs[2].Number != 1 {
 		t.Fatalf("after refresh: %+v %+v", m, chs)
 	}
-	pages, err := e.m.Pages(e.ctx, chs[0].ID)
-	if err != nil || len(pages) != 2 {
-		t.Fatalf("pages = %+v, %v", pages, err)
+	if n, err := e.m.PageCount(e.ctx, chs[0].ID); err != nil || n != 2 {
+		t.Fatalf("pages = %d, %v", n, err)
 	}
 	if _, _, err := e.m.Browse(e.ctx, src, sources.BrowseRequest{Listing: sources.Latest, Page: 1}); !errors.Is(err, model.ErrInvalid) {
 		t.Fatalf("latest on a source without it: %v", err)

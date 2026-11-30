@@ -209,18 +209,26 @@ func (r *Runtime) Load(ctx context.Context, wasm []byte) (*Plugin, error) {
 			rate = defaultRateLimit
 		}
 		p.sources[s.Key] = &sourceState{
-			info:  s,
-			limit: newLimiter(rate),
-			client: &http.Client{Transport: r.transport, Jar: jar, Timeout: 30 * time.Second,
-				CheckRedirect: func(req *http.Request, via []*http.Request) error {
-					if len(via) >= 10 {
-						return errors.New("too many redirects")
-					}
-					return nil
-				}},
+			info:   s,
+			limit:  newLimiter(rate),
+			client: &http.Client{Transport: r.transport, Jar: jar, Timeout: 30 * time.Second, CheckRedirect: limitRedirects},
 		}
 	}
 	return p, nil
+}
+
+func limitRedirects(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("too many redirects")
+	}
+	return nil
+}
+
+// ImageClient fetches images for Shiki itself, such as covers and pages,
+// through the transport plugins use, so the same dial restrictions apply.
+// It carries no source's cookies.
+func (r *Runtime) ImageClient() *http.Client {
+	return &http.Client{Transport: r.transport, Timeout: time.Minute, CheckRedirect: limitRedirects}
 }
 
 func (p *Plugin) readManifest(ctx context.Context) (Manifest, error) {

@@ -1,0 +1,309 @@
+package sources
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"mime"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/MERURUXD/shiki/internal/images"
+	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/plugin"
+)
+
+const (
+	// maxImage bounds one image download; long webtoon strips run to a few
+	// megabytes.
+	maxImage = 32 << 20
+	// pageListTTL is how long a chapter's page list is reused. Some sites
+	// sign image URLs for a limited time; a failed fetch refreshes the list
+	// regardless.
+	pageListTTL = 20 * time.Minute
+	// fetchTimeout bounds one shared fetch, whoever asked for it.
+	fetchTimeout = 2 * time.Minute
+	// prefetchAhead is how many following pages a page request warms.
+	prefetchAhead = 3
+)
+
+// ImageError is a failed image download. It never carries the image URL,
+// which may hold a signed token.
+type ImageError struct {
+	What   string // "page 3 of chapter 12", "cover of manga 7"
+	Status int    // HTTP status, 0 when the request failed
+	Err    error
+}
+
+func (e *ImageError) Error() string {
+	switch {
+	case e.Status != 0:
+		return fmt.Sprintf("fetch %s: HTTP %d", e.What, e.Status)
+	case e.Err != nil:
+		return fmt.Sprintf("fetch %s: %v", e.What, e.Err)
+	}
+	return "fetch " + e.What
+}
+
+func (e *ImageError) Unwrap() error { return e.Err }
+
+type fetched struct {
+	contentType string
+	data        []byte
+}
+
+type pageList struct {
+	pages []plugin.Page // headers already merged with the source's
+	at    time.Time
+}
+
+// fetchImage downloads one image with the given headers and nothing of the
+// caller's. Only http(s) URLs are fetched, and only image bytes accepted.
+func (m *Manager) fetchImage(ctx context.Context, what, rawURL string, header map[string]string) (fetched, error) {
+	fail := func(status int, err error) (fetched, error) {
+		return fetched{}, &ImageError{What: what, Status: status, Err: err}
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fail(0, errors.New("not an http(s) URL"))
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return fail(0, errors.New("bad request"))
+	}
+	for k, v := range header {
+		req.Header.Set(k, v)
+	}
+	if req.Header.Get("Accept") == "" {
+		req.Header.Set("Accept", "image/avif,image/webp,image/*,*/*;q=0.8")
+	}
+	resp, err := m.images.Do(req)
+	if err != nil {
+		// url.Error repeats the URL; keep only the cause.
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
+		return fail(0, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return fail(resp.StatusCode, nil)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxImage+1))
+	if err != nil {
+		return fail(0, err)
+	}
+	if len(data) > maxImage {
+		return fail(0, errors.New("image too large"))
+	}
+	ct := imageType(data, resp.Header.Get("Content-Type"))
+	if ct == "" {
+		return fail(0, errors.New("not an image"))
+	}
+	return fetched{ct, data}, nil
+}
+
+// imageType sniffs the bytes, falling back to the declared type for
+// formats the sniffer does not know (AVIF, JPEG XL). Anything that is not
+// an image is refused, so Shiki never serves a site's HTML as a page.
+func imageType(data []byte, declared string) string {
+	if ct := http.DetectContentType(data); strings.HasPrefix(ct, "image/") {
+		return ct
+	}
+	if t, _, err := mime.ParseMediaType(declared); err == nil && strings.HasPrefix(t, "image/") && t != "image/svg+xml" {
+		if http.DetectContentType(data) == "application/octet-stream" {
+			return t
+		}
+	}
+	return ""
+}
+
+func (m *Manager) cached(key string) *images.Image {
+	if m.cache == nil {
+		return nil
+	}
+	im, err := m.cache.Get(key)
+	if err != nil {
+		if !errors.Is(err, images.ErrMiss) {
+			m.log.Warn("image cache read failed", "err", err)
+		}
+		return nil
+	}
+	return im
+}
+
+func (m *Manager) store(key string, f fetched) {
+	if m.cache == nil {
+		return
+	}
+	if err := m.cache.Put(key, f.contentType, f.data); err != nil {
+		m.log.Warn("image cache write failed", "err", err)
+	}
+}
+
+func pageKey(id model.ChapterID, index int) string { return fmt.Sprintf("page/%d/%d", id, index) }
+
+// PageImage returns page index of a chapter, from the cache or the source,
+// and warms the cache with the pages after it.
+func (m *Manager) PageImage(ctx context.Context, id model.ChapterID, index int) (*images.Image, error) {
+	if index < 0 {
+		return nil, fmt.Errorf("%w: no page %d", model.ErrNotFound, index)
+	}
+	key := pageKey(id, index)
+	if im := m.cached(key); im != nil {
+		m.prefetch(id, index)
+		return im, nil
+	}
+	f, err := m.fetches.Do(ctx, key, func() (fetched, error) { return m.fetchPage(id, index) })
+	if err != nil {
+		return nil, err
+	}
+	m.prefetch(id, index)
+	return images.FromBytes(f.contentType, f.data, time.Now()), nil
+}
+
+// fetchPage downloads and caches one page. It runs under the manager's
+// lifetime, not a request's: others may be waiting for the same page.
+func (m *Manager) fetchPage(id model.ChapterID, index int) (fetched, error) {
+	ctx, cancel := context.WithTimeout(m.ctx, fetchTimeout)
+	defer cancel()
+	start := time.Now()
+	what := fmt.Sprintf("page %d of chapter %d", index+1, id)
+	list, err := m.pageList(ctx, id, false)
+	if err != nil {
+		return fetched{}, err
+	}
+	for {
+		if index >= len(list.pages) {
+			return fetched{}, fmt.Errorf("%w: chapter %d has %d pages", model.ErrNotFound, id, len(list.pages))
+		}
+		pg := list.pages[index]
+		f, err := m.fetchImage(ctx, what, pg.URL, pg.Headers)
+		if err == nil {
+			m.store(pageKey(id, index), f)
+			return f, nil
+		}
+		// Image URLs may have expired since the list was fetched; a list
+		// fetched after this call began gets one more try.
+		if ctx.Err() != nil || !list.at.Before(start) {
+			return fetched{}, err
+		}
+		if list, err = m.pageList(ctx, id, true); err != nil {
+			return fetched{}, err
+		}
+	}
+}
+
+// pageList returns the chapter's pages, reusing a recent list unless
+// fresh is set, and records the page count.
+func (m *Manager) pageList(ctx context.Context, id model.ChapterID, fresh bool) (pageList, error) {
+	if !fresh {
+		m.listMu.Lock()
+		l, ok := m.lists[id]
+		m.listMu.Unlock()
+		if ok && time.Since(l.at) < pageListTTL {
+			return l, nil
+		}
+	}
+	return m.listFlight.Do(ctx, fmt.Sprint(id), func() (pageList, error) {
+		pages, info, err := m.sourcePages(ctx, id)
+		if err != nil {
+			return pageList{}, err
+		}
+		for i := range pages {
+			h := maps.Clone(info.ImageHeaders)
+			if h == nil {
+				h = map[string]string{}
+			}
+			maps.Copy(h, pages[i].Headers)
+			pages[i].Headers = h
+		}
+		l := pageList{pages: pages, at: time.Now()}
+		m.listMu.Lock()
+		for k, old := range m.lists {
+			if time.Since(old.at) >= pageListTTL {
+				delete(m.lists, k)
+			}
+		}
+		m.lists[id] = l
+		m.listMu.Unlock()
+		if err := m.cfg.DB.SetChapterPageCount(ctx, id, len(pages)); err != nil {
+			m.log.Warn("recording page count failed", "chapter", id, "err", err)
+		}
+		return l, nil
+	})
+}
+
+// prefetch warms the cache with the pages after index, in the background
+// and only while few prefetches run; it never delays the reader.
+func (m *Manager) prefetch(id model.ChapterID, index int) {
+	if m.cache == nil {
+		return
+	}
+	m.listMu.Lock()
+	l, ok := m.lists[id]
+	m.listMu.Unlock()
+	if !ok {
+		return
+	}
+	for j := index + 1; j <= index+prefetchAhead && j < len(l.pages); j++ {
+		key := pageKey(id, j)
+		if m.cache.Has(key) {
+			continue
+		}
+		select {
+		case m.prefetchSlots <- struct{}{}:
+		default:
+			return
+		}
+		m.wg.Add(1)
+		go func() {
+			defer func() { <-m.prefetchSlots; m.wg.Done() }()
+			if _, err := m.fetches.Do(m.ctx, key, func() (fetched, error) { return m.fetchPage(id, j) }); err != nil && m.ctx.Err() == nil {
+				m.log.Debug("prefetch failed", "chapter", id, "page", j, "err", err)
+			}
+		}()
+	}
+}
+
+func coverKey(id model.MangaID, thumbnail string) string {
+	return fmt.Sprintf("cover/%d/%s", id, thumbnail)
+}
+
+// Cover returns a manga's cover. Covers of sources without a plugin are
+// still fetched, without source headers: imported manga keep theirs.
+func (m *Manager) Cover(ctx context.Context, id model.MangaID) (*images.Image, error) {
+	mg, err := m.cfg.DB.Manga(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if mg.ThumbnailURL == "" {
+		return nil, fmt.Errorf("%w: manga %d has no cover", model.ErrNotFound, id)
+	}
+	key := coverKey(id, mg.ThumbnailURL)
+	if im := m.cached(key); im != nil {
+		return im, nil
+	}
+	f, err := m.fetches.Do(ctx, key, func() (fetched, error) {
+		ctx, cancel := context.WithTimeout(m.ctx, fetchTimeout)
+		defer cancel()
+		var header map[string]string
+		if _, _, info, err := m.source(ctx, mg.SourceID); err == nil {
+			header = info.ImageHeaders
+		}
+		f, err := m.fetchImage(ctx, fmt.Sprintf("cover of manga %d", id), mg.ThumbnailURL, header)
+		if err == nil {
+			m.store(key, f)
+		}
+		return f, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return images.FromBytes(f.contentType, f.data, time.Now()), nil
+}

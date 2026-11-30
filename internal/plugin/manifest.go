@@ -3,6 +3,7 @@ package plugin
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"slices"
 	"strconv"
@@ -83,6 +84,9 @@ func (m *Manifest) Validate() error {
 		if s.RateLimit < 0 || s.RateLimit > 100 {
 			return fmt.Errorf("source %s: rate limit %v out of range", s.Key, s.RateLimit)
 		}
+		if err := ValidHeaders(s.ImageHeaders); err != nil {
+			return fmt.Errorf("source %s image headers: %w", s.Key, err)
+		}
 		if err := validateFields(s.Filters, false); err != nil {
 			return fmt.Errorf("source %s filters: %w", s.Key, err)
 		}
@@ -159,4 +163,36 @@ func (f Field) ValidValue(v string) bool {
 		return v == "true" || v == "false"
 	}
 	return len(v) <= 4096
+}
+
+// ValidHeaders checks request headers a plugin asks Shiki to send. Headers
+// that frame the request itself are Shiki's to set.
+func ValidHeaders(h map[string]string) error {
+	for k, v := range h {
+		if !validHeaderName(k) {
+			return fmt.Errorf("invalid header name %q", k)
+		}
+		switch http.CanonicalHeaderKey(k) {
+		case "Host", "Content-Length", "Transfer-Encoding", "Connection", "Upgrade", "Te", "Trailer":
+			return fmt.Errorf("header %s cannot be set", k)
+		}
+		if strings.ContainsAny(v, "\r\n\x00") {
+			return fmt.Errorf("header %s: invalid value", k)
+		}
+	}
+	return nil
+}
+
+func validHeaderName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range []byte(s) {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
+		default:
+			return false
+		}
+	}
+	return true
 }

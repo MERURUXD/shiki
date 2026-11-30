@@ -14,16 +14,17 @@ type Manifest struct {
 }
 
 type SourceInfo struct {
-	Key         string   `json:"key"`
-	Name        string   `json:"name"`
-	Lang        string   `json:"lang"`
-	NSFW        bool     `json:"nsfw,omitempty"`
-	MihonIDs    []int64  `json:"mihonIds,omitempty"`
-	Hosts       []string `json:"hosts,omitempty"`
-	RateLimit   float64  `json:"rateLimit,omitempty"`
-	HasLatest   bool     `json:"hasLatest,omitempty"`
-	Filters     []Field  `json:"filters,omitempty"`
-	Preferences []Field  `json:"preferences,omitempty"`
+	Key          string            `json:"key"`
+	Name         string            `json:"name"`
+	Lang         string            `json:"lang"`
+	NSFW         bool              `json:"nsfw,omitempty"`
+	MihonIDs     []int64           `json:"mihonIds,omitempty"`
+	Hosts        []string          `json:"hosts,omitempty"`
+	RateLimit    float64           `json:"rateLimit,omitempty"`
+	ImageHeaders map[string]string `json:"imageHeaders,omitempty"`
+	HasLatest    bool              `json:"hasLatest,omitempty"`
+	Filters      []Field           `json:"filters,omitempty"`
+	Preferences  []Field           `json:"preferences,omitempty"`
 }
 
 type FieldType string
