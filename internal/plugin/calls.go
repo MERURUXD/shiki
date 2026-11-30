@@ -1,0 +1,94 @@
+package plugin
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+)
+
+// Source calls. prefs are the source's stored preference values; missing
+// ones take their defaults inside the plugin.
+
+func (p *Plugin) Popular(ctx context.Context, source string, prefs map[string]string, page int) (MangaPage, error) {
+	var out MangaPage
+	if err := p.do(ctx, call{Method: "popular", Source: source, Prefs: prefs, Page: page}, &out); err != nil {
+		return out, err
+	}
+	return out, p.checkPage(out)
+}
+
+func (p *Plugin) Latest(ctx context.Context, source string, prefs map[string]string, page int) (MangaPage, error) {
+	var out MangaPage
+	if err := p.do(ctx, call{Method: "latest", Source: source, Prefs: prefs, Page: page}, &out); err != nil {
+		return out, err
+	}
+	return out, p.checkPage(out)
+}
+
+func (p *Plugin) Search(ctx context.Context, source string, prefs map[string]string, q SearchQuery) (MangaPage, error) {
+	var out MangaPage
+	if err := p.do(ctx, call{Method: "search", Source: source, Prefs: prefs, Search: &q}, &out); err != nil {
+		return out, err
+	}
+	return out, p.checkPage(out)
+}
+
+func (p *Plugin) Details(ctx context.Context, source string, prefs map[string]string, mangaURL string) (Manga, error) {
+	var out Manga
+	if err := p.do(ctx, call{Method: "details", Source: source, Prefs: prefs, URL: mangaURL}, &out); err != nil {
+		return out, err
+	}
+	if out.URL == "" {
+		out.URL = mangaURL
+	}
+	return out, p.checkManga(out)
+}
+
+func (p *Plugin) Chapters(ctx context.Context, source string, prefs map[string]string, mangaURL string) ([]Chapter, error) {
+	var out []Chapter
+	if err := p.do(ctx, call{Method: "chapters", Source: source, Prefs: prefs, URL: mangaURL}, &out); err != nil {
+		return nil, err
+	}
+	for _, c := range out {
+		if c.URL == "" {
+			return nil, p.invalid("chapter without URL")
+		}
+	}
+	return out, nil
+}
+
+func (p *Plugin) Pages(ctx context.Context, source string, prefs map[string]string, chapterURL string) ([]Page, error) {
+	var out []Page
+	if err := p.do(ctx, call{Method: "pages", Source: source, Prefs: prefs, URL: chapterURL}, &out); err != nil {
+		return nil, err
+	}
+	for _, pg := range out {
+		if u, err := url.Parse(pg.URL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, p.invalid(fmt.Sprintf("page URL %q", pg.URL))
+		}
+	}
+	return out, nil
+}
+
+func (p *Plugin) checkPage(mp MangaPage) error {
+	for _, m := range mp.Manga {
+		if err := p.checkManga(m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *Plugin) checkManga(m Manga) error {
+	if m.URL == "" || m.Title == "" {
+		return p.invalid("manga without URL or title")
+	}
+	if m.Status < 0 || m.Status > 6 {
+		return p.invalid(fmt.Sprintf("manga status %d", m.Status))
+	}
+	return nil
+}
+
+func (p *Plugin) invalid(what string) error {
+	return &Error{Plugin: p.man.ID, Code: "failed", Message: "invalid result: " + what}
+}

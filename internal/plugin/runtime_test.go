@@ -1,0 +1,274 @@
+package plugin_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/MERURUXD/shiki/internal/plugin"
+	"github.com/MERURUXD/shiki/internal/plugin/plugintest"
+)
+
+// fictionSite fakes the API of the test plugin.
+func fictionSite(t *testing.T, hits *atomic.Int32) http.RoundTripper {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /list", func(w http.ResponseWriter, r *http.Request) {
+		if hits != nil {
+			hits.Add(1)
+		}
+		if r.Host != "api.fiction.test" {
+			http.Error(w, "wrong host "+r.Host, 400)
+			return
+		}
+		fmt.Fprintf(w, `{"items":[{"id":"1","title":"甲 (%s/%s)","cover":"https://img.fiction.test/1.jpg"}],"more":%v}`,
+			r.Header.Get("Mirror"), r.URL.Query().Get("page"), r.URL.Query().Get("page") == "1")
+	})
+	mux.HandleFunc("GET /search", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"items":[{"id":"9","title":"%s|%s"}]}`, r.URL.Query().Get("q"), r.URL.Query().Get("sort"))
+	})
+	mux.HandleFunc("GET /manga/1", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"id":"1","title":"甲","author":"某人","desc":"简介","genres":["冒险"],"status":1}`)
+	})
+	mux.HandleFunc("GET /manga/1/chapters", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"chapters":[{"id":"2","name":"第2话","time":1700000000},{"id":"1","name":"第1话","group":"汉化组"}]}`)
+	})
+	mux.HandleFunc("GET /chapter/1", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"images":["https://img.fiction.test/a.jpg","https://img.fiction.test/b.jpg"]}`)
+	})
+	return plugintest.Site(t, mux)
+}
+
+// cacheDir is shared by the package's runtimes so the test plugin compiles
+// once.
+var cacheDir string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "shiki-plugin-test")
+	if err != nil {
+		panic(err)
+	}
+	cacheDir = dir
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+func newRuntime(t *testing.T, cfg plugin.Config) *plugin.Runtime {
+	t.Helper()
+	cfg.CacheDir = cacheDir
+	rt, err := plugin.NewRuntime(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { rt.Close(context.Background()) })
+	return rt
+}
+
+func load(t *testing.T, rt *plugin.Runtime, vars map[string]string) *plugin.Plugin {
+	t.Helper()
+	p, err := rt.Load(context.Background(), plugintest.Fiction(t, vars))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// TestRealPlugin checks the ABI contract against a plugin built from the sdk.
+func TestRealPlugin(t *testing.T) {
+	rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil)})
+	p := load(t, rt, map[string]string{"version": "1.2.3", "mihonIDs": "42,7238667504044899585"})
+	ctx := context.Background()
+
+	m := p.Manifest()
+	if m.ID != "fiction" || m.Version != "1.2.3" || m.ABI != 1 || len(m.Sources) != 1 {
+		t.Fatalf("manifest = %+v", m)
+	}
+	s := m.Sources[0]
+	if s.Key != "fiction" || s.Name != "虚构漫画" || len(s.MihonIDs) != 2 || s.MihonIDs[1] != 7238667504044899585 {
+		t.Fatalf("source = %+v", s)
+	}
+	if s.Preferences[0].Default != "a" || s.Filters[0].Default != "hot" {
+		t.Fatalf("select defaults not filled: %+v", s)
+	}
+
+	page, err := p.Popular(ctx, "fiction", nil, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Manga) != 1 || page.Manga[0].Title != "甲 (a/1)" || page.Manga[0].URL != "/m/1" || !page.HasNext {
+		t.Fatalf("popular = %+v", page)
+	}
+	page, err = p.Popular(ctx, "fiction", map[string]string{"mirror": "b"}, 2)
+	if err != nil || page.Manga[0].Title != "甲 (b/2)" || page.HasNext {
+		t.Fatalf("popular with prefs = %+v, %v", page, err)
+	}
+	page, err = p.Search(ctx, "fiction", nil, plugin.SearchQuery{Query: "勇者", Page: 1, Filters: map[string]string{"sort": "new"}})
+	if err != nil || page.Manga[0].Title != "勇者|new" {
+		t.Fatalf("search = %+v, %v", page, err)
+	}
+	if _, err := p.Latest(ctx, "fiction", nil, 1); !errors.Is(err, plugin.ErrUnsupported) {
+		t.Fatalf("latest: %v", err)
+	}
+
+	d, err := p.Details(ctx, "fiction", nil, "/m/1")
+	if err != nil || d.Author != "某人" || d.Status != 1 || len(d.Genres) != 1 {
+		t.Fatalf("details = %+v, %v", d, err)
+	}
+	chs, err := p.Chapters(ctx, "fiction", nil, "/m/1")
+	if err != nil || len(chs) != 2 || chs[0].URL != "/c/2" || chs[1].Scanlator != "汉化组" || chs[0].Number != nil {
+		t.Fatalf("chapters = %+v, %v", chs, err)
+	}
+	if !chs[0].UploadedAt.Equal(time.Unix(1700000000, 0)) {
+		t.Fatalf("upload time = %v", chs[0].UploadedAt)
+	}
+	pages, err := p.Pages(ctx, "fiction", nil, "/c/1")
+	if err != nil || len(pages) != 2 || pages[1].URL != "https://img.fiction.test/b.jpg" || pages[0].Headers["Referer"] == "" {
+		t.Fatalf("pages = %+v, %v", pages, err)
+	}
+
+	if _, err := p.Popular(ctx, "other", nil, 1); !errors.Is(err, plugin.ErrUnknownSource) {
+		t.Fatalf("unknown source: %v", err)
+	}
+	if _, err := p.Search(ctx, "fiction", nil, plugin.SearchQuery{Query: "bad:"}); err == nil {
+		t.Fatal("manga without URL accepted")
+	}
+	page, err = p.Search(ctx, "fiction", map[string]string{"token": "secret"}, plugin.SearchQuery{Query: "pref:token"})
+	if err != nil || page.Manga[0].Title != "=secret" {
+		t.Fatalf("secret pref = %+v, %v", page, err)
+	}
+}
+
+// TestGuestFailures checks that a panicking, exiting or runaway guest
+// fails only its own call and the plugin keeps serving.
+func TestGuestFailures(t *testing.T) {
+	rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), CallTimeout: 300 * time.Millisecond})
+	p := load(t, rt, nil)
+	ctx := context.Background()
+	var pe *plugin.Error
+	if _, err := p.Search(ctx, "fiction", nil, plugin.SearchQuery{Query: "panic:"}); !errors.As(err, &pe) || pe.Code != "panic" {
+		t.Fatalf("panic: %v", err)
+	}
+	if _, err := p.Search(ctx, "fiction", nil, plugin.SearchQuery{Query: "exit:"}); err == nil {
+		t.Fatal("exit reported no error")
+	}
+	start := time.Now()
+	if _, err := p.Search(ctx, "fiction", nil, plugin.SearchQuery{Query: "spin:"}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("spin: %v", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("runaway guest stopped after %v", d)
+	}
+	if _, err := p.Popular(ctx, "fiction", nil, 1); err != nil {
+		t.Fatalf("plugin unusable after failures: %v", err)
+	}
+}
+
+// TestDialGuard runs a real plugin call with the production transport
+// against a loopback server: the request must never arrive.
+func TestDialGuard(t *testing.T) {
+	var hit atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hit.Store(true) }))
+	defer srv.Close()
+	rt := newRuntime(t, plugin.Config{})
+	p := load(t, rt, nil)
+	for _, u := range []string{srv.URL, strings.Replace(srv.URL, "127.0.0.1", "[::ffff:127.0.0.1]", 1), "http://localhost:" + srv.URL[strings.LastIndex(srv.URL, ":")+1:]} {
+		_, err := p.Search(context.Background(), "fiction", nil, plugin.SearchQuery{Query: "fetch:" + u})
+		if err == nil || !strings.Contains(err.Error(), "non-public") {
+			t.Errorf("%s: %v", u, err)
+		}
+	}
+	if hit.Load() {
+		t.Fatal("plugin reached a loopback server")
+	}
+}
+
+func TestPoolConcurrencyAndIdle(t *testing.T) {
+	var hits atomic.Int32
+	rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, &hits), IdleTimeout: 50 * time.Millisecond, MaxInstances: 2})
+	p := load(t, rt, nil)
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for range 8 {
+		wg.Go(func() {
+			if _, err := p.Popular(context.Background(), "fiction", nil, 1); err != nil {
+				errs <- err
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if hits.Load() != 8 {
+		t.Fatalf("%d requests", hits.Load())
+	}
+	time.Sleep(200 * time.Millisecond) // instances and the compiled module are dropped
+	if _, err := p.Popular(context.Background(), "fiction", nil, 1); err != nil {
+		t.Fatalf("after idle: %v", err)
+	}
+	p.Close()
+	if _, err := p.Popular(context.Background(), "fiction", nil, 1); !errors.Is(err, plugin.ErrClosed) {
+		t.Fatalf("after close: %v", err)
+	}
+}
+
+func TestLogs(t *testing.T) {
+	var buf syncBuffer
+	rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), Log: slog.New(slog.NewJSONHandler(&buf, nil))})
+	p := load(t, rt, nil)
+	if _, err := p.Search(context.Background(), "fiction", map[string]string{"token": "tok-secret"}, plugin.SearchQuery{Query: "log:你好"}); err != nil {
+		t.Fatal(err)
+	}
+	var line map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace([]byte(buf.String())), &line); err != nil {
+		t.Fatalf("log %q: %v", buf.String(), err)
+	}
+	if line["msg"] != "plugin log" || line["plugin"] != "fiction" || line["source"] != "fiction" {
+		t.Fatalf("log = %v", line)
+	}
+	if strings.Contains(buf.String(), "tok-secret") {
+		t.Fatal("preference value logged")
+	}
+}
+
+func TestLoadRejects(t *testing.T) {
+	rt := newRuntime(t, plugin.Config{})
+	ctx := context.Background()
+	if _, err := rt.Load(ctx, []byte("not wasm")); err == nil {
+		t.Fatal("garbage loaded")
+	}
+	for _, vars := range []map[string]string{{"version": "1.0"}, {"pluginID": "BadID"}, {"sourceKey": "mihon:1"}} {
+		if _, err := rt.Load(ctx, plugintest.Fiction(t, vars)); err == nil || !strings.Contains(err.Error(), "manifest") {
+			t.Errorf("%v: %v", vars, err)
+		}
+	}
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}

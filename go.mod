@@ -3,6 +3,7 @@ module github.com/MERURUXD/shiki
 go 1.27.3
 
 require (
+	github.com/tetratelabs/wazero v1.12.0
 	google.golang.org/protobuf v1.36.12
 	modernc.org/sqlite v1.63.0
 )

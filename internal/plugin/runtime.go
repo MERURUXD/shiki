@@ -1,0 +1,623 @@
+// Package plugin runs source plugins: WebAssembly modules built with the
+// sdk module, executed on wazero with no access to the outside except the
+// host functions defined here.
+package plugin
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/cookiejar"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/tetratelabs/wazero"
+	"github.com/tetratelabs/wazero/api"
+	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
+)
+
+type Config struct {
+	// CacheDir holds compiled modules across restarts; empty keeps them in
+	// memory only.
+	CacheDir string
+	Log      *slog.Logger
+	// CallTimeout bounds one plugin call including its HTTP requests.
+	CallTimeout time.Duration
+	// IdleTimeout is how long an unused instance, and then an unused
+	// compiled module, is kept.
+	IdleTimeout time.Duration
+	// MaxInstances bounds concurrent calls into one plugin.
+	MaxInstances int
+	// MemoryLimit bounds one instance's linear memory, in bytes.
+	MemoryLimit int
+	// Transport carries plugin HTTP requests. Nil means the guarded
+	// transport, which refuses non-public addresses. Only tests set it, to
+	// reach local fakes; nothing user-configurable may.
+	Transport http.RoundTripper
+}
+
+const (
+	defaultRateLimit = 5 // requests per second per source
+	maxGuestRequest  = 4 << 20
+	maxGuestReply    = 64 << 20
+	maxResponseBody  = 8 << 20
+	maxLogLine       = 2 << 10
+	// instantiateTimeout bounds a module's start functions.
+	instantiateTimeout = 30 * time.Second
+)
+
+// ErrClosed is returned by calls into a plugin or runtime that was closed.
+var ErrClosed = errors.New("plugin: closed")
+
+// ErrUnsupported matches an Error whose source does not offer the call.
+var ErrUnsupported = errors.New("plugin: unsupported")
+
+// Error is a failure the plugin itself reported.
+type Error struct {
+	Plugin  string
+	Code    string // unsupported, http, failed, panic
+	Message string
+}
+
+func (e *Error) Error() string { return fmt.Sprintf("plugin %s: %s", e.Plugin, e.Message) }
+
+func (e *Error) Is(target error) bool { return target == ErrUnsupported && e.Code == "unsupported" }
+
+type Runtime struct {
+	cfg       Config
+	log       *slog.Logger
+	rt        wazero.Runtime
+	cache     wazero.CompilationCache
+	transport http.RoundTripper
+
+	mu      sync.Mutex
+	plugins map[*Plugin]struct{}
+	closed  bool
+	stop    chan struct{}
+	done    chan struct{}
+}
+
+func NewRuntime(ctx context.Context, cfg Config) (*Runtime, error) {
+	if cfg.Log == nil {
+		cfg.Log = slog.New(slog.DiscardHandler)
+	}
+	if cfg.CallTimeout <= 0 {
+		cfg.CallTimeout = time.Minute
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = 5 * time.Minute
+	}
+	if cfg.MaxInstances <= 0 {
+		cfg.MaxInstances = 2
+	}
+	if cfg.MemoryLimit <= 0 {
+		cfg.MemoryLimit = 256 << 20
+	}
+	r := &Runtime{cfg: cfg, log: cfg.Log, transport: cfg.Transport, plugins: map[*Plugin]struct{}{},
+		stop: make(chan struct{}), done: make(chan struct{})}
+	if r.transport == nil {
+		r.transport = guardedTransport()
+	}
+	rc := wazero.NewRuntimeConfig().
+		WithCloseOnContextDone(true).
+		WithMemoryLimitPages(uint32(cfg.MemoryLimit / 65536))
+	if cfg.CacheDir != "" {
+		cache, err := wazero.NewCompilationCacheWithDir(cfg.CacheDir)
+		if err != nil {
+			return nil, err
+		}
+		r.cache = cache
+		rc = rc.WithCompilationCache(cache)
+	}
+	r.rt = wazero.NewRuntimeWithConfig(ctx, rc)
+	if _, err := wasi_snapshot_preview1.Instantiate(ctx, r.rt); err != nil {
+		return nil, errors.Join(err, r.rt.Close(ctx))
+	}
+	_, err := r.rt.NewHostModuleBuilder("shiki").
+		NewFunctionBuilder().WithFunc(r.hostHTTP).Export("http").
+		NewFunctionBuilder().WithFunc(r.hostLog).Export("log").
+		Instantiate(ctx)
+	if err != nil {
+		return nil, errors.Join(err, r.rt.Close(ctx))
+	}
+	go r.reaper()
+	return r, nil
+}
+
+// Close stops every plugin and frees the runtime.
+func (r *Runtime) Close(ctx context.Context) error {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil
+	}
+	r.closed = true
+	ps := make([]*Plugin, 0, len(r.plugins))
+	for p := range r.plugins {
+		ps = append(ps, p)
+	}
+	r.mu.Unlock()
+	close(r.stop)
+	<-r.done
+	for _, p := range ps {
+		p.Close()
+	}
+	err := r.rt.Close(ctx)
+	if r.cache != nil {
+		err = errors.Join(err, r.cache.Close(ctx))
+	}
+	return err
+}
+
+func (r *Runtime) reaper() {
+	defer close(r.done)
+	t := time.NewTicker(max(r.cfg.IdleTimeout/2, 10*time.Millisecond))
+	defer t.Stop()
+	for {
+		select {
+		case <-r.stop:
+			return
+		case now := <-t.C:
+			r.mu.Lock()
+			ps := make([]*Plugin, 0, len(r.plugins))
+			for p := range r.plugins {
+				ps = append(ps, p)
+			}
+			r.mu.Unlock()
+			for _, p := range ps {
+				p.reap(now)
+			}
+		}
+	}
+}
+
+// Load compiles a module, checks its ABI and reads its manifest. The
+// plugin keeps wasm and recompiles from it after idling.
+func (r *Runtime) Load(ctx context.Context, wasm []byte) (*Plugin, error) {
+	p := &Plugin{rt: r, wasm: bytes.Clone(wasm), sem: make(chan struct{}, r.cfg.MaxInstances), lastUsed: time.Now()}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil, ErrClosed
+	}
+	r.plugins[p] = struct{}{}
+	r.mu.Unlock()
+	m, err := p.readManifest(ctx)
+	if err != nil {
+		p.Close()
+		return nil, err
+	}
+	p.man = m
+	p.sources = map[string]*sourceState{}
+	for _, s := range m.Sources {
+		jar, _ := cookiejar.New(nil)
+		rate := s.RateLimit
+		if rate == 0 {
+			rate = defaultRateLimit
+		}
+		p.sources[s.Key] = &sourceState{
+			info:  s,
+			limit: newLimiter(rate),
+			client: &http.Client{Transport: r.transport, Jar: jar, Timeout: 30 * time.Second,
+				CheckRedirect: func(req *http.Request, via []*http.Request) error {
+					if len(via) >= 10 {
+						return errors.New("too many redirects")
+					}
+					return nil
+				}},
+		}
+	}
+	return p, nil
+}
+
+func (p *Plugin) readManifest(ctx context.Context) (Manifest, error) {
+	in, err := p.acquire(ctx)
+	if err != nil {
+		return Manifest{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, p.rt.cfg.CallTimeout)
+	defer cancel()
+	res, err := in.mod.ExportedFunction("shiki_abi").Call(ctx)
+	if err != nil {
+		p.release(in, false)
+		return Manifest{}, fmt.Errorf("plugin: read ABI: %w", err)
+	}
+	if abi := int(uint32(res[0])); abi < MinABI || abi > MaxABI {
+		p.release(in, false)
+		return Manifest{}, fmt.Errorf("plugin ABI %d not supported (host runs %d–%d)", abi, MinABI, MaxABI)
+	}
+	out, err := in.invoke(ctx, mustJSON(call{Method: "manifest"}))
+	p.release(in, err == nil)
+	if err != nil {
+		return Manifest{}, fmt.Errorf("plugin: read manifest: %w", err)
+	}
+	var rep reply[Manifest]
+	if err := json.Unmarshal(out, &rep); err != nil || rep.Result == nil {
+		return Manifest{}, fmt.Errorf("plugin: bad manifest reply: %v", err)
+	}
+	if err := rep.Result.Validate(); err != nil {
+		return Manifest{}, fmt.Errorf("plugin manifest: %w", err)
+	}
+	return *rep.Result, nil
+}
+
+// Plugin is a loaded module. Calls are safe for concurrent use; up to
+// Config.MaxInstances run at once, each in its own instance.
+type Plugin struct {
+	rt      *Runtime
+	wasm    []byte
+	man     Manifest
+	sources map[string]*sourceState
+	sem     chan struct{}
+
+	mu       sync.Mutex
+	compiled wazero.CompiledModule // nil while idle
+	idle     []*instance
+	live     int
+	lastUsed time.Time
+	closed   bool
+}
+
+type sourceState struct {
+	info   SourceInfo
+	client *http.Client
+	limit  *limiter
+}
+
+type instance struct {
+	mod              api.Module
+	alloc, free, run api.Function
+	stderr           *tail
+	lastUsed         time.Time
+}
+
+func (p *Plugin) Manifest() Manifest { return p.man }
+
+// Close frees the plugin. Calls in flight finish; later calls fail.
+func (p *Plugin) Close() {
+	p.mu.Lock()
+	p.closed = true
+	for _, in := range p.idle {
+		in.close()
+		p.live--
+	}
+	p.idle = nil
+	p.dropCompiledLocked()
+	p.mu.Unlock()
+	p.rt.mu.Lock()
+	delete(p.rt.plugins, p)
+	p.rt.mu.Unlock()
+}
+
+func (p *Plugin) dropCompiledLocked() {
+	if p.live == 0 && p.compiled != nil {
+		_ = p.compiled.Close(context.Background())
+		p.compiled = nil
+	}
+}
+
+func (p *Plugin) acquire(ctx context.Context) (*instance, error) {
+	select {
+	case p.sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		<-p.sem
+		return nil, ErrClosed
+	}
+	if n := len(p.idle); n > 0 {
+		in := p.idle[n-1]
+		p.idle = p.idle[:n-1]
+		return in, nil
+	}
+	in, err := p.instantiateLocked(ctx)
+	if err != nil {
+		<-p.sem
+		return nil, err
+	}
+	p.live++
+	return in, nil
+}
+
+func (p *Plugin) release(in *instance, healthy bool) {
+	p.mu.Lock()
+	now := time.Now()
+	p.lastUsed = now
+	if healthy && !p.closed {
+		in.lastUsed = now
+		p.idle = append(p.idle, in)
+	} else {
+		in.close()
+		p.live--
+		if p.closed {
+			p.dropCompiledLocked()
+		}
+	}
+	p.mu.Unlock()
+	<-p.sem
+}
+
+func (p *Plugin) reap(now time.Time) {
+	idle := p.rt.cfg.IdleTimeout
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	keep := p.idle[:0]
+	for _, in := range p.idle {
+		if now.Sub(in.lastUsed) >= idle {
+			in.close()
+			p.live--
+		} else {
+			keep = append(keep, in)
+		}
+	}
+	clear(p.idle[len(keep):])
+	p.idle = keep
+	if now.Sub(p.lastUsed) >= idle {
+		p.dropCompiledLocked()
+	}
+}
+
+var requiredExports = []string{"shiki_abi", "shiki_alloc", "shiki_free", "shiki_call"}
+
+func (p *Plugin) instantiateLocked(ctx context.Context) (*instance, error) {
+	if p.compiled == nil {
+		c, err := p.rt.rt.CompileModule(ctx, p.wasm)
+		if err != nil {
+			return nil, fmt.Errorf("plugin: compile: %w", err)
+		}
+		exports := c.ExportedFunctions()
+		for _, name := range requiredExports {
+			if _, ok := exports[name]; !ok {
+				_ = c.Close(ctx)
+				return nil, fmt.Errorf("plugin: module does not export %s; not a Shiki plugin", name)
+			}
+		}
+		p.compiled = c
+	}
+	stderr := &tail{max: 4 << 10}
+	mc := wazero.NewModuleConfig().
+		WithName("").
+		WithStartFunctions("_initialize").
+		WithStderr(stderr).
+		WithStdout(io.Discard).
+		WithSysWalltime().
+		WithSysNanotime().
+		WithSysNanosleep().
+		WithRandSource(rand.Reader)
+	ictx, cancel := context.WithTimeout(ctx, instantiateTimeout)
+	defer cancel()
+	mod, err := p.rt.rt.InstantiateModule(ictx, p.compiled, mc)
+	if err != nil {
+		return nil, fmt.Errorf("plugin: instantiate: %w", err)
+	}
+	return &instance{mod: mod, alloc: mod.ExportedFunction("shiki_alloc"), free: mod.ExportedFunction("shiki_free"),
+		run: mod.ExportedFunction("shiki_call"), stderr: stderr}, nil
+}
+
+func (in *instance) close() { _ = in.mod.Close(context.Background()) }
+
+// invoke runs one shiki_call and returns a copy of the reply bytes.
+func (in *instance) invoke(ctx context.Context, req []byte) ([]byte, error) {
+	ptr, err := writeGuest(ctx, in.mod, req)
+	if err != nil {
+		return nil, err
+	}
+	res, err := in.run.Call(ctx, uint64(ptr), uint64(len(req)))
+	if err != nil {
+		return nil, err
+	}
+	if _, err := in.free.Call(ctx, uint64(ptr)); err != nil {
+		return nil, err
+	}
+	op, on := uint32(res[0]>>32), uint32(res[0])
+	if on > maxGuestReply {
+		return nil, fmt.Errorf("plugin reply of %d bytes exceeds the limit", on)
+	}
+	b, ok := in.mod.Memory().Read(op, on)
+	if !ok {
+		return nil, errors.New("plugin reply outside guest memory")
+	}
+	out := bytes.Clone(b)
+	if _, err := in.free.Call(ctx, uint64(op)); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// writeGuest copies b into a fresh guest buffer.
+func writeGuest(ctx context.Context, mod api.Module, b []byte) (uint32, error) {
+	res, err := mod.ExportedFunction("shiki_alloc").Call(ctx, uint64(len(b)))
+	if err != nil {
+		return 0, err
+	}
+	p := uint32(res[0])
+	if !mod.Memory().Write(p, b) {
+		return 0, errors.New("plugin allocation outside guest memory")
+	}
+	return p, nil
+}
+
+type stateKey struct{}
+
+// callState is what host functions know about the call they serve. It
+// rides in the context wazero passes to them.
+type callState struct {
+	p   *Plugin
+	src *sourceState
+}
+
+// do runs one call. Prefs travel inside the request and are never logged.
+func (p *Plugin) do(ctx context.Context, c call, out any) error {
+	st := &callState{p: p}
+	if c.Source != "" {
+		if st.src = p.sources[c.Source]; st.src == nil {
+			return fmt.Errorf("%w: plugin %s has no source %q", ErrUnknownSource, p.man.ID, c.Source)
+		}
+		c.Prefs = effectivePrefs(st.src.info, c.Prefs)
+	}
+	in, err := p.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	// The deadline covers the call, not compiling or instantiating, which
+	// after idling can take a second and is bounded separately.
+	ctx, cancel := context.WithTimeout(ctx, p.rt.cfg.CallTimeout)
+	defer cancel()
+	in.stderr.reset()
+	raw, err := in.invoke(context.WithValue(ctx, stateKey{}, st), mustJSON(c))
+	p.release(in, err == nil)
+	if err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("plugin %s: %s: %w", p.man.ID, c.Method, ctx.Err())
+		}
+		p.rt.log.Warn("plugin crashed", "plugin", p.man.ID, "method", c.Method, "err", err, "stderr", in.stderr.String())
+		return fmt.Errorf("plugin %s: %s crashed: %w", p.man.ID, c.Method, err)
+	}
+	var rep struct {
+		Result json.RawMessage `json:"result"`
+		Error  *callError      `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		return fmt.Errorf("plugin %s: bad reply: %w", p.man.ID, err)
+	}
+	if rep.Error != nil {
+		return &Error{Plugin: p.man.ID, Code: rep.Error.Code, Message: rep.Error.Message}
+	}
+	if err := json.Unmarshal(rep.Result, out); err != nil {
+		return fmt.Errorf("plugin %s: bad %s result: %w", p.man.ID, c.Method, err)
+	}
+	return nil
+}
+
+// ErrUnknownSource is returned for a source key the plugin does not have.
+var ErrUnknownSource = errors.New("plugin: unknown source")
+
+func (r *Runtime) hostHTTP(ctx context.Context, mod api.Module, ptr, n uint32) uint64 {
+	var rep httpReply
+	st, _ := ctx.Value(stateKey{}).(*callState)
+	switch b, ok := mod.Memory().Read(ptr, n); {
+	case st == nil || st.src == nil:
+		rep.Error = "http is not available in this call"
+	case !ok || n > maxGuestRequest:
+		rep.Error = "bad request buffer"
+	default:
+		var req httpRequest
+		if err := json.Unmarshal(b, &req); err != nil {
+			rep.Error = "bad request: " + err.Error()
+		} else if resp, err := st.src.do(ctx, req); err != nil {
+			rep.Error = err.Error()
+		} else {
+			rep.Response = resp
+		}
+	}
+	out := mustJSON(rep)
+	p, err := writeGuest(ctx, mod, out)
+	if err != nil {
+		return 0
+	}
+	return uint64(p)<<32 | uint64(len(out))
+}
+
+var allowedMethods = map[string]bool{"GET": true, "HEAD": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true}
+
+func (s *sourceState) do(ctx context.Context, r httpRequest) (*httpResponse, error) {
+	u, err := url.Parse(r.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("invalid URL %q", r.URL)
+	}
+	method := strings.ToUpper(r.Method)
+	if method == "" {
+		method = http.MethodGet
+	}
+	if !allowedMethods[method] {
+		return nil, fmt.Errorf("method %s not allowed", method)
+	}
+	if err := s.limit.wait(ctx); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(r.Body))
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range r.Header {
+		req.Header.Set(k, v)
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxResponseBody {
+		return nil, fmt.Errorf("response from %s exceeds %d bytes", u.Host, maxResponseBody)
+	}
+	h := make(map[string]string, len(resp.Header))
+	for k, v := range resp.Header {
+		h[k] = strings.Join(v, ", ")
+	}
+	return &httpResponse{Status: resp.StatusCode, Header: h, Body: body, URL: resp.Request.URL.String()}, nil
+}
+
+func (r *Runtime) hostLog(ctx context.Context, mod api.Module, ptr, n uint32) {
+	st, _ := ctx.Value(stateKey{}).(*callState)
+	b, ok := mod.Memory().Read(ptr, min(n, maxLogLine))
+	if st == nil || !ok {
+		return
+	}
+	attrs := []any{"plugin", st.p.man.ID, "text", string(b)}
+	if st.src != nil {
+		attrs = append(attrs, "source", st.src.info.Key)
+	}
+	r.log.Info("plugin log", attrs...)
+}
+
+func mustJSON(v any) []byte {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// tail keeps the last max bytes written to it.
+type tail struct {
+	mu  sync.Mutex
+	max int
+	buf []byte
+}
+
+func (t *tail) Write(b []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = append(t.buf, b...)
+	if over := len(t.buf) - t.max; over > 0 {
+		t.buf = append(t.buf[:0], t.buf[over:]...)
+	}
+	return len(b), nil
+}
+
+func (t *tail) reset() {
+	t.mu.Lock()
+	t.buf = t.buf[:0]
+	t.mu.Unlock()
+}
+
+func (t *tail) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(t.buf)
+}

@@ -1,0 +1,167 @@
+// Package sdk is what Shiki source plugins are written against.
+//
+// A plugin is a Go main package compiled to a WebAssembly reactor module:
+//
+//	GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -trimpath -ldflags=-s -o plugin.wasm .
+//
+// It registers itself from an init function and has an empty main:
+//
+//	func init() { sdk.Register(sdk.Plugin{ID: "example", Version: "1.0.0", Sources: []sdk.Source{src{}}}) }
+//	func main() {}
+//
+// Inside Shiki the plugin has no files, environment or sockets; it reaches
+// the network only through Env, whose requests Shiki performs, rate-limits
+// and restricts. Source logic is ordinary Go and tests natively with
+// sdktest and an httptest server.
+package sdk
+
+import (
+	"errors"
+	"time"
+)
+
+// ABIVersion is the plugin ABI this SDK speaks. Shiki refuses modules whose
+// ABI it does not support.
+const ABIVersion = 1
+
+// Plugin is one installable module. ID and Version identify it in plugin
+// repositories; Version is MAJOR.MINOR.PATCH and only ever increases.
+type Plugin struct {
+	ID      string
+	Version string
+	Sources []Source
+}
+
+// Source is one site in one language.
+type Source interface {
+	Info() SourceInfo
+	Popular(env *Env, page int) (MangaPage, error)
+	// Latest returns ErrUnsupported when SourceInfo.HasLatest is false.
+	Latest(env *Env, page int) (MangaPage, error)
+	Search(env *Env, q SearchQuery) (MangaPage, error)
+	Details(env *Env, mangaURL string) (Manga, error)
+	// Chapters lists chapters newest first.
+	Chapters(env *Env, mangaURL string) ([]Chapter, error)
+	Pages(env *Env, chapterURL string) ([]Page, error)
+}
+
+// SourceInfo describes a source. Key is permanent: user data hangs off it,
+// so a renamed site keeps its key.
+type SourceInfo struct {
+	Key  string `json:"key"`
+	Name string `json:"name"`
+	Lang string `json:"lang"`
+	NSFW bool   `json:"nsfw,omitempty"`
+	// MihonIDs are the Mihon source ids whose backed-up manga this source
+	// takes over. Manga and chapter URLs must have the Mihon extension's form.
+	MihonIDs []int64 `json:"mihonIds,omitempty"`
+	// Hosts lists the hosts the source contacts, shown to the admin.
+	Hosts []string `json:"hosts,omitempty"`
+	// RateLimit is the most requests per second Shiki sends for this source;
+	// zero means Shiki's default.
+	RateLimit   float64 `json:"rateLimit,omitempty"`
+	HasLatest   bool    `json:"hasLatest,omitempty"`
+	Filters     []Field `json:"filters,omitempty"`
+	Preferences []Field `json:"preferences,omitempty"`
+}
+
+// FieldType is the kind of a filter or preference.
+type FieldType string
+
+const (
+	FieldSelect FieldType = "select" // one of Options
+	FieldText   FieldType = "text"
+	FieldToggle FieldType = "toggle" // "true" or "false"
+	// FieldSecret is a text preference Shiki never shows back, such as a
+	// token. Not valid for filters.
+	FieldSecret FieldType = "secret"
+)
+
+// Field is a search filter or a source preference. Values travel as strings
+// keyed by Key; an unset field has its Default.
+type Field struct {
+	Key     string    `json:"key"`
+	Type    FieldType `json:"type"`
+	Name    string    `json:"name"`
+	Summary string    `json:"summary,omitempty"`
+	Options []Option  `json:"options,omitempty"`
+	Default string    `json:"default,omitempty"`
+}
+
+// defaultValue is Default, or what Shiki uses in its place: a select's
+// first option, "false" for a toggle.
+func (f Field) defaultValue() string {
+	switch {
+	case f.Default != "":
+		return f.Default
+	case f.Type == FieldSelect && len(f.Options) > 0:
+		return f.Options[0].Value
+	case f.Type == FieldToggle:
+		return "false"
+	}
+	return ""
+}
+
+type Option struct {
+	Value string `json:"value"`
+	Name  string `json:"name"`
+}
+
+type SearchQuery struct {
+	Query   string            `json:"query"`
+	Page    int               `json:"page"`
+	Filters map[string]string `json:"filters,omitempty"`
+}
+
+type MangaPage struct {
+	Manga   []Manga `json:"manga"`
+	HasNext bool    `json:"hasNext"`
+}
+
+// Status follows Mihon's numbering.
+type Status int
+
+const (
+	StatusUnknown Status = iota
+	StatusOngoing
+	StatusCompleted
+	StatusLicensed
+	StatusPublishingFinished
+	StatusCancelled
+	StatusOnHiatus
+)
+
+// Manga is what a source knows about a title. List results may fill only
+// URL, Title and ThumbnailURL; Details fills everything it can.
+type Manga struct {
+	URL          string   `json:"url"`
+	Title        string   `json:"title"`
+	Author       string   `json:"author,omitempty"`
+	Artist       string   `json:"artist,omitempty"`
+	Description  string   `json:"description,omitempty"`
+	Genres       []string `json:"genres,omitempty"`
+	Status       Status   `json:"status,omitempty"`
+	ThumbnailURL string   `json:"thumbnailUrl,omitempty"`
+}
+
+type Chapter struct {
+	URL       string `json:"url"`
+	Name      string `json:"name"`
+	Scanlator string `json:"scanlator,omitempty"`
+	// Number is nil when the site gives none; Shiki then recognises it
+	// from Name the way Mihon does.
+	Number     *float64  `json:"number,omitempty"`
+	UploadedAt time.Time `json:"uploadedAt,omitzero"`
+}
+
+// Num returns a pointer for Chapter.Number.
+func Num(n float64) *float64 { return &n }
+
+// Page is one image of a chapter. Headers are sent when Shiki fetches it.
+type Page struct {
+	URL     string            `json:"url"`
+	Headers map[string]string `json:"headers,omitempty"`
+}
+
+// ErrUnsupported reports a listing the source does not offer.
+var ErrUnsupported = errors.New("unsupported")
