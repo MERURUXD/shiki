@@ -15,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -491,7 +492,10 @@ func (c *Client) ExportBackup(ctx context.Context, w io.Writer) (skipped int, er
 		return 0, err
 	}
 	defer resp.Body.Close()
-	fmt.Sscan(resp.Header.Get("X-Shiki-Skipped"), &skipped)
+	skipped, err = strconv.Atoi(resp.Header.Get("X-Shiki-Skipped"))
+	if err != nil {
+		return 0, fmt.Errorf("client: export without a skipped count: %w", err)
+	}
 	_, err = io.Copy(w, resp.Body)
 	return skipped, err
 }

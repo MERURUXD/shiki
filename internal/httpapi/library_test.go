@@ -137,7 +137,7 @@ func TestChapterPatchErrors(t *testing.T) {
 	e := newEnv(t, nil)
 	tok := e.setupAdmin().AccessToken
 	mid, ch := e.seedManga("gamma", 1)
-	e.want(400, "PATCH", "/api/v1/chapters/state", tok, api.PatchChapters{Read: ptr(true)}, nil)
+	e.want(204, "PATCH", "/api/v1/chapters/state", tok, api.PatchChapters{Read: ptr(true)}, nil) // nothing to patch
 	e.want(404, "PATCH", "/api/v1/chapters/state", tok, api.PatchChapters{ChapterIDs: []int64{ch[0], 999}, Read: ptr(true)}, nil)
 	e.want(400, "PATCH", "/api/v1/chapters/state", tok, api.PatchChapters{ChapterIDs: ch, LastPage: ptr(-1)}, nil)
 	e.want(404, "GET", "/api/v1/manga/999", tok, nil, nil)

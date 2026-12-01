@@ -28,8 +28,12 @@ func (s *server) recordReading(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
 	}
-	if len(req.Sessions) == 0 || len(req.Sessions) > maxBatch {
-		return badRequest("sessions must list 1 to %d sessions", maxBatch)
+	if len(req.Sessions) > maxBatch {
+		return badRequest("sessions must list at most %d sessions", maxBatch)
+	}
+	if len(req.Sessions) == 0 {
+		writeJSON(w, http.StatusOK, api.ReadingRecorded{})
+		return nil
 	}
 	latest := time.Now().Add(clockSkew)
 	out := make([]store.ReadSession, len(req.Sessions))

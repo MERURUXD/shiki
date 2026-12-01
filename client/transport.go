@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"sync"
 )
 
@@ -30,7 +31,7 @@ func (t inProcess) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	pr, pw := io.Pipe()
-	w := &pipeResponse{header: http.Header{}, body: pw, ready: make(chan struct{})}
+	w := &pipeResponse{header: http.Header{}, body: pw, ready: make(chan struct{}), declared: -1}
 	go func() {
 		defer func() {
 			if p := recover(); p != nil {
@@ -39,6 +40,12 @@ func (t inProcess) RoundTrip(req *http.Request) (*http.Response, error) {
 				return
 			}
 			w.start(http.StatusOK)
+			// A body short of its declared length is cut off, as a TCP
+			// client would see it.
+			if w.declared >= 0 && w.written < w.declared && req.Method != "HEAD" && bodyAllowed(w.status) {
+				pw.CloseWithError(io.ErrUnexpectedEOF)
+				return
+			}
 			pw.Close()
 		}()
 		t.h.ServeHTTP(w, sreq)
@@ -58,7 +65,7 @@ func (t inProcess) RoundTrip(req *http.Request) (*http.Response, error) {
 		ProtoMinor:    1,
 		Header:        w.sent,
 		Body:          pr,
-		ContentLength: -1,
+		ContentLength: w.declared,
 		Request:       req,
 	}, nil
 }
@@ -72,6 +79,8 @@ type pipeResponse struct {
 	once   sync.Once
 	ready  chan struct{}
 	status int
+	// declared is the Content-Length the handler set, or -1.
+	declared, written int64
 }
 
 func (w *pipeResponse) Header() http.Header { return w.header }
@@ -79,6 +88,9 @@ func (w *pipeResponse) Header() http.Header { return w.header }
 func (w *pipeResponse) start(status int) {
 	w.once.Do(func() {
 		w.status, w.sent = status, w.header.Clone()
+		if n, err := strconv.ParseInt(w.sent.Get("Content-Length"), 10, 64); err == nil && n >= 0 {
+			w.declared = n
+		}
 		close(w.ready)
 	})
 }
@@ -92,7 +104,16 @@ func (w *pipeResponse) WriteHeader(status int) {
 
 func (w *pipeResponse) Write(b []byte) (int, error) {
 	w.start(http.StatusOK)
-	return w.body.Write(b)
+	if w.declared >= 0 && w.written+int64(len(b)) > w.declared {
+		return 0, http.ErrContentLength
+	}
+	n, err := w.body.Write(b)
+	w.written += int64(n)
+	return n, err
+}
+
+func bodyAllowed(status int) bool {
+	return status != http.StatusNoContent && status != http.StatusNotModified
 }
 
 func (w *pipeResponse) Flush() { w.start(http.StatusOK) }

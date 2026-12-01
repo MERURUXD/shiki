@@ -57,9 +57,6 @@ func TestLibraryBatches(t *testing.T) {
 	if err := c.ChangeCategories(ctx, api.ChangeCategories{MangaIDs: []int64{a}, Remove: []int64{one.ID}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.ChangeCategories(ctx, api.ChangeCategories{Add: []int64{one.ID}}); !client.IsCode(err, api.CodeInvalid) {
-		t.Fatalf("no manga: %v", err)
-	}
 
 	chs := must[[]api.Chapter](t)(c.ChaptersOf(ctx, b, a, 999_999, b))
 	if len(chs) != 6 || chs[0].MangaID != b || chs[3].MangaID != a {
@@ -81,11 +78,61 @@ func TestLibraryBatches(t *testing.T) {
 	if lib := must[api.Library](t)(c.Library(ctx)); len(lib.Entries) != 0 {
 		t.Fatalf("library = %+v", lib.Entries)
 	}
-	if err := c.RemoveManyFromLibrary(ctx); !client.IsCode(err, api.CodeInvalid) {
-		t.Fatalf("removing nothing: %v", err)
-	}
 	// Reading state stays.
 	if chs := must[[]api.Chapter](t)(c.ChaptersOf(ctx, a)); !chs[len(chs)-1].State.Read && !chs[0].State.Read {
 		t.Fatal("reading state lost with the library entry")
+	}
+}
+
+// TestEmptySelectionsDoNothing: every batch takes an empty selection as a
+// no-op, without the change event that would make clients reload all.
+func TestEmptySelectionsDoNothing(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newServer(t, true)
+	c := client.NewInProcess(s.Handler())
+	if j := waitJob(t, c, must[api.Job](t)(c.ImportBackup(ctx, fictionalBackup(t)))); j.State != api.JobSucceeded {
+		t.Fatalf("import = %+v", j)
+	}
+	cat := must[api.Category](t)(c.CreateCategory(ctx, "一"))
+	a := must[api.Library](t)(c.Library(ctx)).Entries[0].Manga.ID
+	events, err := c.Events(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, err := range map[string]error{
+		"remove":     c.RemoveManyFromLibrary(ctx),
+		"categories": c.ChangeCategories(ctx, api.ChangeCategories{Add: []int64{cat.ID}}),
+		"patch":      c.PatchChapters(ctx, api.PatchChapters{Read: new(bool)}),
+		"cancel":     c.CancelDownloads(ctx),
+	} {
+		if err != nil {
+			t.Errorf("%s nothing: %v", name, err)
+		}
+	}
+	if n, err := c.EnqueueDownloads(ctx); err != nil || n != 0 {
+		t.Errorf("queue nothing: %d, %v", n, err)
+	}
+	if chs, err := c.ChaptersOf(ctx); err != nil || len(chs) != 0 {
+		t.Errorf("chapters of nothing: %v, %v", chs, err)
+	}
+	if n, err := c.RecordReading(ctx); err != nil || n != 0 {
+		t.Errorf("record no reading: %d, %v", n, err)
+	}
+	if n, err := c.DeleteHistory(ctx, api.HistoryDelete{ChapterIDs: []int64{}}); err != nil || n != 0 {
+		t.Errorf("delete no history: %d, %v", n, err)
+	}
+
+	if err := c.RemoveFromLibrary(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	for ev := range events {
+		if ev.Changed == nil {
+			continue
+		}
+		if !slices.Equal(ev.Changed.MangaIDs, []int64{a}) {
+			t.Fatalf("first change event = %+v, want the removal of %d", ev, a)
+		}
+		break
 	}
 }

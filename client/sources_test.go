@@ -441,8 +441,8 @@ func TestDownloadsOverAPI(t *testing.T) {
 	if _, err := reader.EnqueueDownloads(ctx, 999_999); !client.IsCode(err, api.CodeNotFound) {
 		t.Fatalf("unknown chapter: %v", err)
 	}
-	if _, err := reader.EnqueueDownloads(ctx); !client.IsCode(err, api.CodeInvalid) {
-		t.Fatalf("empty batch: %v", err)
+	if n, err := reader.EnqueueDownloads(ctx); err != nil || n != 0 {
+		t.Fatalf("empty batch: %d, %v", n, err)
 	}
 	for done := false; !done; {
 		select {

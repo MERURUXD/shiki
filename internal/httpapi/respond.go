@@ -28,6 +28,47 @@ func writeError(w http.ResponseWriter, status int, code, msg string) {
 	writeJSON(w, status, api.Error{Code: code, Message: msg})
 }
 
+// serveContent is http.ServeContent with the failures it answers itself,
+// an unsatisfiable range or a failed precondition, sent as api.Error like
+// every other.
+func serveContent(w http.ResponseWriter, r *http.Request, modtime time.Time, content io.ReadSeeker) {
+	http.ServeContent(&contentErrors{ResponseWriter: w}, r, "", modtime, content)
+}
+
+type contentErrors struct {
+	http.ResponseWriter
+	failed bool
+}
+
+func (w *contentErrors) WriteHeader(status int) {
+	if status < 400 {
+		w.ResponseWriter.WriteHeader(status)
+		return
+	}
+	w.failed = true
+	code := api.CodeInvalid
+	if status == http.StatusPreconditionFailed {
+		code = api.CodeConflict
+	}
+	writeError(w.ResponseWriter, status, code, http.StatusText(status))
+}
+
+// Write drops ServeContent's plain-text message after an error.
+func (w *contentErrors) Write(b []byte) (int, error) {
+	if w.failed {
+		return len(b), nil
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+// ReadFrom keeps the underlying writer's sendfile path for large files.
+func (w *contentErrors) ReadFrom(r io.Reader) (int64, error) {
+	if w.failed {
+		return io.Copy(io.Discard, r)
+	}
+	return io.Copy(w.ResponseWriter, r)
+}
+
 // httpError carries a status and code chosen by a handler.
 type httpError struct {
 	status int

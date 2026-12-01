@@ -3,8 +3,11 @@
 // dependencies, so clients can import it on its own.
 //
 // Conventions: ids are JSON numbers except Mihon source ids, which exceed
-// 2^53 and travel as strings; times are RFC 3339 in UTC; pages are 0-based;
-// an absent optional time is null.
+// 2^53 and travel as strings; times are RFC 3339 in UTC; an absent optional
+// time is null. A chapter's page indexes (the pages/{index} path,
+// ChapterState.LastPage) are 0-based, while listing pages
+// (BrowseRequest.Page) start at 1. A batch that lists the items to act on
+// takes an empty list as a no-op.
 package api
 
 import (
@@ -369,7 +372,8 @@ type Chapter struct {
 	PageCount   int          `json:"pageCount"`
 	Downloaded  bool         `json:"downloaded"`
 	State       ChapterState `json:"state"`
-	// Meta is the caller's chapter meta. Only manga details fill it.
+	// Meta is the caller's chapter meta. Manga details and history fill
+	// it; chapter listings for bulk actions leave it out.
 	Meta map[string]string `json:"meta,omitempty"`
 }
 
@@ -399,12 +403,13 @@ type HistoryEntry struct {
 }
 
 // HistoryDelete is the body of POST /history/delete: exactly one of
-// ChapterIDs, MangaIDs (every chapter of each) and All. Deleting history
+// ChapterIDs, MangaIDs (every chapter of each) and All; a list that is
+// present but empty deletes nothing. Deleting history
 // forgets when the chapters were read, so they also leave the day counts
 // of stats; whether they are read, the last page and bookmarks stay.
 type HistoryDelete struct {
-	ChapterIDs []int64 `json:"chapterIds,omitempty"`
-	MangaIDs   []int64 `json:"mangaIds,omitempty"`
+	ChapterIDs []int64 `json:"chapterIds"`
+	MangaIDs   []int64 `json:"mangaIds"`
 	All        bool    `json:"all,omitempty"`
 }
 

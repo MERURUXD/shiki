@@ -73,7 +73,7 @@ func (s *server) downloadServerBackup(w http.ResponseWriter, r *http.Request) er
 	h.Set("Content-Type", "application/zip")
 	h.Set("Content-Disposition", `attachment; filename="`+b.Name+`"`)
 	h.Set("Cache-Control", "no-store")
-	http.ServeContent(w, r, "", b.CreatedAt, f)
+	serveContent(w, r, b.CreatedAt, f)
 	return nil
 }
 

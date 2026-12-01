@@ -99,8 +99,8 @@ func downloadIDs(w http.ResponseWriter, r *http.Request) ([]model.ChapterID, err
 	if err := decodeJSON(w, r, &req); err != nil {
 		return nil, err
 	}
-	if len(req.ChapterIDs) == 0 || len(req.ChapterIDs) > maxBatch {
-		return nil, badRequest("chapterIds must list 1 to %d chapters", maxBatch)
+	if len(req.ChapterIDs) > maxBatch {
+		return nil, badRequest("chapterIds must list at most %d chapters", maxBatch)
 	}
 	return typed[model.ChapterID](req.ChapterIDs), nil
 }
@@ -113,6 +113,10 @@ func (s *server) enqueueDownloads(w http.ResponseWriter, r *http.Request) error 
 	ids, err := downloadIDs(w, r)
 	if err != nil {
 		return err
+	}
+	if len(ids) == 0 {
+		writeJSON(w, http.StatusOK, api.DownloadEnqueued{})
+		return nil
 	}
 	n, err := m.EnqueueDownloads(r.Context(), ids)
 	if err != nil {
@@ -138,6 +142,10 @@ func (s *server) removeDownloads(w http.ResponseWriter, r *http.Request, withDon
 	ids, err := downloadIDs(w, r)
 	if err != nil {
 		return err
+	}
+	if len(ids) == 0 {
+		w.WriteHeader(http.StatusNoContent)
+		return nil
 	}
 	if err := m.RemoveDownloads(r.Context(), ids, withDone); err != nil {
 		return err

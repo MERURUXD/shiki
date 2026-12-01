@@ -226,7 +226,7 @@ func (s *server) pluginIcon(w http.ResponseWriter, r *http.Request) error {
 	h.Set("ETag", `"`+hex.EncodeToString(sum[:8])+`"`)
 	h.Set("Cache-Control", "private, max-age=86400")
 	h.Set("X-Content-Type-Options", "nosniff")
-	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(b))
+	serveContent(w, r, time.Time{}, bytes.NewReader(b))
 	return nil
 }
 
@@ -239,7 +239,7 @@ func serveImage(w http.ResponseWriter, r *http.Request, im *images.Image) {
 	h.Set("ETag", im.ETag)
 	h.Set("Cache-Control", "private, max-age=86400")
 	h.Set("X-Content-Type-Options", "nosniff")
-	http.ServeContent(w, r, "", im.ModTime, im.Body)
+	serveContent(w, r, im.ModTime, im.Body)
 }
 
 func (s *server) sourceSettings(w http.ResponseWriter, r *http.Request) error {

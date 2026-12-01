@@ -26,8 +26,8 @@ func TestReadingStatsOverAPI(t *testing.T) {
 	if _, err := c.RecordReading(ctx, api.ReadingSession{ChapterID: d.Chapters[0].ID, StartedAt: time.Now().Add(time.Hour)}); !client.IsCode(err, api.CodeInvalid) {
 		t.Fatalf("future session: %v", err)
 	}
-	if _, err := c.RecordReading(ctx); !client.IsCode(err, api.CodeInvalid) {
-		t.Fatalf("no sessions: %v", err)
+	if n, err := c.RecordReading(ctx); err != nil || n != 0 {
+		t.Fatalf("no sessions: %d, %v", n, err)
 	}
 
 	st := must[api.Stats](t)(c.Stats(ctx, client.StatsQuery{Since: start.Add(-time.Hour), UTCOffset: 8 * time.Hour}))

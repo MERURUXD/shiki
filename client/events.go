@@ -11,8 +11,9 @@ import (
 
 // Events subscribes to the user's server events. It returns once the
 // subscription is live, so nothing that happens after it returns is missed.
-// The channel closes when ctx ends or the stream breaks; the caller should
-// then reload what it shows and subscribe again.
+// The channel closes when ctx ends, the stream breaks or it carries an
+// event this client cannot read; the caller should then reload what it
+// shows and subscribe again.
 func (c *Client) Events(ctx context.Context) (<-chan api.Event, error) {
 	resp, err := c.stream(ctx, "/api/v1/events")
 	if err != nil {
@@ -39,12 +40,13 @@ func (c *Client) Events(ctx context.Context) (<-chan api.Event, error) {
 			case line == "":
 				if data.Len() > 0 {
 					var ev api.Event
-					if json.Unmarshal([]byte(data.String()), &ev) == nil {
-						select {
-						case out <- ev:
-						case <-ctx.Done():
-							return
-						}
+					if json.Unmarshal([]byte(data.String()), &ev) != nil {
+						return
+					}
+					select {
+					case out <- ev:
+					case <-ctx.Done():
+						return
 					}
 					data.Reset()
 				}

@@ -161,8 +161,12 @@ func (s *server) removeManyFromLibrary(w http.ResponseWriter, r *http.Request) e
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
 	}
-	if len(req.IDs) == 0 || len(req.IDs) > maxBatch {
-		return badRequest("ids must list 1 to %d manga", maxBatch)
+	if len(req.IDs) > maxBatch {
+		return badRequest("ids must list at most %d manga", maxBatch)
+	}
+	if len(req.IDs) == 0 {
+		w.WriteHeader(http.StatusNoContent)
+		return nil
 	}
 	uid, manga := currentUser(r).ID, typed[model.MangaID](req.IDs)
 	if err := s.DB.RemoveFromLibrary(r.Context(), uid, manga...); err != nil {
@@ -178,8 +182,12 @@ func (s *server) changeCategories(w http.ResponseWriter, r *http.Request) error 
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
 	}
-	if len(req.MangaIDs) == 0 || len(req.MangaIDs) > maxBatch || len(req.Add)+len(req.Remove) > maxBatch {
-		return badRequest("mangaIds must list 1 to %d manga, add and remove at most %d categories", maxBatch, maxBatch)
+	if len(req.MangaIDs) > maxBatch || len(req.Add)+len(req.Remove) > maxBatch {
+		return badRequest("mangaIds must list at most %d manga, add and remove at most %d categories", maxBatch, maxBatch)
+	}
+	if len(req.MangaIDs) == 0 {
+		w.WriteHeader(http.StatusNoContent)
+		return nil
 	}
 	uid, manga := currentUser(r).ID, typed[model.MangaID](req.MangaIDs)
 	if err := s.DB.ChangeMangaCategories(r.Context(), uid, manga,
@@ -321,8 +329,12 @@ func (s *server) patchChapters(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
 	}
-	if len(req.ChapterIDs) == 0 || len(req.ChapterIDs) > maxBatch {
-		return badRequest("chapterIds must list 1 to %d chapters", maxBatch)
+	if len(req.ChapterIDs) > maxBatch {
+		return badRequest("chapterIds must list at most %d chapters", maxBatch)
+	}
+	if len(req.ChapterIDs) == 0 {
+		w.WriteHeader(http.StatusNoContent)
+		return nil
 	}
 	p := store.StatePatch{Read: req.Read, Bookmarked: req.Bookmarked, LastPage: req.LastPage}
 	if req.ReadAt != nil {
