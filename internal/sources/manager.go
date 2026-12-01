@@ -417,11 +417,18 @@ func (m *Manager) RefreshRepo(ctx context.Context, id int64) (store.Repo, Index,
 	return repo, ix, nil
 }
 
-// StoredIndex parses the last verified index of a repository.
+// StoredIndex parses the last verified index of a repository. A build
+// before icons stored indexes without checking their icon entries, so
+// malformed ones are dropped here.
 func StoredIndex(r store.Repo) Index {
 	var ix Index
 	if len(r.Index) > 0 {
 		_ = json.Unmarshal(r.Index, &ix)
+	}
+	for i, e := range ix.Plugins {
+		if e.Icon != nil && (e.Icon.URL == "" || !isSHA256(e.Icon.SHA256)) {
+			ix.Plugins[i].Icon = nil
+		}
 	}
 	return ix
 }

@@ -651,6 +651,7 @@ func TestScheduledUpdateIsShared(t *testing.T) {
 	evCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	events := must[<-chan api.Event](t)(admin.Events(evCtx)) // admin follows nothing, yet sees it
+	readerEvents := must[<-chan api.Event](t)(reader.Events(evCtx))
 	type ran struct {
 		rep sources.UpdateReport
 		err error
@@ -667,6 +668,9 @@ func TestScheduledUpdateIsShared(t *testing.T) {
 			if ev.Type == api.EventJob {
 				end = *ev.Job
 			}
+			if ev.Changed != nil { // the manga is the reader's business
+				t.Fatalf("admin told of a change: %s %+v", ev.Type, ev.Changed)
+			}
 		case <-time.After(10 * time.Second):
 			t.Fatal("no end of the shared job")
 		}
@@ -681,6 +685,10 @@ func TestScheduledUpdateIsShared(t *testing.T) {
 	}
 	if j := must[api.Job](t)(reader.Job(ctx, end.ID)); !j.Shared || j.State != api.JobSucceeded {
 		t.Fatalf("reader's view = %+v", j)
+	}
+	// The refresh brought the manga's details and chapters: its follower hears.
+	if ev := nextChange(t, readerEvents); ev.Type != api.EventManga || !slices.Equal(ev.Changed.MangaIDs, []int64{page.Manga[0].ID}) {
+		t.Fatalf("reader's change event %s %+v", ev.Type, ev.Changed)
 	}
 	for _, c := range []*client.Client{admin, reader} {
 		if st := must[api.LibraryUpdateStatus](t)(c.LibraryUpdateStatus(ctx)); st.LastUpdatedAt == nil || st.LastUpdatedAt.After(*end.FinishedAt) {
