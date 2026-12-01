@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -206,9 +207,9 @@ func TestBackupRejectsBadUploads(t *testing.T) {
 	}
 	maxBackupUpload = old
 
-	oldDecoded := maxBackupDecoded
-	maxBackupDecoded = 16
-	defer func() { maxBackupDecoded = oldDecoded }()
+	oldMemory := maxBackupMemory
+	maxBackupMemory = 16
+	defer func() { maxBackupMemory = oldMemory }()
 	if resp := e.post("/api/v1/backup/validate", tok, fictionalBackup()); resp.StatusCode != 413 {
 		t.Fatalf("oversized decoded backup: %d", resp.StatusCode)
 	}
@@ -216,6 +217,40 @@ func TestBackupRejectsBadUploads(t *testing.T) {
 	e.want(200, "GET", "/api/v1/jobs", tok, nil, &list)
 	if len(list) != 0 {
 		t.Fatalf("rejected uploads started jobs: %+v", list)
+	}
+}
+
+// TestBackupsDecodeOneAtATime: a backup waits while another is held, so
+// concurrent uploads cannot each take maxBackupMemory, and an import holds
+// its backup only until its job ends.
+func TestBackupsDecodeOneAtATime(t *testing.T) {
+	e := newEnv(t, nil)
+	tok := e.setupAdmin().AccessToken
+	post := func(path string, wait time.Duration) (*http.Response, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
+		t.Cleanup(cancel)
+		req, _ := http.NewRequestWithContext(ctx, "POST", e.url+path, bytes.NewReader(fictionalBackup()))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			t.Cleanup(func() { resp.Body.Close() })
+		}
+		return resp, err
+	}
+
+	e.s.backupSlot <- struct{}{}
+	if _, err := post("/api/v1/backup/validate", 200*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("validate while another backup is held: %v, want it to wait", err)
+	}
+	<-e.s.backupSlot
+
+	resp, err := post("/api/v1/backup/import", 10*time.Second)
+	if err != nil || resp.StatusCode != 202 {
+		t.Fatalf("import: %v %v", resp, err)
+	}
+	// The import's job frees the slot when it ends; validate then runs.
+	if resp, err := post("/api/v1/backup/validate", 10*time.Second); err != nil || resp.StatusCode != 200 {
+		t.Fatalf("validate after import: %v %v", resp, err)
 	}
 }
 

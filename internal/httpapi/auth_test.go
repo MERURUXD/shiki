@@ -32,6 +32,7 @@ const testSetupToken = "setup-token-for-tests"
 type env struct {
 	t   *testing.T
 	db  *store.DB
+	s   *server
 	url string
 	log *syncBuffer
 }
@@ -71,6 +72,7 @@ func newEnv(t *testing.T, mutate func(*Config)) *env {
 	}
 	h := New(cfg)
 	t.Cleanup(h.Close)
+	e.s = h.s
 	ts := httptest.NewServer(h)
 	t.Cleanup(ts.Close)
 	e.url = ts.URL

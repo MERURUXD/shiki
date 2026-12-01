@@ -36,6 +36,9 @@ func (r raw) f32(n protowire.Number, v float32) raw {
 	return protowire.AppendFixed32(r, math.Float32bits(v))
 }
 
+// decodeAll decodes a bare backup with room to spare.
+func decodeAll(data []byte) (*Backup, error) { return Decode(bytes.NewReader(data), 1<<30) }
+
 func entry(k, v string) raw { return raw(nil).str(1, k).str(2, v) }
 
 var (
@@ -80,8 +83,8 @@ func fixture() []byte {
 
 func (r raw) append(b raw) raw { return append(r, b...) }
 
-func TestUnmarshalFixture(t *testing.T) {
-	b, err := Unmarshal(fixture())
+func TestDecodeFixture(t *testing.T) {
+	b, err := decodeAll(fixture())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,11 +127,11 @@ func TestUnmarshalFixture(t *testing.T) {
 }
 
 func TestRoundTripIsLossless(t *testing.T) {
-	first, err := Unmarshal(fixture())
+	first, err := decodeAll(fixture())
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := Unmarshal(first.Marshal())
+	second, err := decodeAll(first.Marshal())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +153,7 @@ func TestDecodeGzipAndBare(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	b, _ := Unmarshal(fixture())
+	b, _ := decodeAll(fixture())
 	if err := Encode(&out, b); err != nil {
 		t.Fatal(err)
 	}
@@ -212,14 +215,32 @@ func TestDecodeBoundsDecodedMemory(t *testing.T) {
 	}
 }
 
-func TestUnmarshalRejectsCorruptInput(t *testing.T) {
-	data := fixture()
-	for _, bad := range [][]byte{data[:len(data)-3], raw(nil).str(1, "x").append(raw{0xff})} {
-		if _, err := Unmarshal(bad); err == nil {
-			t.Fatalf("Unmarshal accepted corrupt input % x", bad[len(bad)-4:])
+// TestDecodeCountsCopiedBytes: the limit covers the memory a decoded backup
+// takes in all, its decompressed bytes included, so a field copied out of
+// them counts too.
+func TestDecodeCountsCopiedBytes(t *testing.T) {
+	big := string(make([]byte, 4<<20))
+	for name, data := range map[string][]byte{
+		"string":        raw(nil).msg(1, raw(nil).str(2, "a").str(3, big)),
+		"unknown field": raw(nil).str(999, big),
+	} {
+		if _, err := Decode(bytes.NewReader(data), 6<<20); !errors.Is(err, ErrTooLarge) {
+			t.Errorf("%s: Decode = %v, want ErrTooLarge", name, err)
+		}
+		if _, err := Decode(bytes.NewReader(data), 12<<20); err != nil {
+			t.Errorf("%s within the limit: %v", name, err)
 		}
 	}
-	if _, err := Unmarshal(raw(nil).msg(1, raw(nil).varint(1, 1))); err == nil {
-		t.Fatal("Unmarshal accepted a manga without url")
+}
+
+func TestDecodeRejectsCorruptInput(t *testing.T) {
+	data := fixture()
+	for _, bad := range [][]byte{data[:len(data)-3], raw(nil).str(1, "x").append(raw{0xff})} {
+		if _, err := decodeAll(bad); err == nil {
+			t.Fatalf("Decode accepted corrupt input % x", bad[len(bad)-4:])
+		}
+	}
+	if _, err := decodeAll(raw(nil).msg(1, raw(nil).varint(1, 1))); err == nil {
+		t.Fatal("Decode accepted a manga without url")
 	}
 }

@@ -19,12 +19,13 @@ import (
 	"github.com/MERURUXD/shiki/internal/model"
 )
 
-// Backup size limits: the upload as sent, and the protobuf once
-// decompressed. Real Mihon backups are a few MB to some tens of MB. Tests
-// lower them.
+// Backup limits: the upload as sent, and the memory a backup may take
+// decompressed and decoded (see mihon.Decode). Real Mihon backups are a few
+// MB to some tens of MB and take about five times their decompressed size.
+// Tests lower them.
 var (
-	maxBackupUpload  int64 = 256 << 20
-	maxBackupDecoded int64 = 512 << 20
+	maxBackupUpload int64 = 256 << 20
+	maxBackupMemory int64 = 512 << 20
 )
 
 const jobBackupImport = "backup.import"
@@ -38,26 +39,37 @@ func (s *server) backupRoutes(user route) {
 	user("GET /api/v1/events", s.events)
 }
 
-// readBackup decodes a backup sent as the raw request body.
-func readBackup(w http.ResponseWriter, r *http.Request) (*mihon.Backup, error) {
-	b, err := mihon.Decode(http.MaxBytesReader(w, r.Body, maxBackupUpload), maxBackupDecoded)
+// readBackup decodes a backup sent as the raw request body. It first waits
+// for the server's one backup slot, so concurrent uploads cannot each hold
+// maxBackupMemory; release frees the slot once the backup is dropped.
+func (s *server) readBackup(w http.ResponseWriter, r *http.Request) (b *mihon.Backup, release func(), err error) {
+	select {
+	case s.backupSlot <- struct{}{}:
+	case <-r.Context().Done():
+		return nil, nil, r.Context().Err()
+	}
+	release = func() { <-s.backupSlot }
+	b, err = mihon.Decode(http.MaxBytesReader(w, r.Body, maxBackupUpload), maxBackupMemory)
+	if err == nil {
+		return b, release, nil
+	}
+	release()
 	var mbe *http.MaxBytesError
 	switch {
 	case errors.As(err, &mbe), errors.Is(err, mihon.ErrTooLarge):
-		return nil, &httpError{http.StatusRequestEntityTooLarge, api.CodeTooLarge, "backup too large"}
-	case err != nil && r.Context().Err() != nil:
-		return nil, r.Context().Err()
-	case err != nil:
-		return nil, badRequest("not a readable backup: %v", err)
+		return nil, nil, &httpError{http.StatusRequestEntityTooLarge, api.CodeTooLarge, "backup too large"}
+	case r.Context().Err() != nil:
+		return nil, nil, r.Context().Err()
 	}
-	return b, nil
+	return nil, nil, badRequest("not a readable backup: %v", err)
 }
 
 func (s *server) validateBackup(w http.ResponseWriter, r *http.Request) error {
-	b, err := readBackup(w, r)
+	b, release, err := s.readBackup(w, r)
 	if err != nil {
 		return err
 	}
+	defer release()
 	missing, err := backup.Validate(r.Context(), s.DB, b)
 	if err != nil {
 		return err
@@ -96,14 +108,15 @@ func (s *server) missingTrackers(ctx context.Context, uid model.UserID, b *mihon
 }
 
 // importBackup decodes the upload before answering, so a bad file fails the
-// request itself; the merge then runs as a job.
+// request itself; the merge then runs as a job, which keeps the backup slot.
 func (s *server) importBackup(w http.ResponseWriter, r *http.Request) error {
-	b, err := readBackup(w, r)
+	b, release, err := s.readBackup(w, r)
 	if err != nil {
 		return err
 	}
 	uid := currentUser(r).ID
 	j, err := s.jobs.Start(uid, jobBackupImport, func(ctx context.Context, progress func(int, int)) (any, error) {
+		defer release()
 		rep, err := backup.Import(ctx, s.DB, uid, b, progress)
 		// Even a failed import may have merged some manga.
 		s.changed(uid, nil, api.EventLibrary, api.EventManga, api.EventMeta)
@@ -113,6 +126,7 @@ func (s *server) importBackup(w http.ResponseWriter, r *http.Request) error {
 		return toAPIImportResult(rep), nil
 	})
 	if err != nil {
+		release()
 		return err
 	}
 	writeJSON(w, http.StatusAccepted, s.toAPIJob(j))

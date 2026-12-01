@@ -58,6 +58,8 @@ type server struct {
 	// downloader orders pauses and resumes with their events, so the last
 	// event tells the state.
 	downloader sync.Mutex
+	// backupSlot admits one decoded backup at a time; see readBackup.
+	backupSlot chan struct{}
 }
 
 // Handler is the API. Close it after the HTTP server has stopped.
@@ -87,7 +89,7 @@ func New(cfg Config) *Handler {
 		cfg.RefreshTTL = 30 * 24 * time.Hour
 	}
 	s := &server{Config: cfg, log: cfg.Log, jobs: jobs.NewManager(), bus: events.NewBus(),
-		logins: newLoginLimiter()}
+		logins: newLoginLimiter(), backupSlot: make(chan struct{}, 1)}
 	if s.log == nil {
 		s.log = slog.Default()
 	}

@@ -102,7 +102,7 @@ func (f field) float32(dst *float32) error {
 // int64s appends a repeated integer field in packed or unpacked form,
 // charging d for each value before it is stored: a packed run of one-byte
 // values grows eightfold.
-func (f field) int64s(d *decoder, dst *[]int64) error {
+func (d *decoder) int64s(f field, dst *[]int64) error {
 	const cost = 2 * 8 // twice the value, for slice growth
 	switch f.typ {
 	case protowire.VarintType:
@@ -129,15 +129,36 @@ func (f field) int64s(d *decoder, dst *[]int64) error {
 	return fmt.Errorf("field %d: wire type %d for repeated integer", f.num, f.typ)
 }
 
-// decoder tracks how much memory a backup being decoded may still take
-// beyond its own bytes, which bound the strings and kept raw fields.
+// decoder tracks how much memory a backup being decoded may still take.
+// Everything it copies out of the wire bytes is charged before the copy.
 type decoder struct{ left int64 }
 
-func (d *decoder) charge(n uintptr) error {
+func (d *decoder) charge(n int) error {
 	d.left -= int64(n)
 	if d.left < 0 {
 		return ErrTooLarge
 	}
+	return nil
+}
+
+func (d *decoder) str(f field, dst *string) error {
+	if err := d.charge(len(f.b)); err != nil {
+		return err
+	}
+	return f.str(dst)
+}
+
+// keep appends f's raw bytes to dst, growing it by doubling and charging
+// each new array in full: the arrays it outgrows stay live until a GC.
+func (d *decoder) keep(dst *[]byte, f field) error {
+	if n := len(*dst) + len(f.raw); n > cap(*dst) {
+		c := max(2*cap(*dst), n)
+		if err := d.charge(c); err != nil {
+			return err
+		}
+		*dst = append(make([]byte, 0, c), *dst...)
+	}
+	*dst = append(*dst, f.raw...)
 	return nil
 }
 
@@ -152,7 +173,7 @@ func message[T any](d *decoder, f field, dst *[]T, decode func([]byte) (T, error
 		return err
 	}
 	var zero T
-	if err := d.charge(2 * unsafe.Sizeof(zero)); err != nil {
+	if err := d.charge(2 * int(unsafe.Sizeof(zero))); err != nil {
 		return err
 	}
 	v, err := decode(f.b)
@@ -178,9 +199,9 @@ func mapEntry(d *decoder, f field, dst *map[string]string) error {
 	err := forEachField(f.b, func(e field) error {
 		switch e.num {
 		case 1:
-			return e.str(&k)
+			return d.str(e, &k)
 		case 2:
-			return e.str(&v)
+			return d.str(e, &v)
 		}
 		return nil
 	})

@@ -15,7 +15,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"unsafe"
 )
 
@@ -87,11 +86,12 @@ type Source struct {
 // or would take more memory than that to hold once decoded.
 var ErrTooLarge = errors.New("mihon: backup exceeds size limit")
 
-// Decode reads a backup, gzip-compressed or bare. limit caps the
-// decompressed size so a small file cannot expand without bound, and also
-// the memory the decoded backup may take beyond its bytes: a near-empty
-// message on the wire is a few bytes but a whole struct once decoded, so
-// a backup of millions of them would otherwise expand a thousandfold.
+// Decode reads a backup, gzip-compressed or bare. limit caps the memory
+// the backup takes in all: its decompressed bytes, which a small file
+// could otherwise expand to without bound, and everything decoded from
+// them. A near-empty message is a few bytes on the wire but a whole struct
+// once decoded, so a backup of millions of them would otherwise expand a
+// thousandfold.
 func Decode(r io.Reader, limit int64) (*Backup, error) {
 	br := bufio.NewReader(r)
 	if magic, _ := br.Peek(2); bytes.Equal(magic, []byte{0x1f, 0x8b}) {
@@ -111,7 +111,7 @@ func Decode(r io.Reader, limit int64) (*Backup, error) {
 	if int64(len(b)) > limit {
 		return nil, ErrTooLarge
 	}
-	return unmarshal(b, limit)
+	return unmarshal(b, limit-int64(len(b)))
 }
 
 // Encode writes the backup gzip-compressed, as Mihon does.
@@ -122,10 +122,6 @@ func Encode(w io.Writer, b *Backup) error {
 	}
 	return zw.Close()
 }
-
-// Unmarshal decodes a bare backup without a memory budget; use Decode
-// for untrusted input.
-func Unmarshal(data []byte) (*Backup, error) { return unmarshal(data, math.MaxInt64) }
 
 func unmarshal(data []byte, budget int64) (*Backup, error) {
 	var b Backup
@@ -141,8 +137,7 @@ func unmarshal(data []byte, budget int64) (*Backup, error) {
 		case 9000:
 			return mapEntry(d, f, &b.Meta)
 		}
-		b.Unknown = append(b.Unknown, f.raw...)
-		return nil
+		return d.keep(&b.Unknown, f)
 	})
 	if errors.Is(err, ErrTooLarge) {
 		return nil, ErrTooLarge
@@ -175,21 +170,21 @@ func (d *decoder) manga(data []byte) (Manga, error) {
 		case 1:
 			return f.int64(&m.Source)
 		case 2:
-			return f.str(&m.URL)
+			return d.str(f, &m.URL)
 		case 3:
-			return f.str(&m.Title)
+			return d.str(f, &m.Title)
 		case 4:
-			return f.str(&m.Artist)
+			return d.str(f, &m.Artist)
 		case 5:
-			return f.str(&m.Author)
+			return d.str(f, &m.Author)
 		case 6:
-			return f.str(&m.Description)
+			return d.str(f, &m.Description)
 		case 7:
 			var g string
-			if err := d.charge(2 * unsafe.Sizeof(g)); err != nil {
+			if err := d.charge(2 * int(unsafe.Sizeof(g))); err != nil {
 				return err
 			}
-			if err := f.str(&g); err != nil {
+			if err := d.str(f, &g); err != nil {
 				return err
 			}
 			m.Genres = append(m.Genres, g)
@@ -197,13 +192,13 @@ func (d *decoder) manga(data []byte) (Manga, error) {
 		case 8:
 			return f.int32(&m.Status)
 		case 9:
-			return f.str(&m.ThumbnailURL)
+			return d.str(f, &m.ThumbnailURL)
 		case 13:
 			return f.int64(&m.DateAdded)
 		case 16:
 			return message(d, f, &m.Chapters, d.chapter)
 		case 17:
-			return f.int64s(d, &m.Categories)
+			return d.int64s(f, &m.Categories)
 		case 100:
 			return f.bool(&m.Favorite)
 		case 104:
@@ -213,8 +208,7 @@ func (d *decoder) manga(data []byte) (Manga, error) {
 		case 9000:
 			return mapEntry(d, f, &m.Meta)
 		}
-		m.Unknown = append(m.Unknown, f.raw...)
-		return nil
+		return d.keep(&m.Unknown, f)
 	})
 	if err == nil && m.URL == "" {
 		err = errors.New("manga without url")
@@ -258,11 +252,11 @@ func (d *decoder) chapter(data []byte) (Chapter, error) {
 	err := forEachField(data, func(f field) error {
 		switch f.num {
 		case 1:
-			return f.str(&c.URL)
+			return d.str(f, &c.URL)
 		case 2:
-			return f.str(&c.Name)
+			return d.str(f, &c.Name)
 		case 3:
-			return f.str(&c.Scanlator)
+			return d.str(f, &c.Scanlator)
 		case 4:
 			return f.bool(&c.Read)
 		case 5:
@@ -280,8 +274,7 @@ func (d *decoder) chapter(data []byte) (Chapter, error) {
 		case 9000:
 			return mapEntry(d, f, &c.Meta)
 		}
-		c.Unknown = append(c.Unknown, f.raw...)
-		return nil
+		return d.keep(&c.Unknown, f)
 	})
 	if err == nil && c.URL == "" {
 		err = errors.New("chapter without url")
@@ -316,7 +309,7 @@ func (d *decoder) category(data []byte) (Category, error) {
 	err := forEachField(data, func(f field) error {
 		switch f.num {
 		case 1:
-			return f.str(&c.Name)
+			return d.str(f, &c.Name)
 		case 2:
 			return f.int64(&c.Order)
 		case 100:
@@ -324,8 +317,7 @@ func (d *decoder) category(data []byte) (Category, error) {
 		case 9000:
 			return mapEntry(d, f, &c.Meta)
 		}
-		c.Unknown = append(c.Unknown, f.raw...)
-		return nil
+		return d.keep(&c.Unknown, f)
 	})
 	return c, err
 }
@@ -344,14 +336,13 @@ func (d *decoder) history(data []byte) (History, error) {
 	err := forEachField(data, func(f field) error {
 		switch f.num {
 		case 1:
-			return f.str(&h.URL)
+			return d.str(f, &h.URL)
 		case 2:
 			return f.int64(&h.LastRead)
 		case 3:
 			return f.int64(&h.ReadDuration)
 		}
-		h.Unknown = append(h.Unknown, f.raw...)
-		return nil
+		return d.keep(&h.Unknown, f)
 	})
 	return h, err
 }
@@ -369,12 +360,11 @@ func (d *decoder) source(data []byte) (Source, error) {
 	err := forEachField(data, func(f field) error {
 		switch f.num {
 		case 1:
-			return f.str(&s.Name)
+			return d.str(f, &s.Name)
 		case 2:
 			return f.int64(&s.SourceID)
 		}
-		s.Unknown = append(s.Unknown, f.raw...)
-		return nil
+		return d.keep(&s.Unknown, f)
 	})
 	return s, err
 }
