@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -65,12 +66,21 @@ func serve() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// Handlers hold serving for reading, and shutdown takes it for
+	// writing, so the server is closed only once no handler runs or ever
+	// will again.
+	var serving sync.RWMutex
+	h := srv.Handler()
 	// No ReadTimeout or WriteTimeout: backup uploads and downloads may
 	// rightly take long, and event streams stay open. JSON bodies get
 	// their own read deadline in the API.
 	hs := &http.Server{
-		Addr:              *addr,
-		Handler:           srv.Handler(),
+		Addr: *addr,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			serving.RLock()
+			defer serving.RUnlock()
+			h.ServeHTTP(w, r)
+		}),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    64 << 10,
@@ -87,7 +97,24 @@ func serve() error {
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := hs.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	err = hs.Shutdown(shutdownCtx)
+	if err != nil {
+		// Requests still running get their connections closed, which ends
+		// their contexts, and a little longer to return before the
+		// database closes under them.
+		hs.Close()
+	}
+	drained := make(chan struct{})
+	go func() {
+		serving.Lock()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+	case <-time.After(5 * time.Second):
+		slog.Warn("closing with requests still running")
+	}
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
