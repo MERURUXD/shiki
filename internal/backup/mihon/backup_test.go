@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"runtime"
 	"testing"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -165,6 +166,49 @@ func TestDecodeEnforcesSizeLimit(t *testing.T) {
 	zw.Close()
 	if _, err := Decode(&gz, 1<<16); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("Decode = %v, want ErrTooLarge", err)
+	}
+}
+
+// TestDecodeBoundsDecodedMemory feeds a million near-empty manga: 5 MiB on
+// the wire, well inside the size limit, but hundreds of MiB once each is a
+// struct. Decode must refuse it without building them all.
+func TestDecodeBoundsDecodedMemory(t *testing.T) {
+	one := raw(nil).msg(1, raw(nil).str(2, "a"))
+	bomb := bytes.Repeat(one, 1<<20)
+	const limit = 16 << 20
+	if len(bomb) > limit {
+		t.Fatalf("bomb of %d bytes exceeds the size limit itself", len(bomb))
+	}
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	_, err := Decode(bytes.NewReader(bomb), limit)
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("Decode = %v, want ErrTooLarge", err)
+	}
+	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 8*limit {
+		t.Fatalf("allocated %d MiB before refusing", alloc>>20)
+	}
+
+	// A packed run of one-byte category ids grows eightfold as []int64.
+	packed := raw(nil).str(2, "a")
+	packed = protowire.AppendTag(packed, 17, protowire.BytesType)
+	packed = protowire.AppendBytes(packed, make([]byte, 4<<20))
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	_, err = Decode(bytes.NewReader(raw(nil).msg(1, packed)), limit)
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("packed ids: Decode = %v, want ErrTooLarge", err)
+	}
+	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 4*limit {
+		t.Fatalf("packed ids: allocated %d MiB before refusing", alloc>>20)
+	}
+
+	// The budget leaves room for an ordinary backup.
+	if _, err := Decode(bytes.NewReader(bytes.Repeat(one, 1000)), limit); err != nil {
+		t.Fatal(err)
 	}
 }
 

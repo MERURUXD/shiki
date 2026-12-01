@@ -1,9 +1,11 @@
 package mihon
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"slices"
+	"unsafe"
 
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -97,10 +99,16 @@ func (f field) float32(dst *float32) error {
 	return nil
 }
 
-// int64s appends a repeated integer field in packed or unpacked form.
-func (f field) int64s(dst *[]int64) error {
+// int64s appends a repeated integer field in packed or unpacked form,
+// charging d for each value before it is stored: a packed run of one-byte
+// values grows eightfold.
+func (f field) int64s(d *decoder, dst *[]int64) error {
+	const cost = 2 * 8 // twice the value, for slice growth
 	switch f.typ {
 	case protowire.VarintType:
+		if err := d.charge(cost); err != nil {
+			return err
+		}
 		*dst = append(*dst, int64(f.u))
 		return nil
 	case protowire.BytesType:
@@ -110,6 +118,9 @@ func (f field) int64s(dst *[]int64) error {
 			if n < 0 {
 				return fmt.Errorf("field %d: %w", f.num, protowire.ParseError(n))
 			}
+			if err := d.charge(cost); err != nil {
+				return err
+			}
 			*dst = append(*dst, int64(v))
 			b = b[n:]
 		}
@@ -118,12 +129,36 @@ func (f field) int64s(dst *[]int64) error {
 	return fmt.Errorf("field %d: wire type %d for repeated integer", f.num, f.typ)
 }
 
-// message decodes an embedded message and appends it to dst.
-func message[T any](f field, dst *[]T, decode func([]byte) (T, error)) error {
+// decoder tracks how much memory a backup being decoded may still take
+// beyond its own bytes, which bound the strings and kept raw fields.
+type decoder struct{ left int64 }
+
+func (d *decoder) charge(n uintptr) error {
+	d.left -= int64(n)
+	if d.left < 0 {
+		return ErrTooLarge
+	}
+	return nil
+}
+
+// mapEntryCost approximates one map<string,string> entry: two string
+// headers plus the map's per-entry overhead.
+const mapEntryCost = 80
+
+// message decodes an embedded message and appends it to dst. Each element
+// is charged twice its size, since append grows slices by doubling.
+func message[T any](d *decoder, f field, dst *[]T, decode func([]byte) (T, error)) error {
 	if err := f.want(protowire.BytesType); err != nil {
 		return err
 	}
+	var zero T
+	if err := d.charge(2 * unsafe.Sizeof(zero)); err != nil {
+		return err
+	}
 	v, err := decode(f.b)
+	if errors.Is(err, ErrTooLarge) {
+		return err
+	}
 	if err != nil {
 		return fmt.Errorf("field %d: %w", f.num, err)
 	}
@@ -132,8 +167,11 @@ func message[T any](f field, dst *[]T, decode func([]byte) (T, error)) error {
 }
 
 // mapEntry decodes one entry of a map<string,string>.
-func mapEntry(f field, dst *map[string]string) error {
+func mapEntry(d *decoder, f field, dst *map[string]string) error {
 	if err := f.want(protowire.BytesType); err != nil {
+		return err
+	}
+	if err := d.charge(mapEntryCost); err != nil {
 		return err
 	}
 	var k, v string
