@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/MERURUXD/shiki/internal/backup/mihon"
 	"github.com/MERURUXD/shiki/internal/model"
@@ -205,6 +206,23 @@ func TestRoundTripKeepsEverything(t *testing.T) {
 	}
 	if names[copyID] != "拷贝漫画" || names[unnamedSrc] != "Mihon 42" {
 		t.Errorf("sources = %v", got.Sources)
+	}
+}
+
+// TestImportCapsSourceNames: a backup names the foreign sources every user
+// sees, so the name is cut short and stripped of control characters.
+func TestImportCapsSourceNames(t *testing.T) {
+	e := newEnv(t)
+	b := fictionalBackup()
+	b.Sources[1].Name = " 再\x00漫画" + strings.Repeat("长", 1<<20)
+	e.mustImport(t, e.alice, b)
+	for _, s := range e.mustExport(t, e.alice).Sources {
+		if s.SourceID != zaiID {
+			continue
+		}
+		if n := utf8.RuneCountInString(s.Name); n != maxSourceName || !strings.HasPrefix(s.Name, "再漫画长") {
+			t.Fatalf("stored name of %d runes starting %q", n, s.Name[:min(len(s.Name), 16)])
+		}
 	}
 }
 

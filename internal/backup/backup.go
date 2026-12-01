@@ -10,7 +10,10 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/MERURUXD/shiki/internal/backup/mihon"
 	"github.com/MERURUXD/shiki/internal/model"
@@ -121,9 +124,30 @@ func Import(ctx context.Context, db *store.DB, uid model.UserID, b *mihon.Backup
 func sourceNames(b *mihon.Backup) map[int64]string {
 	names := map[int64]string{}
 	for _, s := range b.Sources {
-		names[s.SourceID] = s.Name
+		names[s.SourceID] = sourceName(s.Name)
 	}
 	return names
+}
+
+// maxSourceName caps, in characters, a source name taken from a backup.
+// The name labels a foreign source that every user sees.
+const maxSourceName = 100
+
+// sourceName cleans a source name from a backup: control characters and
+// invalid bytes go, and the rest is cut to maxSourceName characters.
+func sourceName(name string) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range strings.TrimSpace(name) {
+		if n == maxSourceName {
+			break
+		}
+		if r != utf8.RuneError && !unicode.IsControl(r) {
+			b.WriteRune(r)
+			n++
+		}
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func globalMeta(kv map[string]string) map[model.MetaKey]string {
