@@ -135,11 +135,19 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) error {
 	if err != nil && !errors.Is(err, model.ErrNotFound) {
 		return err
 	}
-	if hash == "" {
-		auth.VerifyPassword(dummyHash(), c.Password)
-		return &httpError{http.StatusUnauthorized, api.CodeUnauthorized, "wrong name or password"}
+	// Unknown names, and accounts without a password (the embedded-mode
+	// local user, when its data directory is served standalone), still
+	// pay for a check against a dummy hash so they cannot be told apart,
+	// but can never succeed.
+	known := hash != ""
+	if !known {
+		hash = dummyHash()
 	}
-	if !auth.VerifyPassword(hash, c.Password) {
+	ok, err := s.checkPassword(r, hash, c.Password, known)
+	if err != nil {
+		return err
+	}
+	if !ok {
 		return &httpError{http.StatusUnauthorized, api.CodeUnauthorized, "wrong name or password"}
 	}
 	return s.startSession(w, r, u)
@@ -211,7 +219,11 @@ func (s *server) setOwnPassword(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if !auth.VerifyPassword(hash, req.CurrentPassword) {
+	ok, err := s.checkPassword(r, hash, req.CurrentPassword, hash != "")
+	if err != nil {
+		return err
+	}
+	if !ok {
 		return &httpError{http.StatusForbidden, api.CodeForbidden, "current password is wrong"}
 	}
 	return s.setPassword(w, r, u.ID, req.Password)

@@ -34,6 +34,9 @@ const (
 	// CodeUpstream: a source site, its plugin or a plugin repository
 	// failed; the message says which and how.
 	CodeUpstream = "upstream"
+	// CodeTooManyRequests: too many failed logins from this address, or
+	// the server is busy checking passwords; Retry-After says when to try.
+	CodeTooManyRequests = "too_many_requests"
 )
 
 // ServerInfo is served without authentication so a client can decide how

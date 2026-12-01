@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/internal/model"
@@ -13,6 +15,8 @@ import (
 )
 
 const maxJSONBody = 1 << 20
+
+var jsonBodyTimeout = 30 * time.Second
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -49,9 +53,12 @@ func (s *server) handle(fn func(http.ResponseWriter, *http.Request) error) http.
 		}
 		var he *httpError
 		var mbe *http.MaxBytesError
+		var tmr *tooManyRequests
 		switch {
 		case errors.As(err, &he):
 			writeError(w, he.status, he.code, he.msg)
+		case errors.As(err, &tmr):
+			tmr.write(w)
 		case errors.As(err, &mbe):
 			writeError(w, http.StatusRequestEntityTooLarge, api.CodeTooLarge, "request body too large")
 		case errors.Is(err, model.ErrNotFound):
@@ -75,13 +82,31 @@ func (s *server) handle(fn func(http.ResponseWriter, *http.Request) error) http.
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, v any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxJSONBody))
+	// A JSON body is small; a client trickling it in is holding the
+	// connection, not uploading. The whole body, including anything after
+	// the JSON value, is read under a deadline. Once it is all in, the
+	// deadline is lifted: net/http keeps reading in the background to
+	// notice a client leaving, and a deadline firing there would cancel the
+	// request. If it is not all in, the deadline stays, so net/http gives
+	// up draining the rest and closes the connection. Without a network
+	// connection underneath (in-process transport) there is no deadline.
+	body := http.MaxBytesReader(w, r.Body, maxJSONBody)
+	dec := json.NewDecoder(body)
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
-		var mbe *http.MaxBytesError
-		if errors.As(err, &mbe) {
-			return err
-		}
+	rc := http.NewResponseController(w)
+	deadline := rc.SetReadDeadline(time.Now().Add(jsonBodyTimeout)) == nil
+	err := dec.Decode(v)
+	if err == nil {
+		_, err = io.Copy(io.Discard, body)
+	}
+	if err == nil && deadline {
+		err = rc.SetReadDeadline(time.Time{})
+	}
+	var mbe *http.MaxBytesError
+	switch {
+	case errors.As(err, &mbe):
+		return err
+	case err != nil:
 		return badRequest("bad JSON body: %v", err)
 	}
 	return nil

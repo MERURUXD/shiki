@@ -53,6 +53,8 @@ type server struct {
 	log  *slog.Logger
 	jobs *jobs.Manager
 	bus  *events.Bus
+	// logins throttles password checks; see loginlimit.go.
+	logins *loginLimiter
 	// downloader orders pauses and resumes with their events, so the last
 	// event tells the state.
 	downloader sync.Mutex
@@ -84,7 +86,8 @@ func New(cfg Config) *Handler {
 	if cfg.RefreshTTL == 0 {
 		cfg.RefreshTTL = 30 * 24 * time.Hour
 	}
-	s := &server{Config: cfg, log: cfg.Log, jobs: jobs.NewManager(), bus: events.NewBus()}
+	s := &server{Config: cfg, log: cfg.Log, jobs: jobs.NewManager(), bus: events.NewBus(),
+		logins: newLoginLimiter()}
 	if s.log == nil {
 		s.log = slog.Default()
 	}
