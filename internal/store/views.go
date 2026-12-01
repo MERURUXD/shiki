@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -409,4 +410,35 @@ func (db *DB) ClearHistory(ctx context.Context, uid model.UserID, c HistoryClear
 		return err
 	})
 	return int(n), err
+}
+
+// ChaptersOf lists the chapters of each manga with the user's state on
+// them, manga in the order given, each manga's chapters in source order.
+// Unknown manga are left out.
+func (db *DB) ChaptersOf(ctx context.Context, uid model.UserID, manga []model.MangaID) ([]model.Chapter, map[model.ChapterID]model.ChapterState, error) {
+	var chs []model.Chapter
+	states := map[model.ChapterID]model.ChapterState{}
+	err := db.readTx(ctx, func(tx *sql.Tx) error {
+		chs = nil
+		clear(states)
+		seen := map[model.MangaID]bool{}
+		for _, id := range manga {
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			list, err := listChapters(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			st, err := chapterStates(ctx, tx, uid, id)
+			if err != nil {
+				return err
+			}
+			chs = append(chs, list...)
+			maps.Copy(states, st)
+		}
+		return nil
+	})
+	return chs, states, err
 }

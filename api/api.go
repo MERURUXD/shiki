@@ -322,6 +322,20 @@ type MangaSummariesRequest struct {
 	IDs []int64 `json:"ids"`
 }
 
+// MangaIDs names manga for a batch: library removal, chapter listing.
+type MangaIDs struct {
+	IDs []int64 `json:"ids"`
+}
+
+// ChangeCategories puts every manga (all in the caller's library) into
+// the categories in Add and takes it out of those in Remove, all or
+// nothing.
+type ChangeCategories struct {
+	MangaIDs []int64 `json:"mangaIds"`
+	Add      []int64 `json:"add,omitempty"`
+	Remove   []int64 `json:"remove,omitempty"`
+}
+
 type Library struct {
 	Categories []Category     `json:"categories"`
 	Entries    []LibraryEntry `json:"entries"`

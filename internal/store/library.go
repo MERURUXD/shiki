@@ -3,8 +3,10 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -232,6 +234,52 @@ func (db *DB) ReorderCategories(ctx context.Context, uid model.UserID, ids []mod
 			}
 			if err := requireAffected(res); err != nil {
 				return fmt.Errorf("%w: category %d", model.ErrInvalid, id)
+			}
+		}
+		return nil
+	})
+}
+
+// ChangeMangaCategories puts every manga into the categories add and takes
+// it out of those in remove, all or nothing. The manga must be in the
+// user's library and the categories the user's.
+func (db *DB) ChangeMangaCategories(ctx context.Context, uid model.UserID, manga []model.MangaID, add, remove []model.CategoryID) error {
+	return db.tx(ctx, func(tx *sql.Tx) error {
+		list, err := json.Marshal(manga)
+		if err != nil {
+			return err
+		}
+		var missing int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM (SELECT DISTINCT value FROM json_each(?2))
+			WHERE value NOT IN (SELECT manga_id FROM library_entry WHERE user_id = ?1)`, uid, string(list)).Scan(&missing); err != nil {
+			return err
+		}
+		if missing > 0 {
+			return fmt.Errorf("%w: %d of the manga are not in the library", model.ErrNotFound, missing)
+		}
+		// Removal from a category not the user's would touch nothing and
+		// pass unnoticed; check both lists before changing anything.
+		cats, err := json.Marshal(append(slices.Clone(add), remove...))
+		if err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM (SELECT DISTINCT value FROM json_each(?2))
+			WHERE value NOT IN (SELECT id FROM category WHERE user_id = ?1)`, uid, string(cats)).Scan(&missing); err != nil {
+			return err
+		}
+		if missing > 0 {
+			return fmt.Errorf("%w: %d of the categories are not the user's", model.ErrNotFound, missing)
+		}
+		for _, c := range remove {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM category_manga WHERE user_id = ?1 AND category_id = ?2
+				AND manga_id IN (SELECT value FROM json_each(?3))`, uid, c, string(list)); err != nil {
+				return err
+			}
+		}
+		for _, c := range add {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO category_manga (user_id, category_id, manga_id)
+				SELECT ?1, ?2, value FROM json_each(?3) WHERE true ON CONFLICT DO NOTHING`, uid, c, string(list)); err != nil {
+				return err
 			}
 		}
 		return nil

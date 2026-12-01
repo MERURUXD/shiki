@@ -1,0 +1,91 @@
+package client_test
+
+import (
+	"context"
+	"slices"
+	"testing"
+
+	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/client"
+)
+
+// TestLibraryBatches: bulk category changes are all or nothing, chapters
+// of several manga come in one call, and many manga leave the library at
+// once.
+func TestLibraryBatches(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newServer(t, true)
+	c := client.NewInProcess(s.Handler())
+	if j := waitJob(t, c, must[api.Job](t)(c.ImportBackup(ctx, fictionalBackup(t)))); j.State != api.JobSucceeded {
+		t.Fatalf("import = %+v", j)
+	}
+	lib := must[api.Library](t)(c.Library(ctx))
+	a, b := lib.Entries[0].Manga.ID, lib.Entries[1].Manga.ID
+	one := must[api.Category](t)(c.CreateCategory(ctx, "一"))
+	two := must[api.Category](t)(c.CreateCategory(ctx, "二"))
+	catsOf := func(id int64) []int64 {
+		t.Helper()
+		return must[api.MangaDetail](t)(c.Manga(ctx, id)).Categories
+	}
+	base := catsOf(b) // the backup put b in a category already
+
+	if err := c.ChangeCategories(ctx, api.ChangeCategories{MangaIDs: []int64{a, b}, Add: []int64{one.ID, two.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ChangeCategories(ctx, api.ChangeCategories{MangaIDs: []int64{a}, Remove: []int64{one.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := catsOf(a); !slices.Equal(got, []int64{two.ID}) {
+		t.Fatalf("a's categories = %v", got)
+	}
+	if got := catsOf(b); !slices.Equal(got, append(slices.Clone(base), one.ID, two.ID)) {
+		t.Fatalf("b's categories = %v, had %v", got, base)
+	}
+	for name, ch := range map[string]api.ChangeCategories{
+		"manga not in the library":  {MangaIDs: []int64{a, 999_999}, Add: []int64{one.ID}},
+		"unknown category":          {MangaIDs: []int64{a}, Add: []int64{one.ID, 999_999}},
+		"unknown category to leave": {MangaIDs: []int64{a}, Remove: []int64{two.ID, 999_999}},
+	} {
+		if err := c.ChangeCategories(ctx, ch); !client.IsCode(err, api.CodeNotFound) {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := catsOf(a); !slices.Equal(got, []int64{two.ID}) {
+			t.Fatalf("%s changed a's categories: %v", name, got)
+		}
+	}
+	// Leaving a category the manga is not in is fine.
+	if err := c.ChangeCategories(ctx, api.ChangeCategories{MangaIDs: []int64{a}, Remove: []int64{one.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ChangeCategories(ctx, api.ChangeCategories{Add: []int64{one.ID}}); !client.IsCode(err, api.CodeInvalid) {
+		t.Fatalf("no manga: %v", err)
+	}
+
+	chs := must[[]api.Chapter](t)(c.ChaptersOf(ctx, b, a, 999_999, b))
+	if len(chs) != 6 || chs[0].MangaID != b || chs[3].MangaID != a {
+		t.Fatalf("chapters = %+v", chs)
+	}
+	read := 0
+	for _, ch := range chs {
+		if ch.State.Read {
+			read++
+		}
+	}
+	if read != 2 {
+		t.Fatalf("%d read chapters, want the backup's 2", read)
+	}
+
+	if err := c.RemoveManyFromLibrary(ctx, a, b); err != nil {
+		t.Fatal(err)
+	}
+	if lib := must[api.Library](t)(c.Library(ctx)); len(lib.Entries) != 0 {
+		t.Fatalf("library = %+v", lib.Entries)
+	}
+	if err := c.RemoveManyFromLibrary(ctx); !client.IsCode(err, api.CodeInvalid) {
+		t.Fatalf("removing nothing: %v", err)
+	}
+	// Reading state stays.
+	if chs := must[[]api.Chapter](t)(c.ChaptersOf(ctx, a)); !chs[len(chs)-1].State.Read && !chs[0].State.Read {
+		t.Fatal("reading state lost with the library entry")
+	}
+}

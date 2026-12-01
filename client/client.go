@@ -331,6 +331,28 @@ func (c *Client) SetMangaCategories(ctx context.Context, manga int64, categories
 	return c.call(ctx, "PUT", fmt.Sprintf("/api/v1/library/%d/categories", manga), jsonBody(api.SetCategories{CategoryIDs: categories}), nil)
 }
 
+// RemoveManyFromLibrary takes the manga out of the library, keeping their
+// reading state.
+func (c *Client) RemoveManyFromLibrary(ctx context.Context, manga ...int64) error {
+	return c.call(ctx, "POST", "/api/v1/library/delete", jsonBody(api.MangaIDs{IDs: manga}), nil)
+}
+
+// ChangeCategories adds library manga to categories and takes them out of
+// others, all or nothing.
+func (c *Client) ChangeCategories(ctx context.Context, ch api.ChangeCategories) error {
+	return c.call(ctx, "POST", "/api/v1/library/categories", jsonBody(ch), nil)
+}
+
+// ChaptersOf lists the chapters of several manga with the caller's state,
+// without meta.
+func (c *Client) ChaptersOf(ctx context.Context, manga ...int64) ([]api.Chapter, error) {
+	if manga == nil {
+		manga = []int64{}
+	}
+	var v []api.Chapter
+	return v, c.call(ctx, "POST", "/api/v1/chapters/of", jsonBody(api.MangaIDs{IDs: manga}), &v)
+}
+
 func (c *Client) Categories(ctx context.Context) ([]api.Category, error) {
 	var v []api.Category
 	return v, c.get(ctx, "/api/v1/categories", &v)

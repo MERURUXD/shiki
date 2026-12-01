@@ -23,6 +23,8 @@ func (s *server) libraryRoutes(user route) {
 	user("PUT /api/v1/library/{manga}", s.addToLibrary)
 	user("DELETE /api/v1/library/{manga}", s.removeFromLibrary)
 	user("PUT /api/v1/library/{manga}/categories", s.setMangaCategories)
+	user("POST /api/v1/library/delete", s.removeManyFromLibrary)
+	user("POST /api/v1/library/categories", s.changeCategories)
 
 	user("GET /api/v1/categories", s.categories)
 	user("POST /api/v1/categories", s.createCategory)
@@ -33,6 +35,7 @@ func (s *server) libraryRoutes(user route) {
 	user("GET /api/v1/manga/{id}", s.manga)
 	user("POST /api/v1/manga/summaries", s.mangaSummaries)
 	user("PATCH /api/v1/chapters/state", s.patchChapters)
+	user("POST /api/v1/chapters/of", s.chaptersOf)
 	user("GET /api/v1/history", s.history)
 	user("POST /api/v1/history/delete", s.deleteHistory)
 
@@ -146,6 +149,69 @@ func (s *server) setMangaCategories(w http.ResponseWriter, r *http.Request) erro
 	}
 	s.changed(uid, []model.MangaID{model.MangaID(id)}, api.EventLibrary)
 	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+// maxChaptersOf bounds the manga one chapter listing covers; their
+// chapters may number a hundred times more.
+const maxChaptersOf = 1000
+
+func (s *server) removeManyFromLibrary(w http.ResponseWriter, r *http.Request) error {
+	var req api.MangaIDs
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	if len(req.IDs) == 0 || len(req.IDs) > maxBatch {
+		return badRequest("ids must list 1 to %d manga", maxBatch)
+	}
+	uid, manga := currentUser(r).ID, typed[model.MangaID](req.IDs)
+	if err := s.DB.RemoveFromLibrary(r.Context(), uid, manga...); err != nil {
+		return err
+	}
+	s.changed(uid, manga, api.EventLibrary)
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *server) changeCategories(w http.ResponseWriter, r *http.Request) error {
+	var req api.ChangeCategories
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	if len(req.MangaIDs) == 0 || len(req.MangaIDs) > maxBatch || len(req.Add)+len(req.Remove) > maxBatch {
+		return badRequest("mangaIds must list 1 to %d manga, add and remove at most %d categories", maxBatch, maxBatch)
+	}
+	uid, manga := currentUser(r).ID, typed[model.MangaID](req.MangaIDs)
+	if err := s.DB.ChangeMangaCategories(r.Context(), uid, manga,
+		typed[model.CategoryID](req.Add), typed[model.CategoryID](req.Remove)); err != nil {
+		return err
+	}
+	s.changed(uid, manga, api.EventLibrary)
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+// chaptersOf lists the chapters of several manga with the caller's state,
+// for bulk actions (mark read, download unread); manga in the order
+// asked, chapters in source order, without meta. Unknown manga are left
+// out.
+func (s *server) chaptersOf(w http.ResponseWriter, r *http.Request) error {
+	var req api.MangaIDs
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	if len(req.IDs) > maxChaptersOf {
+		return badRequest("ids must list at most %d manga", maxChaptersOf)
+	}
+	chs, states, err := s.DB.ChaptersOf(r.Context(), currentUser(r).ID, typed[model.MangaID](req.IDs))
+	if err != nil {
+		return err
+	}
+	out := make([]api.Chapter, len(chs))
+	for i, c := range chs {
+		out[i] = toAPIChapter(c, states[c.ID])
+	}
+	writeJSON(w, http.StatusOK, out)
 	return nil
 }
 

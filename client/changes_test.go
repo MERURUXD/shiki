@@ -70,6 +70,9 @@ func TestChangeEvents(t *testing.T) {
 		}, api.EventLibrary, nil},
 		{"reorder categories", func() error { return reader.ReorderCategories(ctx, []int64{cat.ID}) }, api.EventLibrary, nil},
 		{"set categories", func() error { return reader.SetMangaCategories(ctx, manga, []int64{cat.ID}) }, api.EventLibrary, []int64{manga}},
+		{"change categories", func() error {
+			return reader.ChangeCategories(ctx, api.ChangeCategories{MangaIDs: []int64{manga}, Remove: []int64{cat.ID}})
+		}, api.EventLibrary, []int64{manga}},
 		{"read a chapter", func() error {
 			return reader.PatchChapters(ctx, api.PatchChapters{ChapterIDs: []int64{chapters[0].ID}, Read: ptr(true), ReadAt: &at})
 		}, api.EventManga, []int64{manga}},
@@ -85,6 +88,8 @@ func TestChangeEvents(t *testing.T) {
 		{"delete meta", func() error { return reader.DeleteMeta(ctx, api.MetaKey{Scope: "global", Key: "k"}) }, api.EventMeta, nil},
 		{"delete category", func() error { return reader.DeleteCategory(ctx, cat.ID) }, api.EventLibrary, nil},
 		{"remove from library", func() error { return reader.RemoveFromLibrary(ctx, manga) }, api.EventLibrary, []int64{manga}},
+		{"add again", func() error { return reader.AddToLibrary(ctx, manga) }, api.EventLibrary, []int64{manga}},
+		{"remove many", func() error { return reader.RemoveManyFromLibrary(ctx, manga) }, api.EventLibrary, []int64{manga}},
 		// No longer followed: the reader is not told of a refresh.
 		{"refresh unfollowed", func() error { _, err := reader.RefreshManga(ctx, manga); return err }, "", nil},
 	}
