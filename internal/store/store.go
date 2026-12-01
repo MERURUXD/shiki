@@ -27,13 +27,17 @@ var migrationFS embed.FS
 // ErrSchemaTooNew means the database was written by a newer Shiki.
 var ErrSchemaTooNew = errors.New("store: database schema is newer than this build")
 
+// ErrNotShiki means the file is a database of some other program.
+var ErrNotShiki = errors.New("store: database was not made by Shiki")
+
 type DB struct {
 	w *sql.DB
 	r *sql.DB
 }
 
 // Open opens or creates the database at path and applies pending
-// migrations. A file that is not a valid database is left untouched.
+// migrations. A file that is not a valid database, or is another
+// program's, is left untouched.
 func Open(ctx context.Context, path string) (*DB, error) {
 	w, err := sql.Open(driverName, dsn(path, false))
 	if err != nil {
@@ -42,6 +46,10 @@ func Open(ctx context.Context, path string) (*DB, error) {
 	w.SetMaxOpenConns(1)
 	w.SetConnMaxIdleTime(0)
 	db := &DB{w: w}
+	if err := db.checkOwn(ctx); err != nil {
+		w.Close()
+		return nil, fmt.Errorf("store: open %s: %w", path, err)
+	}
 	if err := db.enableWAL(ctx); err != nil {
 		w.Close()
 		return nil, fmt.Errorf("store: open %s: %w", path, err)
@@ -122,6 +130,21 @@ func loadMigrations() ([]migration, error) {
 }
 
 // enableWAL switches the database to WAL, which then sticks to the file.
+// checkOwn refuses a database that has tables but none of Shiki's
+// migration record. Migrations create that record before anything else.
+func (db *DB) checkOwn(ctx context.Context) error {
+	var tables, own int
+	err := db.w.QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE name = 'schema_migrations')
+		FROM sqlite_master WHERE type = 'table' AND substr(name, 1, 7) != 'sqlite_'`).Scan(&tables, &own)
+	switch {
+	case err != nil:
+		return err
+	case tables > 0 && own == 0:
+		return ErrNotShiki
+	}
+	return nil
+}
+
 // The switch needs an exclusive lock and SQLite fails it with BUSY at once
 // rather than waiting out busy_timeout, so two processes creating the
 // same database together would race; retry for as long as busy_timeout

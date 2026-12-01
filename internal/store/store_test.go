@@ -135,6 +135,38 @@ func TestOpenLeavesInvalidFileUntouched(t *testing.T) {
 	}
 }
 
+// TestOpenLeavesOtherDatabasesUntouched: a valid SQLite database of some
+// other program is refused and not migrated into.
+func TestOpenLeavesOtherDatabasesUntouched(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "other.db")
+	other, err := sql.Open(driverName, "file:"+filepath.ToSlash(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.ExecContext(ctx, `CREATE TABLE notes (body TEXT); INSERT INTO notes VALUES ('keep me')`); err != nil {
+		t.Fatal(err)
+	}
+	other.Close()
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if db, err := Open(ctx, path); !errors.Is(err, ErrNotShiki) {
+		if err == nil {
+			db.Close()
+		}
+		t.Fatalf("Open = %v, want ErrNotShiki", err)
+	}
+	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, before) {
+		t.Fatalf("Open changed another program's database (%v)", err)
+	}
+	if _, err := os.Stat(path + "-wal"); !os.IsNotExist(err) {
+		t.Fatalf("Open left a WAL file: %v", err)
+	}
+}
+
 func TestMigrationFilesAreSequential(t *testing.T) {
 	if _, err := loadMigrations(); err != nil {
 		t.Fatal(err)
