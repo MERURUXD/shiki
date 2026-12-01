@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/backup"
 	"github.com/MERURUXD/shiki/internal/backup/mihon"
 	"github.com/MERURUXD/shiki/internal/jobs"
+	"github.com/MERURUXD/shiki/internal/model"
 )
 
 // Backup size limits: the upload as sent, and the protobuf once
@@ -60,12 +62,37 @@ func (s *server) validateBackup(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	out := api.BackupValidation{MissingSources: make([]api.MissingSource, len(missing))}
+	out := api.BackupValidation{MissingSources: make([]api.MissingSource, len(missing)), MissingTrackers: []api.MissingTracker{}}
 	for i, m := range missing {
 		out.MissingSources[i] = api.MissingSource{MihonID: m.MihonID, Name: m.Name, MangaCount: m.MangaCount}
 	}
+	if s.Tracking != nil {
+		if out.MissingTrackers, err = s.missingTrackers(r.Context(), currentUser(r).ID, b); err != nil {
+			return err
+		}
+	}
 	writeJSON(w, http.StatusOK, out)
 	return nil
+}
+
+// missingTrackers lists the trackers with entries in the backup that the
+// user cannot sync to now.
+func (s *server) missingTrackers(ctx context.Context, uid model.UserID, b *mihon.Backup) ([]api.MissingTracker, error) {
+	ids, err := backup.Trackers(b)
+	if err != nil {
+		return nil, badRequest("not a readable backup: %v", err)
+	}
+	states, err := s.Tracking.Trackers(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	out := []api.MissingTracker{}
+	for _, st := range states {
+		if slices.Contains(ids, st.ID) && (!st.LoggedIn || st.Expired) {
+			out = append(out, api.MissingTracker{ID: int64(st.ID), Name: st.Name})
+		}
+	}
+	return out, nil
 }
 
 // importBackup decodes the upload before answering, so a bad file fails the

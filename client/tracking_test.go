@@ -1,6 +1,7 @@
 package client_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/client"
+	"github.com/MERURUXD/shiki/internal/backup/mihon"
 	"github.com/MERURUXD/shiki/internal/httpapi"
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/settings"
@@ -75,7 +77,27 @@ func testTracking(t *testing.T, tcp bool) {
 	if _, err := reader.BindTrack(ctx, manga, api.TrackBind{TrackerID: 2, RemoteID: 1001}); !client.IsCode(err, api.CodeInvalid) {
 		t.Fatalf("bind before login: %v", err)
 	}
+	// A backup's tracking entries: AniList and Bangumi are supported, MAL
+	// is not and is never reported.
+	var entries []byte
+	for _, e := range []mihon.Tracking{{SyncID: 2, MediaID: 1001}, {SyncID: 5, MediaID: 2001}, {SyncID: 1, MediaID: 3001}} {
+		entries = mihon.AppendTracking(entries, e)
+	}
+	var file bytes.Buffer
+	if err := mihon.Encode(&file, &mihon.Backup{Manga: []mihon.Manga{{Source: 42, URL: "/m", Title: "Fictional Moon", Unknown: entries}}}); err != nil {
+		t.Fatal(err)
+	}
+	missingTrackers := func() []api.MissingTracker {
+		t.Helper()
+		return must[api.BackupValidation](t)(reader.ValidateBackup(ctx, file.Bytes())).MissingTrackers
+	}
+	if got := missingTrackers(); len(got) != 2 || got[0].ID != 2 || got[1].ID != 5 || got[0].Name == "" {
+		t.Fatalf("missing trackers before login = %+v", got)
+	}
 	tr := must[api.Tracker](t)(reader.LoginTracker(ctx, 2, api.TrackerLogin{Token: "al-token"}))
+	if got := missingTrackers(); len(got) != 1 || got[0].ID != 5 {
+		t.Fatalf("missing trackers after AniList login = %+v", got)
+	}
 	if raw, _ := json.Marshal(tr); !tr.LoggedIn || strings.Contains(string(raw), "al-token") {
 		t.Fatalf("login reply %s", raw)
 	}

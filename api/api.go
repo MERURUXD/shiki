@@ -645,6 +645,16 @@ type MissingSource struct {
 
 type BackupValidation struct {
 	MissingSources []MissingSource `json:"missingSources"`
+	// MissingTrackers are trackers the backup has entries for that the
+	// caller is not logged in to (or whose login expired). The entries
+	// still import; they sync once the caller logs in. Trackers Shiki does
+	// not support are not listed: their entries are kept as they are.
+	MissingTrackers []MissingTracker `json:"missingTrackers"`
+}
+
+type MissingTracker struct {
+	ID   int64  `json:"id"` // Mihon's tracker id
+	Name string `json:"name"`
 }
 
 type ImportFailure struct {

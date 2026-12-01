@@ -1,6 +1,8 @@
 package backup
 
 import (
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/backup/mihon"
@@ -31,6 +33,22 @@ func splitTracks(unknown []byte) ([]store.ImportTrack, []byte, error) {
 		out[i] = store.ImportTrack{Track: fromEntry(e), Backup: e.Raw}
 	}
 	return out, rest, nil
+}
+
+// Trackers lists the supported trackers the backup has entries for, which
+// become track records once the user is logged in to them.
+func Trackers(b *mihon.Backup) ([]model.TrackerID, error) {
+	seen := map[model.TrackerID]bool{}
+	for _, m := range b.Manga {
+		tracks, _, err := splitTracks(m.Unknown)
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range tracks {
+			seen[t.Track.Tracker] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(seen)), nil
 }
 
 // joinTracks puts the user's track records back among a manga's unknown
