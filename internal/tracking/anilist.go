@@ -79,10 +79,14 @@ func (a *aniList) AuthURL() string {
 }
 
 // gql runs one GraphQL request; AniList reports a bad token as a 400 with
-// "Invalid token", which counts as expired.
+// "Invalid token", which counts as expired. A GraphQL error fails the
+// request even in a 200 reply, whose data is then null or partial.
 func (a *aniList) gql(ctx context.Context, token, query string, vars map[string]any, out any) error {
 	var reply struct {
-		Data json.RawMessage `json:"data"`
+		Data   json.RawMessage `json:"data"`
+		Errors []struct {
+			Status int `json:"status"`
+		} `json:"errors"`
 	}
 	err := call(ctx, a.c.HTTP, "AniList", a.c.UA, http.MethodPost, a.c.APIURL, token, "application/json",
 		jsonBody(map[string]any{"query": query, "variables": vars}), &reply)
@@ -92,6 +96,9 @@ func (a *aniList) gql(ctx context.Context, token, query string, vars map[string]
 	}
 	if err != nil {
 		return err
+	}
+	if len(reply.Errors) > 0 {
+		return &Error{Tracker: "AniList", Status: reply.Errors[0].Status, Msg: "request refused"}
 	}
 	if out != nil {
 		if err := json.Unmarshal(reply.Data, out); err != nil {

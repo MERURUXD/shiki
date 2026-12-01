@@ -45,6 +45,7 @@ type AniList struct {
 	List        map[int64]*AniListEntry // by media id
 	nextEntry   int64
 	Ops         []string
+	refuseSaves bool
 }
 
 func NewAniList(t testing.TB) *AniList {
@@ -91,6 +92,14 @@ func (f *AniList) SetToken(token string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.Token = token
+}
+
+// RefuseSaves makes list changes fail the way GraphQL reports it: a 200
+// whose errors say why, with null data.
+func (f *AniList) RefuseSaves(refuse bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.refuseSaves = refuse
 }
 
 func (f *AniList) OpsSeen() []string {
@@ -154,6 +163,12 @@ func (f *AniList) serve(w http.ResponseWriter, r *http.Request) {
 		return authed
 	}
 	data := func(d map[string]any) { writeJSON(w, http.StatusOK, map[string]any{"data": d}) }
+	if f.refuseSaves && authed && strings.HasPrefix(strings.TrimSpace(q), "mutation") {
+		f.Ops = append(f.Ops, "refused")
+		writeJSON(w, http.StatusOK, map[string]any{"data": nil,
+			"errors": []any{map[string]any{"message": "validation", "status": 400}}})
+		return
+	}
 	switch {
 	case strings.Contains(q, "Viewer"):
 		f.Ops = append(f.Ops, "viewer")

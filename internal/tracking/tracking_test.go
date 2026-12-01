@@ -234,6 +234,45 @@ func TestRefusedTokenMarksTheLoginExpired(t *testing.T) {
 	}
 }
 
+// TestAniListErrorsInA200Fail: GraphQL reports a refused change in a 200;
+// it must fail the call and leave the record as it was.
+func TestAniListErrorsInA200Fail(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.svc.Login(e.ctx, e.user, model.TrackerAniList, "", "al-token"); err != nil {
+		t.Fatal(err)
+	}
+	e.al.RefuseSaves(true)
+	if _, err := e.svc.Bind(e.ctx, e.user, e.manga, model.TrackerAniList, 1001, nil); err == nil {
+		t.Fatal("bind succeeded though AniList refused the entry")
+	}
+	if got, _ := e.svc.Records(e.ctx, e.user, e.manga); len(got) != 0 {
+		t.Fatalf("records %+v", got)
+	}
+
+	e.al.RefuseSaves(false)
+	r, err := e.svc.Bind(e.ctx, e.user, e.manga, model.TrackerAniList, 1001, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.al.RefuseSaves(true)
+	ch := 4.0
+	if _, err := e.svc.Update(e.ctx, e.user, r.ID, tracking.Patch{LastChapterRead: &ch}); err == nil {
+		t.Fatal("update succeeded though AniList refused it")
+	}
+	if got, _ := e.svc.Records(e.ctx, e.user, e.manga); len(got) != 1 || got[0].LastChapterRead != r.LastChapterRead {
+		t.Fatalf("records %+v", got)
+	}
+	if err := e.svc.Unbind(e.ctx, e.user, r.ID, true); err == nil {
+		t.Fatal("unbind succeeded though AniList kept the entry")
+	}
+	if _, ok := e.al.Entry(1001); !ok {
+		t.Fatal("entry gone")
+	}
+	if st := e.state(t, model.TrackerAniList); st.Expired {
+		t.Fatal("a refused change expired the login")
+	}
+}
+
 func TestBangumiCodeLoginAndRenewal(t *testing.T) {
 	e := newEnv(t)
 	st := e.state(t, model.TrackerBangumi)
