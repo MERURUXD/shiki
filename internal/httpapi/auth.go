@@ -113,8 +113,9 @@ func validPassword(p string) error {
 	return nil
 }
 
-// dummyHash keeps login time the same whether or not the name exists. It
-// is made on first use so it costs what a real hash costs at that time.
+// dummyHash keeps login time the same whether or not the name exists. New
+// makes it ahead of the first login, which would otherwise take twice as
+// long when the name is unknown.
 var dummyHash = sync.OnceValue(func() string {
 	h, _ := auth.HashPassword("not a real password")
 	return h

@@ -93,6 +93,9 @@ func New(cfg Config) *Handler {
 	if s.log == nil {
 		s.log = slog.Default()
 	}
+	if cfg.LocalUser == nil {
+		go dummyHash()
+	}
 	s.jobs.OnChange = func(j jobs.Job) {
 		aj := s.toAPIJob(j)
 		ev := api.Event{Type: api.EventJob, Job: &aj}
