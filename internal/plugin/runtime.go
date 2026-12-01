@@ -165,6 +165,11 @@ func (r *Runtime) Close(ctx context.Context) error {
 	if r.cache != nil {
 		err = errors.Join(err, r.cache.Close(ctx))
 	}
+	// The runtime's own transport would keep idle site connections open
+	// until they time out; one the host passed in is the host's.
+	if t, ok := r.transport.(*http.Transport); ok && r.cfg.Transport == nil {
+		t.CloseIdleConnections()
+	}
 	return err
 }
 
