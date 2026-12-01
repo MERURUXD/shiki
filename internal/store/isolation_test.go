@@ -217,3 +217,39 @@ func TestReAddingToLibraryKeepsProgress(t *testing.T) {
 		t.Fatalf("progress lost: %+v", got)
 	}
 }
+
+// TestDeletedUserIDsAreNotReused: a new account never gets the id of a
+// deleted one, which jobs, imports and event streams may still hold.
+func TestDeletedUserIDsAreNotReused(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	a, err := db.CreateUser(ctx, "a", model.RoleUser, "h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := db.CreateUser(ctx, "b", model.RoleUser, "h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.DeleteUser(ctx, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	c, err := db.CreateUser(ctx, "c", model.RoleUser, "h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ID <= b.ID {
+		t.Fatalf("new user got id %d after deleting %d", c.ID, b.ID)
+	}
+	// Deleting a lower id leaves the numbering where it is.
+	if err := db.DeleteUser(ctx, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	local, err := db.EnsureLocalUser(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if local.ID != c.ID+1 {
+		t.Fatalf("local user id %d, want %d", local.ID, c.ID+1)
+	}
+}

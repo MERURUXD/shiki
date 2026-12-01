@@ -174,7 +174,7 @@ func (db *DB) CreateFirstAdmin(ctx context.Context, name, passwordHash string) (
 			return fmt.Errorf("%w: server already set up", model.ErrConflict)
 		}
 		var err error
-		u, err = scanUser(tx.QueryRowContext(ctx, `INSERT INTO users (name, role, password_hash, created_at) VALUES (?, 'admin', ?, ?)
+		u, err = scanUser(tx.QueryRowContext(ctx, `INSERT INTO users (id, name, role, password_hash, created_at) VALUES (`+nextUserID+`, ?, 'admin', ?, ?)
 			RETURNING `+userColumns, name, passwordHash, now()))
 		if isUniqueViolation(err) {
 			return fmt.Errorf("%w: user %q exists", model.ErrConflict, name)

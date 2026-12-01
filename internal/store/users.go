@@ -36,7 +36,7 @@ func (db *DB) CreateUser(ctx context.Context, name string, role model.Role, pass
 	if err := checkName(name); err != nil {
 		return model.User{}, err
 	}
-	row := db.w.QueryRowContext(ctx, `INSERT INTO users (name, role, password_hash, created_at) VALUES (?, ?, ?, ?)
+	row := db.w.QueryRowContext(ctx, `INSERT INTO users (id, name, role, password_hash, created_at) VALUES (`+nextUserID+`, ?, ?, ?, ?)
 		RETURNING `+userColumns, name, role, passwordHash, now())
 	u, err := scanUser(row)
 	if isUniqueViolation(err) {
@@ -44,6 +44,10 @@ func (db *DB) CreateUser(ctx context.Context, name string, role model.Role, pass
 	}
 	return u, err
 }
+
+// nextUserID numbers a new user past every id ever used, so nothing left
+// keyed by a deleted user's id reaches a new account.
+const nextUserID = `(SELECT max(coalesce((SELECT max(id) FROM users), 0), id) + 1 FROM user_id_floor)`
 
 // checkName keeps accounts off the local user's name, which names are unique
 // on regardless of case; taking it would stop the data directory from ever
@@ -57,7 +61,7 @@ func checkName(name string) error {
 
 // EnsureLocalUser returns the implicit local user, creating it on first use.
 func (db *DB) EnsureLocalUser(ctx context.Context) (model.User, error) {
-	_, err := db.w.ExecContext(ctx, `INSERT INTO users (name, role, is_local, created_at) VALUES (?, 'admin', 1, ?)
+	_, err := db.w.ExecContext(ctx, `INSERT INTO users (id, name, role, is_local, created_at) VALUES (`+nextUserID+`, ?, 'admin', 1, ?)
 		ON CONFLICT (is_local) WHERE is_local = 1 DO NOTHING`, LocalUserName, now())
 	if isUniqueViolation(err) {
 		return model.User{}, fmt.Errorf("%w: a regular user is named %q", model.ErrConflict, LocalUserName)
