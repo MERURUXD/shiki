@@ -264,6 +264,73 @@ func TestLoadRejects(t *testing.T) {
 	}
 }
 
+// TestLoadRejectsMalformedABI feeds modules that export every required
+// name but not in a shape the host can drive; Load must refuse them
+// instead of panicking on the results.
+func TestLoadRejectsMalformedABI(t *testing.T) {
+	rt := newRuntime(t, plugin.Config{})
+	for name, wasm := range map[string][]byte{
+		"abi returns nothing": stubModule(false, true),
+		"no memory":           stubModule(true, false),
+	} {
+		_, err := rt.Load(context.Background(), wasm)
+		if err == nil || !strings.Contains(err.Error(), "not a Shiki plugin") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if _, err := rt.Load(context.Background(), stubModule(true, true)); err != nil &&
+		strings.Contains(err.Error(), "not a Shiki plugin") {
+		t.Errorf("well-formed stub rejected by the export check: %v", err)
+	}
+}
+
+// stubModule hand-assembles a module exporting the four entry points,
+// each returning zero. abiOK picks shiki_abi's result type; memory picks
+// whether a memory is exported.
+func stubModule(abiOK, memory bool) []byte {
+	const i32, i64 = 0x7f, 0x7e
+	section := func(id byte, items ...[]byte) []byte {
+		body := []byte{byte(len(items))}
+		for _, it := range items {
+			body = append(body, it...)
+		}
+		return append([]byte{id, byte(len(body))}, body...)
+	}
+	name := func(s string) []byte { return append([]byte{byte(len(s))}, s...) }
+	types := section(1,
+		[]byte{0x60, 0, 0},           // 0: () -> ()
+		[]byte{0x60, 0, 1, i32},      // 1: () -> i32
+		[]byte{0x60, 1, i32, 1, i32}, // 2: i32 -> i32
+		[]byte{0x60, 1, i32, 0},      // 3: i32 -> ()
+		[]byte{0x60, 2, i32, i32, 1, i64},
+	)
+	abiType := byte(0)
+	if abiOK {
+		abiType = 1
+	}
+	funcs := section(3, []byte{abiType}, []byte{2}, []byte{3}, []byte{4})
+	exports := [][]byte{
+		append(name("shiki_abi"), 0, 0),
+		append(name("shiki_alloc"), 0, 1),
+		append(name("shiki_free"), 0, 2),
+		append(name("shiki_call"), 0, 3),
+	}
+	ret := func(b ...byte) []byte { return append([]byte{byte(len(b) + 1), 0}, b...) }
+	abiBody := ret(0x0b)
+	if abiOK {
+		abiBody = ret(0x41, 0, 0x0b)
+	}
+	code := section(10, abiBody, ret(0x41, 0, 0x0b), ret(0x0b), ret(0x42, 0, 0x0b))
+	m := append([]byte("\x00asm\x01\x00\x00\x00"), types...)
+	m = append(m, funcs...)
+	if memory {
+		m = append(m, section(5, []byte{0, 1})...)
+		exports = append(exports, append(name("memory"), 2, 0))
+	}
+	m = append(m, section(7, exports...)...)
+	return append(m, code...)
+}
+
 type syncBuffer struct {
 	mu sync.Mutex
 	b  bytes.Buffer

@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -381,7 +382,37 @@ func (p *Plugin) reap(now time.Time) {
 	}
 }
 
-var requiredExports = []string{"shiki_abi", "shiki_alloc", "shiki_free", "shiki_call"}
+// requiredExports are the guest functions the host calls, with their
+// signatures as the sdk declares them. The host indexes their results
+// blindly, so a module must match them exactly.
+var requiredExports = []struct {
+	name            string
+	params, results []api.ValueType
+}{
+	{"shiki_abi", nil, []api.ValueType{api.ValueTypeI32}},
+	{"shiki_alloc", []api.ValueType{api.ValueTypeI32}, []api.ValueType{api.ValueTypeI32}},
+	{"shiki_free", []api.ValueType{api.ValueTypeI32}, nil},
+	{"shiki_call", []api.ValueType{api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{api.ValueTypeI64}},
+}
+
+// checkExports rejects modules the host cannot drive: missing or
+// mistyped entry points, or no exported memory to pass bytes through.
+func checkExports(c wazero.CompiledModule) error {
+	exports := c.ExportedFunctions()
+	for _, want := range requiredExports {
+		f, ok := exports[want.name]
+		if !ok {
+			return fmt.Errorf("plugin: module does not export %s; not a Shiki plugin", want.name)
+		}
+		if !slices.Equal(f.ParamTypes(), want.params) || !slices.Equal(f.ResultTypes(), want.results) {
+			return fmt.Errorf("plugin: %s has the wrong signature; not a Shiki plugin", want.name)
+		}
+	}
+	if _, ok := c.ExportedMemories()["memory"]; !ok {
+		return errors.New("plugin: module does not export its memory; not a Shiki plugin")
+	}
+	return nil
+}
 
 func (p *Plugin) instantiateLocked(ctx context.Context) (*instance, error) {
 	if p.compiled == nil {
@@ -389,12 +420,9 @@ func (p *Plugin) instantiateLocked(ctx context.Context) (*instance, error) {
 		if err != nil {
 			return nil, fmt.Errorf("plugin: compile: %w", err)
 		}
-		exports := c.ExportedFunctions()
-		for _, name := range requiredExports {
-			if _, ok := exports[name]; !ok {
-				_ = c.Close(ctx)
-				return nil, fmt.Errorf("plugin: module does not export %s; not a Shiki plugin", name)
-			}
+		if err := checkExports(c); err != nil {
+			_ = c.Close(ctx)
+			return nil, err
 		}
 		p.compiled = c
 	}
