@@ -31,6 +31,8 @@ var blockedPrefixes = func() []netip.Prefix {
 		"2001:db8::/32",   // documentation
 		"fec0::/10",       // deprecated site-local
 		"64:ff9b:1::/48",  // local-use NAT64
+		"::/96",           // deprecated IPv4-compatible, e.g. ::7f00:1
+		"::ffff:0:0:0/96", // IPv4-translated (SIIT), not globally routed
 	} {
 		ps = append(ps, netip.MustParsePrefix(s))
 	}
