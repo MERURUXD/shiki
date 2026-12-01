@@ -227,11 +227,17 @@ func (s *Service) Logout(ctx context.Context, uid model.UserID, id model.Tracker
 // session returns the user's login to t, renewed first if it is about to
 // expire.
 func (s *Service) session(ctx context.Context, uid model.UserID, t Tracker) (model.TrackerLogin, error) {
-	id := t.Info().ID
 	l, err := s.usableLogin(ctx, uid, t)
 	if err != nil || !s.renewable(l) {
 		return l, err
 	}
+	return s.renew(ctx, uid, t, l.AccessToken)
+}
+
+// renew trades the login holding the stale access token for a fresh one,
+// and marks it expired if the tracker will not renew it.
+func (s *Service) renew(ctx context.Context, uid model.UserID, t Tracker, stale string) (model.TrackerLogin, error) {
+	id := t.Info().ID
 	// A renewal spends the refresh token, so only one may run. Whoever
 	// waited reads the login again: renewed by the first, or replaced by
 	// a new login meanwhile.
@@ -245,8 +251,8 @@ func (s *Service) session(ctx context.Context, uid model.UserID, t Tracker) (mod
 	s.mu.Unlock()
 	mu.Lock()
 	defer mu.Unlock()
-	l, err = s.usableLogin(ctx, uid, t)
-	if err != nil || !s.renewable(l) {
+	l, err := s.usableLogin(ctx, uid, t)
+	if err != nil || l.AccessToken != stale && !s.renewable(l) {
 		return l, err
 	}
 	fresh, ok, err := t.Renew(ctx, l)
@@ -292,14 +298,22 @@ func (s *Service) renewable(l model.TrackerLogin) bool {
 	return l.RefreshToken != "" && !l.ExpiresAt.IsZero() && !s.now().Add(renewAhead).Before(l.ExpiresAt)
 }
 
-// call runs fn as the user's login to t, marking the login expired if the
-// tracker refuses it.
+// call runs fn as the user's login to t. If the tracker refuses the access
+// token, which it may revoke before its time, the login is renewed and fn
+// runs once more; only a login that cannot be renewed is marked expired.
+// fn must therefore be safe to run twice.
 func (s *Service) call(ctx context.Context, uid model.UserID, t Tracker, fn func(Session, model.TrackerLogin) error) error {
 	l, err := s.session(ctx, uid, t)
 	if err != nil {
 		return err
 	}
 	err = fn(Session{Token: l.AccessToken, RemoteUser: l.RemoteUser}, l)
+	if errors.Is(err, ErrExpired) && l.RefreshToken != "" {
+		if l, err = s.renew(ctx, uid, t, l.AccessToken); err != nil {
+			return err
+		}
+		err = fn(Session{Token: l.AccessToken, RemoteUser: l.RemoteUser}, l)
+	}
 	if errors.Is(err, ErrExpired) {
 		if merr := s.db.MarkTrackerLoginExpired(ctx, uid, t.Info().ID, l.AccessToken); merr != nil {
 			s.log.Warn("tracking: marking a login expired failed", "tracker", t.Info().Name, "err", merr)

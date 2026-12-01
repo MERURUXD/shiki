@@ -326,6 +326,13 @@ func (f *Bangumi) RevokeAll() {
 	f.Access = map[string]bool{}
 }
 
+// RevokeRefresh makes the current refresh token no good.
+func (f *Bangumi) RevokeRefresh() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Refresh = ""
+}
+
 func (f *Bangumi) Collection(id int64) (BangumiCollection, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -443,6 +443,32 @@ func TestBusyServerDoesNotExpireTheLogin(t *testing.T) {
 	}
 }
 
+// TestRevokedAccessTokenIsRenewed: a refused access token ends the login
+// only once the refresh token is refused too.
+func TestRevokedAccessTokenIsRenewed(t *testing.T) {
+	e := newEnv(t)
+	id := bangumiDue(t, e)
+	if _, err := e.svc.Refresh(e.ctx, e.user, id); err != nil { // renews ahead of expiry
+		t.Fatal(err)
+	}
+	e.bgm.RevokeAll()
+	if _, err := e.svc.Refresh(e.ctx, e.user, id); err != nil {
+		t.Fatalf("refresh with a revoked access token: %v", err)
+	}
+	if st := e.state(t, model.TrackerBangumi); st.Expired || e.bgm.RefreshCount() != 2 {
+		t.Fatalf("state %+v after %d renewals", st, e.bgm.RefreshCount())
+	}
+
+	e.bgm.RevokeAll()
+	e.bgm.RevokeRefresh()
+	if _, err := e.svc.Refresh(e.ctx, e.user, id); !errors.Is(err, tracking.ErrExpired) {
+		t.Fatalf("refresh with both tokens revoked: %v", err)
+	}
+	if st := e.state(t, model.TrackerBangumi); !st.Expired {
+		t.Fatalf("state %+v", st)
+	}
+}
+
 // TestLoginChangedDuringRenewalWins: logging out or in again while a
 // renewal is under way is not undone by it.
 func TestLoginChangedDuringRenewalWins(t *testing.T) {
