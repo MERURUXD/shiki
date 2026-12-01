@@ -15,18 +15,16 @@ import (
 const number = `([0-9]+)(\.[0-9]+)?(\.?[a-z]+)?`
 
 var (
-	basic = regexp.MustCompile(`ch\. *` + number)
-	plain = regexp.MustCompile(number)
-	// A volume or season, or a range of them ("Vol. 2-3"), is never the
-	// chapter number.
-	volume = regexp.MustCompile(`\b(?:(?:vol(?:ume)?|season)[^a-z0-9]? *|[vs]\.?)[0-9]+(?:\.[0-9]+)?(?: *- *[0-9]+(?:\.[0-9]+)?)?\b` +
+	basic  = regexp.MustCompile(`ch\. *` + number)
+	plain  = regexp.MustCompile(number)
+	volume = regexp.MustCompile(`\b(?:(?:vol(?:ume)?|season)[^a-z0-9]? *|[vs]\.?)[0-9]+(?:\.[0-9]+)?\b` +
 		`|第? *[0-9]+(?:\.[0-9]+)? *[卷季]`)
 	part = regexp.MustCompile(`\bpart\.? *([0-9]+|i{1,3}|iv|vi{0,3}|ix|x)\b`)
 	// Mihon's tags to drop from a name with several numbers. volume has
 	// taken their plain forms already; this also catches "S 2" and "v 3",
 	// which volume leaves alone since "Mob's 100" has only one number.
 	// Unlike Mihon it also takes "S. 2", which Mihon reads as chapter 2.
-	unwanted = regexp.MustCompile(`\b(?:v|ver|vol|version|volume|season|s)[^a-z]? *[0-9]+`)
+	unwanted = regexp.MustCompile(`\b(?:v|ver|vol|version|volume|season|s)(?:[^a-z0-9] *)?[0-9]+`)
 	// "1 extra" should parse like "1extra".
 	unwantedSpace = regexp.MustCompile(`\s+(extra|special|omake)`)
 	romans        = []string{"i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"}
