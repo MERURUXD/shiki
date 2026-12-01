@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -49,6 +51,38 @@ func TestInProcessShortBody(t *testing.T) {
 			t.Fatalf("read %q, %v", b, err)
 		}
 		resp.Body.Close()
+	}
+}
+
+// TestInProcessBodilessResponses: a HEAD request and a 204 or 304 reply
+// carry no body in process, as over TCP, whatever the handler writes.
+func TestInProcessBodilessResponses(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		status int
+	}{{"HEAD", 200}, {"GET", 204}, {"GET", 304}, {"GET", 200}} {
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "10")
+			w.WriteHeader(tc.status)
+			w.Write([]byte("1234567890"))
+		})
+		srv := httptest.NewServer(h)
+		defer srv.Close()
+		got := func(rt http.RoundTripper, url string) string {
+			t.Helper()
+			req, _ := http.NewRequest(tc.method, url, nil)
+			resp, err := rt.RoundTrip(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			b, err := io.ReadAll(resp.Body)
+			return fmt.Sprintf("%d length=%d header=%q body=%q err=%v", resp.StatusCode, resp.ContentLength, resp.Header.Get("Content-Length"), b, err)
+		}
+		tcp := got(http.DefaultTransport, srv.URL)
+		if in := got(client.InProcess(h), "http://shiki/"); in != tcp {
+			t.Errorf("%s %d: in process %s, over TCP %s", tc.method, tc.status, in, tcp)
+		}
 	}
 }
 

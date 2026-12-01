@@ -159,6 +159,13 @@ func TestProactiveRefresh(t *testing.T) {
 	}
 }
 
+func TestHealthNeedsNoSession(t *testing.T) {
+	h, _ := apiServer(t, time.Hour)
+	if err := client.NewInProcess(h).Health(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestFailedRefreshReportsUnauthorized(t *testing.T) {
 	h, _ := apiServer(t, time.Hour)
 	r := client.NewInProcess(h)

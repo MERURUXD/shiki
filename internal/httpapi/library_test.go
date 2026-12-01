@@ -229,6 +229,10 @@ func TestHistory(t *testing.T) {
 	for _, q := range []string{"limit=0", "limit=x", "limit=501", "cursor=abc", "cursor=1", "cursor=-5.1", "group=day"} {
 		e.want(400, "GET", "/api/v1/history?"+q, reader, nil, nil)
 	}
+	// No read time could make a cursor the feed refuses.
+	for _, at := range []time.Time{{}, time.Unix(0, 0), time.Unix(-5, 0)} {
+		e.want(400, "PATCH", "/api/v1/chapters/state", reader, api.PatchChapters{ChapterIDs: []int64{x[0]}, ReadAt: &at}, nil)
+	}
 
 	// Per chapter, every read chapter is listed, with the caller's meta.
 	e.want(204, "PUT", "/api/v1/meta", reader, api.MetaList{Entries: []api.MetaEntry{

@@ -14,7 +14,7 @@ import (
 
 // maxBatch bounds the ids one request may touch, so a single call cannot
 // hold the write lock for long.
-const maxBatch = 10_000
+const maxBatch = api.MaxBatch
 
 type route func(pattern string, fn func(http.ResponseWriter, *http.Request) error)
 
@@ -143,6 +143,9 @@ func (s *server) setMangaCategories(w http.ResponseWriter, r *http.Request) erro
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
 	}
+	if len(req.CategoryIDs) > maxBatch {
+		return badRequest("categoryIds must list at most %d categories", maxBatch)
+	}
 	uid := currentUser(r).ID
 	if err := s.DB.SetMangaCategories(r.Context(), uid, model.MangaID(id), typed[model.CategoryID](req.CategoryIDs)); err != nil {
 		return err
@@ -154,7 +157,7 @@ func (s *server) setMangaCategories(w http.ResponseWriter, r *http.Request) erro
 
 // maxChaptersOf bounds the manga one chapter listing covers; their
 // chapters may number a hundred times more.
-const maxChaptersOf = 1000
+const maxChaptersOf = api.MaxChaptersOf
 
 func (s *server) removeManyFromLibrary(w http.ResponseWriter, r *http.Request) error {
 	var req api.MangaIDs
@@ -291,7 +294,10 @@ func (s *server) reorderCategories(w http.ResponseWriter, r *http.Request) error
 	if err := s.DB.ReorderCategories(r.Context(), uid, typed[model.CategoryID](req.IDs)); err != nil {
 		return err
 	}
-	s.changed(uid, nil, api.EventLibrary)
+	// Only a user without categories can send an empty order.
+	if len(req.IDs) > 0 {
+		s.changed(uid, nil, api.EventLibrary)
+	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -332,19 +338,21 @@ func (s *server) patchChapters(w http.ResponseWriter, r *http.Request) error {
 	if len(req.ChapterIDs) > maxBatch {
 		return badRequest("chapterIds must list at most %d chapters", maxBatch)
 	}
-	if len(req.ChapterIDs) == 0 {
-		w.WriteHeader(http.StatusNoContent)
-		return nil
-	}
 	p := store.StatePatch{Read: req.Read, Bookmarked: req.Bookmarked, LastPage: req.LastPage}
 	if req.ReadAt != nil {
+		// Feeds page by read time and take no cursor at or before 1970.
+		if req.ReadAt.UnixMilli() <= 0 {
+			return badRequest("readAt must be after 1970")
+		}
 		p.ReadAt = *req.ReadAt
 	}
 	uid, chapters := currentUser(r).ID, typed[model.ChapterID](req.ChapterIDs)
 	if err := s.DB.PatchChapterStates(r.Context(), uid, chapters, p); err != nil {
 		return err
 	}
-	s.chaptersChanged(r.Context(), uid, chapters)
+	if len(chapters) > 0 {
+		s.chaptersChanged(r.Context(), uid, chapters)
+	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -498,6 +506,10 @@ func (s *server) setMeta(w http.ResponseWriter, r *http.Request) error {
 	if len(req.Entries) > maxBatch {
 		return badRequest("at most %d entries per request", maxBatch)
 	}
+	if len(req.Entries) == 0 {
+		w.WriteHeader(http.StatusNoContent)
+		return nil
+	}
 	m := make(map[model.MetaKey]string, len(req.Entries))
 	for _, e := range req.Entries {
 		m[fromAPIMetaKey(e.MetaKey)] = e.Value
@@ -518,6 +530,10 @@ func (s *server) deleteMeta(w http.ResponseWriter, r *http.Request) error {
 	}
 	if len(req.Keys) > maxBatch {
 		return badRequest("at most %d keys per request", maxBatch)
+	}
+	if len(req.Keys) == 0 {
+		w.WriteHeader(http.StatusNoContent)
+		return nil
 	}
 	keys := make([]model.MetaKey, len(req.Keys))
 	for i, k := range req.Keys {

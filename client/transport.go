@@ -31,7 +31,7 @@ func (t inProcess) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	pr, pw := io.Pipe()
-	w := &pipeResponse{header: http.Header{}, body: pw, ready: make(chan struct{}), declared: -1}
+	w := &pipeResponse{header: http.Header{}, body: pw, ready: make(chan struct{}), declared: -1, head: req.Method == "HEAD"}
 	go func() {
 		defer func() {
 			if p := recover(); p != nil {
@@ -42,7 +42,7 @@ func (t inProcess) RoundTrip(req *http.Request) (*http.Response, error) {
 			w.start(http.StatusOK)
 			// A body short of its declared length is cut off, as a TCP
 			// client would see it.
-			if w.declared >= 0 && w.written < w.declared && req.Method != "HEAD" && bodyAllowed(w.status) {
+			if w.declared >= 0 && w.written < w.declared && w.hasBody() {
 				pw.CloseWithError(io.ErrUnexpectedEOF)
 				return
 			}
@@ -57,7 +57,7 @@ func (t inProcess) RoundTrip(req *http.Request) (*http.Response, error) {
 		pr.CloseWithError(req.Context().Err())
 		return nil, req.Context().Err()
 	}
-	return &http.Response{
+	resp := &http.Response{
 		Status:        fmt.Sprintf("%d %s", w.status, http.StatusText(w.status)),
 		StatusCode:    w.status,
 		Proto:         "HTTP/1.1",
@@ -67,7 +67,18 @@ func (t inProcess) RoundTrip(req *http.Request) (*http.Response, error) {
 		Body:          pr,
 		ContentLength: w.declared,
 		Request:       req,
-	}, nil
+	}
+	// As over TCP, these responses have no body whatever the handler wrote.
+	if !w.hasBody() {
+		pr.Close()
+		resp.Body = http.NoBody
+		if !bodyAllowed(w.status) {
+			resp.ContentLength = 0
+			resp.Header.Del("Content-Length")
+			resp.Header.Del("Transfer-Encoding")
+		}
+	}
+	return resp, nil
 }
 
 // pipeResponse is the handler's side of an in-process response. Writes
@@ -81,6 +92,7 @@ type pipeResponse struct {
 	status int
 	// declared is the Content-Length the handler set, or -1.
 	declared, written int64
+	head              bool
 }
 
 func (w *pipeResponse) Header() http.Header { return w.header }
@@ -102,8 +114,16 @@ func (w *pipeResponse) WriteHeader(status int) {
 	w.start(status)
 }
 
+// Write behaves as net/http's does: a body is refused on a status that has
+// none and dropped for a HEAD request.
 func (w *pipeResponse) Write(b []byte) (int, error) {
 	w.start(http.StatusOK)
+	if !bodyAllowed(w.status) {
+		return 0, http.ErrBodyNotAllowed
+	}
+	if w.head {
+		return len(b), nil
+	}
 	if w.declared >= 0 && w.written+int64(len(b)) > w.declared {
 		return 0, http.ErrContentLength
 	}
@@ -115,5 +135,7 @@ func (w *pipeResponse) Write(b []byte) (int, error) {
 func bodyAllowed(status int) bool {
 	return status != http.StatusNoContent && status != http.StatusNotModified
 }
+
+func (w *pipeResponse) hasBody() bool { return !w.head && bodyAllowed(w.status) }
 
 func (w *pipeResponse) Flush() { w.start(http.StatusOK) }

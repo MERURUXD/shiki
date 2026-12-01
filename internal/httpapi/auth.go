@@ -75,10 +75,7 @@ func (s *server) info(w http.ResponseWriter, r *http.Request) error {
 // into its data directory, so a fresh server reachable from the network
 // cannot be claimed by whoever connects first.
 func (s *server) setup(w http.ResponseWriter, r *http.Request) error {
-	var req struct {
-		api.Credentials
-		SetupToken string `json:"setupToken"`
-	}
+	var req api.SetupRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
 	}

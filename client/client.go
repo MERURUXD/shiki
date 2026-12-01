@@ -15,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -249,10 +250,16 @@ func (c *Client) Info(ctx context.Context) (api.ServerInfo, error) {
 	return v, c.send(ctx, "GET", "/api/v1/info", "", body{}, &v)
 }
 
+// Health reports whether the server is up, without signing in.
+func (c *Client) Health(ctx context.Context) error {
+	var v api.Health
+	return c.send(ctx, "GET", "/api/v1/health", "", body{}, &v)
+}
+
 // Setup claims a new server with the token from its data directory and
 // logs in as the new admin.
 func (c *Client) Setup(ctx context.Context, name, password, setupToken string) (api.Session, error) {
-	return c.startSession(ctx, "/api/v1/auth/setup", map[string]string{"name": name, "password": password, "setupToken": setupToken})
+	return c.startSession(ctx, "/api/v1/auth/setup", api.SetupRequest{Credentials: api.Credentials{Name: name, Password: password}, SetupToken: setupToken})
 }
 
 func (c *Client) Login(ctx context.Context, name, password string) (api.Session, error) {
@@ -346,13 +353,25 @@ func (c *Client) ChangeCategories(ctx context.Context, ch api.ChangeCategories) 
 }
 
 // ChaptersOf lists the chapters of several manga with the caller's state,
-// without meta.
+// without meta, manga by manga in the order given. Over api.MaxChaptersOf
+// manga take one request per that many, so the listing may span changes
+// made between them.
 func (c *Client) ChaptersOf(ctx context.Context, manga ...int64) ([]api.Chapter, error) {
-	if manga == nil {
-		manga = []int64{}
+	seen := make(map[int64]bool, len(manga))
+	manga = slices.DeleteFunc(slices.Clone(manga), func(id int64) bool {
+		dup := seen[id]
+		seen[id] = true
+		return dup
+	})
+	out := []api.Chapter{}
+	for ids := range slices.Chunk(manga, api.MaxChaptersOf) {
+		var v []api.Chapter
+		if err := c.call(ctx, "POST", "/api/v1/chapters/of", jsonBody(api.MangaIDs{IDs: ids}), &v); err != nil {
+			return nil, err
+		}
+		out = append(out, v...)
 	}
-	var v []api.Chapter
-	return v, c.call(ctx, "POST", "/api/v1/chapters/of", jsonBody(api.MangaIDs{IDs: manga}), &v)
+	return out, nil
 }
 
 func (c *Client) Categories(ctx context.Context) ([]api.Category, error) {

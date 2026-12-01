@@ -8,6 +8,13 @@
 // ChapterState.LastPage) are 0-based, while listing pages
 // (BrowseRequest.Page) start at 1. A batch that lists the items to act on
 // takes an empty list as a no-op.
+//
+// Limits: a JSON request body is at most 1 MiB, and a batch lists at most
+// MaxBatch items, except that one chapter listing (POST /chapters/of)
+// covers at most MaxChaptersOf manga. Feeds (history, updates) take a
+// limit of 1 to 500, 50 by default; stats rank 0 to 100 manga, 10 by
+// default. Other bounds are on the type they apply to. A value out of
+// bounds is CodeInvalid, a body too large CodeTooLarge.
 package api
 
 import (
@@ -15,7 +22,12 @@ import (
 	"time"
 )
 
-// Error is the body of every non-2xx response.
+const (
+	MaxBatch      = 10_000
+	MaxChaptersOf = 1000
+)
+
+// Error is the body of every non-2xx response, except a 304.
 type Error struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
@@ -63,10 +75,23 @@ type User struct {
 	CreatedAt time.Time `json:"createdAt"`
 }
 
-// Credentials is the body of login and of first-run setup.
+// Credentials is the body of login.
 type Credentials struct {
 	Name     string `json:"name"`
 	Password string `json:"password"`
+}
+
+// SetupRequest is the body of first-run setup: the first admin's
+// credentials and the setup token the server wrote into its data
+// directory.
+type SetupRequest struct {
+	Credentials
+	SetupToken string `json:"setupToken"`
+}
+
+// Health is served without authentication while the server is up.
+type Health struct {
+	Status string `json:"status"` // "ok"
 }
 
 // Session is returned by login, setup and refresh. ExpiresIn is the access
@@ -291,6 +316,8 @@ type CategoryPatch struct {
 	IncludeInDownload *string `json:"includeInDownload,omitempty"`
 }
 
+// CategoryOrder lists each of the caller's categories once, in the new
+// order.
 type CategoryOrder struct {
 	IDs []int64 `json:"ids"`
 }
@@ -331,7 +358,8 @@ type MangaSummariesRequest struct {
 	IDs []int64 `json:"ids"`
 }
 
-// MangaIDs names manga for a batch: library removal, chapter listing.
+// MangaIDs names manga for a batch: library removal (up to MaxBatch) or
+// chapter listing (up to MaxChaptersOf).
 type MangaIDs struct {
 	IDs []int64 `json:"ids"`
 }
@@ -389,7 +417,8 @@ type MangaDetail struct {
 }
 
 // PatchChapters changes the listed fields of several chapters' states;
-// omitted fields stay as they are. ReadAt records a read at that time.
+// omitted fields stay as they are. ReadAt records a read at that time,
+// which must be after 1970; LastPage is 0-based.
 type PatchChapters struct {
 	ChapterIDs []int64    `json:"chapterIds"`
 	Read       *bool      `json:"read,omitempty"`
@@ -440,7 +469,8 @@ type ServerBackup struct {
 
 // ReadingSession is a stretch of reading one chapter. A client reports a
 // session under its start time and may send it again as it grows; the
-// longest duration is kept.
+// longest duration is kept. StartedAt must be after 1970 and at most five
+// minutes ahead of the server's clock; DurationMs is at most a day.
 type ReadingSession struct {
 	ChapterID  int64     `json:"chapterId"`
 	StartedAt  time.Time `json:"startedAt"`
@@ -716,7 +746,7 @@ type Job struct {
 	Error      string          `json:"error,omitempty"`
 	Result     json.RawMessage `json:"result,omitempty"`
 	StartedAt  time.Time       `json:"startedAt"`
-	FinishedAt *time.Time      `json:"finishedAt,omitempty"`
+	FinishedAt *time.Time      `json:"finishedAt"`
 }
 
 // Download states.

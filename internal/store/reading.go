@@ -25,6 +25,9 @@ func (db *DB) PatchChapterStates(ctx context.Context, uid model.UserID, chapters
 	if p.LastPage != nil && *p.LastPage < 0 {
 		return fmt.Errorf("%w: negative page", model.ErrInvalid)
 	}
+	if len(chapters) == 0 {
+		return nil
+	}
 	set := []string{"updated_at = excluded.updated_at"}
 	if p.Read != nil {
 		set = append(set, "read = excluded.read")

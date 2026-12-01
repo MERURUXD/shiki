@@ -47,8 +47,11 @@ func (w *contentErrors) WriteHeader(status int) {
 	}
 	w.failed = true
 	code := api.CodeInvalid
-	if status == http.StatusPreconditionFailed {
+	switch {
+	case status == http.StatusPreconditionFailed:
 		code = api.CodeConflict
+	case status >= 500:
+		code = api.CodeInternal
 	}
 	writeError(w.ResponseWriter, status, code, http.StatusText(status))
 }

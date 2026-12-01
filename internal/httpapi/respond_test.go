@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -40,6 +41,11 @@ func TestServeContentErrorsAreAPIErrors(t *testing.T) {
 			t.Errorf("%s: %d %q", name, w.Code, w.Body.String())
 		}
 	}
+	broken := httptest.NewRecorder()
+	serveContent(broken, httptest.NewRequest("GET", "/x", nil), mod, brokenContent{})
+	if e := (api.Error{}); broken.Code != 500 || json.Unmarshal(broken.Body.Bytes(), &e) != nil || e.Code != api.CodeInternal {
+		t.Errorf("unreadable content: %d %q", broken.Code, broken.Body.String())
+	}
 	if w := serve(nil); w.Code != 200 || w.Body.String() != "0123456789" {
 		t.Errorf("whole: %d %q", w.Code, w.Body.String())
 	}
@@ -47,3 +53,8 @@ func TestServeContentErrorsAreAPIErrors(t *testing.T) {
 		t.Errorf("not modified: %d %q", w.Code, w.Body.String())
 	}
 }
+
+type brokenContent struct{}
+
+func (brokenContent) Read([]byte) (int, error)       { return 0, errors.New("broken") }
+func (brokenContent) Seek(int64, int) (int64, error) { return 0, errors.New("broken") }

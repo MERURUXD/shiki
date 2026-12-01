@@ -29,6 +29,18 @@ func TestLibraryBatches(t *testing.T) {
 	}
 	base := catsOf(b) // the backup put b in a category already
 
+	// A listing past the server's per-request bound comes in batches, in
+	// the order asked and once per manga.
+	many := []int64{b}
+	for i := range 2*api.MaxChaptersOf + 1 {
+		many = append(many, 1_000_000+int64(i))
+	}
+	many = append(many, a, b)
+	want := append(must[[]api.Chapter](t)(c.ChaptersOf(ctx, b)), must[[]api.Chapter](t)(c.ChaptersOf(ctx, a))...)
+	if got := must[[]api.Chapter](t)(c.ChaptersOf(ctx, many...)); len(got) != len(want) || got[0].ID != want[0].ID || got[len(got)-1].ID != want[len(want)-1].ID {
+		t.Fatalf("chapters of %d manga: %d chapters, want %d", len(many), len(got), len(want))
+	}
+
 	if err := c.ChangeCategories(ctx, api.ChangeCategories{MangaIDs: []int64{a, b}, Add: []int64{one.ID, two.ID}}); err != nil {
 		t.Fatal(err)
 	}
@@ -105,6 +117,8 @@ func TestEmptySelectionsDoNothing(t *testing.T) {
 		"categories": c.ChangeCategories(ctx, api.ChangeCategories{Add: []int64{cat.ID}}),
 		"patch":      c.PatchChapters(ctx, api.PatchChapters{Read: new(bool)}),
 		"cancel":     c.CancelDownloads(ctx),
+		"set meta":   c.SetMeta(ctx),
+		"del meta":   c.DeleteMeta(ctx),
 	} {
 		if err != nil {
 			t.Errorf("%s nothing: %v", name, err)
@@ -122,17 +136,15 @@ func TestEmptySelectionsDoNothing(t *testing.T) {
 	if n, err := c.DeleteHistory(ctx, api.HistoryDelete{ChapterIDs: []int64{}}); err != nil || n != 0 {
 		t.Errorf("delete no history: %d, %v", n, err)
 	}
+	// An empty selection does not excuse an invalid change.
+	if err := c.PatchChapters(ctx, api.PatchChapters{LastPage: new(-1)}); !client.IsCode(err, api.CodeInvalid) {
+		t.Errorf("negative page for no chapters: %v", err)
+	}
 
 	if err := c.RemoveFromLibrary(ctx, a); err != nil {
 		t.Fatal(err)
 	}
-	for ev := range events {
-		if ev.Changed == nil {
-			continue
-		}
-		if !slices.Equal(ev.Changed.MangaIDs, []int64{a}) {
-			t.Fatalf("first change event = %+v, want the removal of %d", ev, a)
-		}
-		break
+	if ev := <-events; ev.Changed == nil || !slices.Equal(ev.Changed.MangaIDs, []int64{a}) {
+		t.Fatalf("first event = %+v, want the removal of %d", ev, a)
 	}
 }
