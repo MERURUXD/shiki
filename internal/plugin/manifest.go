@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // ABI versions this host runs.
@@ -67,6 +68,9 @@ func (m *Manifest) Validate() error {
 	if len(m.Sources) == 0 {
 		return errors.New("plugin declares no sources")
 	}
+	if len(m.Sources) > maxSources {
+		return fmt.Errorf("plugin declares %d sources, more than %d", len(m.Sources), maxSources)
+	}
 	if len(m.Icon) > 0 && IconType(m.Icon) == "" {
 		return fmt.Errorf("icon must be a PNG, JPEG or WebP of at most %d KiB", MaxIconSize>>10)
 	}
@@ -79,6 +83,9 @@ func (m *Manifest) Validate() error {
 		keys[s.Key] = true
 		if strings.TrimSpace(s.Name) == "" || !langPattern.MatchString(s.Lang) {
 			return fmt.Errorf("source %s: name and language are required", s.Key)
+		}
+		if utf8.RuneCountInString(s.Name) > maxSourceName {
+			return fmt.Errorf("source %s: name longer than %d characters", s.Key, maxSourceName)
 		}
 		for _, id := range s.MihonIDs {
 			if mihon[id] {
@@ -101,6 +108,13 @@ func (m *Manifest) Validate() error {
 	}
 	return nil
 }
+
+// Limits on what a manifest declares; the whole manifest is also capped in
+// size when it is read.
+const (
+	maxSources    = 1000
+	maxSourceName = 100 // characters
+)
 
 // maxGroupDepth is how deep groups of filters nest.
 const maxGroupDepth = 3

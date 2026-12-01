@@ -55,6 +55,11 @@ const (
 	instantiateTimeout = 30 * time.Second
 )
 
+// maxManifestReply caps a plugin's manifest, icon included. The manifest
+// is stored and parsed again whenever sources are listed, so it is held
+// far below other replies. Tests lower it.
+var maxManifestReply uint32 = 1 << 20
+
 // ErrClosed is returned by calls into a plugin or runtime that was closed.
 var ErrClosed = errors.New("plugin: closed")
 
@@ -248,7 +253,7 @@ func (p *Plugin) readManifest(ctx context.Context) (Manifest, error) {
 		p.release(in, false)
 		return Manifest{}, fmt.Errorf("plugin ABI %d not supported (host runs %d–%d)", abi, MinABI, MaxABI)
 	}
-	out, err := in.invoke(ctx, mustJSON(call{Method: "manifest"}))
+	out, err := in.invoke(ctx, mustJSON(call{Method: "manifest"}), maxManifestReply)
 	p.release(in, err == nil)
 	if err != nil {
 		return Manifest{}, fmt.Errorf("plugin: read manifest: %w", err)
@@ -449,7 +454,9 @@ func (p *Plugin) instantiateLocked(ctx context.Context) (*instance, error) {
 func (in *instance) close() { _ = in.mod.Close(context.Background()) }
 
 // invoke runs one shiki_call and returns a copy of the reply bytes.
-func (in *instance) invoke(ctx context.Context, req []byte) ([]byte, error) {
+// invoke calls the guest and returns its reply, refusing one over limit
+// bytes before copying it.
+func (in *instance) invoke(ctx context.Context, req []byte, limit uint32) ([]byte, error) {
 	ptr, err := writeGuest(ctx, in.mod, req)
 	if err != nil {
 		return nil, err
@@ -462,7 +469,7 @@ func (in *instance) invoke(ctx context.Context, req []byte) ([]byte, error) {
 		return nil, err
 	}
 	op, on := uint32(res[0]>>32), uint32(res[0])
-	if on > maxGuestReply {
+	if on > limit {
 		return nil, fmt.Errorf("plugin reply of %d bytes exceeds the limit", on)
 	}
 	b, ok := in.mod.Memory().Read(op, on)
@@ -516,7 +523,7 @@ func (p *Plugin) do(ctx context.Context, c call, out any) error {
 	ctx, cancel := context.WithTimeout(ctx, p.rt.cfg.CallTimeout)
 	defer cancel()
 	in.stderr.reset()
-	raw, err := in.invoke(context.WithValue(ctx, stateKey{}, st), mustJSON(c))
+	raw, err := in.invoke(context.WithValue(ctx, stateKey{}, st), mustJSON(c), maxGuestReply)
 	p.release(in, err == nil)
 	if err != nil {
 		if ctx.Err() != nil {

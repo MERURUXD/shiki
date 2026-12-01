@@ -264,6 +264,17 @@ func TestLoadRejects(t *testing.T) {
 	}
 }
 
+// TestLoadRejectsBigManifest: a manifest past its size limit is refused
+// before the host copies it out of guest memory.
+func TestLoadRejectsBigManifest(t *testing.T) {
+	rt := newRuntime(t, plugin.Config{})
+	defer plugin.SetMaxManifestReply(64)()
+	_, err := rt.Load(context.Background(), plugintest.Fiction(t, nil))
+	if err == nil || !strings.Contains(err.Error(), "manifest") {
+		t.Fatalf("Load = %v, want a manifest size error", err)
+	}
+}
+
 // TestLoadRejectsMalformedABI feeds modules that export every required
 // name but not in a shape the host can drive; Load must refuse them
 // instead of panicking on the results.
