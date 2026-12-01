@@ -15,13 +15,18 @@ import (
 const number = `([0-9]+)(\.[0-9]+)?(\.?[a-z]+)?`
 
 var (
-	basic  = regexp.MustCompile(`ch\. *` + number)
-	plain  = regexp.MustCompile(number)
-	volume = regexp.MustCompile(`\b(?:(?:vol(?:ume)?|season)[^a-z0-9]? *|[vs]\.?)[0-9]+(?:\.[0-9]+)?\b` +
+	basic = regexp.MustCompile(`ch\. *` + number)
+	plain = regexp.MustCompile(number)
+	// A volume or season, or a range of them ("Vol. 2-3"), is never the
+	// chapter number.
+	volume = regexp.MustCompile(`\b(?:(?:vol(?:ume)?|season)[^a-z0-9]? *|[vs]\.?)[0-9]+(?:\.[0-9]+)?(?: *- *[0-9]+(?:\.[0-9]+)?)?\b` +
 		`|第? *[0-9]+(?:\.[0-9]+)? *[卷季]`)
 	part = regexp.MustCompile(`\bpart\.? *([0-9]+|i{1,3}|iv|vi{0,3}|ix|x)\b`)
-	// Version tags would otherwise be read as the number.
-	unwanted = regexp.MustCompile(`\b(?:ver|version)[^a-z]?[0-9]+`)
+	// Mihon's tags to drop from a name with several numbers. volume has
+	// taken their plain forms already; this also catches "S 2" and "v 3",
+	// which volume leaves alone since "Mob's 100" has only one number.
+	// Unlike Mihon it also takes "S. 2", which Mihon reads as chapter 2.
+	unwanted = regexp.MustCompile(`\b(?:v|ver|vol|version|volume|season|s)[^a-z]? *[0-9]+`)
 	// "1 extra" should parse like "1extra".
 	unwantedSpace = regexp.MustCompile(`\s+(extra|special|omake)`)
 	romans        = []string{"i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"}
@@ -38,12 +43,14 @@ func Parse(mangaTitle, name string) float64 {
 	if loc := part.FindStringSubmatchIndex(n); loc != nil {
 		// "Chapter 12 Part 3" is 12c; a name with nothing but the part is
 		// numbered by it.
+		p := partNumber(n[loc[2]:loc[3]])
 		if m := parseNumber(n[:loc[0]] + n[loc[1]:]); m != nil {
-			if p := partNumber(n[loc[2]:loc[3]]); m.letter == 0 && p >= 1 && p <= 26 {
+			if m.letter == 0 && p >= 1 && p <= 26 {
 				m.letter = byte('a' + p - 1)
 			}
 			return m.value()
 		}
+		return float64(p)
 	}
 	if m := parseNumber(n); m != nil {
 		return m.value()

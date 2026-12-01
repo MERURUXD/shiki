@@ -68,6 +68,15 @@ func TestParse(t *testing.T) {
 		{"", "Part 3", 3},
 		{"", "Vol-3 Chapter 2", 2},
 		{"", "Mob's 100", 100},
+		{"", "S 2 Chapter 10", 10},
+		{"", "S. 2 Chapter 10", 10},
+		{"", "v 2 Chapter 10", 10},
+		{"", "Part IV", 4},
+		{"", "Part III", 3},
+		{"", "Part IX", 9},
+		{"", "Vol. 2-3 Chapter 15", 15},
+		{"", "Vol.2 - 3 Chapter 15", 15},
+		{"", "Season 1-2 Ep. 7", 7},
 	} {
 		if got := Parse(tc.title, tc.name); got != tc.want {
 			t.Errorf("Parse(%q, %q) = %v, want %v", tc.title, tc.name, got, tc.want)
