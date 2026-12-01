@@ -99,7 +99,7 @@ func (s *server) setup(w http.ResponseWriter, r *http.Request) error {
 	if s.SetupDone != nil {
 		s.SetupDone()
 	}
-	return s.startSession(w, r, u)
+	return s.startSession(w, r, u, hash)
 }
 
 func validCredentials(c api.Credentials) error {
@@ -148,9 +148,13 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if !ok {
-		return &httpError{http.StatusUnauthorized, api.CodeUnauthorized, "wrong name or password"}
+		return errWrongCredentials
 	}
-	return s.startSession(w, r, u)
+	err = s.startSession(w, r, u, hash)
+	if errors.Is(err, store.ErrPasswordChanged) {
+		return errWrongCredentials
+	}
+	return err
 }
 
 func (s *server) newPair() (access, refresh string, p store.TokenPair) {
@@ -161,11 +165,14 @@ func (s *server) newPair() (access, refresh string, p store.TokenPair) {
 	return access, refresh, p
 }
 
-func (s *server) startSession(w http.ResponseWriter, r *http.Request, u model.User) error {
+var errWrongCredentials = &httpError{http.StatusUnauthorized, api.CodeUnauthorized, "wrong name or password"}
+
+// startSession signs u in. hash is the password hash the request checked.
+func (s *server) startSession(w http.ResponseWriter, r *http.Request, u model.User, hash string) error {
 	access, refresh, pair := s.newPair()
 	session := make([]byte, 16)
 	rand.Read(session)
-	if err := s.DB.CreateSession(r.Context(), u.ID, session, pair); err != nil {
+	if err := s.DB.CreateSession(r.Context(), u.ID, hash, session, pair); err != nil {
 		return err
 	}
 	writeJSON(w, http.StatusOK, api.Session{AccessToken: access, RefreshToken: refresh, ExpiresIn: int(s.AccessTTL.Seconds()), User: toAPIUser(u)})

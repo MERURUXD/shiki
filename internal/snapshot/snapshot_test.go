@@ -42,7 +42,7 @@ func newServer(t *testing.T) *server {
 	}
 	pair := store.TokenPair{Access: []byte("access-digest"), Refresh: []byte("refresh-digest"),
 		AccessExpires: time.Now().Add(time.Hour), RefreshExpires: time.Now().Add(24 * time.Hour)}
-	if err := db.CreateSession(ctx, u.ID, []byte("session"), pair); err != nil {
+	if err := db.CreateSession(ctx, u.ID, "fictional-hash", []byte("session"), pair); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "plugins", "fiction-0123456789abcdef.wasm"), []byte("\x00asm fiction"), 0o600); err != nil {

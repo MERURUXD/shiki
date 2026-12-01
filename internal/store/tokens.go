@@ -16,9 +16,27 @@ type TokenPair struct {
 	AccessExpires, RefreshExpires time.Time
 }
 
-// CreateSession stores a new session's tokens.
-func (db *DB) CreateSession(ctx context.Context, uid model.UserID, session []byte, p TokenPair) error {
+// ErrPasswordChanged is returned when a session would be stored for a
+// password that has changed since it was checked.
+var ErrPasswordChanged = errors.New("store: password changed")
+
+// CreateSession stores a new session's tokens, provided the user's password
+// hash is still hash, the one the login checked. A password change ends all
+// sessions, so a login checked against the old password must not store one
+// after it.
+func (db *DB) CreateSession(ctx context.Context, uid model.UserID, hash string, session []byte, p TokenPair) error {
 	return db.tx(ctx, func(tx *sql.Tx) error {
+		var cur sql.NullString
+		err := tx.QueryRowContext(ctx, `SELECT password_hash FROM users WHERE id = ?`, uid).Scan(&cur)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: user %d", model.ErrNotFound, uid)
+		}
+		if err != nil {
+			return err
+		}
+		if cur.String == "" || cur.String != hash {
+			return ErrPasswordChanged
+		}
 		// Expired rows of this user are dropped here rather than by a sweeper.
 		if _, err := tx.ExecContext(ctx, `DELETE FROM token WHERE user_id = ? AND expires_at <= ?`, uid, now()); err != nil {
 			return err
