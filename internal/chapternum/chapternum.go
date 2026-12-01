@@ -1,10 +1,13 @@
-// Package chapternum recognises chapter numbers from chapter names the way
-// Mihon's ChapterRecognition does, so chapters from sources that give no
-// number get the same numbers Mihon stored in users' backups.
+// Package chapternum recognises a chapter number in a chapter name the way
+// Mihon's ChapterRecognition reads a single name, so chapters from sources
+// that give no number get the numbers Mihon users know. It also drops
+// Chinese volume and season markers (第3卷, 第2季), which Mihon reads as the
+// chapter number.
 package chapternum
 
 import (
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -12,12 +15,16 @@ import (
 const number = `([0-9]+)(\.[0-9]+)?(\.?[a-z]+)?`
 
 var (
-	basic = regexp.MustCompile(`ch\. *` + number)
-	plain = regexp.MustCompile(number)
-	// Volume and season markers would otherwise be read as the number.
-	unwanted = regexp.MustCompile(`\b(?:v|ver|vol|version|volume|season|s)[^a-z]?[0-9]+`)
+	basic  = regexp.MustCompile(`ch\. *` + number)
+	plain  = regexp.MustCompile(number)
+	volume = regexp.MustCompile(`\b(?:(?:vol(?:ume)?|season)[^a-z0-9]? *|[vs]\.?)[0-9]+(?:\.[0-9]+)?\b` +
+		`|第? *[0-9]+(?:\.[0-9]+)? *[卷季]`)
+	part = regexp.MustCompile(`\bpart\.? *([0-9]+|i{1,3}|iv|vi{0,3}|ix|x)\b`)
+	// Version tags would otherwise be read as the number.
+	unwanted = regexp.MustCompile(`\b(?:ver|version)[^a-z]?[0-9]+`)
 	// "1 extra" should parse like "1extra".
 	unwantedSpace = regexp.MustCompile(`\s+(extra|special|omake)`)
+	romans        = []string{"i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"}
 )
 
 // Parse returns the chapter number in name, or -1. The manga title is
@@ -27,46 +34,88 @@ func Parse(mangaTitle, name string) float64 {
 	if t := strings.ToLower(strings.TrimSpace(mangaTitle)); t != "" {
 		n = strings.ReplaceAll(n, t, "")
 	}
-	n = strings.TrimSpace(n)
-	n = strings.NewReplacer(",", ".", "-", ".").Replace(n)
-	n = unwantedSpace.ReplaceAllString(n, "$1")
-	n = unwanted.ReplaceAllString(n, "")
-	if m := basic.FindStringSubmatch(n); m != nil {
-		return fromMatch(m)
+	n = volume.ReplaceAllString(n, " ")
+	if loc := part.FindStringSubmatchIndex(n); loc != nil {
+		// "Chapter 12 Part 3" is 12c; a name with nothing but the part is
+		// numbered by it.
+		if m := parseNumber(n[:loc[0]] + n[loc[1]:]); m != nil {
+			if p := partNumber(n[loc[2]:loc[3]]); m.letter == 0 && p >= 1 && p <= 26 {
+				m.letter = byte('a' + p - 1)
+			}
+			return m.value()
+		}
 	}
-	if m := plain.FindStringSubmatch(n); m != nil {
-		return fromMatch(m)
+	if m := parseNumber(n); m != nil {
+		return m.value()
 	}
 	return -1
 }
 
-func fromMatch(m []string) float64 {
-	initial, err := strconv.ParseFloat(m[1], 64)
+func partNumber(s string) int {
+	if v, err := strconv.Atoi(s); err == nil {
+		return v
+	}
+	return slices.Index(romans, s) + 1
+}
+
+// recognized is a chapter number as Mihon recognises it: digits, an
+// optional decimal part, and a letter, or a suffix value for extras.
+type recognized struct {
+	whole, decimal string
+	suffix         string // ".99" for an extra, ".98" an omake, ".97" a special
+	letter         byte
+}
+
+func parseNumber(n string) *recognized {
+	n = strings.TrimSpace(n)
+	n = strings.NewReplacer(",", ".", "-", ".").Replace(n)
+	n = unwantedSpace.ReplaceAllString(n, "$1")
+	matches := plain.FindAllStringSubmatch(n, 2)
+	switch {
+	case len(matches) == 0:
+		return nil
+	case len(matches) > 1:
+		n = unwanted.ReplaceAllString(n, "")
+		if m := basic.FindStringSubmatch(n); m != nil {
+			return toRecognized(m[1:])
+		}
+		if m := plain.FindStringSubmatch(n); m != nil {
+			return toRecognized(m[1:])
+		}
+		return nil
+	}
+	return toRecognized(matches[0][1:])
+}
+
+func toRecognized(m []string) *recognized {
+	r := &recognized{whole: m[0], decimal: m[1]}
+	alpha := m[2]
+	switch {
+	case r.decimal != "" || alpha == "":
+	case strings.Contains(alpha, "extra"):
+		r.suffix = ".99"
+	case strings.Contains(alpha, "omake"):
+		r.suffix = ".98"
+	case strings.Contains(alpha, "special"):
+		r.suffix = ".97"
+	default:
+		if a := strings.TrimPrefix(alpha, "."); len(a) == 1 && a[0] >= 'a' && a[0] <= 'i' {
+			r.letter = a[0]
+		}
+	}
+	return r
+}
+
+// value is the number as a float. A letter counts in tenths, "19a" being
+// 19.1, but only on a whole number and only up to "i".
+func (r *recognized) value() float64 {
+	s := r.whole + r.decimal + r.suffix
+	if r.decimal == "" && r.suffix == "" && r.letter >= 'a' && r.letter <= 'i' {
+		s += "." + string('1'+r.letter-'a')
+	}
+	v, err := strconv.ParseFloat(s, 64)
 	if err != nil {
 		return -1
 	}
-	return initial + subChapter(m[2], m[3])
-}
-
-func subChapter(decimal, alpha string) float64 {
-	if decimal != "" {
-		d, _ := strconv.ParseFloat(decimal, 64)
-		return d
-	}
-	switch {
-	case alpha == "":
-		return 0
-	case strings.Contains(alpha, "extra"):
-		return .99
-	case strings.Contains(alpha, "omake"):
-		return .98
-	case strings.Contains(alpha, "special"):
-		return .97
-	}
-	if a := strings.TrimLeft(alpha, "."); len(a) == 1 {
-		if v := a[0] - 'a' + 1; v < 10 {
-			return float64(v) / 10
-		}
-	}
-	return 0
+	return v
 }
