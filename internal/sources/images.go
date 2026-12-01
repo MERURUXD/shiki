@@ -164,7 +164,7 @@ func (m *Manager) PageCount(ctx context.Context, id model.ChapterID) (int, error
 	if err != nil {
 		return 0, err
 	}
-	l, err := m.pageList(ctx, c, false)
+	l, err := m.pageList(ctx, c, false, true)
 	return len(l.pages), err
 }
 
@@ -189,7 +189,8 @@ func (m *Manager) PageImage(ctx context.Context, id model.ChapterID, index int) 
 		m.prefetch(c, index)
 		return im, nil
 	}
-	f, err := m.fetches.Do(ctx, key, func() (fetched, error) { return m.fetchPage(c, index, true) })
+	// Kept: a reader who left still gets the page from the cache next time.
+	f, err := m.fetches.Do(ctx, key, true, func(ctx context.Context) (fetched, error) { return m.fetchPage(ctx, c, index) })
 	if err != nil {
 		return nil, err
 	}
@@ -197,15 +198,16 @@ func (m *Manager) PageImage(ctx context.Context, id model.ChapterID, index int) 
 	return images.FromBytes(f.contentType, f.data, time.Now()), nil
 }
 
-// fetchPage downloads one page, caching it when keep is set. It runs under
-// the manager's lifetime, not a request's: others may be waiting for the
-// same page.
-func (m *Manager) fetchPage(c model.Chapter, index int, keep bool) (fetched, error) {
-	ctx, cancel := context.WithTimeout(m.ctx, fetchTimeout)
+// fetchPage downloads one page. ctx is the call's context in m.fetches,
+// not a request's: others may be waiting for the same page. The page is
+// cached when a reader or prefetch kept the call; downloads alone do not
+// fill the cache, or a long queue would evict what readers use.
+func (m *Manager) fetchPage(ctx context.Context, c model.Chapter, index int) (fetched, error) {
+	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 	defer cancel()
 	start := m.listSeq.Load()
 	what := fmt.Sprintf("page %d of chapter %d", index+1, c.ID)
-	list, err := m.pageList(ctx, c, false)
+	list, err := m.pageList(ctx, c, false, false)
 	if err != nil {
 		return fetched{}, err
 	}
@@ -216,7 +218,7 @@ func (m *Manager) fetchPage(c model.Chapter, index int, keep bool) (fetched, err
 		pg := list.pages[index]
 		f, err := m.fetchImage(ctx, what, pg.URL, pg.Headers)
 		if err == nil {
-			if keep {
+			if images.Kept(ctx) {
 				m.store(pageKey(c, index), f)
 			}
 			return f, nil
@@ -226,16 +228,17 @@ func (m *Manager) fetchPage(c model.Chapter, index int, keep bool) (fetched, err
 		if ctx.Err() != nil || list.seq > start {
 			return fetched{}, err
 		}
-		if list, err = m.pageList(ctx, c, true); err != nil {
+		if list, err = m.pageList(ctx, c, true, false); err != nil {
 			return fetched{}, err
 		}
 	}
 }
 
 // pageList returns the chapter's pages, reusing a recent list unless
-// fresh is set, and records the page count. The fetch runs under the
-// manager's lifetime, so one caller giving up does not fail the others.
-func (m *Manager) pageList(ctx context.Context, c model.Chapter, fresh bool) (pageList, error) {
+// fresh is set, and records the page count. The fetch is shared (see
+// images.Flight for keep), so one caller giving up does not fail the
+// others.
+func (m *Manager) pageList(ctx context.Context, c model.Chapter, fresh, keep bool) (pageList, error) {
 	if !fresh {
 		m.listMu.Lock()
 		l, ok := m.lists[c.ID]
@@ -244,8 +247,8 @@ func (m *Manager) pageList(ctx context.Context, c model.Chapter, fresh bool) (pa
 			return l, nil
 		}
 	}
-	return m.listFlight.Do(ctx, fmt.Sprintf("%d/%s", c.ID, c.URL), func() (pageList, error) {
-		ctx, cancel := context.WithTimeout(m.ctx, fetchTimeout)
+	return m.listFlight.Do(ctx, fmt.Sprintf("%d/%s", c.ID, c.URL), keep, func(ctx context.Context) (pageList, error) {
+		ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 		defer cancel()
 		pages, info, err := m.sourcePages(ctx, c)
 		if err != nil {
@@ -315,7 +318,7 @@ func (m *Manager) prefetch(c model.Chapter, index int) {
 		}
 		started := m.background(func() {
 			defer func() { <-m.prefetchSlots }()
-			if _, err := m.fetches.Do(m.ctx, key, func() (fetched, error) { return m.fetchPage(c, j, true) }); err != nil && m.ctx.Err() == nil {
+			if _, err := m.fetches.Do(m.ctx, key, true, func(ctx context.Context) (fetched, error) { return m.fetchPage(ctx, c, j) }); err != nil && m.ctx.Err() == nil {
 				m.log.Debug("prefetch failed", "chapter", c.ID, "page", j, "err", err)
 			}
 		})
@@ -344,8 +347,8 @@ func (m *Manager) Cover(ctx context.Context, id model.MangaID) (*images.Image, e
 	if im := m.cached(key); im != nil {
 		return im, nil
 	}
-	f, err := m.fetches.Do(ctx, key, func() (fetched, error) {
-		ctx, cancel := context.WithTimeout(m.ctx, fetchTimeout)
+	f, err := m.fetches.Do(ctx, key, true, func(ctx context.Context) (fetched, error) {
+		ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 		defer cancel()
 		var header map[string]string
 		if _, _, info, err := m.source(ctx, mg.SourceID); err == nil {

@@ -39,9 +39,11 @@ type imageSite struct {
 	slowDetail         atomic.Bool
 	inDetail, maxInDet atomic.Int32
 	alwaysNo           atomic.Bool
-	// gated holds image requests until gate closes or the request ends.
-	gated atomic.Bool
-	gate  chan struct{}
+	// gated holds image requests until gate closes or the request ends;
+	// dropped counts those that ended first.
+	gated   atomic.Bool
+	gate    chan struct{}
+	dropped atomic.Int32
 }
 
 func (s *imageSite) handler() http.Handler {
@@ -84,6 +86,7 @@ func (s *imageSite) handler() http.Handler {
 			select {
 			case <-s.gate:
 			case <-r.Context().Done():
+				s.dropped.Add(1)
 				return
 			}
 		}

@@ -2,6 +2,7 @@ package sources_test
 
 import (
 	"archive/zip"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -202,6 +203,45 @@ func TestCancelStopsARunningDownload(t *testing.T) {
 	waitFor(t, "the partial file to go", func() bool { return len(e.files(t)) == 0 })
 }
 
+// TestPauseLeavesReadersFetch: a page fetch a reader started runs to the
+// end, filling the cache, though the reader left and the download that
+// joined it was paused.
+func TestPauseLeavesReadersFetch(t *testing.T) {
+	e := newImageEnv(t, 3, true)
+	e.site.gated.Store(true)
+	ctx, leave := context.WithCancel(e.ctx)
+	read := make(chan error, 1)
+	go func() {
+		im, err := e.m.PageImage(ctx, e.chapter, 0)
+		if err == nil {
+			im.Close()
+		}
+		read <- err
+	}()
+	waitFor(t, "the reader's page request", func() bool { return e.site.hit("p0.png") > 0 })
+	e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter})
+	e.waitState(t, store.DownloadDownloading)
+	if err := e.m.PauseDownloads(); err != nil {
+		t.Fatal(err)
+	}
+	e.waitState(t, store.DownloadQueued)
+	leave()
+	if err := <-read; !errors.Is(err, context.Canceled) {
+		t.Fatalf("reader: %v", err)
+	}
+	close(e.site.gate)
+	waitFor(t, "the page in the cache", func() bool {
+		im, err := e.m.PageImage(e.ctx, e.chapter, 0)
+		if err == nil {
+			im.Close()
+		}
+		return err == nil
+	})
+	if hits, dropped := e.site.hit("p0.png"), e.site.dropped.Load(); hits != 1 || dropped != 0 {
+		t.Fatalf("%d requests, %d dropped", hits, dropped)
+	}
+}
+
 // TestDownloadsSurviveRestart: the database is the truth. A download cut
 // off by a stop starts again, a finished one whose file is gone is
 // forgotten, and files nothing claims are swept.
@@ -320,6 +360,8 @@ func TestPauseRequeuesAndResumes(t *testing.T) {
 		t.Fatalf("paused download = %+v", d)
 	}
 	waitFor(t, "the partial file to go", func() bool { return len(e.files(t)) == 0 })
+	// Only the download wanted the page: its request is dropped too.
+	waitFor(t, "the page request to stop", func() bool { return e.site.dropped.Load() == 1 })
 	e.site.gated.Store(false)
 	close(e.site.gate)
 	// Paused, the queue stays put.

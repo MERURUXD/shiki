@@ -123,7 +123,9 @@ func TestEvictionDropsLeastRecentlyUsed(t *testing.T) {
 		t.Fatal("temporary file left")
 	}
 
-	// A lower cap evicts at once, oldest first.
+	// A lower cap evicts at once, oldest first. ("used" and "newest" were
+	// both touched just now; on coarse clocks their times may tie.)
+	os.Chtimes(again.path("used"), old, old)
 	again.SetMax(2000)
 	if again.Size() > 2000/10*9 {
 		t.Fatalf("size %d after lowering the cap", again.Size())
@@ -168,7 +170,7 @@ func TestFlight(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			started.Add(1)
-			results[i], _ = g.Do(context.Background(), "k", func() (int, error) {
+			results[i], _ = g.Do(context.Background(), "k", true, func(context.Context) (int, error) {
 				calls.Add(1)
 				<-release
 				return 7, nil
@@ -181,7 +183,7 @@ func TestFlight(t *testing.T) {
 	time.Sleep(20 * time.Millisecond) // let the last starters reach Do
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := g.Do(ctx, "k", func() (int, error) { return 0, nil }); !errors.Is(err, context.Canceled) {
+	if _, err := g.Do(ctx, "k", true, func(context.Context) (int, error) { return 0, nil }); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled waiter: %v", err)
 	}
 	close(release)
@@ -205,7 +207,7 @@ func TestFlightLeaderMayLeave(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	leader := make(chan error)
 	go func() {
-		_, err := g.Do(ctx, "k", func() (int, error) {
+		_, err := g.Do(ctx, "k", false, func(context.Context) (int, error) {
 			close(started)
 			<-release
 			return 7, nil
@@ -215,10 +217,10 @@ func TestFlightLeaderMayLeave(t *testing.T) {
 	<-started
 	waiter := make(chan int)
 	go func() {
-		v, _ := g.Do(context.Background(), "k", func() (int, error) { return 0, errors.New("second call") })
+		v, _ := g.Do(context.Background(), "k", false, func(context.Context) (int, error) { return 0, errors.New("second call") })
 		waiter <- v
 	}()
-	time.Sleep(20 * time.Millisecond) // let the waiter join the call
+	waitWaiting(t, &g, 2)
 	cancel()
 	if err := <-leader; !errors.Is(err, context.Canceled) {
 		t.Fatalf("leader: %v", err)
@@ -229,9 +231,117 @@ func TestFlightLeaderMayLeave(t *testing.T) {
 	}
 }
 
+// TestFlightCancelsAbandonedCalls: a call that no caller keeps ends when
+// its last caller leaves, and the next caller starts a new one; a call any
+// caller kept runs on.
+func TestFlightCancelsAbandonedCalls(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		keep       [2]bool
+		wantCancel bool
+	}{
+		{"none kept", [2]bool{false, false}, true},
+		{"first kept", [2]bool{true, false}, false},
+		{"joiner kept", [2]bool{false, true}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var g Flight[int]
+			started, release := make(chan struct{}), make(chan struct{})
+			ended := make(chan error, 1)
+			fn := func(ctx context.Context) (int, error) {
+				close(started)
+				select {
+				case <-ctx.Done():
+					ended <- ctx.Err()
+				case <-release:
+					ended <- nil
+				}
+				return 7, nil
+			}
+			var wg sync.WaitGroup
+			var cancels []context.CancelFunc
+			for i, keep := range tc.keep {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancels = append(cancels, cancel)
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if _, err := g.Do(ctx, "k", keep, fn); !errors.Is(err, context.Canceled) {
+						t.Errorf("caller %d: %v", i, err)
+					}
+				}()
+				if i == 0 {
+					<-started
+				}
+			}
+			waitWaiting(t, &g, 2)
+			cancels[0]()
+			select {
+			case err := <-ended:
+				t.Fatalf("call ended with a caller still waiting: %v", err)
+			case <-time.After(20 * time.Millisecond):
+			}
+			cancels[1]()
+			wg.Wait()
+			if !tc.wantCancel {
+				close(release)
+			}
+			if err := <-ended; (err != nil) != tc.wantCancel {
+				t.Fatalf("call ended with %v", err)
+			}
+			if tc.wantCancel {
+				// The abandoned call is forgotten at once: a new caller runs anew.
+				v, err := g.Do(context.Background(), "k", false, func(context.Context) (int, error) { return 8, nil })
+				if v != 8 || err != nil {
+					t.Fatalf("after cancel = %d, %v", v, err)
+				}
+			}
+		})
+	}
+}
+
+// waitWaiting waits until n callers wait for the call of key "k".
+func waitWaiting(t *testing.T, g *Flight[int], n int) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		g.mu.Lock()
+		c := g.calls["k"]
+		ok := c != nil && c.waiting == n
+		g.mu.Unlock()
+		if ok {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("not %d callers waiting", n)
+		}
+	}
+}
+
+// TestFlightLeaderKeepsFromTheStart: fn sees the first caller's keep even
+// when it looks before Do has returned from starting it.
+func TestFlightLeaderKeepsFromTheStart(t *testing.T) {
+	for _, keep := range []bool{true, false} {
+		looked := make(chan bool, 1)
+		var seen bool
+		// Start the call and wait until fn has looked, all before Do goes on.
+		g := Flight[int]{Go: func(run func()) bool {
+			go run()
+			seen = <-looked
+			return true
+		}}
+		fn := func(ctx context.Context) (int, error) {
+			looked <- Kept(ctx)
+			return 0, nil
+		}
+		if _, err := g.Do(context.Background(), "k", keep, fn); err != nil || seen != keep {
+			t.Fatalf("keep %v: fn saw %v, %v", keep, seen, err)
+		}
+	}
+}
+
 func TestFlightStopped(t *testing.T) {
 	g := Flight[int]{Go: func(func()) bool { return false }}
-	if _, err := g.Do(context.Background(), "k", func() (int, error) { return 1, nil }); !errors.Is(err, ErrStopped) {
+	if _, err := g.Do(context.Background(), "k", true, func(context.Context) (int, error) { return 1, nil }); !errors.Is(err, ErrStopped) {
 		t.Fatalf("err = %v", err)
 	}
 }

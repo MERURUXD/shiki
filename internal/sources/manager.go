@@ -117,6 +117,7 @@ func New(cfg Config) (*Manager, error) {
 		dl: downloads{dir: cfg.Downloads, wake: make(chan struct{}, 1),
 			running: map[model.ChapterID]context.CancelFunc{}, progress: map[model.ChapterID][2]int{}}}
 	m.fetches.Go, m.listFlight.Go = m.background, m.background
+	m.fetches.Context, m.listFlight.Context = ctx, ctx
 	m.SetLimits(cfg.DownloadsAtOnce, cfg.UpdateSourcesAtOnce)
 	if m.dl.dir != "" {
 		if err := m.startDownloads(); err != nil {

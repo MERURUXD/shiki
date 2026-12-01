@@ -396,7 +396,7 @@ func (m *Manager) writeChapter(ctx context.Context, id model.ChapterID) (file st
 	if err != nil {
 		return "", 0, 0, err
 	}
-	list, err := m.pageList(ctx, c, false)
+	list, err := m.pageList(ctx, c, false, false)
 	if err != nil {
 		return "", 0, 0, err
 	}
@@ -470,7 +470,8 @@ func (m *Manager) downloadPage(ctx context.Context, c model.Chapter, index int) 
 			return fetched{im.ContentType, data}, nil
 		}
 	}
-	return m.fetches.Do(ctx, key, func() (fetched, error) { return m.fetchPage(c, index, false) })
+	// Not kept: a pause or cancel stops the fetch unless a reader waits too.
+	return m.fetches.Do(ctx, key, false, func(ctx context.Context) (fetched, error) { return m.fetchPage(ctx, c, index) })
 }
 
 var imageExt = map[string]string{"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
