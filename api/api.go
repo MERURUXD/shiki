@@ -747,7 +747,28 @@ const (
 	// EventDownloader says downloads were paused or resumed; sent to every
 	// user.
 	EventDownloader = "downloader"
+
+	// Change events say that data the caller may be showing changed: by
+	// any of the caller's devices (the one that made the change too), a
+	// job, or a refresh of shared manga. They carry no data; reload what
+	// Changed names.
+
+	// EventLibrary: the caller's library entries or categories changed.
+	EventLibrary = "library"
+	// EventManga: manga details or chapter lists changed, or the caller's
+	// chapter states, history or tracks on them. A refresh of shared manga
+	// reaches only users with the manga in their library.
+	EventManga = "manga"
+	// EventMeta: the caller's meta changed.
+	EventMeta = "meta"
 )
+
+// Changed names what a change event is about.
+type Changed struct {
+	// MangaIDs lists the manga concerned. Empty means everything of the
+	// event's kind may have changed: reload all of it.
+	MangaIDs []int64 `json:"mangaIds,omitempty"`
+}
 
 // Event is the data of one server-sent event; its SSE event name is Type.
 type Event struct {
@@ -755,6 +776,7 @@ type Event struct {
 	Job        *Job              `json:"job,omitempty"`
 	Download   *DownloadProgress `json:"download,omitempty"`
 	Downloader *Downloader       `json:"downloader,omitempty"`
+	Changed    *Changed          `json:"changed,omitempty"`
 }
 
 // Tracker is a tracker (AniList, Bangumi...) as the caller sees it. Ids are

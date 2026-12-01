@@ -168,10 +168,12 @@ func (s *server) bindTrack(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
 	}
-	rec, err := s.Tracking.Bind(r.Context(), currentUser(r).ID, model.MangaID(id), model.TrackerID(req.TrackerID), req.RemoteID, req.Private)
+	uid := currentUser(r).ID
+	rec, err := s.Tracking.Bind(r.Context(), uid, model.MangaID(id), model.TrackerID(req.TrackerID), req.RemoteID, req.Private)
 	if err != nil {
 		return err
 	}
+	s.changed(uid, []model.MangaID{rec.MangaID}, api.EventManga)
 	writeJSON(w, http.StatusOK, toAPITrack(rec))
 	return nil
 }
@@ -192,10 +194,12 @@ func (s *server) patchTrack(w http.ResponseWriter, r *http.Request) error {
 	if p.FinishedAt, err = parseDay("finishDate", req.FinishDate); err != nil {
 		return err
 	}
-	rec, err := s.Tracking.Update(r.Context(), currentUser(r).ID, model.TrackID(id), p)
+	uid := currentUser(r).ID
+	rec, err := s.Tracking.Update(r.Context(), uid, model.TrackID(id), p)
 	if err != nil {
 		return err
 	}
+	s.changed(uid, []model.MangaID{rec.MangaID}, api.EventManga)
 	writeJSON(w, http.StatusOK, toAPITrack(rec))
 	return nil
 }
@@ -205,10 +209,12 @@ func (s *server) refreshTrack(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	rec, err := s.Tracking.Refresh(r.Context(), currentUser(r).ID, model.TrackID(id))
+	uid := currentUser(r).ID
+	rec, err := s.Tracking.Refresh(r.Context(), uid, model.TrackID(id))
 	if err != nil {
 		return err
 	}
+	s.changed(uid, []model.MangaID{rec.MangaID}, api.EventManga)
 	writeJSON(w, http.StatusOK, toAPITrack(rec))
 	return nil
 }
@@ -226,9 +232,15 @@ func (s *server) unbindTrack(w http.ResponseWriter, r *http.Request) error {
 			return badRequest("bad remote")
 		}
 	}
-	if err := s.Tracking.Unbind(r.Context(), currentUser(r).ID, model.TrackID(id), remote); err != nil {
+	uid := currentUser(r).ID
+	tr, err := s.DB.Track(r.Context(), uid, model.TrackID(id))
+	if err != nil {
 		return err
 	}
+	if err := s.Tracking.Unbind(r.Context(), uid, model.TrackID(id), remote); err != nil {
+		return err
+	}
+	s.changed(uid, []model.MangaID{tr.MangaID}, api.EventManga)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }

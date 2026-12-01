@@ -160,6 +160,7 @@ type SyncResult struct {
 	Added       int
 	Missing     int  // newly marked missing
 	Transferred int  // new chapters that took over a missing chapter's user data
+	Updated     int  // listed chapters whose name, number, order or upload time changed
 	Ambiguous   int  // new chapters whose possible predecessor was not unique
 	First       bool // the manga had no chapters before: none of them is news
 	// New lists the chapters that are news: added, taking over no missing
@@ -169,6 +170,9 @@ type SyncResult struct {
 	// this sync, -1 if it listed none with a number.
 	LatestBefore float64
 }
+
+// Changed reports whether the sync changed the stored chapter list.
+func (r SyncResult) Changed() bool { return r.Added+r.Missing+r.Updated > 0 }
 
 // SyncChapters makes the stored chapter list of a manga match a fresh one
 // from its source, keyed by URL. Stored chapters keep their ids; chapters
@@ -236,9 +240,14 @@ func (db *DB) SyncChapters(ctx context.Context, manga model.MangaID, chapters []
 			}
 			seen[c.URL] = id
 			res.IDs = append(res.IDs, id)
-			if _, ok := existing[c.URL]; !ok {
+			e, ok := existing[c.URL]
+			switch {
+			case !ok:
 				added = append(added, syncChapter{id: int64(id), number: c.Number, scanlator: c.Scanlator, order: c.SourceOrder})
 				res.Added++
+			case e.missing || e.name != c.Name || e.scanlator != c.Scanlator || e.number != c.Number ||
+				e.order != c.SourceOrder || e.uploaded != nullMillis(c.UploadedAt):
+				res.Updated++
 			}
 		}
 		var gone []syncChapter
@@ -281,12 +290,15 @@ type syncChapter struct {
 	id        int64
 	number    float64
 	scanlator string
-	order     int // only for added chapters
+	order     int
 	missing   bool
+	name      string        // only for stored chapters
+	uploaded  sql.NullInt64 // only for stored chapters
 }
 
 func syncedChapters(ctx context.Context, tx *sql.Tx, manga model.MangaID) (map[string]syncChapter, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id, url, number, scanlator, missing_since IS NOT NULL FROM chapter WHERE manga_id = ?`, manga)
+	rows, err := tx.QueryContext(ctx, `SELECT id, url, number, scanlator, missing_since IS NOT NULL, name, source_order, uploaded_at
+		FROM chapter WHERE manga_id = ?`, manga)
 	if err != nil {
 		return nil, err
 	}
@@ -295,7 +307,7 @@ func syncedChapters(ctx context.Context, tx *sql.Tx, manga model.MangaID) (map[s
 	for rows.Next() {
 		var c syncChapter
 		var url string
-		if err := rows.Scan(&c.id, &url, &c.number, &c.scanlator, &c.missing); err != nil {
+		if err := rows.Scan(&c.id, &url, &c.number, &c.scanlator, &c.missing, &c.name, &c.order, &c.uploaded); err != nil {
 			return nil, err
 		}
 		out[url] = c
@@ -423,4 +435,27 @@ func (db *DB) SetChapterPageCount(ctx context.Context, id model.ChapterID, n int
 		_, err := tx.ExecContext(ctx, `UPDATE chapter SET page_count = ? WHERE id = ? AND page_count IS NOT ?`, n, id, n)
 		return err
 	})
+}
+
+// ChapterManga lists the manga the chapters belong to, each once.
+func (db *DB) ChapterManga(ctx context.Context, chapters []model.ChapterID) ([]model.MangaID, error) {
+	list, err := json.Marshal(chapters)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.r.QueryContext(ctx, `SELECT DISTINCT manga_id FROM chapter
+		WHERE id IN (SELECT value FROM json_each(?)) ORDER BY manga_id`, string(list))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.MangaID
+	for rows.Next() {
+		var id model.MangaID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
 }

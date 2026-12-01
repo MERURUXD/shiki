@@ -107,9 +107,11 @@ func (s *server) addToLibrary(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := s.DB.AddToLibrary(r.Context(), currentUser(r).ID, model.MangaID(id)); err != nil {
+	uid := currentUser(r).ID
+	if err := s.DB.AddToLibrary(r.Context(), uid, model.MangaID(id)); err != nil {
 		return err
 	}
+	s.changed(uid, []model.MangaID{model.MangaID(id)}, api.EventLibrary)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -120,9 +122,11 @@ func (s *server) removeFromLibrary(w http.ResponseWriter, r *http.Request) error
 	if err != nil {
 		return err
 	}
-	if err := s.DB.RemoveFromLibrary(r.Context(), currentUser(r).ID, model.MangaID(id)); err != nil {
+	uid := currentUser(r).ID
+	if err := s.DB.RemoveFromLibrary(r.Context(), uid, model.MangaID(id)); err != nil {
 		return err
 	}
+	s.changed(uid, []model.MangaID{model.MangaID(id)}, api.EventLibrary)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -136,9 +140,11 @@ func (s *server) setMangaCategories(w http.ResponseWriter, r *http.Request) erro
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
 	}
-	if err := s.DB.SetMangaCategories(r.Context(), currentUser(r).ID, model.MangaID(id), typed[model.CategoryID](req.CategoryIDs)); err != nil {
+	uid := currentUser(r).ID
+	if err := s.DB.SetMangaCategories(r.Context(), uid, model.MangaID(id), typed[model.CategoryID](req.CategoryIDs)); err != nil {
 		return err
 	}
+	s.changed(uid, []model.MangaID{model.MangaID(id)}, api.EventLibrary)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -157,10 +163,12 @@ func (s *server) createCategory(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
 	}
-	c, err := s.DB.CreateCategory(r.Context(), currentUser(r).ID, req.Name)
+	uid := currentUser(r).ID
+	c, err := s.DB.CreateCategory(r.Context(), uid, req.Name)
 	if err != nil {
 		return err
 	}
+	s.changed(uid, nil, api.EventLibrary)
 	writeJSON(w, http.StatusCreated, toAPICategory(c))
 	return nil
 }
@@ -176,10 +184,12 @@ func (s *server) updateCategory(w http.ResponseWriter, r *http.Request) error {
 	}
 	p := store.CategoryPatch{Name: req.Name, Flags: req.Flags,
 		InUpdate: (*model.Inclusion)(req.IncludeInUpdate), InDownload: (*model.Inclusion)(req.IncludeInDownload)}
-	c, err := s.DB.UpdateCategory(r.Context(), currentUser(r).ID, model.CategoryID(id), p)
+	uid := currentUser(r).ID
+	c, err := s.DB.UpdateCategory(r.Context(), uid, model.CategoryID(id), p)
 	if err != nil {
 		return err
 	}
+	s.changed(uid, nil, api.EventLibrary)
 	writeJSON(w, http.StatusOK, toAPICategory(c))
 	return nil
 }
@@ -189,9 +199,11 @@ func (s *server) deleteCategory(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := s.DB.DeleteCategory(r.Context(), currentUser(r).ID, model.CategoryID(id)); err != nil {
+	uid := currentUser(r).ID
+	if err := s.DB.DeleteCategory(r.Context(), uid, model.CategoryID(id)); err != nil {
 		return err
 	}
+	s.changed(uid, nil, api.EventLibrary)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -201,9 +213,11 @@ func (s *server) reorderCategories(w http.ResponseWriter, r *http.Request) error
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
 	}
-	if err := s.DB.ReorderCategories(r.Context(), currentUser(r).ID, typed[model.CategoryID](req.IDs)); err != nil {
+	uid := currentUser(r).ID
+	if err := s.DB.ReorderCategories(r.Context(), uid, typed[model.CategoryID](req.IDs)); err != nil {
 		return err
 	}
+	s.changed(uid, nil, api.EventLibrary)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -248,9 +262,11 @@ func (s *server) patchChapters(w http.ResponseWriter, r *http.Request) error {
 	if req.ReadAt != nil {
 		p.ReadAt = *req.ReadAt
 	}
-	if err := s.DB.PatchChapterStates(r.Context(), currentUser(r).ID, typed[model.ChapterID](req.ChapterIDs), p); err != nil {
+	uid, chapters := currentUser(r).ID, typed[model.ChapterID](req.ChapterIDs)
+	if err := s.DB.PatchChapterStates(r.Context(), uid, chapters, p); err != nil {
 		return err
 	}
+	s.chaptersChanged(r.Context(), uid, chapters)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -341,9 +357,17 @@ func (s *server) deleteHistory(w http.ResponseWriter, r *http.Request) error {
 	if picked != 1 || len(req.ChapterIDs) > maxBatch || len(req.MangaIDs) > maxBatch {
 		return badRequest("give exactly one of chapterIds and mangaIds, each at most %d, or all", maxBatch)
 	}
-	n, err := s.DB.ClearHistory(r.Context(), currentUser(r).ID, c)
+	uid := currentUser(r).ID
+	n, err := s.DB.ClearHistory(r.Context(), uid, c)
 	if err != nil {
 		return err
+	}
+	switch {
+	case n == 0:
+	case c.Chapters != nil:
+		s.chaptersChanged(r.Context(), uid, c.Chapters)
+	default:
+		s.changed(uid, c.Manga, api.EventManga)
 	}
 	writeJSON(w, http.StatusOK, api.HistoryDeleted{Cleared: n})
 	return nil
@@ -400,9 +424,11 @@ func (s *server) setMeta(w http.ResponseWriter, r *http.Request) error {
 	for _, e := range req.Entries {
 		m[fromAPIMetaKey(e.MetaKey)] = e.Value
 	}
-	if err := s.DB.SetMeta(r.Context(), currentUser(r).ID, m); err != nil {
+	uid := currentUser(r).ID
+	if err := s.DB.SetMeta(r.Context(), uid, m); err != nil {
 		return err
 	}
+	s.changed(uid, nil, api.EventMeta)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -419,9 +445,11 @@ func (s *server) deleteMeta(w http.ResponseWriter, r *http.Request) error {
 	for i, k := range req.Keys {
 		keys[i] = fromAPIMetaKey(k)
 	}
-	if err := s.DB.DeleteMeta(r.Context(), currentUser(r).ID, keys...); err != nil {
+	uid := currentUser(r).ID
+	if err := s.DB.DeleteMeta(r.Context(), uid, keys...); err != nil {
 		return err
 	}
+	s.changed(uid, nil, api.EventMeta)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }

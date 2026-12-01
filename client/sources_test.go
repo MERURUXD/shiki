@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -563,9 +564,22 @@ func TestMigrateOverAPI(t *testing.T) {
 	page := must[api.BrowsePage](t)(reader.Browse(ctx, fiction, api.BrowseRequest{Listing: api.ListingPopular, Page: 1}))
 	target := page.Manga[0].ID
 
+	evCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	events := must[<-chan api.Event](t)(reader.Events(evCtx))
 	res, err := reader.Migrate(ctx, old, api.MigrateRequest{TargetID: target, RemoveOld: true})
 	if err != nil || res.Matched != 1 || res.MarkedRead != 0 || res.Unmatched != 0 || res.TargetID != target {
 		t.Fatalf("migrate = %+v, %v", res, err)
+	}
+	// The target's refresh reaches nobody: no one followed it yet.
+	for _, want := range []api.Event{
+		{Type: api.EventLibrary, Changed: &api.Changed{MangaIDs: []int64{old, target}}},
+		{Type: api.EventManga, Changed: &api.Changed{MangaIDs: []int64{old, target}}},
+		{Type: api.EventMeta, Changed: &api.Changed{}},
+	} {
+		if ev := nextChange(t, events); ev.Type != want.Type || !slices.Equal(ev.Changed.MangaIDs, want.Changed.MangaIDs) {
+			t.Fatalf("event %s %+v, want %s %+v", ev.Type, ev.Changed, want.Type, want.Changed)
+		}
 	}
 	d := must[api.MangaDetail](t)(reader.Manga(ctx, target))
 	for _, c := range d.Chapters {

@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -83,6 +84,20 @@ type Manager struct {
 	updateSources atomic.Int64
 	updatingMu    sync.Mutex
 	updating      map[model.SourceID]chan struct{} // one library update per source at a time
+
+	onChange atomic.Pointer[func([]model.MangaID)]
+}
+
+// OnMangaChange sets the function told when shared manga changed: a
+// refresh that changed a manga's details or chapters (its id), or an
+// install that moved manga between sources (nil: any manga may have
+// changed). It runs on the goroutine that made the change.
+func (m *Manager) OnMangaChange(fn func([]model.MangaID)) { m.onChange.Store(&fn) }
+
+func (m *Manager) mangaChanged(ids []model.MangaID) {
+	if fn := m.onChange.Load(); fn != nil && *fn != nil {
+		(*fn)(ids)
+	}
 }
 
 func New(cfg Config) (*Manager, error) {
@@ -282,6 +297,9 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 		}
 	}
 	m.log.Info("plugin installed", "plugin", man.ID, "version", man.Version, "moved_manga", res.MovedManga)
+	if res.MovedManga > 0 {
+		m.mangaChanged(nil)
+	}
 	return Installed{Manifest: man, InstallResult: res}, nil
 }
 
@@ -601,6 +619,11 @@ func (m *Manager) Refresh(ctx context.Context, id model.MangaID) (store.SyncResu
 	res, err := m.cfg.DB.SyncChapters(ctx, id, list)
 	if err == nil {
 		m.downloadNew(ctx, id, res)
+	}
+	// The details are stored even when the chapter list is refused.
+	after, aerr := m.cfg.DB.Manga(ctx, id)
+	if (err == nil && res.Changed()) || aerr != nil || !reflect.DeepEqual(after.MangaInfo, manga.MangaInfo) {
+		m.mangaChanged([]model.MangaID{id})
 	}
 	return res, err
 }

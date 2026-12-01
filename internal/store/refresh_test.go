@@ -86,7 +86,8 @@ func TestSyncChapters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.IDs[1] != f.chapters[0] || res.IDs[0] != res.IDs[2] || res.Added != 1 || res.Missing != 1 || res.Transferred != 0 {
+	if res.IDs[1] != f.chapters[0] || res.IDs[0] != res.IDs[2] || res.Added != 1 || res.Missing != 1 || res.Transferred != 0 ||
+		res.Updated != 1 || !res.Changed() {
 		t.Fatalf("sync = %+v", res)
 	}
 	chs := chaptersByURL(t, f.db, f.manga)
@@ -100,8 +101,12 @@ func TestSyncChapters(t *testing.T) {
 	}
 
 	// A chapter coming back clears its mark.
-	if _, err := f.db.SyncChapters(ctx, f.manga, []model.ChapterInfo{{URL: "fiction/2", Name: "第2话", Number: 2}, {URL: "fiction/1", Name: "第1话", Number: 1}}); err != nil {
-		t.Fatal(err)
+	back := []model.ChapterInfo{{URL: "fiction/2", Name: "第2话", Number: 2}, {URL: "fiction/1", Name: "第1话", Number: 1, SourceOrder: 1}}
+	if res, err := f.db.SyncChapters(ctx, f.manga, back); err != nil || res.Updated != 2 || res.Missing != 1 || res.Added != 0 {
+		t.Fatalf("sync = %+v, %v", res, err)
+	}
+	if res, err := f.db.SyncChapters(ctx, f.manga, back); err != nil || res.Changed() {
+		t.Fatalf("the same list again = %+v, %v", res, err)
 	}
 	if c := chaptersByURL(t, f.db, f.manga)["fiction/2"]; !c.MissingSince.IsZero() {
 		t.Fatalf("returned chapter still missing: %+v", c)

@@ -78,6 +78,8 @@ func (s *server) importBackup(w http.ResponseWriter, r *http.Request) error {
 	uid := currentUser(r).ID
 	j, err := s.jobs.Start(uid, jobBackupImport, func(ctx context.Context, progress func(int, int)) (any, error) {
 		rep, err := backup.Import(ctx, s.DB, uid, b, progress)
+		// Even a failed import may have merged some manga.
+		s.changed(uid, nil, api.EventLibrary, api.EventManga, api.EventMeta)
 		if err != nil {
 			return nil, err
 		}

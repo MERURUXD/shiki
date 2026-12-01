@@ -47,10 +47,13 @@ func (s *server) migrate(w http.ResponseWriter, r *http.Request) error {
 	if _, err := m.Refresh(r.Context(), to); err != nil {
 		return err
 	}
-	res, err := s.DB.MigrateManga(r.Context(), currentUser(r).ID, from, to, req.RemoveOld)
+	uid := currentUser(r).ID
+	res, err := s.DB.MigrateManga(r.Context(), uid, from, to, req.RemoveOld)
 	if err != nil {
 		return err
 	}
+	s.changed(uid, []model.MangaID{from, to}, api.EventLibrary, api.EventManga)
+	s.changed(uid, nil, api.EventMeta)
 	writeJSON(w, http.StatusOK, api.MigrateResult{MangaID: int64(from), TargetID: int64(to),
 		Matched: res.Matched, MarkedRead: res.MarkedRead, Unmatched: res.Unmatched})
 	return nil

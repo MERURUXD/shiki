@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -84,7 +85,13 @@ func testTracking(t *testing.T, tcp bool) {
 		t.Fatalf("search = %+v", res)
 	}
 
+	evCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	events := must[<-chan api.Event](t)(reader.Events(evCtx))
 	bound := must[api.Track](t)(reader.BindTrack(ctx, manga, api.TrackBind{TrackerID: 2, RemoteID: 1001}))
+	if ev := nextChange(t, events); ev.Type != api.EventManga || !slices.Equal(ev.Changed.MangaIDs, []int64{manga}) {
+		t.Fatalf("bind event %s %+v", ev.Type, ev.Changed)
+	}
 	if bound.MangaID != manga || bound.TrackerID != 2 || bound.Status != 5 || bound.StartDate != "" || bound.DisplayScore != "0" {
 		t.Fatalf("bound = %+v", bound) // nothing read: planned
 	}
