@@ -11,7 +11,7 @@ import (
 )
 
 const sourceColumns = `id, key, kind, name, lang, nsfw, coalesce(plugin_id, ''),
-	coalesce((SELECT substr(p.sha256, 1, 12) FROM plugin p WHERE p.id = source.plugin_id AND p.icon IS NOT NULL), '')`
+	coalesce((SELECT substr(p.sha256, 1, 12) FROM plugin p WHERE p.id = source.plugin_id AND length(p.icon) > 0), '')`
 
 func sourceDest(s *model.Source) []any {
 	return []any{&s.ID, &s.Key, &s.Kind, &s.Name, &s.Lang, &s.NSFW, &s.PluginID, &s.IconVersion}
@@ -48,7 +48,9 @@ type PluginRecord struct {
 	Version  string
 	SHA256   string
 	Manifest []byte // JSON, as the plugin reported it, without the icon
-	// Icon is written at install; reads leave it out and set HasIcon.
+	// Icon is written at install, empty when the plugin ships none; reads
+	// leave it out and set HasIcon. Plugins installed before Shiki kept
+	// icons have none recorded until BackfillIcon.
 	Icon        []byte
 	HasIcon     bool
 	InstalledAt time.Time
@@ -89,15 +91,12 @@ func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []Plu
 			return fmt.Errorf("%w: plugin %s is installed from another repository", model.ErrConflict, rec.ID)
 		}
 		t := now()
-		var icon any
-		if len(rec.Icon) > 0 {
-			icon = rec.Icon
-		}
+		// An empty icon, not NULL: NULL means the module was never asked.
 		if _, err := tx.ExecContext(ctx, `INSERT INTO plugin (id, repo_id, version, sha256, manifest, icon, installed_at, updated_at)
-			VALUES (?1, ?2, ?3, ?4, ?5, ?7, ?6, ?6)
+			VALUES (?1, ?2, ?3, ?4, ?5, coalesce(?7, x''), ?6, ?6)
 			ON CONFLICT (id) DO UPDATE SET version = excluded.version, sha256 = excluded.sha256,
 				manifest = excluded.manifest, icon = excluded.icon, updated_at = excluded.updated_at`,
-			rec.ID, sql.NullInt64{Int64: rec.RepoID, Valid: rec.RepoID != 0}, rec.Version, rec.SHA256, string(rec.Manifest), t, icon); err != nil {
+			rec.ID, sql.NullInt64{Int64: rec.RepoID, Valid: rec.RepoID != 0}, rec.Version, rec.SHA256, string(rec.Manifest), t, rec.Icon); err != nil {
 			return err
 		}
 		keep := map[string]bool{}
@@ -213,7 +212,7 @@ func (db *DB) UninstallPlugin(ctx context.Context, id string) error {
 	})
 }
 
-const pluginColumns = `id, coalesce(repo_id, 0), version, sha256, manifest, icon IS NOT NULL, installed_at, updated_at`
+const pluginColumns = `id, coalesce(repo_id, 0), version, sha256, manifest, coalesce(length(icon) > 0, 0), installed_at, updated_at`
 
 func scanPlugin(row interface{ Scan(...any) error }) (PluginRecord, error) {
 	var p PluginRecord
@@ -234,15 +233,33 @@ func (db *DB) Plugin(ctx context.Context, id string) (PluginRecord, error) {
 // PluginIcon returns the icon of an installed plugin.
 func (db *DB) PluginIcon(ctx context.Context, id string) ([]byte, error) {
 	var icon []byte
-	err := db.r.QueryRowContext(ctx, `SELECT icon FROM plugin WHERE id = ? AND icon IS NOT NULL`, id).Scan(&icon)
+	err := db.r.QueryRowContext(ctx, `SELECT icon FROM plugin WHERE id = ? AND length(icon) > 0`, id).Scan(&icon)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: no icon of plugin %s", model.ErrNotFound, id)
 	}
 	return icon, err
 }
 
+// IconUnknown lists the plugins installed before Shiki kept icons, whose
+// modules were never asked for one.
+func (db *DB) IconUnknown(ctx context.Context) ([]PluginRecord, error) {
+	return db.plugins(ctx, `SELECT `+pluginColumns+` FROM plugin WHERE icon IS NULL ORDER BY id`)
+}
+
+// BackfillIcon records the icon the module with the given hash ships,
+// empty for none. A plugin updated meanwhile is left alone: its install
+// recorded its icon.
+func (db *DB) BackfillIcon(ctx context.Context, id, sha256 string, icon []byte) error {
+	_, err := db.w.ExecContext(ctx, `UPDATE plugin SET icon = coalesce(?, x'') WHERE id = ? AND sha256 = ? AND icon IS NULL`, icon, id, sha256)
+	return err
+}
+
 func (db *DB) Plugins(ctx context.Context) ([]PluginRecord, error) {
-	rows, err := db.r.QueryContext(ctx, `SELECT `+pluginColumns+` FROM plugin ORDER BY id`)
+	return db.plugins(ctx, `SELECT `+pluginColumns+` FROM plugin ORDER BY id`)
+}
+
+func (db *DB) plugins(ctx context.Context, query string) ([]PluginRecord, error) {
+	rows, err := db.r.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}

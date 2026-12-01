@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/MERURUXD/shiki/internal/auth"
 	"github.com/MERURUXD/shiki/internal/backup"
@@ -412,4 +414,37 @@ func snapshot(t *testing.T, e *env) map[float64]string {
 		out[-1] = fmt.Sprintf("history=%v@%d", h.Chapter.Number, h.State.LastReadAt.UnixMilli())
 	}
 	return out
+}
+
+// TestIconBackfill: a plugin installed before Shiki kept icons gets its
+// icon recorded once the manager starts.
+func TestIconBackfill(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.m.InstallFile(e.ctx, plugintest.Fiction(t, nil)); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", filepath.Join(filepath.Dir(e.dir), "shiki.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = raw.Exec(`UPDATE plugin SET icon = NULL`) // as migration 0014 left it
+	raw.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec, _ := e.db.Plugin(e.ctx, "fiction"); rec.HasIcon {
+		t.Fatal("icon still recorded")
+	}
+	e.manager(t)
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if rec, err := e.db.Plugin(e.ctx, "fiction"); err == nil && rec.HasIcon {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("icon not backfilled")
+		}
+	}
+	if left, err := e.db.IconUnknown(e.ctx); err != nil || len(left) != 0 {
+		t.Fatalf("still unknown: %+v, %v", left, err)
+	}
 }

@@ -43,6 +43,7 @@ func (s *server) sourceRoutes(user, admin route) {
 	admin("POST /api/v1/repos", s.addRepo)
 	admin("POST /api/v1/repos/{id}/refresh", s.refreshRepo)
 	admin("DELETE /api/v1/repos/{id}", s.deleteRepo)
+	admin("GET /api/v1/repos/{id}/plugins/{plugin}/icon", s.repoIcon)
 
 	admin("GET /api/v1/plugins", s.listPlugins)
 	admin("POST /api/v1/plugins", s.installPlugin)
@@ -293,6 +294,10 @@ func (s *server) toAPIRepo(ctx context.Context, rp store.Repo) (api.Repo, error)
 		FetchedAt: optTime(rp.FetchedAt), Plugins: []api.RepoPlugin{}}
 	for _, e := range sources.StoredIndex(rp).Plugins {
 		p := api.RepoPlugin{ID: e.ID, Version: e.Version, Sources: []api.PluginSource{}}
+		if e.Icon != nil {
+			p.IconURL = "/api/v1/repos/" + strconv.FormatInt(rp.ID, 10) + "/plugins/" + url.PathEscape(e.ID) +
+				"/icon?v=" + e.Icon.SHA256[:12]
+		}
 		if v, ok := installed[e.ID]; ok && v.RepoID == rp.ID {
 			p.Installed = v.Version
 		}
@@ -302,6 +307,24 @@ func (s *server) toAPIRepo(ctx context.Context, rp store.Repo) (api.Repo, error)
 		out.Plugins = append(out.Plugins, p)
 	}
 	return out, nil
+}
+
+// repoIcon serves the icon a repository lists for a plugin.
+func (s *server) repoIcon(w http.ResponseWriter, r *http.Request) error {
+	m, err := s.manager()
+	if err != nil {
+		return err
+	}
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	im, err := m.RepoIcon(r.Context(), id, r.PathValue("plugin"))
+	if err != nil {
+		return err
+	}
+	serveImage(w, r, im)
+	return nil
 }
 
 func (s *server) installedVersions(ctx context.Context) (map[string]store.PluginRecord, error) {

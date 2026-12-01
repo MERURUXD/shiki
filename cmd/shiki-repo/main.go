@@ -4,9 +4,9 @@
 //	shiki-repo build -key KEYFILE -name NAME -out DIR MODULE.wasm...
 //
 // keygen writes a new private key and prints the public key admins add the
-// repository with. build copies the modules into DIR and writes a signed
-// index.json listing exactly them; serve DIR over HTTPS and give admins
-// DIR's index.json URL.
+// repository with. build copies the modules and the icons they ship into
+// DIR and writes a signed index.json listing exactly them; serve DIR over
+// HTTPS and give admins DIR's index.json URL.
 package main
 
 import (
@@ -92,6 +92,14 @@ func readKey(path string) (ed25519.PrivateKey, error) {
 	return ed25519.PrivateKey(raw), nil
 }
 
+// iconExt names icon files by the types plugin.IconType accepts.
+var iconExt = map[string]string{"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}
+
+func hexSum(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
 func build(ctx context.Context, keyPath, name, out string, modules []string, stdout io.Writer) error {
 	key, err := readKey(keyPath)
 	if err != nil {
@@ -126,8 +134,15 @@ func build(ctx context.Context, keyPath, name, out string, modules []string, std
 		if err := fsutil.WriteFileAtomic(filepath.Join(out, file), wasm, 0o644); err != nil {
 			return err
 		}
-		sum := sha256.Sum256(wasm)
-		ix.Plugins = append(ix.Plugins, sources.IndexEntryFor(m, hex.EncodeToString(sum[:]), int64(len(wasm)), file))
+		e := sources.IndexEntryFor(m, hexSum(wasm), int64(len(wasm)), file)
+		if len(m.Icon) > 0 {
+			icon := m.ID + "-" + m.Version + iconExt[plugin.IconType(m.Icon)]
+			if err := fsutil.WriteFileAtomic(filepath.Join(out, icon), m.Icon, 0o644); err != nil {
+				return err
+			}
+			e.Icon = &sources.IndexFile{URL: icon, SHA256: hexSum(m.Icon)}
+		}
+		ix.Plugins = append(ix.Plugins, e)
 		fmt.Fprintf(stdout, "%s %s (%d sources)\n", m.ID, m.Version, len(m.Sources))
 	}
 	data, sig, err := sources.SignIndex(key, ix)

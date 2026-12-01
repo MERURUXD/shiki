@@ -2,7 +2,9 @@ package sources
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 //	index.json      the Index, as JSON
 //	index.json.sig  base64 ed25519 signature of index.json's exact bytes
 //	*.wasm          plugin modules, at URLs relative to index.json
+//	icons           optional plugin icons, likewise
 //
 // The admin adds a repository with its public key, which is pinned: an
 // index that does not verify against it is never used.
@@ -37,6 +40,15 @@ type IndexEntry struct {
 	Size    int64         `json:"size"`
 	URL     string        `json:"url"` // relative to the index
 	Sources []IndexSource `json:"sources"`
+	// Icon is the icon the module ships, so that admins see it before
+	// installing. Builds before icons ignore it.
+	Icon *IndexFile `json:"icon,omitempty"`
+}
+
+// IndexFile is a file of the repository other than a module.
+type IndexFile struct {
+	URL    string `json:"url"` // relative to the index
+	SHA256 string `json:"sha256"`
 }
 
 type IndexSource struct {
@@ -103,8 +115,16 @@ func VerifyIndex(key ed25519.PublicKey, data, sig []byte) (Index, error) {
 		if _, err := plugin.ParseVersion(e.Version); err != nil {
 			return Index{}, fmt.Errorf("repository index: plugin %s: %w", e.ID, err)
 		}
+		if e.Icon != nil && (e.Icon.URL == "" || !isSHA256(e.Icon.SHA256)) {
+			return Index{}, fmt.Errorf("repository index: plugin %s: icon needs a URL and a SHA-256", e.ID)
+		}
 	}
 	return ix, nil
+}
+
+func isSHA256(s string) bool {
+	b, err := hex.DecodeString(s)
+	return err == nil && len(b) == sha256.Size && s == strings.ToLower(s)
 }
 
 // IndexEntryFor describes a built plugin for an index.

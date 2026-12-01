@@ -44,6 +44,12 @@ func TestKeygenAndBuild(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dist, "fiction-1.0.0.wasm")); err != nil {
 		t.Fatal(err)
 	}
+	if ic := ix.Plugins[0].Icon; ic == nil || ic.URL != "fiction-1.0.0.png" {
+		t.Fatalf("icon = %+v", ic)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dist, "fiction-1.0.0.png")); !bytes.HasPrefix(b, []byte("\x89PNG")) {
+		t.Fatalf("icon file %q", b)
+	}
 	if b, _ := os.ReadFile(key); !strings.HasPrefix(string(b), keyPrefix) {
 		t.Fatal("key file format")
 	}

@@ -175,6 +175,16 @@ func TestInstallConflictsAndUninstall(t *testing.T) {
 		[]PluginSource{{Key: "site", Name: "站点", MihonIDs: []int64{42}}, {Key: "site2", Name: "站点二"}}); err != nil {
 		t.Fatal(err)
 	}
+	// Installed without an icon: known to have none, never asked again.
+	if unknown, err := f.db.IconUnknown(ctx); err != nil || len(unknown) != 0 {
+		t.Fatalf("icon unknown = %+v, %v", unknown, err)
+	}
+	if rec, _ := f.db.Plugin(ctx, "p"); rec.HasIcon {
+		t.Fatal("plugin without icon has one")
+	}
+	if _, err := f.db.PluginIcon(ctx, "p"); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("icon of plugin without one: %v", err)
+	}
 	for name, tc := range map[string]struct {
 		rec PluginRecord
 		src []PluginSource

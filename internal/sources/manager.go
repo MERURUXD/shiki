@@ -124,7 +124,61 @@ func New(cfg Config) (*Manager, error) {
 			return nil, fmt.Errorf("downloads: %w", err)
 		}
 	}
+	m.background(m.backfillIcons)
 	return m, nil
+}
+
+// backfillIcons records the icons of plugins installed before Shiki kept
+// them. It loads each such module once; later installs record the icon.
+func (m *Manager) backfillIcons() {
+	recs, err := m.cfg.DB.IconUnknown(m.ctx)
+	if err != nil {
+		m.log.Warn("could not list plugins without a recorded icon", "err", err)
+		return
+	}
+	for _, rec := range recs {
+		p, err := m.pluginFor(m.ctx, rec.ID)
+		if err == nil {
+			err = m.cfg.DB.BackfillIcon(m.ctx, rec.ID, rec.SHA256, p.Manifest().Icon)
+		}
+		if err != nil && m.ctx.Err() == nil {
+			m.log.Warn("could not record a plugin's icon", "plugin", rec.ID, "err", err)
+		}
+	}
+}
+
+// RepoIcon returns the icon a repository lists for a plugin, which need
+// not be installed. Icons are fetched once and kept in the image cache.
+func (m *Manager) RepoIcon(ctx context.Context, repoID int64, pluginID string) (*images.Image, error) {
+	repo, err := m.cfg.DB.Repo(ctx, repoID)
+	if err != nil {
+		return nil, err
+	}
+	e, ok := StoredIndex(repo).Entry(pluginID)
+	if !ok || e.Icon == nil {
+		return nil, fmt.Errorf("%w: repository %s lists no icon for %s", model.ErrNotFound, repo.Name, pluginID)
+	}
+	key := "repo-icon/" + e.Icon.SHA256
+	if im := m.cached(key); im != nil {
+		return im, nil
+	}
+	u, err := resolve(repo.URL, e.Icon.URL)
+	if err != nil {
+		return nil, err
+	}
+	b, err := m.fetch(ctx, u, plugin.MaxIconSize)
+	if err != nil {
+		return nil, err
+	}
+	if digest(b) != e.Icon.SHA256 {
+		return nil, &FetchError{URL: u, Err: errors.New("icon does not match the signed index")}
+	}
+	typ := plugin.IconType(b)
+	if typ == "" {
+		return nil, &FetchError{URL: u, Err: errors.New("icon is not a PNG, JPEG or WebP")}
+	}
+	m.store(key, fetched{contentType: typ, data: b})
+	return images.FromBytes(typ, b, time.Time{}), nil
 }
 
 // Close stops background work and unloads every plugin. The runtime and

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -251,24 +252,33 @@ func TestRepositories(t *testing.T) {
 		w.Write(b)
 	}))
 	defer srv.Close()
-	publish := func(version string) {
+	// publish lists the module's icon in the index; the served icon file
+	// is served instead when given.
+	publish := func(version string, served []byte) {
 		wasm := plugintest.Fiction(t, map[string]string{"version": version})
 		p, err := rt.Load(ctx, wasm)
 		if err != nil {
 			t.Fatal(err)
 		}
 		sum := sha256.Sum256(wasm)
-		ix := sources.Index{Name: "仓库", Plugins: []sources.IndexEntry{sources.IndexEntryFor(p.Manifest(), hex.EncodeToString(sum[:]), int64(len(wasm)), "m/fiction.wasm")}}
+		e := sources.IndexEntryFor(p.Manifest(), hex.EncodeToString(sum[:]), int64(len(wasm)), "m/fiction.wasm")
+		icon := p.Manifest().Icon
+		iconSum := sha256.Sum256(icon)
+		e.Icon = &sources.IndexFile{URL: "m/icon.png", SHA256: hex.EncodeToString(iconSum[:])}
 		p.Close()
-		data, sig, err := sources.SignIndex(priv, ix)
+		data, sig, err := sources.SignIndex(priv, sources.Index{Name: "仓库", Plugins: []sources.IndexEntry{e}})
 		if err != nil {
 			t.Fatal(err)
 		}
+		if served != nil {
+			icon = served
+		}
 		mu.Lock()
-		files["/index.json"], files["/index.json.sig"], files["/m/fiction.wasm"] = data, sig, wasm
+		files["/index.json"], files["/index.json.sig"], files["/m/fiction.wasm"], files["/m/icon.png"] = data, sig, wasm, icon
 		mu.Unlock()
 	}
-	publish("1.0.0")
+	swapped := []byte("\x89PNG\r\n\x1a\nswapped")
+	publish("1.0.0", swapped)
 
 	if _, err := reader.AddRepo(ctx, srv.URL+"/index.json", sources.FormatPublicKey(pub)); !client.IsCode(err, api.CodeForbidden) {
 		t.Fatalf("user adds repo: %v", err)
@@ -277,14 +287,37 @@ func TestRepositories(t *testing.T) {
 		t.Fatalf("unreachable index: %v", err)
 	}
 	repo := must[api.Repo](t)(admin.AddRepo(ctx, srv.URL+"/index.json", sources.FormatPublicKey(pub)))
-	if repo.Name != "仓库" || len(repo.Plugins) != 1 || repo.Plugins[0].Installed != "" || repo.FetchedAt == nil {
+	if repo.Name != "仓库" || len(repo.Plugins) != 1 || repo.Plugins[0].Installed != "" || repo.FetchedAt == nil ||
+		repo.Plugins[0].IconURL == "" {
 		t.Fatalf("repo = %+v", repo)
+	}
+	// The icon of a plugin not yet installed: checked against the signed
+	// index, then kept.
+	iconURL := repo.Plugins[0].IconURL
+	if _, err := admin.Open(ctx, iconURL, ""); !client.IsCode(err, api.CodeUpstream) {
+		t.Fatalf("icon not matching the index: %v", err)
+	}
+	publish("1.0.0", nil)
+	if resp, body := readAll(t)(admin.Open(ctx, iconURL, "")); body != "\x89PNG\r\n\x1a\nfiction-icon" || resp.Header.Get("Content-Type") != "image/png" {
+		t.Fatalf("repo icon = %q, %v", body, resp.Header)
+	}
+	if _, err := reader.Open(ctx, iconURL, ""); !client.IsCode(err, api.CodeForbidden) {
+		t.Fatalf("user reads repo icon: %v", err)
+	}
+	mu.Lock()
+	files["/m/icon.png"] = swapped
+	mu.Unlock()
+	if _, body := readAll(t)(admin.Open(ctx, iconURL, "")); body != "\x89PNG\r\n\x1a\nfiction-icon" {
+		t.Fatalf("cached repo icon = %q", body)
+	}
+	if _, err := admin.Open(ctx, "/api/v1/repos/"+strconv.FormatInt(repo.ID, 10)+"/plugins/nope/icon", ""); !client.IsCode(err, api.CodeNotFound) {
+		t.Fatalf("icon of an unlisted plugin: %v", err)
 	}
 	inst := must[api.InstallResult](t)(admin.InstallPlugin(ctx, repo.ID, "fiction"))
 	if inst.Plugin.Version != "1.0.0" || inst.Plugin.RepoID != repo.ID {
 		t.Fatalf("install = %+v", inst)
 	}
-	publish("1.1.0")
+	publish("1.1.0", nil)
 	repo = must[api.Repo](t)(admin.RefreshRepo(ctx, repo.ID))
 	if repo.Plugins[0].Installed != "1.0.0" || repo.Plugins[0].Version != "1.1.0" {
 		t.Fatalf("refreshed repo = %+v", repo)

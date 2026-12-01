@@ -190,6 +190,9 @@ type RepoPlugin struct {
 	Version   string         `json:"version"`
 	Sources   []PluginSource `json:"sources"`
 	Installed string         `json:"installed,omitempty"` // installed version
+	// IconURL is the icon the listed version ships (an authenticated GET,
+	// admins only); empty when the repository lists none.
+	IconURL string `json:"iconUrl,omitempty"`
 }
 
 type AddRepoRequest struct {
