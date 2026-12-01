@@ -173,6 +173,13 @@ func (c *Cache) Put(key, contentType string, data []byte) error {
 	if cerr := tmp.Close(); err == nil {
 		err = cerr
 	}
+	// Eviction orders entries by mtime, and Get stamps hits with time.Now.
+	// The filesystem's own write stamp can lag that clock by a tick, which
+	// would let a fresh entry sort before an older hit; stamp it the same way.
+	if err == nil {
+		now := time.Now()
+		err = os.Chtimes(tmp.Name(), now, now)
+	}
 	var old int64
 	if info, serr := os.Stat(p); serr == nil {
 		old = info.Size()
