@@ -3,6 +3,7 @@
 package jobs
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -38,6 +39,8 @@ type Job struct {
 	Result   any
 	Started  time.Time
 	Finished time.Time
+	// ended orders finished jobs, whose times the clock may not tell apart.
+	ended uint64
 }
 
 // Func does the work of a job. It calls progress as it goes, from its own
@@ -58,6 +61,7 @@ type Manager struct {
 	wg     sync.WaitGroup
 	mu     sync.Mutex
 	jobs   map[string]*Job
+	ended  uint64
 }
 
 func NewManager() *Manager {
@@ -132,12 +136,15 @@ func (m *Manager) run(ctx context.Context, j *Job, fn Func) Job {
 
 	m.mu.Lock()
 	j.Finished = time.Now()
+	m.ended++
+	j.ended = m.ended
 	if err != nil {
 		j.State, j.Err = Failed, err.Error()
 	} else {
 		j.State, j.Result = Succeeded, result
 	}
 	snap := *j
+	m.trim(j.Owner, j.Kind)
 	m.mu.Unlock()
 	m.notify(snap)
 	return snap
@@ -156,6 +163,28 @@ func call(ctx context.Context, fn Func, progress func(done, total int)) (result 
 func (m *Manager) notify(j Job) {
 	if m.OnChange != nil {
 		m.OnChange(j)
+	}
+}
+
+// keepFinished is how many finished jobs of a kind an owner keeps, so one
+// starting jobs that end at once cannot grow the list Start and List scan.
+const keepFinished = 10
+
+// trim drops the owner's oldest finished jobs of a kind past keepFinished.
+// m.mu must be held.
+func (m *Manager) trim(owner model.UserID, kind string) {
+	var done []*Job
+	for _, j := range m.jobs {
+		if j.Owner == owner && j.Kind == kind && j.State != Running {
+			done = append(done, j)
+		}
+	}
+	if len(done) <= keepFinished {
+		return
+	}
+	slices.SortFunc(done, func(a, b *Job) int { return cmp.Compare(b.ended, a.ended) })
+	for _, j := range done[keepFinished:] {
+		delete(m.jobs, j.ID)
 	}
 }
 

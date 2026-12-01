@@ -161,6 +161,26 @@ func TestPrune(t *testing.T) {
 	}
 }
 
+// TestFinishedJobsBounded: an owner keeps only the latest finished jobs of
+// a kind, however many end within Keep.
+func TestFinishedJobsBounded(t *testing.T) {
+	m, rec := newManager(t)
+	var last Job
+	for range 3 * keepFinished {
+		last, _ = m.Start(1, "k", func(context.Context, func(int, int)) (any, error) { return nil, nil })
+		rec.wait(t)
+	}
+	m.Start(1, "other", func(context.Context, func(int, int)) (any, error) { return nil, nil })
+	rec.wait(t)
+	got := m.List(1)
+	if len(got) != keepFinished+1 {
+		t.Fatalf("%d jobs kept, want %d", len(got), keepFinished+1)
+	}
+	if _, err := m.Get(1, last.ID); err != nil {
+		t.Fatalf("latest job dropped: %v", err)
+	}
+}
+
 // TestSharedJobs: a job of Everyone is every user's to see, and runs in
 // the caller's goroutine, returning how it ended.
 func TestSharedJobs(t *testing.T) {
