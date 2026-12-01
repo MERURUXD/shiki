@@ -37,11 +37,11 @@ func Validate(ctx context.Context, db *store.DB, b *mihon.Backup) ([]MissingSour
 	}
 	var out []MissingSource
 	for id, n := range counts {
-		kind, ok, err := db.MihonSourceKind(ctx, id)
+		served, err := db.MihonSourceServed(ctx, id)
 		if err != nil {
 			return nil, err
 		}
-		if !ok || kind == model.SourceForeign {
+		if !served {
 			out = append(out, MissingSource{MihonID: id, Name: names[id], MangaCount: n})
 		}
 	}

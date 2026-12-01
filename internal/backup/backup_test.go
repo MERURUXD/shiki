@@ -308,7 +308,8 @@ func TestValidateListsSourcesWithoutPlugin(t *testing.T) {
 
 	// A plugin source answering to the Mihon id is not missing.
 	e.mustImport(t, e.alice, fictionalBackup())
-	if _, err := e.db.UpsertSource(e.ctx, model.Source{Key: store.ForeignSourceKey(zaiID), Kind: model.SourcePlugin, Name: "再漫画"}); err != nil {
+	if _, err := e.db.InstallPlugin(e.ctx, store.PluginRecord{ID: "zai", Version: "1.0.0"},
+		[]store.PluginSource{{Key: "zai", Name: "再漫画", Lang: "zh", MihonIDs: []int64{zaiID}}}); err != nil {
 		t.Fatal(err)
 	}
 	missing, _ = Validate(e.ctx, e.db, fictionalBackup())

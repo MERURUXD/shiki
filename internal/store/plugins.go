@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -77,7 +78,9 @@ type InstallResult struct {
 // transaction. It refuses a plugin bound to another repository, a source key
 // served by another installed plugin, and a Mihon id answered by a source
 // another installed plugin serves. Manga of foreign sources whose Mihon id
-// the plugin claims move to its source, keeping their ids.
+// the plugin claims move to its source, keeping their ids; so do the manga
+// and settings of a source the update renames. A source the update drops
+// is released, and a Mihon id it no longer declares is given up.
 func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []PluginSource) (InstallResult, error) {
 	var res InstallResult
 	err := db.tx(ctx, func(tx *sql.Tx) error {
@@ -99,10 +102,26 @@ func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []Plu
 			rec.ID, sql.NullInt64{Int64: rec.RepoID, Valid: rec.RepoID != 0}, rec.Version, rec.SHA256, string(rec.Manifest), t, rec.Icon); err != nil {
 			return err
 		}
-		keep := map[string]bool{}
+		// claimed maps each Mihon id the plugin declares to its source key.
+		claimed, keep := map[int64]string{}, map[string]bool{}
 		for _, s := range sources {
 			keep[s.Key] = true
+			for _, mihon := range s.MihonIDs {
+				if other, dup := claimed[mihon]; dup {
+					return fmt.Errorf("%w: plugin %s claims Mihon source %d for both %s and %s", model.ErrConflict, rec.ID, mihon, other, s.Key)
+				}
+				claimed[mihon] = s.Key
+			}
 		}
+		// Released names every key the update drops, renamed ones included.
+		gone, err := droppedSources(ctx, tx, rec.ID, keep)
+		if err != nil {
+			return err
+		}
+		for _, key := range gone {
+			res.Released = append(res.Released, key)
+		}
+		slices.Sort(res.Released)
 		for _, s := range sources {
 			id, err := claimSource(ctx, tx, rec.ID, s)
 			if err != nil {
@@ -117,34 +136,76 @@ func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []Plu
 				res.MergedManga += merged
 			}
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT id, key FROM source WHERE plugin_id = ?`, rec.ID)
+		// What is left of the dropped sources is released only now: one
+		// merged into a renamed source is gone, and its id may since have
+		// gone to a source this update added. A released source keeps its
+		// Mihon ids, as on uninstall, so a plugin claiming one later takes
+		// its manga.
+		left, err := droppedSources(ctx, tx, rec.ID, keep)
 		if err != nil {
 			return err
 		}
-		var released []int64
-		for rows.Next() {
-			var id int64
-			var key string
-			if err := rows.Scan(&id, &key); err != nil {
-				rows.Close()
-				return err
-			}
-			if !keep[key] {
-				released = append(released, id)
-				res.Released = append(res.Released, key)
-			}
-		}
-		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-			return err
-		}
-		for _, id := range released {
+		for id := range left {
 			if err := releaseSource(ctx, tx, id); err != nil {
 				return err
 			}
 		}
-		return nil
+		return dropUnclaimedAliases(ctx, tx, rec.ID, claimed)
 	})
 	return res, err
+}
+
+// droppedSources returns the id and key of the plugin's sources whose key
+// it no longer serves.
+func droppedSources(ctx context.Context, tx *sql.Tx, plugin string, keep map[string]bool) (map[int64]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id, key FROM source WHERE plugin_id = ?`, plugin)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]string{}
+	for rows.Next() {
+		var id int64
+		var key string
+		if err := rows.Scan(&id, &key); err != nil {
+			return nil, err
+		}
+		if !keep[key] {
+			out[id] = key
+		}
+	}
+	return out, rows.Err()
+}
+
+// dropUnclaimedAliases deletes the Mihon ids the plugin's sources answer to
+// but it no longer declares, so another plugin may claim them. Their manga
+// stay where they are.
+func dropUnclaimedAliases(ctx context.Context, tx *sql.Tx, plugin string, claimed map[int64]string) error {
+	rows, err := tx.QueryContext(ctx, `SELECT a.mihon_id FROM source_alias a JOIN source s ON s.id = a.source_id
+		WHERE s.plugin_id = ?`, plugin)
+	if err != nil {
+		return err
+	}
+	var drop []int64
+	for rows.Next() {
+		var mihon int64
+		if err := rows.Scan(&mihon); err != nil {
+			rows.Close()
+			return err
+		}
+		if _, ok := claimed[mihon]; !ok {
+			drop = append(drop, mihon)
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for _, mihon := range drop {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM source_alias WHERE mihon_id = ?`, mihon); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func claimSource(ctx context.Context, tx *sql.Tx, plugin string, s PluginSource) (int64, error) {
@@ -183,7 +244,10 @@ func claimMihonID(ctx context.Context, tx *sql.Tx, plugin string, keep map[strin
 	case owner.Valid && owner.String != plugin:
 		return 0, 0, fmt.Errorf("%w: Mihon source %d is taken by plugin %s", model.ErrConflict, mihon, owner.String)
 	case owner.Valid && keep[key]:
-		return 0, 0, fmt.Errorf("%w: plugin %s claims Mihon source %d for both %s and another source", model.ErrConflict, plugin, mihon, key)
+		// The plugin moves the id between two sources it keeps. Their
+		// manga stay put: nothing tells which Mihon id brought them.
+		_, err = tx.ExecContext(ctx, `UPDATE source_alias SET source_id = ? WHERE mihon_id = ?`, source, mihon)
+		return 0, 0, err
 	}
 	// A foreign source, a plugin source left behind by an uninstalled
 	// plugin, or one this plugin renamed: its manga carry the Mihon

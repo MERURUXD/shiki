@@ -149,8 +149,10 @@ func mergeManga(ctx context.Context, tx *sql.Tx, from, to int64) error {
 	return nil
 }
 
-// remapSource moves every manga and Mihon alias of source from to source
-// to, merging manga whose URL to already has, then deletes from.
+// remapSource moves every manga, Mihon alias and setting of source from to
+// source to, merging manga whose URL to already has and keeping the
+// settings to has, then deletes from. Only a source of the claiming plugin
+// has settings to move: a released or foreign source has none.
 func remapSource(ctx context.Context, tx *sql.Tx, from, to int64) (moved, merged int, err error) {
 	rows, err := tx.QueryContext(ctx, `SELECT f.id, t.id FROM manga f
 		LEFT JOIN manga t ON t.source_id = ?2 AND t.url = f.url WHERE f.source_id = ?1`, from, to)
@@ -188,6 +190,7 @@ func remapSource(ctx context.Context, tx *sql.Tx, from, to int64) (moved, merged
 	}
 	for _, q := range []string{
 		`UPDATE source_alias SET source_id = ?2 WHERE source_id = ?1`,
+		`UPDATE OR IGNORE source_setting SET source_id = ?2 WHERE source_id = ?1`,
 		`DELETE FROM source_setting WHERE source_id = ?1`,
 		`DELETE FROM source WHERE id = ?1`,
 	} {

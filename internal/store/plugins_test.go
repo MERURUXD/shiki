@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -62,7 +63,7 @@ func TestInstallTakesOverForeignSource(t *testing.T) {
 	if _, err := f.db.Source(ctx, foreign); !errors.Is(err, model.ErrNotFound) {
 		t.Fatalf("emptied foreign source kept: %v", err)
 	}
-	if kind, ok, _ := f.db.MihonSourceKind(ctx, 43); !ok || kind != model.SourcePlugin {
+	if served, _ := f.db.MihonSourceServed(ctx, 43); !served {
 		t.Fatal("unclaimed Mihon id not registered")
 	}
 	states, _ := f.db.ChapterStates(ctx, f.alice, manga)
@@ -152,17 +153,21 @@ func TestInstallMergesCollidingManga(t *testing.T) {
 	}
 }
 
-// TestInstallRenamedSourceKeepsManga: an update that renames a source but
-// keeps its Mihon id moves the manga to the new key.
-func TestInstallRenamedSourceKeepsManga(t *testing.T) {
+// TestInstallRenamedSourceKeepsData: an update that renames a source but
+// keeps its Mihon id moves the manga and the admin's settings to the new
+// key, and gives up the Mihon ids it no longer declares.
+func TestInstallRenamedSourceKeepsData(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)
 	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.0.0"},
-		[]PluginSource{{Key: "old", Name: "旧", MihonIDs: []int64{42}}}); err != nil {
+		[]PluginSource{{Key: "old", Name: "旧", MihonIDs: []int64{42, 43}}}); err != nil {
 		t.Fatal(err)
 	}
 	old, err := f.db.ResolveMihonSource(ctx, 42, "")
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetSourceSettings(ctx, old, map[string]string{"mirror": "keep-me"}); err != nil {
 		t.Fatal(err)
 	}
 	ms, _ := f.db.AddBrowsedManga(ctx, old, []model.MangaInfo{{URL: "/comic/a", Title: "A"}})
@@ -176,7 +181,7 @@ func TestInstallRenamedSourceKeepsManga(t *testing.T) {
 
 	res, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.1.0"},
 		[]PluginSource{{Key: "new", Name: "新", MihonIDs: []int64{42}}})
-	if err != nil || res.MovedManga != 1 || len(res.Released) != 0 {
+	if err != nil || res.MovedManga != 1 || !slices.Equal(res.Released, []string{"old"}) {
 		t.Fatalf("update = %+v, %v", res, err)
 	}
 	m := mustManga(t, f.db, ms[0].ID)
@@ -186,6 +191,9 @@ func TestInstallRenamedSourceKeepsManga(t *testing.T) {
 	if _, err := f.db.Source(ctx, old); !errors.Is(err, model.ErrNotFound) {
 		t.Fatalf("old source kept: %v", err)
 	}
+	if v, _ := f.db.SourceSettings(ctx, m.SourceID); v["mirror"] != "keep-me" {
+		t.Fatalf("settings after rename = %v", v)
+	}
 	if st, _ := f.db.ChapterStates(ctx, f.alice, m.ID); !st[chs.IDs[0]].Read {
 		t.Fatal("reading state lost")
 	}
@@ -193,11 +201,91 @@ func TestInstallRenamedSourceKeepsManga(t *testing.T) {
 		t.Fatal("library entry lost")
 	}
 
+	// 43 is no longer claimed: backups naming it report a missing source,
+	// and another plugin may take it.
+	if served, _ := f.db.MihonSourceServed(ctx, 43); served {
+		t.Fatal("dropped Mihon id still served")
+	}
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "q", Version: "1.0.0"},
+		[]PluginSource{{Key: "other", Name: "别的", MihonIDs: []int64{43}}}); err != nil {
+		t.Fatalf("another plugin claiming the dropped id: %v", err)
+	}
+
 	// Two of the plugin's sources cannot answer the same Mihon id.
 	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.2.0"}, []PluginSource{
 		{Key: "new", Name: "新", MihonIDs: []int64{42}}, {Key: "newer", Name: "更新", MihonIDs: []int64{42}},
 	}); !errors.Is(err, model.ErrConflict) {
 		t.Fatalf("two sources, one Mihon id: %v", err)
+	}
+}
+
+// TestInstallSplitsSource: an update may hand one of a source's Mihon ids
+// to a new source of the plugin. Its manga stay, since nothing tells which
+// Mihon id brought them.
+func TestInstallSplitsSource(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.0.0"},
+		[]PluginSource{{Key: "site", Name: "站点", MihonIDs: []int64{42, 43}}}); err != nil {
+		t.Fatal(err)
+	}
+	site, _ := f.db.ResolveMihonSource(ctx, 42, "")
+	ms, _ := f.db.AddBrowsedManga(ctx, site, []model.MangaInfo{{URL: "/comic/a", Title: "A"}})
+
+	res, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.1.0"}, []PluginSource{
+		{Key: "site", Name: "站点", MihonIDs: []int64{42}}, {Key: "novel", Name: "小说", MihonIDs: []int64{43}},
+	})
+	if err != nil || res.MovedManga != 0 || len(res.Released) != 0 {
+		t.Fatalf("split = %+v, %v", res, err)
+	}
+	novel, _ := f.db.ResolveMihonSource(ctx, 43, "")
+	if src, _ := f.db.Source(ctx, novel); src.Key != "novel" {
+		t.Fatalf("43 answers to %+v", src)
+	}
+	if m := mustManga(t, f.db, ms[0].ID); m.SourceID != site {
+		t.Fatalf("manga moved to source %d", m.SourceID)
+	}
+}
+
+// TestInstallReusedSourceIDStaysServed: a source merged away frees its id,
+// which a source added in the same update may take; that one must still be
+// served.
+func TestInstallReusedSourceIDStaysServed(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.0.0"}, []PluginSource{
+		{Key: "site", Name: "站点", MihonIDs: []int64{42}}, {Key: "old", Name: "旧", MihonIDs: []int64{43}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.1.0"}, []PluginSource{
+		{Key: "site", Name: "站点", MihonIDs: []int64{42, 43}}, {Key: "fresh", Name: "新增", MihonIDs: []int64{44}},
+	})
+	if err != nil || !slices.Equal(res.Released, []string{"old"}) {
+		t.Fatalf("update = %+v, %v", res, err)
+	}
+	if served, _ := f.db.MihonSourceServed(ctx, 44); !served {
+		t.Fatal("source added by the update is not served")
+	}
+}
+
+// TestUninstalledSourceIsNotServed: after an uninstall, a backup naming the
+// plugin's Mihon ids reports them missing.
+func TestUninstalledSourceIsNotServed(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.0.0"},
+		[]PluginSource{{Key: "site", Name: "站点", MihonIDs: []int64{42}}}); err != nil {
+		t.Fatal(err)
+	}
+	if served, _ := f.db.MihonSourceServed(ctx, 42); !served {
+		t.Fatal("installed source not served")
+	}
+	if err := f.db.UninstallPlugin(ctx, "p"); err != nil {
+		t.Fatal(err)
+	}
+	if served, _ := f.db.MihonSourceServed(ctx, 42); served {
+		t.Fatal("uninstalled source still served")
 	}
 }
 

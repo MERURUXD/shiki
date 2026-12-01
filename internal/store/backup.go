@@ -42,15 +42,16 @@ func (db *DB) ResolveMihonSource(ctx context.Context, mihonID int64, name string
 	return id, err
 }
 
-// MihonSourceKind reports whether a Mihon id is served by a plugin source,
-// only known as a foreign source, or unknown (ok false).
-func (db *DB) MihonSourceKind(ctx context.Context, mihonID int64) (kind model.SourceKind, ok bool, err error) {
-	err = db.r.QueryRowContext(ctx, `SELECT s.kind FROM source_alias a JOIN source s ON s.id = a.source_id
-		WHERE a.mihon_id = ?`, mihonID).Scan(&kind)
+// MihonSourceServed reports whether an installed plugin serves the source
+// answering to a Mihon id.
+func (db *DB) MihonSourceServed(ctx context.Context, mihonID int64) (bool, error) {
+	var served bool
+	err := db.r.QueryRowContext(ctx, `SELECT s.plugin_id IS NOT NULL FROM source_alias a JOIN source s ON s.id = a.source_id
+		WHERE a.mihon_id = ?`, mihonID).Scan(&served)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", false, nil
+		return false, nil
 	}
-	return kind, err == nil, err
+	return served, err
 }
 
 type ImportCategory struct {
