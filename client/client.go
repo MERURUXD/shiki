@@ -123,7 +123,8 @@ func (c *Client) retryToken(ctx context.Context, used string) (tok string, ok bo
 
 // refresh rotates the session unless another goroutine already did. The
 // lock is held across the request so concurrent callers wait for one
-// refresh instead of spending the single-use refresh token twice.
+// refresh: a second one with the same token would void the first one's
+// reply, and keeping that reply would log the user out.
 func (c *Client) refresh(ctx context.Context, used string) error {
 	c.mu.Lock()
 	if c.session.RefreshToken != used {

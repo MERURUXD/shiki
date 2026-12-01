@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"runtime"
 	"sync"
@@ -62,6 +63,43 @@ func TestRefreshOnExpiredToken(t *testing.T) {
 	}
 }
 
+// TestRefreshReplyLost: a refresh the server carried out but whose reply
+// never arrived leaves the user signed in; the next call refreshes again
+// with the token the client still holds.
+func TestRefreshReplyLost(t *testing.T) {
+	h, c := apiServer(t, time.Hour)
+	ctx := context.Background()
+	s, err := c.Login(ctx, "admin", "admin-pass-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dropped atomic.Bool
+	lossy := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/auth/refresh" && dropped.CompareAndSwap(false, true) {
+			h.ServeHTTP(httptest.NewRecorder(), r)
+			http.Error(w, "connection reset", http.StatusBadGateway)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+	r := client.NewInProcess(lossy)
+	var saved []api.Session
+	r.OnSession = func(s api.Session) { saved = append(saved, s) }
+	r.SetSession(api.Session{AccessToken: "shk_a_dead", RefreshToken: s.RefreshToken, ExpiresIn: 3600})
+	if _, err := r.Me(ctx); err == nil {
+		t.Fatal("call succeeded through a lost refresh reply")
+	}
+	if len(saved) != 0 {
+		t.Fatalf("session reported from a lost reply: %+v", saved)
+	}
+	if me, err := r.Me(ctx); err != nil || me.Name != "admin" {
+		t.Fatalf("after the lost reply: %+v, %v", me, err)
+	}
+	if len(saved) != 1 || saved[0].RefreshToken == s.RefreshToken {
+		t.Fatalf("sessions reported: %+v", saved)
+	}
+}
+
 func TestResumeFromRefreshTokenOnly(t *testing.T) {
 	h, c := apiServer(t, time.Hour)
 	s, err := c.Login(context.Background(), "admin", "admin-pass-1")
@@ -76,7 +114,7 @@ func TestResumeFromRefreshTokenOnly(t *testing.T) {
 }
 
 // TestConcurrentRefresh checks that callers racing on a rejected token
-// spend the single-use refresh token once and all succeed.
+// rotate the session once and all succeed.
 func TestConcurrentRefresh(t *testing.T) {
 	h, c := apiServer(t, time.Hour)
 	s, err := c.Login(context.Background(), "admin", "admin-pass-1")

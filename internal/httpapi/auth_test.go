@@ -219,10 +219,17 @@ func TestRefreshRotates(t *testing.T) {
 		t.Fatalf("refresh returned %+v", next)
 	}
 	e.want(200, "GET", "/api/v1/me", next.AccessToken, nil, nil)
-	// A refresh token works once. The old access token lives out its short
-	// lifetime so requests in flight during the refresh still succeed.
-	e.want(401, "POST", "/api/v1/auth/refresh", "", api.RefreshRequest{RefreshToken: first.RefreshToken}, nil)
+	// The old access token lives out its short lifetime so requests in
+	// flight during the refresh still succeed.
 	e.want(200, "GET", "/api/v1/me", first.AccessToken, nil, nil)
+	// Retrying with the old refresh token, as a client that never saw the
+	// reply does, works and voids the reply it lost.
+	var retried api.Session
+	e.want(200, "POST", "/api/v1/auth/refresh", "", api.RefreshRequest{RefreshToken: first.RefreshToken}, &retried)
+	e.want(401, "POST", "/api/v1/auth/refresh", "", api.RefreshRequest{RefreshToken: next.RefreshToken}, nil)
+	// Once its successor is used, the old refresh token is spent.
+	e.want(200, "POST", "/api/v1/auth/refresh", "", api.RefreshRequest{RefreshToken: retried.RefreshToken}, &next)
+	e.want(401, "POST", "/api/v1/auth/refresh", "", api.RefreshRequest{RefreshToken: first.RefreshToken}, nil)
 	e.want(401, "POST", "/api/v1/auth/refresh", "", api.RefreshRequest{RefreshToken: next.AccessToken}, nil)
 	// Other sessions are untouched.
 	e.want(200, "GET", "/api/v1/me", other.AccessToken, nil, nil)
@@ -230,6 +237,7 @@ func TestRefreshRotates(t *testing.T) {
 	e.want(204, "POST", "/api/v1/auth/logout", next.AccessToken, nil, nil)
 	e.want(401, "GET", "/api/v1/me", first.AccessToken, nil, nil)
 	e.want(401, "POST", "/api/v1/auth/refresh", "", api.RefreshRequest{RefreshToken: next.RefreshToken}, nil)
+	e.want(401, "POST", "/api/v1/auth/refresh", "", api.RefreshRequest{RefreshToken: retried.RefreshToken}, nil)
 }
 
 func TestLogout(t *testing.T) {

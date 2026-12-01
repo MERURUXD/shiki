@@ -71,9 +71,13 @@ func (db *DB) AccessTokenUser(ctx context.Context, digest []byte) (model.User, e
 }
 
 // RotateRefresh issues a session's next token pair when its unexpired
-// refresh token is presented. The refresh token works once; access tokens
-// already handed out stay valid until they expire, so requests in flight
-// during a refresh do not fail.
+// refresh token is presented. The presented token stays valid until its
+// successor is used: a refresh whose reply was lost or cancelled leaves the
+// client holding the old token, and retrying with it must not log the user
+// out. Using it again voids the successor it was given before, so a session
+// has at most two live refresh tokens, and once the newer one is used the
+// older is gone. Access tokens already handed out stay valid until they
+// expire, so requests in flight during a refresh do not fail.
 func (db *DB) RotateRefresh(ctx context.Context, refresh []byte, next TokenPair) (model.User, error) {
 	var u model.User
 	err := db.tx(ctx, func(tx *sql.Tx) error {
@@ -86,7 +90,7 @@ func (db *DB) RotateRefresh(ctx context.Context, refresh []byte, next TokenPair)
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM token WHERE session = ? AND (digest = ? OR expires_at <= ?)`,
+		if _, err := tx.ExecContext(ctx, `DELETE FROM token WHERE session = ? AND digest != ? AND (kind = 'refresh' OR expires_at <= ?)`,
 			session, refresh, now()); err != nil {
 			return err
 		}

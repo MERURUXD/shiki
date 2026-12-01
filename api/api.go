@@ -78,6 +78,9 @@ type Session struct {
 	User         User   `json:"user"`
 }
 
+// RefreshRequest rotates a session. The refresh token presented stays
+// valid until the one it is exchanged for is used, so a client that lost
+// the reply can retry with it; retrying voids the lost reply's refresh token.
 type RefreshRequest struct {
 	RefreshToken string `json:"refreshToken"`
 }
