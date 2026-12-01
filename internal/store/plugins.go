@@ -102,12 +102,14 @@ func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []Plu
 		keep := map[string]bool{}
 		for _, s := range sources {
 			keep[s.Key] = true
+		}
+		for _, s := range sources {
 			id, err := claimSource(ctx, tx, rec.ID, s)
 			if err != nil {
 				return err
 			}
 			for _, mihon := range s.MihonIDs {
-				moved, merged, err := claimMihonID(ctx, tx, rec.ID, id, mihon)
+				moved, merged, err := claimMihonID(ctx, tx, rec.ID, keep, id, mihon)
 				if err != nil {
 					return err
 				}
@@ -162,11 +164,14 @@ func claimSource(ctx context.Context, tx *sql.Tx, plugin string, s PluginSource)
 	return id, err
 }
 
-func claimMihonID(ctx context.Context, tx *sql.Tx, plugin string, source, mihon int64) (moved, merged int, err error) {
+// claimMihonID points mihon at source. keep holds the source keys the
+// plugin serves after this install.
+func claimMihonID(ctx context.Context, tx *sql.Tx, plugin string, keep map[string]bool, source, mihon int64) (moved, merged int, err error) {
 	var cur int64
+	var key string
 	var owner sql.NullString
-	err = tx.QueryRowContext(ctx, `SELECT a.source_id, s.plugin_id FROM source_alias a JOIN source s ON s.id = a.source_id
-		WHERE a.mihon_id = ?`, mihon).Scan(&cur, &owner)
+	err = tx.QueryRowContext(ctx, `SELECT a.source_id, s.key, s.plugin_id FROM source_alias a JOIN source s ON s.id = a.source_id
+		WHERE a.mihon_id = ?`, mihon).Scan(&cur, &key, &owner)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		_, err = tx.ExecContext(ctx, `INSERT INTO source_alias (mihon_id, source_id) VALUES (?, ?)`, mihon, source)
@@ -175,12 +180,14 @@ func claimMihonID(ctx context.Context, tx *sql.Tx, plugin string, source, mihon 
 		return 0, 0, err
 	case cur == source:
 		return 0, 0, nil
-	case owner.Valid:
+	case owner.Valid && owner.String != plugin:
 		return 0, 0, fmt.Errorf("%w: Mihon source %d is taken by plugin %s", model.ErrConflict, mihon, owner.String)
+	case owner.Valid && keep[key]:
+		return 0, 0, fmt.Errorf("%w: plugin %s claims Mihon source %d for both %s and another source", model.ErrConflict, plugin, mihon, key)
 	}
-	// A foreign source, or a plugin source left behind by an uninstalled
-	// plugin: its manga carry the Mihon extension's URLs, which a claiming
-	// source promises to understand.
+	// A foreign source, a plugin source left behind by an uninstalled
+	// plugin, or one this plugin renamed: its manga carry the Mihon
+	// extension's URLs, which a claiming source promises to understand.
 	return remapSource(ctx, tx, cur, source)
 }
 

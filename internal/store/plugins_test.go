@@ -152,6 +152,55 @@ func TestInstallMergesCollidingManga(t *testing.T) {
 	}
 }
 
+// TestInstallRenamedSourceKeepsManga: an update that renames a source but
+// keeps its Mihon id moves the manga to the new key.
+func TestInstallRenamedSourceKeepsManga(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.0.0"},
+		[]PluginSource{{Key: "old", Name: "旧", MihonIDs: []int64{42}}}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := f.db.ResolveMihonSource(ctx, 42, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms, _ := f.db.AddBrowsedManga(ctx, old, []model.MangaInfo{{URL: "/comic/a", Title: "A"}})
+	chs, _ := f.db.SyncChapters(ctx, ms[0].ID, []model.ChapterInfo{{URL: "/comic/a/1", Name: "第1话", Number: 1}})
+	if err := f.db.AddToLibrary(ctx, f.alice, ms[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.PatchChapterStates(ctx, f.alice, chs.IDs, StatePatch{Read: ptr(true)}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.1.0"},
+		[]PluginSource{{Key: "new", Name: "新", MihonIDs: []int64{42}}})
+	if err != nil || res.MovedManga != 1 || len(res.Released) != 0 {
+		t.Fatalf("update = %+v, %v", res, err)
+	}
+	m := mustManga(t, f.db, ms[0].ID)
+	if src, _ := f.db.Source(ctx, m.SourceID); src.Key != "new" || src.PluginID != "p" {
+		t.Fatalf("source = %+v", src)
+	}
+	if _, err := f.db.Source(ctx, old); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("old source kept: %v", err)
+	}
+	if st, _ := f.db.ChapterStates(ctx, f.alice, m.ID); !st[chs.IDs[0]].Read {
+		t.Fatal("reading state lost")
+	}
+	if lib, _ := f.db.LibraryItems(ctx, f.alice); !containsManga(lib, m.ID) {
+		t.Fatal("library entry lost")
+	}
+
+	// Two of the plugin's sources cannot answer the same Mihon id.
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.2.0"}, []PluginSource{
+		{Key: "new", Name: "新", MihonIDs: []int64{42}}, {Key: "newer", Name: "更新", MihonIDs: []int64{42}},
+	}); !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("two sources, one Mihon id: %v", err)
+	}
+}
+
 func containsManga(items []LibraryItem, id model.MangaID) bool {
 	for _, it := range items {
 		if it.Manga.ID == id {
