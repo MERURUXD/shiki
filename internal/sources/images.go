@@ -25,6 +25,9 @@ const (
 	// sign image URLs for a limited time; a failed fetch refreshes the list
 	// regardless.
 	pageListTTL = 20 * time.Minute
+	// maxPageLists bounds the lists kept, whatever their age: a download
+	// run fetches many in that time.
+	maxPageLists = 1000
 	// fetchTimeout bounds one shared fetch, whoever asked for it.
 	fetchTimeout = 2 * time.Minute
 	// prefetchAhead is how many following pages a page request warms.
@@ -264,10 +267,16 @@ func (m *Manager) pageList(ctx context.Context, c model.Chapter, fresh, keep boo
 		}
 		l := pageList{url: c.URL, pages: pages, at: time.Now(), seq: m.listSeq.Add(1)}
 		m.listMu.Lock()
+		var oldest model.ChapterID
 		for k, old := range m.lists {
 			if time.Since(old.at) >= pageListTTL {
 				delete(m.lists, k)
+			} else if oldest == 0 || old.at.Before(m.lists[oldest].at) {
+				oldest = k
 			}
+		}
+		if _, ok := m.lists[c.ID]; !ok && len(m.lists) >= maxPageLists {
+			delete(m.lists, oldest)
 		}
 		m.lists[c.ID] = l
 		m.listMu.Unlock()

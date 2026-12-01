@@ -3,6 +3,7 @@
 package sources
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -324,10 +325,16 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 	}
 	stored := man
 	stored.Icon = nil
-	manifest, err := json.Marshal(stored)
-	if err != nil {
+	// Without HTML escaping each '<' in a manifest takes one byte in the
+	// database instead of six, so what is stored and parsed on every source
+	// listing stays near the size the plugin's reply was held to.
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(stored); err != nil {
 		return Installed{}, err
 	}
+	manifest := bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})
 	var srcs []store.PluginSource
 	for _, s := range man.Sources {
 		srcs = append(srcs, store.PluginSource{Key: s.Key, Name: s.Name, Lang: s.Lang, NSFW: s.NSFW, MihonIDs: s.MihonIDs})
