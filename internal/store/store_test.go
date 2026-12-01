@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -56,6 +57,42 @@ func TestReopenKeepsDataAndAppliesNoMigrationTwice(t *testing.T) {
 	}
 	if applied != len(ms) {
 		t.Fatalf("schema_migrations has %d rows, want %d", applied, len(ms))
+	}
+}
+
+// TestConcurrentOpenFreshDatabase opens one new database from several
+// handles at once, as two processes sharing a data directory would; every
+// Open must succeed and each migration must be applied exactly once.
+func TestConcurrentOpenFreshDatabase(t *testing.T) {
+	ctx := context.Background()
+	ms, err := loadMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for round := range 5 {
+		path := filepath.Join(t.TempDir(), "shiki.db")
+		const n = 6
+		dbs := make([]*DB, n)
+		errs := make([]error, n)
+		var wg sync.WaitGroup
+		for i := range n {
+			wg.Go(func() { dbs[i], errs[i] = Open(ctx, path) })
+		}
+		wg.Wait()
+		for i, db := range dbs {
+			if errs[i] != nil {
+				t.Errorf("round %d, opener %d: %v", round, i, errs[i])
+			}
+			if db != nil {
+				var applied int
+				if err := db.r.QueryRowContext(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&applied); err != nil {
+					t.Error(err)
+				} else if applied != len(ms) {
+					t.Errorf("round %d: schema_migrations has %d rows, want %d", round, applied, len(ms))
+				}
+				_ = db.Close()
+			}
+		}
 	}
 }
 

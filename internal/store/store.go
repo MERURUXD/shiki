@@ -42,6 +42,10 @@ func Open(ctx context.Context, path string) (*DB, error) {
 	w.SetMaxOpenConns(1)
 	w.SetConnMaxIdleTime(0)
 	db := &DB{w: w}
+	if err := db.enableWAL(ctx); err != nil {
+		w.Close()
+		return nil, fmt.Errorf("store: open %s: %w", path, err)
+	}
 	if err := db.migrate(ctx); err != nil {
 		w.Close()
 		return nil, fmt.Errorf("store: open %s: %w", path, err)
@@ -60,15 +64,22 @@ func (db *DB) Close() error {
 	return errors.Join(db.r.Close(), db.w.Close())
 }
 
+const busyTimeout = 10 * time.Second
+
 func dsn(path string, readOnly bool) string {
 	q := url.Values{}
-	q.Add("_pragma", "busy_timeout(10000)")
+	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", busyTimeout.Milliseconds()))
 	q.Add("_pragma", "foreign_keys(1)")
 	if readOnly {
 		q.Add("_pragma", "query_only(1)")
 	} else {
-		q.Add("_pragma", "journal_mode(WAL)")
 		q.Add("_pragma", "synchronous(NORMAL)")
+		// Take the write lock when a transaction begins. A deferred
+		// transaction that reads first and then writes cannot wait for
+		// another process's writer: SQLite fails the upgrade with BUSY at
+		// once instead of honouring busy_timeout. In-process this costs
+		// nothing, since there is a single writer connection anyway.
+		q.Set("_txlock", "immediate")
 	}
 	return "file:" + uriPathEscaper.Replace(filepath.ToSlash(path)) + "?" + q.Encode()
 }
@@ -110,6 +121,32 @@ func loadMigrations() ([]migration, error) {
 	return ms, nil
 }
 
+// enableWAL switches the database to WAL, which then sticks to the file.
+// The switch needs an exclusive lock and SQLite fails it with BUSY at once
+// rather than waiting out busy_timeout, so two processes creating the
+// same database together would race; retry for as long as busy_timeout
+// would have waited.
+func (db *DB) enableWAL(ctx context.Context) error {
+	deadline := time.Now().Add(busyTimeout)
+	for {
+		var mode string
+		err := db.w.QueryRowContext(ctx, `PRAGMA journal_mode=WAL`).Scan(&mode)
+		switch {
+		case err == nil && strings.EqualFold(mode, "wal"):
+			return nil
+		case err == nil:
+			return fmt.Errorf("journal mode is %s, want wal", mode)
+		case !isBusy(err) || time.Now().After(deadline):
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
 func (db *DB) migrate(ctx context.Context) error {
 	ms, err := loadMigrations()
 	if err != nil {
@@ -119,26 +156,41 @@ func (db *DB) migrate(ctx context.Context) error {
 		version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL) STRICT`); err != nil {
 		return err
 	}
-	var current int
-	if err := db.w.QueryRowContext(ctx, `SELECT coalesce(max(version), 0) FROM schema_migrations`).Scan(&current); err != nil {
-		return err
-	}
-	if current > len(ms) {
-		return fmt.Errorf("%w: database at version %d, build knows %d", ErrSchemaTooNew, current, len(ms))
-	}
-	for _, m := range ms[current:] {
+	// Each step reads the version inside its own write transaction, so
+	// another process opening the same database at the same time either
+	// finds the migration already applied or waits for it.
+	for {
+		done := false
+		var name string
 		err := db.tx(ctx, func(tx *sql.Tx) error {
+			var current int
+			if err := tx.QueryRowContext(ctx, `SELECT coalesce(max(version), 0) FROM schema_migrations`).Scan(&current); err != nil {
+				return err
+			}
+			if current > len(ms) {
+				return fmt.Errorf("%w: database at version %d, build knows %d", ErrSchemaTooNew, current, len(ms))
+			}
+			if current == len(ms) {
+				done = true
+				return nil
+			}
+			m := ms[current]
+			name = m.name
 			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
 				return err
 			}
 			_, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, m.version, now())
 			return err
 		})
-		if err != nil {
-			return fmt.Errorf("migration %s: %w", m.name, err)
+		switch {
+		case err != nil && name != "":
+			return fmt.Errorf("migration %s: %w", name, err)
+		case err != nil:
+			return err
+		case done:
+			return nil
 		}
 	}
-	return nil
 }
 
 // tx runs fn in a write transaction on the single writer connection.
