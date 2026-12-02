@@ -251,7 +251,13 @@ func prepareChapterImport(ctx context.Context, tx *sql.Tx) (*chapterImport, erro
 				last_page = max(last_page, excluded.last_page),
 				last_read_at = nullif(max(coalesce(last_read_at, 0), coalesce(excluded.last_read_at, 0)), 0),
 				residue = coalesce(excluded.residue, residue),
-				updated_at = excluded.updated_at`},
+				updated_at = excluded.updated_at
+			WHERE (read, bookmarked, last_page, last_read_at, residue) IS NOT
+				(read OR excluded.read,
+				 bookmarked OR excluded.bookmarked,
+				 max(last_page, excluded.last_page),
+				 nullif(max(coalesce(last_read_at, 0), coalesce(excluded.last_read_at, 0)), 0),
+				 coalesce(excluded.residue, residue))`},
 		{&st.event, `INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms, imported)
 			VALUES (?, ?, ?, ?, 1) ON CONFLICT DO NOTHING`},
 		{&st.meta, upsertMetaSQL},
