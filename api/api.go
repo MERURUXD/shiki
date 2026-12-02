@@ -138,6 +138,10 @@ type Source struct {
 	// IconURL is the serving plugin's icon (an authenticated GET); empty
 	// when it ships none.
 	IconURL string `json:"iconUrl,omitempty"`
+	// MihonIDs are the Mihon source ids the source answers to, as decimal
+	// strings: a manga on it is the manga with the same URL on a Mihon or
+	// Suwayomi source of one of these ids. Listed by GET /sources.
+	MihonIDs []string `json:"mihonIds,omitempty"`
 	// Listed by GET /sources for available sources.
 	HasLatest bool    `json:"hasLatest,omitempty"`
 	Filters   []Field `json:"filters,omitempty"`

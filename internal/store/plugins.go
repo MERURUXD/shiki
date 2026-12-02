@@ -41,6 +41,26 @@ func (db *DB) Sources(ctx context.Context) ([]model.Source, error) {
 	return out, rows.Err()
 }
 
+// MihonIDs maps each source to the Mihon source ids it answers to, in
+// ascending order; sources answering to none are left out.
+func (db *DB) MihonIDs(ctx context.Context) (map[model.SourceID][]int64, error) {
+	rows, err := db.r.QueryContext(ctx, `SELECT source_id, mihon_id FROM source_alias ORDER BY source_id, mihon_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[model.SourceID][]int64{}
+	for rows.Next() {
+		var src model.SourceID
+		var id int64
+		if err := rows.Scan(&src, &id); err != nil {
+			return nil, err
+		}
+		out[src] = append(out[src], id)
+	}
+	return out, rows.Err()
+}
+
 // PluginRecord is an installed plugin. RepoID is 0 for a plugin installed
 // from a file.
 type PluginRecord struct {

@@ -77,6 +77,10 @@ func (s *server) listSources(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	mihon, err := s.DB.MihonIDs(r.Context())
+	if err != nil {
+		return err
+	}
 	var infos map[string]plugin.SourceInfo
 	if s.Sources != nil {
 		if infos, err = s.Sources.Describe(r.Context()); err != nil {
@@ -86,6 +90,9 @@ func (s *server) listSources(w http.ResponseWriter, r *http.Request) error {
 	out := make([]api.Source, 0, len(all))
 	for _, src := range all {
 		as := toAPISource(src)
+		for _, id := range mihon[src.ID] {
+			as.MihonIDs = append(as.MihonIDs, strconv.FormatInt(id, 10))
+		}
 		if info, ok := infos[src.Key]; ok && as.Available {
 			as.HasLatest, as.Filters = info.HasLatest, toAPIFields(info.Filters)
 		}

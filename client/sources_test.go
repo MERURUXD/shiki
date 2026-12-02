@@ -139,7 +139,8 @@ func TestPluginsAndBrowsing(t *testing.T) {
 	}
 
 	srcs := must[[]api.Source](t)(reader.Sources(ctx))
-	if len(srcs) != 1 || !srcs[0].Available || srcs[0].Plugin != "fiction" || len(srcs[0].Filters) != 4 || srcs[0].Filters[0].Default != "hot" {
+	if len(srcs) != 1 || !srcs[0].Available || srcs[0].Plugin != "fiction" || len(srcs[0].Filters) != 4 || srcs[0].Filters[0].Default != "hot" ||
+		!slices.Equal(srcs[0].MihonIDs, []string{"7238667504044899585"}) {
 		t.Fatalf("sources = %+v", srcs)
 	}
 	// The plugin's icon stands for it and its sources.
