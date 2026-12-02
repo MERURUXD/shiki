@@ -349,3 +349,45 @@ func BenchmarkImport(b *testing.B) {
 		db.Close()
 	}
 }
+
+// TestExportKeepsMetaOnlyManga: a manga the user keeps nothing on but meta,
+// on itself or on one of its chapters, is still in their backup.
+func TestExportKeepsMetaOnlyManga(t *testing.T) {
+	e := newEnv(t)
+	e.mustImport(t, e.alice, &mihon.Backup{Manga: []mihon.Manga{
+		{Source: copyID, URL: "/comic/meta", Title: "Meta", Meta: map[string]string{"sukimi.reader.mode": "webtoon"}},
+		{Source: copyID, URL: "/comic/chapter-meta", Title: "Chapter meta", Chapters: []mihon.Chapter{
+			{URL: "chapter-meta/1", Name: "1", Meta: map[string]string{"sukimi.pageBookmarks.1": "3"}},
+		}},
+	}})
+	got := byKey(e.mustExport(t, e.alice))
+	if m, ok := got[[2]any{int64(copyID), "/comic/meta"}]; !ok || m.Meta["sukimi.reader.mode"] != "webtoon" {
+		t.Errorf("manga with meta = %+v, %v", m, ok)
+	}
+	m, ok := got[[2]any{int64(copyID), "/comic/chapter-meta"}]
+	if !ok || chapter(m, "chapter-meta/1").Meta["sukimi.pageBookmarks.1"] != "3" {
+		t.Errorf("manga with chapter meta = %+v, %v", m, ok)
+	}
+}
+
+// TestImportSharedCategoryOrder: a manga filed under an order two
+// categories share goes into the first of them, as in Mihon, leaving out
+// a nameless one, which is not imported.
+func TestImportSharedCategoryOrder(t *testing.T) {
+	e := newEnv(t)
+	e.mustImport(t, e.alice, &mihon.Backup{
+		Categories: []mihon.Category{{Name: "", Order: 1}, {Name: "First", Order: 1}, {Name: "Second", Order: 1}},
+		Manga:      []mihon.Manga{{Source: copyID, URL: "/comic/x", Title: "X", Favorite: true, Categories: []int64{1}}},
+	})
+	b := e.mustExport(t, e.alice)
+	m := byKey(b)[[2]any{int64(copyID), "/comic/x"}]
+	var names []string
+	for _, c := range b.Categories {
+		if slices.Contains(m.Categories, c.Order) {
+			names = append(names, c.Name)
+		}
+	}
+	if !slices.Equal(names, []string{"First"}) {
+		t.Fatalf("manga in %v, want First", names)
+	}
+}

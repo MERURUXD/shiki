@@ -53,8 +53,8 @@ type ExportChapter struct {
 	Residue      []byte
 }
 
-// ExportUser collects the user's library, the manga they have read, track
-// or kept imported data for, and all of their categories and meta.
+// ExportUser collects the user's library, the manga they have read, track,
+// keep meta or imported data for, and all of their categories and meta.
 func (db *DB) ExportUser(ctx context.Context, uid model.UserID) (*UserExport, error) {
 	tx, err := db.r.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -112,6 +112,8 @@ func exportedMangaIDs(ctx context.Context, q querier, uid model.UserID) ([]model
 		UNION SELECT c.manga_id FROM chapter_state s JOIN chapter c ON c.id = s.chapter_id WHERE s.user_id = ?1
 		UNION SELECT manga_id FROM manga_residue WHERE user_id = ?1
 		UNION SELECT manga_id FROM track WHERE user_id = ?1
+		UNION SELECT m.id FROM user_meta u JOIN manga m ON m.id = u.target_id WHERE u.user_id = ?1 AND u.scope = 'manga'
+		UNION SELECT c.manga_id FROM user_meta u JOIN chapter c ON c.id = u.target_id WHERE u.user_id = ?1 AND u.scope = 'chapter'
 		ORDER BY 1`, uid)
 	if err != nil {
 		return nil, err

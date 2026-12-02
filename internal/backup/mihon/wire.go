@@ -163,8 +163,12 @@ func (d *decoder) keep(dst *[]byte, f field) error {
 }
 
 // mapEntryCost approximates one map<string,string> entry: two string
-// headers plus the map's per-entry overhead.
-const mapEntryCost = 80
+// headers plus the map's per-entry overhead. mapCost is a new map: its
+// header and first group of slots, which a map of one entry takes whole.
+const (
+	mapEntryCost = 80
+	mapCost      = 352
+)
 
 // message decodes an embedded message and appends it to dst. Each element
 // is charged twice its size, since append grows slices by doubling.
@@ -209,6 +213,9 @@ func mapEntry(d *decoder, f field, dst *map[string]string) error {
 		return fmt.Errorf("field %d: %w", f.num, err)
 	}
 	if *dst == nil {
+		if err := d.charge(mapCost); err != nil {
+			return err
+		}
 		*dst = map[string]string{}
 	}
 	(*dst)[k] = v

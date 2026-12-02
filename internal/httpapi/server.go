@@ -58,8 +58,14 @@ type server struct {
 	// downloader orders pauses and resumes with their events, so the last
 	// event tells the state.
 	downloader sync.Mutex
-	// backupSlot admits one decoded backup at a time; see readBackup.
+	// backupSlot admits one backup in memory at a time; see backupTurn.
 	backupSlot chan struct{}
+	// exporting holds the users whose Mihon export is under way.
+	exportMu  sync.Mutex
+	exporting map[model.UserID]bool
+	// stopping closes when the server starts shutting down.
+	stopping chan struct{}
+	stop     sync.Once
 }
 
 // Handler is the API. Close it after the HTTP server has stopped.
@@ -68,12 +74,17 @@ type Handler struct {
 	s *server
 }
 
-// CloseStreams ends open event streams, which would otherwise keep an
-// http.Server.Shutdown waiting. Register it with RegisterOnShutdown.
-func (h *Handler) CloseStreams() { h.s.bus.Close() }
+// CloseStreams ends open event streams and turns away requests waiting
+// for a backup turn, which would otherwise keep an http.Server.Shutdown
+// waiting. Register it with RegisterOnShutdown.
+func (h *Handler) CloseStreams() {
+	h.s.stop.Do(func() { close(h.s.stopping) })
+	h.s.bus.Close()
+}
 
 // Close stops running jobs, waits for them, and ends event streams.
 func (h *Handler) Close() {
+	h.s.stop.Do(func() { close(h.s.stopping) })
 	h.s.jobs.Close()
 	h.s.bus.Close()
 }
@@ -89,7 +100,8 @@ func New(cfg Config) *Handler {
 		cfg.RefreshTTL = 30 * 24 * time.Hour
 	}
 	s := &server{Config: cfg, log: cfg.Log, jobs: jobs.NewManager(), bus: events.NewBus(),
-		logins: newLoginLimiter(), backupSlot: make(chan struct{}, 1)}
+		logins: newLoginLimiter(), backupSlot: make(chan struct{}, 1), stopping: make(chan struct{}),
+		exporting: map[model.UserID]bool{}}
 	if s.log == nil {
 		s.log = slog.Default()
 	}

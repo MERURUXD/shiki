@@ -76,7 +76,11 @@ func Import(ctx context.Context, db *store.DB, uid model.UserID, b *mihon.Backup
 	slices.SortStableFunc(ordered, func(x, y mihon.Category) int { return int(x.Order - y.Order) })
 	for _, c := range ordered {
 		cats = append(cats, store.ImportCategory{Name: c.Name, Flags: c.Flags, Meta: c.Meta, Residue: c.Unknown})
-		byOrder[c.Order] = c.Name
+		// Manga name categories by order; Mihon takes the first category
+		// of an order that several share. A nameless one is not imported.
+		if _, ok := byOrder[c.Order]; !ok && c.Name != "" {
+			byOrder[c.Order] = c.Name
+		}
 	}
 	catIDs, err := db.ImportCategories(ctx, uid, cats)
 	if err != nil {

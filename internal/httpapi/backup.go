@@ -21,7 +21,8 @@ import (
 
 // Backup limits: the upload as sent, and the memory a backup may take
 // decompressed and decoded (see mihon.Decode). Real Mihon backups are a few
-// MB to some tens of MB and take about five times their decompressed size.
+// MB to some tens of MB and take about six times their decompressed size,
+// so this admits backups up to some 85 MiB decompressed.
 // Tests lower them.
 var (
 	maxBackupUpload int64 = 256 << 20
@@ -39,16 +40,36 @@ func (s *server) backupRoutes(user route) {
 	user("GET /api/v1/events", s.events)
 }
 
-// readBackup decodes a backup sent as the raw request body. It first waits
-// for the server's one backup slot, so concurrent uploads cannot each hold
-// maxBackupMemory; release frees the slot once the backup is dropped.
-func (s *server) readBackup(w http.ResponseWriter, r *http.Request) (b *mihon.Backup, release func(), err error) {
+// backupTurn waits for the server's one backup slot, so concurrent imports
+// and exports cannot each hold a whole backup in memory; release frees it.
+// A server shutting down turns waiting requests away, since
+// http.Server.Shutdown does not end their contexts.
+func (s *server) backupTurn(ctx context.Context) (release func(), err error) {
+	// select picks among ready cases at random, so a free slot would
+	// otherwise still admit a request after shutdown began.
+	select {
+	case <-s.stopping:
+		return nil, errStopping
+	default:
+	}
 	select {
 	case s.backupSlot <- struct{}{}:
-	case <-r.Context().Done():
-		return nil, nil, r.Context().Err()
+		return func() { <-s.backupSlot }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-s.stopping:
+		return nil, errStopping
 	}
-	release = func() { <-s.backupSlot }
+}
+
+var errStopping = &httpError{http.StatusServiceUnavailable, api.CodeInternal, "server is shutting down"}
+
+// readBackup decodes a backup sent as the raw request body in a backup
+// turn; release ends the turn once the backup is dropped.
+func (s *server) readBackup(w http.ResponseWriter, r *http.Request) (b *mihon.Backup, release func(), err error) {
+	if release, err = s.backupTurn(r.Context()); err != nil {
+		return nil, nil, err
+	}
 	b, err = mihon.Decode(http.MaxBytesReader(w, r.Body, maxBackupUpload), maxBackupMemory)
 	if err == nil {
 		return b, release, nil
@@ -142,16 +163,42 @@ func toAPIImportResult(rep backup.Report) api.ImportResult {
 	return out
 }
 
-// exportBackup sends a Mihon-compatible backup. Manga that Mihon could not
-// place are counted in the X-Shiki-Skipped header.
+// exportBackup sends a Mihon-compatible backup, built whole in a backup
+// turn to send its length. The turn ends before sending, which a client
+// may draw out; what is held then, the compressed bytes, is bounded by
+// one export per user at a time and a deadline on sending. Manga that
+// Mihon could not place are counted in the X-Shiki-Skipped header.
 func (s *server) exportBackup(w http.ResponseWriter, r *http.Request) error {
-	b, rep, err := backup.Export(r.Context(), s.DB, currentUser(r).ID)
+	uid := currentUser(r).ID
+	s.exportMu.Lock()
+	busy := s.exporting[uid]
+	s.exporting[uid] = true
+	s.exportMu.Unlock()
+	if busy {
+		return &httpError{http.StatusConflict, api.CodeConflict, "an export is already running"}
+	}
+	defer func() {
+		s.exportMu.Lock()
+		delete(s.exporting, uid)
+		s.exportMu.Unlock()
+	}()
+	buf, rep, err := s.encodeExport(r.Context(), uid)
 	if err != nil {
 		return err
 	}
-	var buf bytes.Buffer
-	if err := mihon.Encode(&buf, b); err != nil {
-		return err
+	// At least 32 KiB/s, as a client that stops reading would otherwise
+	// hold the bytes for good. The deadline is the connection's, so it is
+	// cleared for whatever request comes next on it. An in-process response
+	// takes none: its reader is the host, whose cancelling ends the write.
+	send := time.Minute + time.Duration(buf.Len()>>15)*time.Second
+	rc := http.NewResponseController(w)
+	if rc.SetWriteDeadline(time.Now().Add(send)) == nil {
+		// net/http writes the buffered tail once the handler returns, so
+		// it goes out first, while the deadline holds.
+		defer func() {
+			_ = rc.Flush()
+			_ = rc.SetWriteDeadline(time.Time{})
+		}()
 	}
 	name := fmt.Sprintf("shiki_%s.tachibk", time.Now().UTC().Format("2006-01-02_15-04"))
 	h := w.Header()
@@ -161,8 +208,25 @@ func (s *server) exportBackup(w http.ResponseWriter, r *http.Request) error {
 	h.Set("X-Shiki-Skipped", strconv.Itoa(len(rep.NoMihonSource)))
 	// Once headers are out a failed write cannot be reported; the client sees
 	// a short body.
-	_, _ = io.Copy(w, &buf)
+	_, _ = io.Copy(w, buf)
 	return nil
+}
+
+func (s *server) encodeExport(ctx context.Context, uid model.UserID) (*bytes.Buffer, backup.ExportReport, error) {
+	release, err := s.backupTurn(ctx)
+	if err != nil {
+		return nil, backup.ExportReport{}, err
+	}
+	defer release()
+	b, rep, err := backup.Export(ctx, s.DB, uid)
+	if err != nil {
+		return nil, rep, err
+	}
+	var buf bytes.Buffer
+	if err := mihon.Encode(&buf, b); err != nil {
+		return nil, rep, err
+	}
+	return &buf, rep, nil
 }
 
 func (s *server) listJobs(w http.ResponseWriter, r *http.Request) error {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"errors"
+	"fmt"
 	"math"
 	"reflect"
 	"runtime"
@@ -170,6 +171,15 @@ func TestDecodeEnforcesSizeLimit(t *testing.T) {
 	if _, err := Decode(&gz, 1<<16); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("Decode = %v, want ErrTooLarge", err)
 	}
+
+	// A small limit still admits what fits it: reading takes the bytes
+	// twice, and an unknown field keeps them once more.
+	data := raw(nil).str(999, string(make([]byte, 10<<10)))
+	for limit, ok := range map[int64]bool{int64(4 * len(data)): true, int64(2*len(data)) - 1: false} {
+		if _, err := Decode(bytes.NewReader(data), limit); (err == nil) != ok {
+			t.Errorf("%d bytes under a limit of %d: %v", len(data), limit, err)
+		}
+	}
 }
 
 // TestDecodeBoundsDecodedMemory feeds a million near-empty manga: 5 MiB on
@@ -216,8 +226,8 @@ func TestDecodeBoundsDecodedMemory(t *testing.T) {
 }
 
 // TestDecodeCountsCopiedBytes: the limit covers the memory a decoded backup
-// takes in all, its decompressed bytes included, so a field copied out of
-// them counts too.
+// takes in all, its decompressed bytes and the chunks they were read in
+// included, so a field copied out of them counts too.
 func TestDecodeCountsCopiedBytes(t *testing.T) {
 	big := string(make([]byte, 4<<20))
 	for name, data := range map[string][]byte{
@@ -227,7 +237,7 @@ func TestDecodeCountsCopiedBytes(t *testing.T) {
 		if _, err := Decode(bytes.NewReader(data), 6<<20); !errors.Is(err, ErrTooLarge) {
 			t.Errorf("%s: Decode = %v, want ErrTooLarge", name, err)
 		}
-		if _, err := Decode(bytes.NewReader(data), 12<<20); err != nil {
+		if _, err := Decode(bytes.NewReader(data), 14<<20); err != nil {
 			t.Errorf("%s within the limit: %v", name, err)
 		}
 	}
@@ -242,5 +252,62 @@ func TestDecodeRejectsCorruptInput(t *testing.T) {
 	}
 	if _, err := decodeAll(raw(nil).msg(1, raw(nil).varint(1, 1))); err == nil {
 		t.Fatal("Decode accepted a manga without url")
+	}
+}
+
+// TestDecodeStaysWithinLimit: at the smallest limit a backup decodes
+// under, what it holds once decoded, and what reading it took, stay
+// within that limit, for the shapes the estimates cost least well.
+func TestDecodeStaysWithinLimit(t *testing.T) {
+	var sparse raw // many categories with one empty meta entry each
+	for i := range 20000 {
+		sparse = sparse.msg(2, raw(nil).str(1, fmt.Sprint(i)).msg(9000, raw(nil).str(1, "")))
+	}
+	var bulk raw // few fields, many bytes
+	for range 64 {
+		bulk = bulk.str(999, string(make([]byte, 64<<10)))
+	}
+	for name, data := range map[string][]byte{"sparse maps": sparse, "bulk": bulk} {
+		lo, hi := int64(len(data)), int64(64*len(data))
+		for lo < hi {
+			mid := (lo + hi) / 2
+			if _, err := Decode(bytes.NewReader(data), mid); err != nil {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		var before, peak, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		b, err := Decode(bytes.NewReader(data), lo)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		runtime.ReadMemStats(&peak)
+		runtime.GC()
+		runtime.ReadMemStats(&after)
+		runtime.KeepAlive(b)
+		if held := int64(after.HeapAlloc) - int64(before.HeapAlloc); held > lo {
+			t.Errorf("%s: holds %d bytes decoded under a limit of %d", name, held, lo)
+		}
+		if took := int64(peak.TotalAlloc - before.TotalAlloc); took > 2*lo {
+			t.Errorf("%s: allocated %d bytes under a limit of %d", name, took, lo)
+		}
+	}
+}
+
+// TestDecodeRejectsTruncatedGzip: a gzip stream cut short is an error, not
+// a backup ending where the cut fell.
+func TestDecodeRejectsTruncatedGzip(t *testing.T) {
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	zw.Write(raw(nil).str(999, string(make([]byte, 100<<10))))
+	zw.Close()
+	for _, cut := range []int{1, 4, 8, 100} {
+		if _, err := Decode(bytes.NewReader(gz.Bytes()[:gz.Len()-cut]), 64<<20); err == nil {
+			t.Errorf("decoded a gzip stream missing its last %d bytes", cut)
+		}
 	}
 }

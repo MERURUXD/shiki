@@ -14,6 +14,7 @@ import (
 
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/internal/backup/mihon"
+	"github.com/MERURUXD/shiki/internal/model"
 )
 
 // fictionalBackup has one manga on a source no plugin serves.
@@ -226,10 +227,10 @@ func TestBackupRejectsBadUploads(t *testing.T) {
 func TestBackupsDecodeOneAtATime(t *testing.T) {
 	e := newEnv(t, nil)
 	tok := e.setupAdmin().AccessToken
-	post := func(path string, wait time.Duration) (*http.Response, error) {
+	send := func(method, path string, wait time.Duration) (*http.Response, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), wait)
 		t.Cleanup(cancel)
-		req, _ := http.NewRequestWithContext(ctx, "POST", e.url+path, bytes.NewReader(fictionalBackup()))
+		req, _ := http.NewRequestWithContext(ctx, method, e.url+path, bytes.NewReader(fictionalBackup()))
 		req.Header.Set("Authorization", "Bearer "+tok)
 		resp, err := http.DefaultClient.Do(req)
 		if err == nil {
@@ -237,10 +238,14 @@ func TestBackupsDecodeOneAtATime(t *testing.T) {
 		}
 		return resp, err
 	}
+	post := func(path string, wait time.Duration) (*http.Response, error) { return send("POST", path, wait) }
 
 	e.s.backupSlot <- struct{}{}
 	if _, err := post("/api/v1/backup/validate", 200*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("validate while another backup is held: %v, want it to wait", err)
+	}
+	if _, err := send("GET", "/api/v1/backup/export", 200*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("export while another backup is held: %v, want it to wait", err)
 	}
 	<-e.s.backupSlot
 
@@ -251,6 +256,38 @@ func TestBackupsDecodeOneAtATime(t *testing.T) {
 	// The import's job frees the slot when it ends; validate then runs.
 	if resp, err := post("/api/v1/backup/validate", 10*time.Second); err != nil || resp.StatusCode != 200 {
 		t.Fatalf("validate after import: %v %v", resp, err)
+	}
+
+	// Shutting down turns away a request waiting its turn, whose context
+	// http.Server.Shutdown leaves alone.
+	e.s.backupSlot <- struct{}{}
+	defer func() { <-e.s.backupSlot }()
+	waiting := make(chan *http.Response, 1)
+	go func() {
+		resp, _ := post("/api/v1/backup/validate", time.Minute)
+		waiting <- resp
+	}()
+	(&Handler{s: e.s}).CloseStreams()
+	select {
+	case resp := <-waiting:
+		if resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("waiting request at shutdown: %v", resp)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("shutdown left a request waiting for a backup turn")
+	}
+}
+
+// TestOneExportPerUser: a user's second export while the first is under
+// way is refused, so exports held up in sending cannot pile up.
+func TestOneExportPerUser(t *testing.T) {
+	e := newEnv(t, nil)
+	admin := e.setupAdmin()
+	e.s.exporting[model.UserID(admin.User.ID)] = true
+	e.want(409, "GET", "/api/v1/backup/export", admin.AccessToken, nil, nil)
+	delete(e.s.exporting, model.UserID(admin.User.ID))
+	if status := e.call("GET", "/api/v1/backup/export", admin.AccessToken, nil, nil); status != 200 {
+		t.Fatalf("export after the first ended: %d", status)
 	}
 }
 

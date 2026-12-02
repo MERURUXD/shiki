@@ -88,10 +88,11 @@ var ErrTooLarge = errors.New("mihon: backup exceeds size limit")
 
 // Decode reads a backup, gzip-compressed or bare. limit caps the memory
 // the backup takes in all: its decompressed bytes, which a small file
-// could otherwise expand to without bound, and everything decoded from
-// them. A near-empty message is a few bytes on the wire but a whole struct
-// once decoded, so a backup of millions of them would otherwise expand a
-// thousandfold.
+// could otherwise expand to without bound, the buffers they were read
+// into, and everything decoded from them. A near-empty message is a few
+// bytes on the wire but a whole struct once decoded, so a backup of
+// millions of them would otherwise expand a thousandfold. The cap is on
+// live heap; the process may hold up to about twice that before a GC.
 func Decode(r io.Reader, limit int64) (*Backup, error) {
 	br := bufio.NewReader(r)
 	if magic, _ := br.Peek(2); bytes.Equal(magic, []byte{0x1f, 0x8b}) {
@@ -104,14 +105,73 @@ func Decode(r io.Reader, limit int64) (*Backup, error) {
 	} else {
 		r = br
 	}
-	b, err := io.ReadAll(io.LimitReader(r, limit+1))
+	b, spent, err := readAll(r, limit)
+	if errors.Is(err, ErrTooLarge) {
+		return nil, err
+	}
 	if err != nil {
 		return nil, fmt.Errorf("mihon: %w", err)
 	}
-	if int64(len(b)) > limit {
-		return nil, ErrTooLarge
+	return unmarshal(b, limit-spent)
+}
+
+// readAll reads r whole if that takes at most limit bytes of memory, and
+// returns what it took: the bytes and the chunks they were read in, which
+// stay live until a GC. Chunks copied once take twice the size, where one
+// array grown by doubling takes up to four times.
+func readAll(r io.Reader, limit int64) ([]byte, int64, error) {
+	var chunks [][]byte
+	var n, spent int64
+	for size := int64(4 << 10); ; size = min(2*size, 1<<20) {
+		if n == limit {
+			// One byte more, read without keeping it, tells a backup
+			// that fills the limit from one past it.
+			m, err := fill(r, make([]byte, 1))
+			if m > 0 {
+				return nil, 0, ErrTooLarge
+			}
+			if err != io.EOF {
+				return nil, 0, err
+			}
+			break
+		}
+		c := make([]byte, min(size, limit-n))
+		if spent += int64(len(c)); spent > limit {
+			return nil, 0, ErrTooLarge
+		}
+		m, err := fill(r, c)
+		chunks = append(chunks, c[:m])
+		n += int64(m)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, 0, err
+		}
 	}
-	return unmarshal(b, limit-int64(len(b)))
+	if spent += n; spent > limit {
+		return nil, 0, ErrTooLarge
+	}
+	b := make([]byte, 0, n)
+	for _, c := range chunks {
+		b = append(b, c...)
+	}
+	return b, spent, nil
+}
+
+// fill reads into b until it is full or r fails. Unlike io.ReadFull it
+// passes io.ErrUnexpectedEOF from r on, which is how gzip reports a cut
+// stream, and ends with io.EOF only where r did.
+func fill(r io.Reader, b []byte) (int, error) {
+	n := 0
+	for n < len(b) {
+		m, err := r.Read(b[n:])
+		n += m
+		if err != nil {
+			return n, err
+		}
+	}
+	return n, nil
 }
 
 // Encode writes the backup gzip-compressed, as Mihon does.
