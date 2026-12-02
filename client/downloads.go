@@ -40,7 +40,10 @@ func (c *Client) SetDownloadsPaused(ctx context.Context, paused bool) error {
 	return c.call(ctx, "PUT", "/api/v1/downloader", jsonBody(api.Downloader{Paused: paused}), nil)
 }
 
-// DeleteDownloads (admin) also deletes finished downloads and their files.
-func (c *Client) DeleteDownloads(ctx context.Context, chapters ...int64) error {
-	return c.call(ctx, "POST", "/api/v1/downloads/delete", jsonBody(api.DownloadRequest{ChapterIDs: chapters}), nil)
+// DeleteDownloads (admin) also deletes finished downloads and their files,
+// and reports what stays downloaded of the chapters' manga.
+func (c *Client) DeleteDownloads(ctx context.Context, chapters ...int64) ([]api.MangaDownloads, error) {
+	var v api.DownloadsDeleted
+	err := c.call(ctx, "POST", "/api/v1/downloads/delete", jsonBody(api.DownloadRequest{ChapterIDs: chapters}), &v)
+	return v.Manga, err
 }

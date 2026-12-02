@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"context"
+	"maps"
+	"slices"
 
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/internal/model"
@@ -50,16 +52,16 @@ func (s *server) sharedMangaChanged(manga []model.MangaID) {
 }
 
 // chaptersChanged tells the user's streams that their state on the
-// chapters changed and returns the manga they belong to. The write is
-// done, so a failed lookup still tells: everything.
-func (s *server) chaptersChanged(ctx context.Context, uid model.UserID, chapters []model.ChapterID) ([]model.MangaID, error) {
-	manga, err := s.DB.ChapterManga(context.WithoutCancel(ctx), chapters)
+// chapters changed and returns the chapters by manga. The write is done,
+// so a failed lookup still tells: everything.
+func (s *server) chaptersChanged(ctx context.Context, uid model.UserID, chapters []model.ChapterID) (map[model.MangaID][]model.ChapterID, error) {
+	byManga, err := s.DB.ChapterManga(context.WithoutCancel(ctx), chapters)
 	switch {
 	case err != nil:
 		s.log.Warn("could not find the manga of changed chapters", "err", err)
 		s.changed(uid, nil, api.EventManga)
-	case len(manga) > 0:
-		s.changed(uid, manga, api.EventManga)
+	case len(byManga) > 0:
+		s.changed(uid, slices.Sorted(maps.Keys(byManga)), api.EventManga)
 	}
-	return manga, err
+	return byManga, err
 }

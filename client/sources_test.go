@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -461,14 +462,18 @@ func TestDownloadsOverAPI(t *testing.T) {
 	if _, body := readAll(t)(reader.Open(ctx, fmt.Sprintf("/api/v1/chapters/%d/pages/0", ch), "")); body != "\x89PNG\r\n\x1a\n1.png" {
 		t.Fatalf("downloaded page %q", body)
 	}
-	if err := reader.DeleteDownloads(ctx, ch); !client.IsCode(err, api.CodeForbidden) {
+	if _, err := reader.DeleteDownloads(ctx, ch); !client.IsCode(err, api.CodeForbidden) {
 		t.Fatalf("reader deleted a download: %v", err)
 	}
 	if err := reader.CancelDownloads(ctx, ch); err != nil {
 		t.Fatal(err)
 	}
-	if err := admin.DeleteDownloads(ctx, ch); err != nil {
+	gone, err := admin.DeleteDownloads(ctx, ch, 1<<40)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if want := []api.MangaDownloads{{ID: d.Manga.ID, ChapterIDs: []int64{ch}}}; !reflect.DeepEqual(gone, want) {
+		t.Fatalf("delete answered %+v, want %+v", gone, want)
 	}
 	if d := must[api.MangaDetail](t)(reader.Manga(ctx, d.Manga.ID)); d.Chapters[0].Downloaded {
 		t.Fatal("deleted download still marked")

@@ -2,7 +2,9 @@ package httpapi
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -352,11 +354,11 @@ func (s *server) patchChapters(w http.ResponseWriter, r *http.Request) error {
 	}
 	out := api.ChaptersPatched{Manga: []api.MangaUnread{}}
 	if len(chapters) > 0 {
-		manga, err := s.chaptersChanged(r.Context(), uid, chapters)
+		byManga, err := s.chaptersChanged(r.Context(), uid, chapters)
 		if err != nil {
 			return err
 		}
-		sums, err := s.DB.MangaSummaries(r.Context(), uid, manga)
+		sums, err := s.DB.MangaSummaries(r.Context(), uid, slices.Sorted(maps.Keys(byManga)))
 		if err != nil {
 			return err
 		}

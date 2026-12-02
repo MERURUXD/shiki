@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"maps"
 	"net/http"
+	"slices"
 
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/internal/model"
@@ -127,14 +129,6 @@ func (s *server) enqueueDownloads(w http.ResponseWriter, r *http.Request) error 
 }
 
 func (s *server) cancelDownloads(w http.ResponseWriter, r *http.Request) error {
-	return s.removeDownloads(w, r, false)
-}
-
-func (s *server) deleteDownloads(w http.ResponseWriter, r *http.Request) error {
-	return s.removeDownloads(w, r, true)
-}
-
-func (s *server) removeDownloads(w http.ResponseWriter, r *http.Request, withDone bool) error {
 	m, err := s.manager()
 	if err != nil {
 		return err
@@ -143,13 +137,46 @@ func (s *server) removeDownloads(w http.ResponseWriter, r *http.Request, withDon
 	if err != nil {
 		return err
 	}
-	if len(ids) == 0 {
-		w.WriteHeader(http.StatusNoContent)
-		return nil
-	}
-	if err := m.RemoveDownloads(r.Context(), ids, withDone); err != nil {
-		return err
+	if len(ids) > 0 {
+		if err := m.RemoveDownloads(r.Context(), ids, false); err != nil {
+			return err
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+// deleteDownloads answers with what stays downloaded, so that a client can
+// show it without reloading every manga the chapters belong to.
+func (s *server) deleteDownloads(w http.ResponseWriter, r *http.Request) error {
+	m, err := s.manager()
+	if err != nil {
+		return err
+	}
+	chapters, err := downloadIDs(w, r)
+	if err != nil {
+		return err
+	}
+	out := api.DownloadsDeleted{Manga: []api.MangaDownloads{}}
+	if len(chapters) == 0 {
+		writeJSON(w, http.StatusOK, out)
+		return nil
+	}
+	if err := m.RemoveDownloads(r.Context(), chapters, true); err != nil {
+		return err
+	}
+	byManga, err := s.DB.ChapterManga(r.Context(), chapters)
+	if err != nil {
+		return err
+	}
+	sums, err := s.DB.MangaSummaries(r.Context(), currentUser(r).ID, slices.Sorted(maps.Keys(byManga)))
+	if err != nil {
+		return err
+	}
+	for _, sum := range sums {
+		out.Manga = append(out.Manga, api.MangaDownloads{ID: int64(sum.Manga.ID),
+			ChapterIDs: ids(byManga[sum.Manga.ID]), DownloadedCount: sum.DownloadedCount})
+	}
+	writeJSON(w, http.StatusOK, out)
 	return nil
 }

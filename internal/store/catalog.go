@@ -437,25 +437,26 @@ func (db *DB) SetChapterPageCount(ctx context.Context, id model.ChapterID, n int
 	})
 }
 
-// ChapterManga lists the manga the chapters belong to, each once.
-func (db *DB) ChapterManga(ctx context.Context, chapters []model.ChapterID) ([]model.MangaID, error) {
+// ChapterManga groups the chapters that exist by the manga they belong to.
+func (db *DB) ChapterManga(ctx context.Context, chapters []model.ChapterID) (map[model.MangaID][]model.ChapterID, error) {
 	list, err := json.Marshal(chapters)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.r.QueryContext(ctx, `SELECT DISTINCT manga_id FROM chapter
-		WHERE id IN (SELECT value FROM json_each(?)) ORDER BY manga_id`, string(list))
+	rows, err := db.r.QueryContext(ctx, `SELECT manga_id, id FROM chapter
+		WHERE id IN (SELECT value FROM json_each(?)) ORDER BY manga_id, id`, string(list))
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []model.MangaID
+	out := map[model.MangaID][]model.ChapterID{}
 	for rows.Next() {
-		var id model.MangaID
-		if err := rows.Scan(&id); err != nil {
+		var m model.MangaID
+		var c model.ChapterID
+		if err := rows.Scan(&m, &c); err != nil {
 			return nil, err
 		}
-		out = append(out, id)
+		out[m] = append(out[m], c)
 	}
 	return out, rows.Err()
 }

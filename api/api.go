@@ -809,6 +809,20 @@ type DownloadEnqueued struct {
 	Queued int `json:"queued"`
 }
 
+// DownloadsDeleted answers POST /downloads/delete with the manga of the
+// chapters that exist, each with how many of its chapters stay downloaded.
+type DownloadsDeleted struct {
+	Manga []MangaDownloads `json:"manga"`
+}
+
+type MangaDownloads struct {
+	ID         int64   `json:"id"`
+	ChapterIDs []int64 `json:"chapterIds"` // the deleted chapters of this manga
+	// DownloadedCount counts the downloaded chapters the source still
+	// lists, as MangaSummary does.
+	DownloadedCount int `json:"downloadedCount"`
+}
+
 // DownloadProgress is the payload of a download event. A zero ChapterID
 // means the queue changed as a whole: reload it.
 type DownloadProgress struct {
