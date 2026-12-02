@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/client"
 	"github.com/MERURUXD/shiki/internal/auth"
 	"github.com/MERURUXD/shiki/internal/datadir"
 	"github.com/MERURUXD/shiki/internal/snapshot"
@@ -223,6 +225,42 @@ func TestShutdownEndsEventStreams(t *testing.T) {
 	if err := hs.Shutdown(ctx); err != nil {
 		t.Fatalf("shutdown: %v", err)
 	}
+}
+
+// TestShutdownInProcess: an embedding host stops the server with an event
+// stream open; the stream ends, later requests are turned away and the data
+// directory is free to open again.
+func TestShutdownInProcess(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, Options{DataDir: dir, Embedded: true})
+	hc := &http.Client{Transport: client.InProcess(s.Handler())}
+	resp, err := hc.Get("http://shiki.in-process/api/v1/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	stream := bufio.NewReader(resp.Body)
+	if line, _ := stream.ReadString('\n'); line != ": ok\n" {
+		t.Fatalf("stream did not open: %q", line)
+	}
+	ended := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(io.Discard, stream)
+		ended <- err
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.Shutdown(ctx); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	if err := <-ended; err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	if rec := serve(t, s, "GET", "/api/v1/me", ""); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("request after shutdown: %d %s", rec.Code, rec.Body)
+	}
+	open(t, Options{DataDir: dir, Embedded: true}).Close()
 }
 
 // TestSettingsApplyAtOnceAndPersist: an admin's change takes effect without

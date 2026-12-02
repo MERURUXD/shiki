@@ -10,12 +10,15 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 
+	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/internal/datadir"
 	"github.com/MERURUXD/shiki/internal/fsutil"
 	"github.com/MERURUXD/shiki/internal/httpapi"
@@ -62,6 +65,11 @@ type Server struct {
 	backups  *snapshot.Manager
 	updates  *schedule.Loop
 	api      *httpapi.Handler
+
+	// Requests in flight through Handler, for Shutdown; see enter.
+	gate     sync.Mutex
+	draining bool
+	inFlight sync.WaitGroup
 }
 
 // SetupTokenFile is the file in DataDir holding the one-time token that
@@ -180,7 +188,53 @@ func prepareSetup(ctx context.Context, db *store.DB, dir string, log *slog.Logge
 }
 
 // Handler returns the HTTP API.
-func (s *Server) Handler() http.Handler { return s.api }
+func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serve) }
+
+func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
+	if !s.enter() {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(api.Error{Code: api.CodeInternal, Message: "server is shutting down"})
+		return
+	}
+	defer s.inFlight.Done()
+	s.api.ServeHTTP(w, r)
+}
+
+func (s *Server) enter() bool {
+	s.gate.Lock()
+	defer s.gate.Unlock()
+	if s.draining {
+		return false
+	}
+	s.inFlight.Add(1)
+	return true
+}
+
+// Shutdown is Close for a host that calls Handler in process, where no
+// http.Server keeps track of requests: it turns new requests away, ends
+// event streams, waits for the requests in flight and then closes. If ctx
+// ends first it closes anyway and reports ctx's error. A response body the
+// host stops reading holds its request in flight, so read or close every
+// body.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.gate.Lock()
+	s.draining = true
+	s.gate.Unlock()
+	s.CloseStreams()
+	idle := make(chan struct{})
+	go func() {
+		s.inFlight.Wait()
+		close(idle)
+	}()
+	var err error
+	select {
+	case <-idle:
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	return errors.Join(err, s.Close())
+}
 
 // CloseStreams ends open event streams so that http.Server.Shutdown does not
 // wait on them; pass it to http.Server.RegisterOnShutdown.
