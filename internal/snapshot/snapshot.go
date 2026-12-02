@@ -11,6 +11,7 @@ package snapshot
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -37,6 +38,37 @@ const (
 	dbName       = "shiki.db"
 	pluginsDir   = "plugins"
 )
+
+const (
+	maxManifestBytes = 1 << 20
+	maxModuleBytes   = 64 << 20
+	maxDatabaseBytes = 32 << 30
+	maxArchiveBytes  = 64 << 30
+)
+
+// archiveBudget bounds uncompressed data on both backup and restore, so
+// backups produced by this build meet the restore size limits.
+type archiveBudget struct {
+	remaining uint64
+}
+
+func (b *archiveBudget) reserve(name string, size uint64) error {
+	limit := uint64(maxModuleBytes)
+	switch name {
+	case manifestName:
+		limit = maxManifestBytes
+	case dbName:
+		limit = maxDatabaseBytes
+	}
+	if size > limit {
+		return fmt.Errorf("snapshot: %s exceeds its %d-byte size limit", name, limit)
+	}
+	if size > b.remaining {
+		return fmt.Errorf("snapshot: %s exceeds the remaining archive size limit", name)
+	}
+	b.remaining -= size
+	return nil
+}
 
 // Manifest describes an archive.
 type Manifest struct {
@@ -92,14 +124,18 @@ func Write(ctx context.Context, src Source, dst string) (Manifest, error) {
 	if err != nil {
 		return Manifest{}, err
 	}
+	budget := archiveBudget{remaining: maxArchiveBytes}
+	if err := budget.reserve(manifestName, uint64(len(mb))); err != nil {
+		return Manifest{}, err
+	}
 	if err := addBytes(zw, manifestName, mb); err != nil {
 		return Manifest{}, err
 	}
-	if err := addFile(zw, dbName, dbFile); err != nil {
+	if err := addFile(zw, &budget, dbName, dbFile); err != nil {
 		return Manifest{}, err
 	}
 	for _, p := range man.Plugins {
-		if err := addFile(zw, pluginsDir+"/"+p, filepath.Join(tmp, p)); err != nil {
+		if err := addFile(zw, &budget, pluginsDir+"/"+p, filepath.Join(tmp, p)); err != nil {
 			return Manifest{}, err
 		}
 	}
@@ -127,7 +163,7 @@ func stage(ctx context.Context, src Source, dbFile string) (Manifest, error) {
 	if err := src.DB.Snapshot(ctx, dbFile); err != nil {
 		return Manifest{}, err
 	}
-	meta, err := store.ReadSnapshotMetadata(ctx, dbFile, false)
+	meta, err := store.ReadSnapshotMetadata(ctx, dbFile)
 	if err != nil {
 		return Manifest{}, err
 	}
@@ -196,12 +232,19 @@ func addBytes(zw *zip.Writer, name string, b []byte) error {
 	return err
 }
 
-func addFile(zw *zip.Writer, name, file string) error {
+func addFile(zw *zip.Writer, budget *archiveBudget, name, file string) error {
 	f, err := os.Open(file)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if err := budget.reserve(name, uint64(info.Size())); err != nil {
+		return err
+	}
 	w, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Deflate, Modified: time.Now()})
 	if err != nil {
 		return err
@@ -264,7 +307,8 @@ func unpack(ctx context.Context, archive, dir string) error {
 		return fmt.Errorf("snapshot: %w", err)
 	}
 	defer zr.Close()
-	man, err := readManifest(zr)
+	budget := archiveBudget{remaining: maxArchiveBytes}
+	man, err := readManifest(zr, &budget)
 	if err != nil {
 		return err
 	}
@@ -286,6 +330,9 @@ func unpack(ctx context.Context, archive, dir string) error {
 			return fmt.Errorf("snapshot: unexpected file %q in archive", f.Name)
 		}
 		delete(want, f.Name)
+		if err := budget.reserve(f.Name, f.UncompressedSize64); err != nil {
+			return err
+		}
 		if err := extract(f, filepath.Join(dir, filepath.FromSlash(f.Name))); err != nil {
 			return err
 		}
@@ -293,7 +340,7 @@ func unpack(ctx context.Context, archive, dir string) error {
 	if len(want) > 0 {
 		return fmt.Errorf("snapshot: archive is missing %d of its files", len(want))
 	}
-	meta, err := store.ReadSnapshotMetadata(ctx, filepath.Join(dir, dbName), true)
+	meta, err := store.ReadSnapshotMetadata(ctx, filepath.Join(dir, dbName))
 	if err != nil {
 		return err
 	}
@@ -318,29 +365,38 @@ func unpack(ctx context.Context, archive, dir string) error {
 	return nil
 }
 
-func readManifest(zr *zip.ReadCloser) (Manifest, error) {
+func readManifest(zr *zip.ReadCloser, budget *archiveBudget) (Manifest, error) {
 	var man Manifest
+	var member *zip.File
 	for _, f := range zr.File {
 		if f.Name != manifestName {
 			continue
 		}
-		rc, err := f.Open()
-		if err != nil {
-			return man, err
+		if member != nil {
+			return man, errors.New("snapshot: duplicate manifest in archive")
 		}
-		defer rc.Close()
-		if err := json.NewDecoder(io.LimitReader(rc, 1<<20)).Decode(&man); err != nil {
-			return man, fmt.Errorf("snapshot: bad manifest: %w", err)
-		}
-		if man.Format > Format {
-			return man, fmt.Errorf("%w: archive format %d, this build reads %d", ErrNewer, man.Format, Format)
-		}
-		if man.Format != Format {
-			return man, fmt.Errorf("snapshot: bad manifest: format %d", man.Format)
-		}
-		return man, nil
+		member = f
 	}
-	return man, errors.New("snapshot: not a Shiki server backup (no manifest)")
+	if member == nil {
+		return man, errors.New("snapshot: not a Shiki server backup (no manifest)")
+	}
+	if err := budget.reserve(member.Name, member.UncompressedSize64); err != nil {
+		return man, err
+	}
+	var raw bytes.Buffer
+	if err := copyMember(&raw, member); err != nil {
+		return man, fmt.Errorf("snapshot: reading manifest: %w", err)
+	}
+	if err := json.Unmarshal(raw.Bytes(), &man); err != nil {
+		return man, fmt.Errorf("snapshot: bad manifest: %w", err)
+	}
+	if man.Format > Format {
+		return man, fmt.Errorf("%w: archive format %d, this build reads %d", ErrNewer, man.Format, Format)
+	}
+	if man.Format != Format {
+		return man, fmt.Errorf("snapshot: bad manifest: format %d", man.Format)
+	}
+	return man, nil
 }
 
 // safeName is a plain file name: no directories, nothing hidden.
@@ -349,16 +405,11 @@ func safeName(n string) bool {
 }
 
 func extract(f *zip.File, dst string) error {
-	rc, err := f.Open()
-	if err != nil {
-		return err
-	}
-	defer rc.Close()
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, rc); err != nil {
+	if err := copyMember(out, f); err != nil {
 		out.Close()
 		return err
 	}
@@ -367,4 +418,23 @@ func extract(f *zip.File, dst string) error {
 		return err
 	}
 	return out.Close()
+}
+
+// The caller has reserved the declared size. Read through EOF to verify
+// the ZIP checksum, with a one-byte probe to detect excess data.
+func copyMember(dst io.Writer, f *zip.File) error {
+	rc, err := f.Open()
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	size := int64(f.UncompressedSize64)
+	n, err := io.Copy(dst, io.LimitReader(rc, size+1))
+	if err != nil {
+		return err
+	}
+	if n != size {
+		return fmt.Errorf("snapshot: %s does not match its declared size", f.Name)
+	}
+	return nil
 }

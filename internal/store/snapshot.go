@@ -67,8 +67,8 @@ type SnapshotMetadata struct {
 }
 
 // ReadSnapshotMetadata reads an offline database without migrating it.
-// A restore also asks SQLite to check the database before moving anything.
-func ReadSnapshotMetadata(ctx context.Context, path string, checkIntegrity bool) (SnapshotMetadata, error) {
+// SQLite checks integrity and foreign keys for supported schemas.
+func ReadSnapshotMetadata(ctx context.Context, path string) (SnapshotMetadata, error) {
 	var meta SnapshotMetadata
 	c, err := sql.Open(driverName, plainDSN(path, true))
 	if err != nil {
@@ -84,14 +84,21 @@ func ReadSnapshotMetadata(ctx context.Context, path string, checkIntegrity bool)
 	if meta.Schema > SchemaVersion() {
 		return meta, nil
 	}
-	if checkIntegrity {
-		var result string
-		if err := c.QueryRowContext(ctx, `PRAGMA quick_check(1)`).Scan(&result); err != nil {
-			return meta, fmt.Errorf("store: checking snapshot database: %w", err)
-		}
-		if result != "ok" {
-			return meta, fmt.Errorf("store: snapshot database failed integrity check: %s", result)
-		}
+	var result string
+	if err := c.QueryRowContext(ctx, `PRAGMA quick_check(1)`).Scan(&result); err != nil {
+		return meta, fmt.Errorf("store: checking snapshot database: %w", err)
+	}
+	if result != "ok" {
+		return meta, fmt.Errorf("store: snapshot database failed integrity check: %s", result)
+	}
+	// quick_check does not inspect foreign keys.
+	var violation int
+	err = c.QueryRowContext(ctx, `SELECT 1 FROM pragma_foreign_key_check LIMIT 1`).Scan(&violation)
+	switch {
+	case err == nil:
+		return meta, errors.New("store: snapshot database has foreign key violations")
+	case !errors.Is(err, sql.ErrNoRows):
+		return meta, fmt.Errorf("store: checking snapshot database foreign keys: %w", err)
 	}
 	if meta.Schema < 4 { // The plugin table was added in migration 0004.
 		return meta, nil
