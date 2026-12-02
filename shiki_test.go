@@ -263,6 +263,42 @@ func TestShutdownInProcess(t *testing.T) {
 	open(t, Options{DataDir: dir, Embedded: true}).Close()
 }
 
+// blockingBody signals its first Read, then blocks until released.
+type blockingBody struct {
+	reading chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingBody) Read([]byte) (int, error) {
+	close(b.reading)
+	<-b.release
+	return 0, errors.New("released")
+}
+
+// TestShutdownWaitsForRequests: Shutdown does not close while a request is
+// still being served, and gives up once its ctx ends.
+func TestShutdownWaitsForRequests(t *testing.T) {
+	s := open(t, Options{DataDir: t.TempDir(), Embedded: true})
+	body := &blockingBody{reading: make(chan struct{}), release: make(chan struct{})}
+	hc := &http.Client{Transport: client.InProcess(s.Handler())}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if resp, err := hc.Post("http://shiki.in-process/api/v1/categories", "application/json", body); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	<-body.reading
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := s.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("shutdown with a request in flight: %v", err)
+	}
+	close(body.release)
+	<-done
+}
+
 // TestSettingsApplyAtOnceAndPersist: an admin's change takes effect without
 // a restart and is still in force after one.
 func TestSettingsApplyAtOnceAndPersist(t *testing.T) {
