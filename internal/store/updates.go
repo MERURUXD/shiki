@@ -22,8 +22,8 @@ type UpdateCursor struct {
 	Chapter   model.ChapterID
 }
 
-// Updates lists, newest first, chapters first seen after their manga joined
-// the user's library. The first chapter batch of a manga is never an
+// Updates lists, newest first, available chapters first seen after their manga
+// joined the user's library. The first chapter batch of a manga is never an
 // update, even when the manga was added before its chapters were fetched.
 func (db *DB) Updates(ctx context.Context, uid model.UserID, after UpdateCursor, limit int) (entries []UpdateEntry, next UpdateCursor, err error) {
 	if limit <= 0 {
@@ -35,7 +35,7 @@ func (db *DB) Updates(ctx context.Context, uid model.UserID, after UpdateCursor,
 		JOIN library_entry e ON e.user_id = ?1 AND e.manga_id = c.manga_id
 		JOIN manga m ON m.id = c.manga_id
 		LEFT JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
-		WHERE c.fetched_at > e.added_at
+		WHERE c.missing_since IS NULL AND c.fetched_at > e.added_at
 			AND c.fetched_at > (SELECT min(f.fetched_at) FROM chapter f WHERE f.manga_id = c.manga_id)`
 	args := []any{uid}
 	if !after.FetchedAt.IsZero() {

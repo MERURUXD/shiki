@@ -73,4 +73,13 @@ func TestUpdates(t *testing.T) {
 	if err != nil || len(page) != 1 || page[0].Chapter.URL != "fiction/3" || !next.FetchedAt.IsZero() {
 		t.Fatalf("page 2 = %+v, %+v, %v", page, next, err)
 	}
+
+	if _, err := f.db.SyncChapters(ctx, f.manga, []model.ChapterInfo{
+		{URL: "fiction/2", Name: "第2话", Number: 2}, {URL: "new/1", Name: "第1话", Number: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if u := updateURLs(t, f.db, f.alice); len(u) != 1 || u[0] != "other/2" {
+		t.Fatalf("updates after a chapter was withdrawn = %v, want [other/2]", u)
+	}
 }
