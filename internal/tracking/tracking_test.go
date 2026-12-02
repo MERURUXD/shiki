@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -270,6 +272,36 @@ func TestAniListErrorsInA200Fail(t *testing.T) {
 	}
 	if st := e.state(t, model.TrackerAniList); st.Expired {
 		t.Fatal("a refused change expired the login")
+	}
+}
+
+func TestAniListRejectsIncompleteOperationReplies(t *testing.T) {
+	for _, tt := range []struct {
+		name, reply string
+		operation   func(tracking.Tracker) error
+	}{
+		{"update without data", `{"data":null}`, func(tr tracking.Tracker) error {
+			_, err := tr.Update(t.Context(), tracking.Session{}, model.Track{LibraryID: 1, Status: 1})
+			return err
+		}},
+		{"delete unconfirmed", `{"data":{"DeleteMediaListEntry":{"deleted":false}}}`, func(tr tracking.Tracker) error {
+			return tr.Delete(t.Context(), tracking.Session{}, model.Track{LibraryID: 1})
+		}},
+		{"GraphQL error with status 404", `{"data":null,"errors":[{"status":404}]}`, func(tr tracking.Tracker) error {
+			_, err := tr.Search(t.Context(), "", "id:1")
+			return err
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, tt.reply)
+			}))
+			defer server.Close()
+			tr := tracking.NewAniList(tracking.AniListConfig{APIURL: server.URL, HTTP: server.Client()})
+			if err := tt.operation(tr); err == nil {
+				t.Fatal("incomplete reply accepted")
+			}
+		})
 	}
 }
 

@@ -83,10 +83,8 @@ func (a *aniList) AuthURL() string {
 // request even in a 200 reply, whose data is then null or partial.
 func (a *aniList) gql(ctx context.Context, token, query string, vars map[string]any, out any) error {
 	var reply struct {
-		Data   json.RawMessage `json:"data"`
-		Errors []struct {
-			Status int `json:"status"`
-		} `json:"errors"`
+		Data   json.RawMessage   `json:"data"`
+		Errors []json.RawMessage `json:"errors"`
 	}
 	err := call(ctx, a.c.HTTP, "AniList", a.c.UA, http.MethodPost, a.c.APIURL, token, "application/json",
 		jsonBody(map[string]any{"query": query, "variables": vars}), &reply)
@@ -98,12 +96,10 @@ func (a *aniList) gql(ctx context.Context, token, query string, vars map[string]
 		return err
 	}
 	if len(reply.Errors) > 0 {
-		return &Error{Tracker: "AniList", Status: reply.Errors[0].Status, Msg: "request refused"}
+		return &Error{Tracker: "AniList", Msg: "request refused"}
 	}
-	if out != nil {
-		if err := json.Unmarshal(reply.Data, out); err != nil {
-			return &Error{Tracker: "AniList", Msg: "unexpected reply"}
-		}
+	if bytes.Equal(reply.Data, []byte("null")) || json.Unmarshal(reply.Data, out) != nil {
+		return &Error{Tracker: "AniList", Msg: "unexpected reply"}
 	}
 	return nil
 }
@@ -441,16 +437,18 @@ func (a *aniList) status(t model.Track) (string, error) {
 	return s, nil
 }
 
+type alSaveReply struct {
+	SaveMediaListEntry struct {
+		ID int64 `json:"id"`
+	} `json:"SaveMediaListEntry"`
+}
+
 func (a *aniList) Add(ctx context.Context, s Session, t model.Track) (model.Track, error) {
 	status, err := a.status(t)
 	if err != nil {
 		return t, err
 	}
-	var v struct {
-		SaveMediaListEntry struct {
-			ID int64 `json:"id"`
-		} `json:"SaveMediaListEntry"`
-	}
+	var v alSaveReply
 	err = a.gql(ctx, s.Token, `mutation ($mangaId: Int, $progress: Int, $status: MediaListStatus, $private: Boolean,
 		$score: Int, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		SaveMediaListEntry(mediaId: $mangaId, progress: $progress, status: $status, private: $private,
@@ -459,6 +457,9 @@ func (a *aniList) Add(ctx context.Context, s Session, t model.Track) (model.Trac
 			"score": int(t.Score), "startedAt": alDate(t.StartedAt), "completedAt": alDate(t.FinishedAt)}, &v)
 	if err != nil {
 		return t, err
+	}
+	if v.SaveMediaListEntry.ID <= 0 {
+		return t, &Error{Tracker: "AniList", Msg: "save not confirmed"}
 	}
 	t.LibraryID = v.SaveMediaListEntry.ID
 	return t, nil
@@ -480,13 +481,20 @@ func (a *aniList) Update(ctx context.Context, s Session, t model.Track) (model.T
 	if err != nil {
 		return t, err
 	}
+	var v alSaveReply
 	err = a.gql(ctx, s.Token, `mutation ($listId: Int, $progress: Int, $status: MediaListStatus, $private: Boolean,
 		$score: Int, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		SaveMediaListEntry(id: $listId, progress: $progress, status: $status, private: $private,
 			scoreRaw: $score, startedAt: $startedAt, completedAt: $completedAt) { id } }`,
 		map[string]any{"listId": t.LibraryID, "progress": int(t.LastChapterRead), "status": status, "private": t.Private,
-			"score": int(t.Score), "startedAt": alDate(t.StartedAt), "completedAt": alDate(t.FinishedAt)}, nil)
-	return t, err
+			"score": int(t.Score), "startedAt": alDate(t.StartedAt), "completedAt": alDate(t.FinishedAt)}, &v)
+	if err != nil {
+		return t, err
+	}
+	if v.SaveMediaListEntry.ID != t.LibraryID {
+		return t, &Error{Tracker: "AniList", Msg: "save not confirmed"}
+	}
+	return t, nil
 }
 
 func (a *aniList) Delete(ctx context.Context, s Session, t model.Track) error {
@@ -497,6 +505,17 @@ func (a *aniList) Delete(ctx context.Context, s Session, t model.Track) error {
 		}
 		t.LibraryID = remote.LibraryID
 	}
-	return a.gql(ctx, s.Token, `mutation ($listId: Int) { DeleteMediaListEntry(id: $listId) { deleted } }`,
-		map[string]any{"listId": t.LibraryID}, nil)
+	var v struct {
+		DeleteMediaListEntry struct {
+			Deleted bool `json:"deleted"`
+		} `json:"DeleteMediaListEntry"`
+	}
+	if err := a.gql(ctx, s.Token, `mutation ($listId: Int) { DeleteMediaListEntry(id: $listId) { deleted } }`,
+		map[string]any{"listId": t.LibraryID}, &v); err != nil {
+		return err
+	}
+	if !v.DeleteMediaListEntry.Deleted {
+		return &Error{Tracker: "AniList", Msg: "deletion not confirmed"}
+	}
+	return nil
 }
