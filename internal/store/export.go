@@ -26,15 +26,16 @@ type ExportCategory struct {
 
 type ExportManga struct {
 	model.Manga
-	SourceName  string
-	MihonSource int64 // 0 when the source has no Mihon id
-	InLibrary   bool
-	AddedAt     time.Time
-	Categories  []model.CategoryID
-	Chapters    []ExportChapter
-	Tracks      []ExportTrack // by tracker
-	Meta        map[string]string
-	Residue     []byte
+	SourceName     string
+	MihonSource    int64
+	HasMihonSource bool
+	InLibrary      bool
+	AddedAt        time.Time
+	Categories     []model.CategoryID
+	Chapters       []ExportChapter
+	Tracks         []ExportTrack // by tracker
+	Meta           map[string]string
+	Residue        []byte
 }
 
 // ExportTrack is a track record with the backup entry it was imported
@@ -141,7 +142,7 @@ func exportManga(ctx context.Context, tx *sql.Tx, uid model.UserID, id model.Man
 		FROM source s WHERE s.id = ?`, m.SourceID).Scan(&m.SourceName, &mihon); err != nil {
 		return m, err
 	}
-	m.MihonSource = mihon.Int64
+	m.MihonSource, m.HasMihonSource = mihon.Int64, mihon.Valid
 
 	var added sql.NullInt64
 	err = tx.QueryRowContext(ctx, `SELECT added_at FROM library_entry WHERE user_id = ? AND manga_id = ?`, uid, id).Scan(&added)

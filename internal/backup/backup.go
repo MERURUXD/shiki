@@ -244,7 +244,7 @@ func Export(ctx context.Context, db *store.DB, uid model.UserID) (*mihon.Backup,
 	}
 	seen := map[int64]bool{}
 	for _, m := range data.Manga {
-		if m.MihonSource == 0 {
+		if !m.HasMihonSource {
 			rep.NoMihonSource = append(rep.NoMihonSource, m.Title)
 			continue
 		}
