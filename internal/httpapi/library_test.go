@@ -279,6 +279,12 @@ func TestHistory(t *testing.T) {
 			t.Fatalf("delete %+v cleared %d, want %d", d, res.Cleared, want)
 		}
 	}
+	del(api.HistoryDelete{ChapterIDs: []int64{}, MangaIDs: []int64{}}, 0)
+	if got := ids("chapter"); !slices.Equal(got, []int64{z[0], x[2], y[0], x[1], x[0]}) {
+		t.Fatalf("empty selections changed history: %v", got)
+	}
+	e.want(400, "POST", "/api/v1/history/delete", reader, api.HistoryDelete{All: true, ChapterIDs: []int64{}}, nil)
+
 	del(api.HistoryDelete{ChapterIDs: []int64{x[2]}}, 1)
 	if got := ids("manga"); !slices.Equal(got, []int64{z[0], y[0], x[1]}) {
 		t.Fatalf("by manga after deleting a chapter = %v", got)

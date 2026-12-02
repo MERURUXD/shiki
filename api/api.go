@@ -450,8 +450,8 @@ type HistoryEntry struct {
 }
 
 // HistoryDelete is the body of POST /history/delete: exactly one of
-// ChapterIDs, MangaIDs (every chapter of each) and All; a list that is
-// present but empty deletes nothing. Deleting history
+// ChapterIDs, MangaIDs (every chapter of each) and All. An empty list
+// deletes nothing, including when both lists are explicitly empty. Deleting history
 // forgets when the chapters were read, so they also leave the day counts
 // of stats; whether they are read, the last page and bookmarks stay.
 type HistoryDelete struct {

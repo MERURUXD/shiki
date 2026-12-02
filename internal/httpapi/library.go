@@ -439,6 +439,10 @@ func (s *server) deleteHistory(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
 	}
+	if !req.All && req.ChapterIDs != nil && req.MangaIDs != nil && len(req.ChapterIDs) == 0 && len(req.MangaIDs) == 0 {
+		writeJSON(w, http.StatusOK, api.HistoryDeleted{})
+		return nil
+	}
 	var c store.HistoryClear
 	picked := 0
 	if req.All {
