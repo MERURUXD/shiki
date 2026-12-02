@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -31,8 +32,13 @@ func (t inProcess) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	pr, pw := io.Pipe()
+	// Cancel the pipe even after RoundTrip hands its reader to the caller.
+	stopCancellation := context.AfterFunc(sreq.Context(), func() {
+		pw.CloseWithError(sreq.Context().Err())
+	})
 	w := &pipeResponse{header: http.Header{}, body: pw, ready: make(chan struct{}), declared: -1, head: req.Method == "HEAD"}
 	go func() {
+		defer stopCancellation()
 		defer func() {
 			if p := recover(); p != nil {
 				w.start(http.StatusInternalServerError)
@@ -40,6 +46,10 @@ func (t inProcess) RoundTrip(req *http.Request) (*http.Response, error) {
 				return
 			}
 			w.start(http.StatusOK)
+			if err := sreq.Context().Err(); err != nil {
+				pw.CloseWithError(err)
+				return
+			}
 			// A body short of its declared length is cut off, as a TCP
 			// client would see it.
 			if w.declared >= 0 && w.written < w.declared && w.hasBody() {

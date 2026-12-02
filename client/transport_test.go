@@ -54,6 +54,41 @@ func TestInProcessShortBody(t *testing.T) {
 	}
 }
 
+func TestInProcessCancelAfterHeaders(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	written := make(chan error, 1)
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.(http.Flusher).Flush()
+		_, err := io.WriteString(w, "unread body")
+		written <- err
+	})
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://shiki/x", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.InProcess(h).RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	cancel()
+
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	select {
+	case err := <-written:
+		if err == nil {
+			t.Fatal("handler wrote an unread body after cancellation")
+		}
+	case <-timer.C:
+		t.Fatal("handler remained blocked writing an unread response after cancellation")
+	}
+	if b, err := io.ReadAll(resp.Body); len(b) != 0 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("read %q, %v; want context.Canceled", b, err)
+	}
+}
+
 // TestInProcessBodilessResponses: a HEAD request and a 204 or 304 reply
 // carry no body in process, as over TCP, whatever the handler writes.
 func TestInProcessBodilessResponses(t *testing.T) {
