@@ -54,8 +54,8 @@ type Report struct {
 	Manga           int
 	Chapters        int
 	Failed          []Failure
-	OrphanHistory   int // history entries naming a chapter the backup does not list
-	UnknownCategory int // manga category references with no matching category
+	OrphanHistory   int // unmatched history in successfully imported manga
+	UnknownCategory int // unmatched category references in successfully imported manga
 }
 
 type Failure struct {
@@ -108,8 +108,6 @@ func Import(ctx context.Context, db *store.DB, uid model.UserID, b *mihon.Backup
 		}
 		in, orphans, unknownCats, err := toImport(m, byOrder, catIDs)
 		if err == nil {
-			rep.OrphanHistory += orphans
-			rep.UnknownCategory += unknownCats
 			_, err = db.ImportManga(ctx, uid, src, in)
 		}
 		if err != nil {
@@ -117,6 +115,8 @@ func Import(ctx context.Context, db *store.DB, uid model.UserID, b *mihon.Backup
 		} else {
 			rep.Manga++
 			rep.Chapters += len(in.Chapters)
+			rep.OrphanHistory += orphans
+			rep.UnknownCategory += unknownCats
 		}
 		if progress != nil {
 			progress(i+1, len(b.Manga))
