@@ -177,6 +177,84 @@ func (e *env) sourceID(t *testing.T, key string) model.SourceID {
 	return 0
 }
 
+func TestFailedInstallKeepsRegisteredPluginModule(t *testing.T) {
+	e := newEnv(t)
+	wasm := plugintest.Fiction(t, nil)
+	sum := sha(wasm)
+	name := plugin.ModuleFilename("fiction", sum)
+	file := filepath.Join(e.dir, name)
+	if err := os.WriteFile(file, wasm, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repo, err := e.db.AddRepo(e.ctx, "https://repo.fiction.test/index.json", "fictional", make([]byte, ed25519.PublicKeySize), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A module can report different manifest versions without changing its
+	// bytes. Model a previous registration of the same module at 0.9.0.
+	rec := store.PluginRecord{ID: "fiction", RepoID: repo.ID, Version: "0.9.0", SHA256: sum, Manifest: []byte("{}")}
+	if _, err := e.db.InstallPlugin(e.ctx, rec, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.m.InstallFile(e.ctx, wasm); !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("install from a different repository = %v, want conflict", err)
+	}
+	if got, err := os.ReadFile(file); err != nil || sha(got) != sum {
+		t.Fatalf("failed install lost the still registered module: %v", err)
+	}
+}
+
+func TestPinnedPluginFilesSurviveUninstall(t *testing.T) {
+	e := newEnv(t)
+	wasm := plugintest.Fiction(t, nil)
+	id := "fiction"
+	if _, err := e.m.InstallFile(e.ctx, wasm); err != nil {
+		t.Fatal(err)
+	}
+	module := filepath.Join(e.dir, plugin.ModuleFilename(id, sha(wasm)))
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	release := sync.OnceFunc(e.m.PinPluginFiles())
+	done := make(chan struct{})
+	var uninstallErr error
+	go func() {
+		defer close(done)
+		uninstallErr = e.m.Uninstall(ctx, id)
+	}()
+	defer func() {
+		release()
+		<-done
+	}()
+
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		_, err := e.db.Plugin(ctx, id)
+		if errors.Is(err, model.ErrNotFound) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			t.Fatal("uninstall did not remove the database registration while files were pinned")
+		}
+	}
+	if _, err := os.Stat(module); err != nil {
+		t.Fatalf("module disappeared before the backup could copy it: %v", err)
+	}
+	release()
+	<-done
+	if uninstallErr != nil {
+		t.Fatal(uninstallErr)
+	}
+	if _, err := os.Stat(module); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("module was not removed after releasing the pin: %v", err)
+	}
+}
+
 func TestRepoInstallUpdateUninstall(t *testing.T) {
 	e := newEnv(t)
 	r := newRepo(t)

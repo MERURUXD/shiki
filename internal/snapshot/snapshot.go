@@ -12,6 +12,8 @@ package snapshot
 import (
 	"archive/zip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +24,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MERURUXD/shiki/internal/datadir"
+	"github.com/MERURUXD/shiki/internal/plugin"
 	"github.com/MERURUXD/shiki/internal/store"
 )
 
@@ -49,6 +53,9 @@ type Source struct {
 	// PluginDir holds the installed plugin modules.
 	PluginDir string
 	Version   string
+	// PinPluginFiles holds existing module files until the snapshot has
+	// copied them. An offline source with no plugin writer may omit it.
+	PinPluginFiles func() (release func())
 }
 
 // Write makes an archive at dst, through a temporary file in the same
@@ -61,24 +68,9 @@ func Write(ctx context.Context, src Source, dst string) (Manifest, error) {
 	}
 	defer os.RemoveAll(tmp)
 	dbFile := filepath.Join(tmp, dbName)
-	if err := src.DB.Snapshot(ctx, dbFile); err != nil {
-		return Manifest{}, err
-	}
-	schema, err := store.FileSchemaVersion(ctx, dbFile)
+	man, err := stage(ctx, src, dbFile)
 	if err != nil {
 		return Manifest{}, err
-	}
-	man := Manifest{Format: Format, Shiki: src.Version, Schema: schema, CreatedAt: time.Now().UTC(), Plugins: []string{}}
-	if src.PluginDir != "" {
-		entries, err := os.ReadDir(src.PluginDir)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return Manifest{}, err
-		}
-		for _, e := range entries {
-			if e.Type().IsRegular() && strings.HasSuffix(e.Name(), ".wasm") {
-				man.Plugins = append(man.Plugins, e.Name())
-			}
-		}
 	}
 
 	f, err := os.CreateTemp(dir, ".tmp-*.zip")
@@ -107,7 +99,7 @@ func Write(ctx context.Context, src Source, dst string) (Manifest, error) {
 		return Manifest{}, err
 	}
 	for _, p := range man.Plugins {
-		if err := addFile(zw, pluginsDir+"/"+p, filepath.Join(src.PluginDir, p)); err != nil {
+		if err := addFile(zw, pluginsDir+"/"+p, filepath.Join(tmp, p)); err != nil {
 			return Manifest{}, err
 		}
 	}
@@ -125,6 +117,74 @@ func Write(ctx context.Context, src Source, dst string) (Manifest, error) {
 	}
 	ok = true
 	return man, nil
+}
+
+func stage(ctx context.Context, src Source, dbFile string) (Manifest, error) {
+	if src.PinPluginFiles != nil {
+		release := src.PinPluginFiles()
+		defer release()
+	}
+	if err := src.DB.Snapshot(ctx, dbFile); err != nil {
+		return Manifest{}, err
+	}
+	meta, err := store.ReadSnapshotMetadata(ctx, dbFile, false)
+	if err != nil {
+		return Manifest{}, err
+	}
+	man := Manifest{Format: Format, Shiki: src.Version, Schema: meta.Schema, CreatedAt: time.Now().UTC(), Plugins: []string{}}
+	for _, p := range meta.Plugins {
+		if err := ctx.Err(); err != nil {
+			return Manifest{}, err
+		}
+		name, err := moduleFilename(p)
+		if err != nil {
+			return Manifest{}, err
+		}
+		if src.PluginDir == "" {
+			return Manifest{}, fmt.Errorf("snapshot: no plugin directory for %s", name)
+		}
+		dst, err := os.OpenFile(filepath.Join(filepath.Dir(dbFile), name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return Manifest{}, err
+		}
+		err = checkModule(filepath.Join(src.PluginDir, name), p.SHA256, dst)
+		if err := errors.Join(err, dst.Close()); err != nil {
+			return Manifest{}, err
+		}
+		man.Plugins = append(man.Plugins, name)
+	}
+	return man, nil
+}
+
+func moduleFilename(p store.PluginHash) (string, error) {
+	hash, err := hex.DecodeString(p.SHA256)
+	if !plugin.ValidID(p.ID) || err != nil || len(hash) != sha256.Size || strings.ToLower(p.SHA256) != p.SHA256 {
+		return "", errors.New("snapshot: invalid plugin registration in database")
+	}
+	return plugin.ModuleFilename(p.ID, p.SHA256), nil
+}
+
+func checkModule(file, expected string, dst io.Writer) error {
+	info, err := os.Lstat(file)
+	if err != nil {
+		return fmt.Errorf("snapshot: finding registered plugin %s: %w", filepath.Base(file), err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("snapshot: registered plugin %s is not a regular file", filepath.Base(file))
+	}
+	f, err := os.Open(file)
+	if err != nil {
+		return fmt.Errorf("snapshot: opening registered plugin %s: %w", filepath.Base(file), err)
+	}
+	defer f.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(dst, hash), f); err != nil {
+		return fmt.Errorf("snapshot: reading plugin %s: %w", filepath.Base(file), err)
+	}
+	if hex.EncodeToString(hash.Sum(nil)) != expected {
+		return fmt.Errorf("snapshot: plugin %s does not match its registered SHA-256", filepath.Base(file))
+	}
+	return nil
 }
 
 func addBytes(zw *zip.Writer, name string, b []byte) error {
@@ -153,18 +213,20 @@ func addFile(zw *zip.Writer, name, file string) error {
 // ErrNewer means an archive was made by a newer Shiki than this one.
 var ErrNewer = errors.New("snapshot: archive is newer than this build")
 
-// Restore puts the server in archive back at dataDir. The server must not
-// be running. An existing dataDir is not overwritten but renamed aside;
+// Restore puts the server in archive back at dataDir while holding the same
+// data directory lock as the server. An existing dataDir is renamed aside;
 // Restore returns where it went, or "" when there was none. The archive
 // is checked, unpacked and closed before anything is moved, so it may lie
 // in dataDir itself, as scheduled backups do; it then moves aside with
 // the rest.
 func Restore(ctx context.Context, archive, dataDir string) (aside string, err error) {
-	dataDir = filepath.Clean(dataDir)
-	parent := filepath.Dir(dataDir)
-	if err := os.MkdirAll(parent, 0o700); err != nil {
+	lock, err := datadir.Acquire(dataDir)
+	if err != nil {
 		return "", err
 	}
+	defer lock.Close()
+	dataDir = lock.Path()
+	parent := filepath.Dir(dataDir)
 	tmp, err := os.MkdirTemp(parent, "."+filepath.Base(dataDir)+".restore-*")
 	if err != nil {
 		return "", err
@@ -231,15 +293,27 @@ func unpack(ctx context.Context, archive, dir string) error {
 	if len(want) > 0 {
 		return fmt.Errorf("snapshot: archive is missing %d of its files", len(want))
 	}
-	v, err := store.FileSchemaVersion(ctx, filepath.Join(dir, dbName))
+	meta, err := store.ReadSnapshotMetadata(ctx, filepath.Join(dir, dbName), true)
 	if err != nil {
 		return err
 	}
-	if v != man.Schema {
-		return fmt.Errorf("snapshot: database is at schema %d, manifest says %d", v, man.Schema)
+	if meta.Schema != man.Schema {
+		return fmt.Errorf("snapshot: database is at schema %d, manifest says %d", meta.Schema, man.Schema)
 	}
-	if v > store.SchemaVersion() {
-		return fmt.Errorf("%w: schema %d, this build knows %d", ErrNewer, v, store.SchemaVersion())
+	if meta.Schema > store.SchemaVersion() {
+		return fmt.Errorf("%w: schema %d, this build knows %d", ErrNewer, meta.Schema, store.SchemaVersion())
+	}
+	for _, p := range meta.Plugins {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		name, err := moduleFilename(p)
+		if err != nil {
+			return err
+		}
+		if err := checkModule(filepath.Join(dir, pluginsDir, name), p.SHA256, io.Discard); err != nil {
+			return err
+		}
 	}
 	return nil
 }

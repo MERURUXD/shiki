@@ -17,6 +17,8 @@ import (
 
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/internal/auth"
+	"github.com/MERURUXD/shiki/internal/datadir"
+	"github.com/MERURUXD/shiki/internal/snapshot"
 )
 
 func TestMain(m *testing.M) {
@@ -101,6 +103,79 @@ func TestEmbedded(t *testing.T) {
 	if err := json.NewDecoder(rec.Body).Decode(&me); err != nil || rec.Code != http.StatusOK || !me.IsLocal {
 		t.Fatalf("me: %d %+v %v", rec.Code, me, err)
 	}
+}
+
+func TestServerDoesNotShareDataDirectory(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "data")
+	first := open(t, Options{DataDir: dir, Embedded: true})
+	defer func() {
+		if first != nil {
+			first.Close()
+		}
+	}()
+	staged := filepath.Join(dir, "downloads", ".tmp-in-progress")
+	if err := os.WriteFile(staged, []byte("fictional download"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	second, err := New(ctx, Options{DataDir: dir})
+	if second != nil {
+		second.Close()
+	}
+	if !errors.Is(err, datadir.ErrInUse) {
+		t.Errorf("second startup = %v, want data directory in use", err)
+	}
+	if _, err := os.Stat(staged); err != nil {
+		t.Errorf("second startup removed the first server's staged download: %v", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	first = nil
+
+	reopened := open(t, Options{DataDir: dir})
+	defer reopened.Close()
+}
+
+func TestServerAndRestoreShareDataDirectoryLock(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "data")
+	s := open(t, Options{DataDir: dir})
+	b, err := s.backups.Create(ctx)
+	if err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	archive := filepath.Join(dir, "backups", b.Name)
+	if _, err := snapshot.Restore(ctx, archive, dir); !errors.Is(err, datadir.ErrInUse) {
+		s.Close()
+		t.Fatalf("restore while running = %v, want data directory in use", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := snapshot.Restore(ctx, archive, dir); err != nil {
+		t.Fatal(err)
+	}
+	reopened := open(t, Options{DataDir: dir})
+	defer reopened.Close()
+}
+
+func TestFailedStartupReleasesDataDirectory(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "shiki.db")
+	if err := os.WriteFile(dbPath, []byte("not a database"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := New(context.Background(), Options{DataDir: dir}); err == nil {
+		s.Close()
+		t.Fatal("opened corrupt database")
+	}
+	if err := os.Remove(dbPath); err != nil {
+		t.Fatal(err)
+	}
+	s := open(t, Options{DataDir: dir})
+	defer s.Close()
 }
 
 func TestNewRequiresDataDir(t *testing.T) {

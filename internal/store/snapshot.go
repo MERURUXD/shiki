@@ -56,17 +56,58 @@ func (db *DB) Snapshot(ctx context.Context, path string) error {
 	return errors.Join(err, c.Close())
 }
 
-// FileSchemaVersion reads the schema version of a database file without
-// changing it.
-func FileSchemaVersion(ctx context.Context, path string) (int, error) {
+type PluginHash struct {
+	ID     string
+	SHA256 string
+}
+
+type SnapshotMetadata struct {
+	Schema  int
+	Plugins []PluginHash
+}
+
+// ReadSnapshotMetadata reads an offline database without migrating it.
+// A restore also asks SQLite to check the database before moving anything.
+func ReadSnapshotMetadata(ctx context.Context, path string, checkIntegrity bool) (SnapshotMetadata, error) {
+	var meta SnapshotMetadata
 	c, err := sql.Open(driverName, plainDSN(path, true))
 	if err != nil {
-		return 0, err
+		return meta, err
 	}
 	defer c.Close()
-	var v int
-	if err := c.QueryRowContext(ctx, `SELECT coalesce(max(version), 0) FROM schema_migrations`).Scan(&v); err != nil {
-		return 0, fmt.Errorf("store: %s is not a Shiki database: %w", filepath.Base(path), err)
+	if err := c.QueryRowContext(ctx, `SELECT coalesce(max(version), 0) FROM schema_migrations`).Scan(&meta.Schema); err != nil {
+		return meta, fmt.Errorf("store: %s is not a Shiki database: %w", filepath.Base(path), err)
 	}
-	return v, nil
+	if meta.Schema < 1 {
+		return meta, errors.New("store: snapshot database has no applied migrations")
+	}
+	if meta.Schema > SchemaVersion() {
+		return meta, nil
+	}
+	if checkIntegrity {
+		var result string
+		if err := c.QueryRowContext(ctx, `PRAGMA quick_check(1)`).Scan(&result); err != nil {
+			return meta, fmt.Errorf("store: checking snapshot database: %w", err)
+		}
+		if result != "ok" {
+			return meta, fmt.Errorf("store: snapshot database failed integrity check: %s", result)
+		}
+	}
+	if meta.Schema < 4 { // The plugin table was added in migration 0004.
+		return meta, nil
+	}
+
+	rows, err := c.QueryContext(ctx, `SELECT id, sha256 FROM plugin ORDER BY id`)
+	if err != nil {
+		return meta, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var p PluginHash
+		if err := rows.Scan(&p.ID, &p.SHA256); err != nil {
+			return meta, err
+		}
+		meta.Plugins = append(meta.Plugins, p)
+	}
+	return meta, rows.Err()
 }

@@ -31,11 +31,13 @@ func main() {
 	}
 }
 
+const dataDirHelp = "data directory (if its parent is read-only, pre-create a writable .<name>.shiki.lock there)"
+
 // restore runs with the server stopped: it moves the data directory
 // aside and unpacks the archive in its place.
 func restore() error {
 	fs := flag.NewFlagSet("restore", flag.ExitOnError)
-	dataDir := fs.String("data", "data", "data directory to restore into")
+	dataDir := fs.String("data", "data", "data directory to restore into (its parent must be writable)")
 	fs.Parse(os.Args[2:])
 	if fs.NArg() != 1 {
 		return errors.New("usage: shiki restore -data DIR ARCHIVE")
@@ -53,7 +55,7 @@ func restore() error {
 
 func serve() error {
 	addr := flag.String("listen", "127.0.0.1:4580", "HTTP listen address")
-	dataDir := flag.String("data", "data", "data directory")
+	dataDir := flag.String("data", "data", dataDirHelp)
 	flag.Parse()
 
 	srv, err := shiki.New(context.Background(), shiki.Options{DataDir: *dataDir})

@@ -4,7 +4,9 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,6 +16,13 @@ import (
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/snapshot"
 	"github.com/MERURUXD/shiki/internal/store"
+)
+
+const fictionModule = "\x00asm fiction"
+
+var (
+	fictionHash = fmt.Sprintf("%x", sha256.Sum256([]byte(fictionModule)))
+	fictionFile = "fiction-" + fictionHash[:16] + ".wasm"
 )
 
 type server struct {
@@ -45,7 +54,10 @@ func newServer(t *testing.T) *server {
 	if err := db.CreateSession(ctx, u.ID, "fictional-hash", []byte("session"), pair); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "plugins", "fiction-0123456789abcdef.wasm"), []byte("\x00asm fiction"), 0o600); err != nil {
+	if _, err := db.InstallPlugin(ctx, store.PluginRecord{ID: "fiction", Version: "1.0.0", SHA256: fictionHash, Manifest: []byte("{}")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "plugins", fictionFile), []byte(fictionModule), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.SaveTrackerLogin(ctx, u.ID, model.TrackerLogin{Tracker: model.TrackerAniList, RemoteUser: "1",
@@ -88,7 +100,7 @@ func TestWriteAndRestore(t *testing.T) {
 	if raw, _ := os.ReadFile(filepath.Join(target, "shiki.db")); bytes.Contains(raw, []byte("tracker-access-secret")) || bytes.Contains(raw, []byte("tracker-refresh-secret")) {
 		t.Fatal("the restored database holds tracker credentials")
 	}
-	if b, err := os.ReadFile(filepath.Join(target, "plugins", "fiction-0123456789abcdef.wasm")); err != nil || string(b) != "\x00asm fiction" {
+	if b, err := os.ReadFile(filepath.Join(target, "plugins", fictionFile)); err != nil || string(b) != fictionModule {
 		t.Fatalf("plugin module: %q, %v", b, err)
 	}
 	db, err := store.Open(ctx, filepath.Join(target, "shiki.db"))
@@ -104,7 +116,7 @@ func TestWriteAndRestore(t *testing.T) {
 	}
 }
 
-func rewrite(t *testing.T, archive string, edit func(name string, b []byte) (string, []byte)) string {
+func rewrite(t *testing.T, archive string, edit func(name string, b []byte) (string, []byte), extraPlugins ...string) string {
 	t.Helper()
 	zr, err := zip.OpenReader(archive)
 	if err != nil {
@@ -120,12 +132,136 @@ func rewrite(t *testing.T, archive string, edit func(name string, b []byte) (str
 		buf.ReadFrom(rc)
 		rc.Close()
 		name, b := edit(zf.Name, buf.Bytes())
-		w, _ := zw.Create(name)
-		w.Write(b)
+		if name == "" {
+			continue
+		}
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(b); err != nil {
+			t.Fatal(err)
+		}
 	}
-	zw.Close()
+	for _, name := range extraPlugins {
+		w, err := zw.Create("plugins/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(fictionModule)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
 	f.Close()
 	return out
+}
+
+func TestWriteUsesSnapshotPluginCatalog(t *testing.T) {
+	ctx := context.Background()
+	s := newServer(t)
+	orphan := filepath.Join(s.src.PluginDir, "orphan-0123456789abcdef.wasm")
+	if err := os.WriteFile(orphan, []byte("unreferenced module"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	manifest, err := snapshot.Write(ctx, s.src, filepath.Join(dir, "complete.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.Plugins) != 1 || manifest.Plugins[0] != fictionFile {
+		t.Errorf("archived modules = %v, want [%s]", manifest.Plugins, fictionFile)
+	}
+
+	file := filepath.Join(s.src.PluginDir, fictionFile)
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(dir, "incomplete.zip")
+	if _, err := snapshot.Write(ctx, s.src, dst); err == nil {
+		t.Error("backup succeeded without a registered module")
+	}
+	if _, err := os.Stat(dst); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("incomplete backup published: %v", err)
+	}
+}
+
+func TestRestoreRefusesWrongPluginContent(t *testing.T) {
+	ctx := context.Background()
+	s := newServer(t)
+	archive := filepath.Join(t.TempDir(), "original.zip")
+	if _, err := snapshot.Write(ctx, s.src, archive); err != nil {
+		t.Fatal(err)
+	}
+	wrong := rewrite(t, archive, func(name string, b []byte) (string, []byte) {
+		if name == "plugins/"+fictionFile {
+			b = []byte("wrong module contents")
+		}
+		return name, b
+	})
+	target := t.TempDir()
+	marker := filepath.Join(target, "original.txt")
+	if err := os.WriteFile(marker, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := snapshot.Restore(ctx, wrong, target); err == nil {
+		t.Error("restore accepted module contents with the wrong hash")
+	}
+	if got, err := os.ReadFile(marker); err != nil || string(got) != "keep" {
+		t.Errorf("existing data after refused restore = %q, %v", got, err)
+	}
+}
+
+func TestRestoreLegacyPluginLists(t *testing.T) {
+	ctx := context.Background()
+	s := newServer(t)
+	archive := filepath.Join(t.TempDir(), "original.zip")
+	if _, err := snapshot.Write(ctx, s.src, archive); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("extra unregistered module", func(t *testing.T) {
+		const orphan = "orphan-0123456789abcdef.wasm"
+		old := rewrite(t, archive, func(name string, b []byte) (string, []byte) {
+			if name == "manifest.json" {
+				b = bytes.Replace(b, []byte(`"`+fictionFile+`"`), []byte(`"`+fictionFile+`","`+orphan+`"`), 1)
+			}
+			return name, b
+		}, orphan)
+		target := filepath.Join(t.TempDir(), "data")
+		if _, err := snapshot.Restore(ctx, old, target); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(filepath.Join(target, "plugins", fictionFile)); err != nil || string(got) != fictionModule {
+			t.Fatalf("registered module after restore = %q, %v", got, err)
+		}
+	})
+	t.Run("missing registered module", func(t *testing.T) {
+		old := rewrite(t, archive, func(name string, b []byte) (string, []byte) {
+			switch name {
+			case "manifest.json":
+				b = bytes.Replace(b, []byte(`"`+fictionFile+`"`), nil, 1)
+			case "plugins/" + fictionFile:
+				return "", nil
+			}
+			return name, b
+		})
+		target := filepath.Join(t.TempDir(), "data")
+		if err := os.Mkdir(target, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		marker := filepath.Join(target, "original.txt")
+		if err := os.WriteFile(marker, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := snapshot.Restore(ctx, old, target); err == nil {
+			t.Error("restore accepted an archive missing a registered plugin")
+		}
+		if got, err := os.ReadFile(marker); err != nil || string(got) != "keep" {
+			t.Errorf("existing data after refused restore = %q, %v", got, err)
+		}
+	})
 }
 
 func TestRestoreRefusesBadArchives(t *testing.T) {
@@ -162,9 +298,12 @@ func TestRestoreRefusesBadArchives(t *testing.T) {
 	if b, err := os.ReadFile(filepath.Join(target, "keep.txt")); err != nil || string(b) != "keep" {
 		t.Fatal("a refused restore touched the data directory")
 	}
-	entries, _ := os.ReadDir(filepath.Dir(target))
-	if len(entries) != 1 {
-		t.Fatalf("left behind: %v", entries)
+	entries, err := os.ReadDir(filepath.Dir(target))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 || entries[0].Name() != ".data.shiki.lock" || !entries[1].IsDir() || entries[1].Name() != "data" {
+		t.Fatalf("refused restore left unexpected entries: %v", entries)
 	}
 }
 

@@ -61,6 +61,7 @@ type Manager struct {
 	log *slog.Logger
 
 	installMu sync.Mutex // serialises installs, updates and uninstalls
+	filesMu   sync.RWMutex
 
 	mu     sync.Mutex // guards loaded; held while a module loads
 	loaded map[string]*plugin.Plugin
@@ -200,7 +201,22 @@ func (m *Manager) Close() {
 }
 
 func (m *Manager) modulePath(id, sum string) string {
-	return filepath.Join(m.cfg.Dir, id+"-"+sum[:16]+".wasm")
+	return filepath.Join(m.cfg.Dir, plugin.ModuleFilename(id, sum))
+}
+
+// PinPluginFiles keeps all module versions available while a backup copies
+// the ones named in its database snapshot. New modules can still be installed.
+func (m *Manager) PinPluginFiles() func() {
+	m.filesMu.RLock()
+	return m.filesMu.RUnlock
+}
+
+func (m *Manager) removePluginFile(id, sum string) {
+	m.filesMu.Lock()
+	defer m.filesMu.Unlock()
+	if err := os.Remove(m.modulePath(id, sum)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		m.log.Warn("could not remove plugin module", "plugin", id, "err", err)
+	}
 }
 
 // pluginFor returns the loaded plugin, loading it from its file on first
@@ -320,6 +336,10 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 		}
 	}
 	path := m.modulePath(man.ID, sum)
+	reusesModule := old.SHA256 == sum
+	if old.SHA256 != "" && !reusesModule && path == m.modulePath(old.ID, old.SHA256) {
+		return Installed{}, fmt.Errorf("%w: %s has a module filename collision", model.ErrConflict, man.ID)
+	}
 	if err := fsutil.WriteFileAtomic(path, wasm, 0o600); err != nil {
 		return Installed{}, err
 	}
@@ -342,7 +362,9 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 	res, err := m.cfg.DB.InstallPlugin(ctx, store.PluginRecord{ID: man.ID, RepoID: repoID, Version: man.Version, SHA256: sum,
 		Manifest: manifest, Icon: man.Icon}, srcs)
 	if err != nil {
-		os.Remove(path)
+		if !reusesModule {
+			os.Remove(path)
+		}
 		return Installed{}, err
 	}
 	keep = true
@@ -354,9 +376,7 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 		prev.Close()
 	}
 	if old.SHA256 != "" && old.SHA256 != sum {
-		if err := os.Remove(m.modulePath(old.ID, old.SHA256)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			m.log.Warn("could not remove replaced plugin module", "plugin", man.ID, "err", err)
-		}
+		m.removePluginFile(old.ID, old.SHA256)
 	}
 	m.log.Info("plugin installed", "plugin", man.ID, "version", man.Version, "moved_manga", res.MovedManga)
 	if res.MovedManga > 0 {
@@ -383,9 +403,7 @@ func (m *Manager) Uninstall(ctx context.Context, id string) error {
 	if p != nil {
 		p.Close()
 	}
-	if err := os.Remove(m.modulePath(rec.ID, rec.SHA256)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		m.log.Warn("could not remove plugin module", "plugin", id, "err", err)
-	}
+	m.removePluginFile(rec.ID, rec.SHA256)
 	return nil
 }
 

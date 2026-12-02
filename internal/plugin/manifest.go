@@ -28,6 +28,9 @@ var (
 // underscores, at most 64 characters.
 func ValidID(s string) bool { return len(s) <= 64 && idPattern.MatchString(s) }
 
+// ModuleFilename names an installed module by its validated id and SHA-256.
+func ModuleFilename(id, sha256 string) string { return id + "-" + sha256[:16] + ".wasm" }
+
 // Version is a plugin version, MAJOR.MINOR.PATCH.
 type Version [3]int
 

@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/MERURUXD/shiki/internal/datadir"
 	"github.com/MERURUXD/shiki/internal/fsutil"
 	"github.com/MERURUXD/shiki/internal/httpapi"
 	"github.com/MERURUXD/shiki/internal/images"
@@ -35,7 +36,11 @@ var Version = "dev"
 // schedules, is a server setting an admin changes through the API.
 type Options struct {
 	// DataDir holds the database, image cache and downloads. It is created
-	// if missing.
+	// if missing. The parent directory must allow Shiki to open the lock
+	// file .<name>.shiki.lock, which stays in place during offline restore.
+	// If the parent is read-only, provision the lock file with read/write
+	// access for Shiki. Use the same canonical path across processes.
+	// Mount aliases and overlapping data directories have separate locks.
 	DataDir string
 
 	// Embedded serves every request as the implicit local user, without
@@ -48,6 +53,7 @@ type Options struct {
 
 // Server owns all state of one Shiki instance.
 type Server struct {
+	dataLock *datadir.Lock
 	db       *store.DB
 	log      *slog.Logger
 	settings *settings.Service
@@ -72,18 +78,23 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	if err := os.MkdirAll(opts.DataDir, 0o700); err != nil {
-		return nil, err
-	}
-	db, err := store.Open(ctx, filepath.Join(opts.DataDir, "shiki.db"))
+	lock, err := datadir.Acquire(opts.DataDir)
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{db: db, log: log}
+	opts.DataDir = lock.Path()
+	s := &Server{dataLock: lock, log: log}
 	fail := func(err error) (*Server, error) {
-		s.Close()
-		return nil, err
+		return nil, errors.Join(err, s.Close())
 	}
+	if err := os.MkdirAll(opts.DataDir, 0o700); err != nil {
+		return fail(err)
+	}
+	db, err := store.Open(ctx, filepath.Join(opts.DataDir, "shiki.db"))
+	if err != nil {
+		return fail(err)
+	}
+	s.db = db
 	if s.settings, err = settings.Open(ctx, db, log); err != nil {
 		return fail(err)
 	}
@@ -103,7 +114,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	if err != nil {
 		return fail(err)
 	}
-	s.backups, err = snapshot.New(snapshot.Config{Source: snapshot.Source{DB: db, PluginDir: pluginDir, Version: Version},
+	s.backups, err = snapshot.New(snapshot.Config{Source: snapshot.Source{DB: db, PluginDir: pluginDir, Version: Version, PinPluginFiles: s.sources.PinPluginFiles},
 		Dir: filepath.Join(opts.DataDir, "backups"), Every: set.BackupInterval(), Keep: set.BackupKeep, Log: log})
 	if err != nil {
 		return fail(err)
@@ -194,5 +205,8 @@ func (s *Server) Close() error {
 	if s.plugins != nil {
 		err = s.plugins.Close(context.Background())
 	}
-	return errors.Join(err, s.db.Close())
+	if s.db != nil {
+		err = errors.Join(err, s.db.Close())
+	}
+	return errors.Join(err, s.dataLock.Close())
 }
