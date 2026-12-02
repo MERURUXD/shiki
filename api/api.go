@@ -427,6 +427,17 @@ type PatchChapters struct {
 	ReadAt     *time.Time `json:"readAt,omitempty"`
 }
 
+// ChaptersPatched answers PATCH /chapters/state with the unread count of
+// each manga the chapters belong to, after the change.
+type ChaptersPatched struct {
+	Manga []MangaUnread `json:"manga"`
+}
+
+type MangaUnread struct {
+	ID          int64 `json:"id"`
+	UnreadCount int   `json:"unreadCount"`
+}
+
 // HistoryEntry is a read chapter and its manga. Chapter.Meta holds the
 // caller's meta of the chapter.
 type HistoryEntry struct {

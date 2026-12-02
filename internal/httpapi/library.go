@@ -350,10 +350,21 @@ func (s *server) patchChapters(w http.ResponseWriter, r *http.Request) error {
 	if err := s.DB.PatchChapterStates(r.Context(), uid, chapters, p); err != nil {
 		return err
 	}
+	out := api.ChaptersPatched{Manga: []api.MangaUnread{}}
 	if len(chapters) > 0 {
-		s.chaptersChanged(r.Context(), uid, chapters)
+		manga, err := s.chaptersChanged(r.Context(), uid, chapters)
+		if err != nil {
+			return err
+		}
+		sums, err := s.DB.MangaSummaries(r.Context(), uid, manga)
+		if err != nil {
+			return err
+		}
+		for _, sum := range sums {
+			out.Manga = append(out.Manga, api.MangaUnread{ID: int64(sum.Manga.ID), UnreadCount: sum.UnreadCount})
+		}
 	}
-	w.WriteHeader(http.StatusNoContent)
+	writeJSON(w, http.StatusOK, out)
 	return nil
 }
 
@@ -451,6 +462,7 @@ func (s *server) deleteHistory(w http.ResponseWriter, r *http.Request) error {
 	switch {
 	case n == 0:
 	case c.Chapters != nil:
+		// History is cleared either way; a failed lookup is logged there
 		s.chaptersChanged(r.Context(), uid, c.Chapters)
 	default:
 		s.changed(uid, c.Manga, api.EventManga)

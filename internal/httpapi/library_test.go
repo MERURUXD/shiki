@@ -62,8 +62,12 @@ func TestLibraryAndProgress(t *testing.T) {
 	e.want(204, "PUT", fmt.Sprintf("/api/v1/library/%d/categories", a), reader, api.SetCategories{CategoryIDs: []int64{fav.ID}}, nil)
 
 	readAt := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
-	e.want(204, "PATCH", "/api/v1/chapters/state", reader, api.PatchChapters{ChapterIDs: ach[:1], Read: ptr(true), LastPage: ptr(17), ReadAt: &readAt}, nil)
-	e.want(204, "PATCH", "/api/v1/chapters/state", reader, api.PatchChapters{ChapterIDs: ach[2:], Bookmarked: ptr(true)}, nil)
+	var patched api.ChaptersPatched
+	e.want(200, "PATCH", "/api/v1/chapters/state", reader, api.PatchChapters{ChapterIDs: ach[:1], Read: ptr(true), LastPage: ptr(17), ReadAt: &readAt}, &patched)
+	if want := []api.MangaUnread{{ID: a, UnreadCount: 2}}; !slices.Equal(patched.Manga, want) {
+		t.Fatalf("patch answered %+v, want %+v", patched.Manga, want)
+	}
+	e.want(200, "PATCH", "/api/v1/chapters/state", reader, api.PatchChapters{ChapterIDs: ach[2:], Bookmarked: ptr(true)}, nil)
 
 	var lib api.Library
 	e.want(200, "GET", "/api/v1/library", reader, nil, &lib)
@@ -137,7 +141,11 @@ func TestChapterPatchErrors(t *testing.T) {
 	e := newEnv(t, nil)
 	tok := e.setupAdmin().AccessToken
 	mid, ch := e.seedManga("gamma", 1)
-	e.want(204, "PATCH", "/api/v1/chapters/state", tok, api.PatchChapters{Read: ptr(true)}, nil) // nothing to patch
+	var none api.ChaptersPatched
+	e.want(200, "PATCH", "/api/v1/chapters/state", tok, api.PatchChapters{Read: ptr(true)}, &none) // nothing to patch
+	if none.Manga == nil || len(none.Manga) != 0 {
+		t.Fatalf("patching nothing answered %+v", none)
+	}
 	e.want(404, "PATCH", "/api/v1/chapters/state", tok, api.PatchChapters{ChapterIDs: []int64{ch[0], 999}, Read: ptr(true)}, nil)
 	e.want(400, "PATCH", "/api/v1/chapters/state", tok, api.PatchChapters{ChapterIDs: ch, LastPage: ptr(-1)}, nil)
 	e.want(404, "GET", "/api/v1/manga/999", tok, nil, nil)
@@ -197,7 +205,7 @@ func TestHistory(t *testing.T) {
 	admin, reader := e.twoUsers()
 	base := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 	read := func(tok string, chapter int64, at time.Time) {
-		e.want(204, "PATCH", "/api/v1/chapters/state", tok, api.PatchChapters{ChapterIDs: []int64{chapter}, Read: ptr(true), ReadAt: &at}, nil)
+		e.want(200, "PATCH", "/api/v1/chapters/state", tok, api.PatchChapters{ChapterIDs: []int64{chapter}, Read: ptr(true), ReadAt: &at}, nil)
 	}
 	xID, x := e.seedManga("x", 3)
 	yID, y := e.seedManga("y", 1)

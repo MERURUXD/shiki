@@ -412,8 +412,11 @@ func (c *Client) MangaSummaries(ctx context.Context, ids ...int64) ([]api.MangaS
 	return v, c.call(ctx, "POST", "/api/v1/manga/summaries", jsonBody(api.MangaSummariesRequest{IDs: ids}), &v)
 }
 
-func (c *Client) PatchChapters(ctx context.Context, p api.PatchChapters) error {
-	return c.call(ctx, "PATCH", "/api/v1/chapters/state", jsonBody(p), nil)
+// PatchChapters changes chapter states and returns the unread count of
+// each manga they belong to, after the change.
+func (c *Client) PatchChapters(ctx context.Context, p api.PatchChapters) ([]api.MangaUnread, error) {
+	var v api.ChaptersPatched
+	return v.Manga, c.call(ctx, "PATCH", "/api/v1/chapters/state", jsonBody(p), &v)
 }
 
 // History returns one page of the last read chapter of each manga; pass

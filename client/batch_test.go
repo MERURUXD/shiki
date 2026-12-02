@@ -115,7 +115,7 @@ func TestEmptySelectionsDoNothing(t *testing.T) {
 	for name, err := range map[string]error{
 		"remove":     c.RemoveManyFromLibrary(ctx),
 		"categories": c.ChangeCategories(ctx, api.ChangeCategories{Add: []int64{cat.ID}}),
-		"patch":      c.PatchChapters(ctx, api.PatchChapters{Read: new(bool)}),
+		"patch":      second(c.PatchChapters(ctx, api.PatchChapters{Read: new(bool)})),
 		"cancel":     c.CancelDownloads(ctx),
 		"set meta":   c.SetMeta(ctx),
 		"del meta":   c.DeleteMeta(ctx),
@@ -137,7 +137,7 @@ func TestEmptySelectionsDoNothing(t *testing.T) {
 		t.Errorf("delete no history: %d, %v", n, err)
 	}
 	// An empty selection does not excuse an invalid change.
-	if err := c.PatchChapters(ctx, api.PatchChapters{LastPage: new(-1)}); !client.IsCode(err, api.CodeInvalid) {
+	if _, err := c.PatchChapters(ctx, api.PatchChapters{LastPage: new(-1)}); !client.IsCode(err, api.CodeInvalid) {
 		t.Errorf("negative page for no chapters: %v", err)
 	}
 

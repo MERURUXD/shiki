@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -74,6 +75,9 @@ func must[T any](t *testing.T) func(T, error) T {
 		return v
 	}
 }
+
+// second drops a result to check only the error.
+func second[T any](_ T, err error) error { return err }
 
 func fictionalBackup(t *testing.T) []byte {
 	b := &mihon.Backup{
@@ -179,10 +183,15 @@ func TestContract(t *testing.T) {
 		}
 		at := time.Date(2026, 7, 1, 8, 0, 0, 0, time.UTC)
 		last := d.Chapters[len(d.Chapters)-1].ID
-		if err := c.PatchChapters(ctx, api.PatchChapters{ChapterIDs: []int64{last}, Read: ptr(true), LastPage: ptr(9), ReadAt: &at}); err != nil {
+		unread, err := c.PatchChapters(ctx, api.PatchChapters{ChapterIDs: []int64{last}, Read: ptr(true), LastPage: ptr(9), ReadAt: &at})
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err := c.PatchChapters(ctx, api.PatchChapters{ChapterIDs: []int64{999999}, Read: ptr(true)}); !client.IsCode(err, api.CodeNotFound) {
+		sum := must[[]api.MangaSummary](t)(c.MangaSummaries(ctx, first.Manga.ID))[0]
+		if want := []api.MangaUnread{{ID: first.Manga.ID, UnreadCount: sum.UnreadCount}}; !slices.Equal(unread, want) {
+			t.Fatalf("unread after patch = %+v, want %+v", unread, want)
+		}
+		if _, err := c.PatchChapters(ctx, api.PatchChapters{ChapterIDs: []int64{999999}, Read: ptr(true)}); !client.IsCode(err, api.CodeNotFound) {
 			t.Fatalf("patching a missing chapter: %v", err)
 		}
 

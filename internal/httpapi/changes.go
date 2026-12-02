@@ -50,9 +50,9 @@ func (s *server) sharedMangaChanged(manga []model.MangaID) {
 }
 
 // chaptersChanged tells the user's streams that their state on the
-// chapters changed. The write is done, so a failed lookup still tells:
-// everything.
-func (s *server) chaptersChanged(ctx context.Context, uid model.UserID, chapters []model.ChapterID) {
+// chapters changed and returns the manga they belong to. The write is
+// done, so a failed lookup still tells: everything.
+func (s *server) chaptersChanged(ctx context.Context, uid model.UserID, chapters []model.ChapterID) ([]model.MangaID, error) {
 	manga, err := s.DB.ChapterManga(context.WithoutCancel(ctx), chapters)
 	switch {
 	case err != nil:
@@ -61,4 +61,5 @@ func (s *server) chaptersChanged(ctx context.Context, uid model.UserID, chapters
 	case len(manga) > 0:
 		s.changed(uid, manga, api.EventManga)
 	}
+	return manga, err
 }

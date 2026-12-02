@@ -74,7 +74,8 @@ func TestChangeEvents(t *testing.T) {
 			return reader.ChangeCategories(ctx, api.ChangeCategories{MangaIDs: []int64{manga}, Remove: []int64{cat.ID}})
 		}, api.EventLibrary, []int64{manga}},
 		{"read a chapter", func() error {
-			return reader.PatchChapters(ctx, api.PatchChapters{ChapterIDs: []int64{chapters[0].ID}, Read: ptr(true), ReadAt: &at})
+			_, err := reader.PatchChapters(ctx, api.PatchChapters{ChapterIDs: []int64{chapters[0].ID}, Read: ptr(true), ReadAt: &at})
+			return err
 		}, api.EventManga, []int64{manga}},
 		{"delete history", func() error {
 			_, err := reader.DeleteHistory(ctx, api.HistoryDelete{ChapterIDs: []int64{chapters[0].ID}})
