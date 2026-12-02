@@ -141,8 +141,8 @@ func (db *DB) ImportManga(ctx context.Context, uid model.UserID, src model.Sourc
 	var mid model.MangaID
 	err = db.tx(ctx, func(tx *sql.Tx) error {
 		err := tx.QueryRowContext(ctx, `INSERT INTO manga
-			(source_id, url, title, author, artist, description, genres, status, thumbnail_url, initialized, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			(id, source_id, url, title, author, artist, description, genres, status, thumbnail_url, initialized, created_at)
+			VALUES (`+nextMangaID+`, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (source_id, url) DO UPDATE SET
 				title = iif(title = '', excluded.title, title),
 				author = iif(author = '', excluded.author, author),
@@ -238,8 +238,8 @@ func prepareChapterImport(ctx context.Context, tx *sql.Tx) (*chapterImport, erro
 		q   string
 	}{
 		{&st.chapter, `INSERT INTO chapter
-			(manga_id, url, name, scanlator, number, source_order, uploaded_at, fetched_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			(id, manga_id, url, name, scanlator, number, source_order, uploaded_at, fetched_at)
+			VALUES (` + nextChapterID + `, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (manga_id, url) DO UPDATE SET name = iif(name = '', excluded.name, name)
 			RETURNING id`},
 		{&st.state, `INSERT INTO chapter_state

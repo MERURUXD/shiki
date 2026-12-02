@@ -16,8 +16,8 @@ type MigrateResult struct {
 	// MarkedRead counts target chapters without a match that were marked
 	// read because an old chapter with a higher number was read.
 	MarkedRead int
-	// Unmatched counts old chapters with data that no target chapter has
-	// the number of.
+	// Unmatched counts old chapters with data that no active target chapter
+	// has the number of.
 	Unmatched int
 }
 
@@ -26,6 +26,7 @@ type MigrateResult struct {
 // the old manga keeps its state for the user, so a migration can be redone
 // or undone by hand. Only with removeOld does from leave the library.
 //
+// Only active target chapters are eligible for matching or marking read.
 // Chapters match by number, never by an unknown (negative) one. A matched
 // target chapter takes read and bookmark (or), page and last read time
 // (max), chapter meta and backup residue it does not have yet; unmatched
@@ -42,11 +43,11 @@ func (db *DB) MigrateManga(ctx context.Context, uid model.UserID, from, to model
 	var res MigrateResult
 	err := db.tx(ctx, func(tx *sql.Tx) error {
 		res = MigrateResult{}
-		old, err := numberedChapters(ctx, tx, uid, from)
+		old, err := numberedChapters(ctx, tx, uid, from, false)
 		if err != nil {
 			return err
 		}
-		target, err := numberedChapters(ctx, tx, uid, to)
+		target, err := numberedChapters(ctx, tx, uid, to, true)
 		if err != nil {
 			return err
 		}
@@ -154,7 +155,7 @@ type migrChapter struct {
 
 // numberedChapters lists a manga's chapters with the user's read flag. It
 // fails with ErrNotFound for an unknown manga.
-func numberedChapters(ctx context.Context, tx *sql.Tx, uid model.UserID, manga model.MangaID) ([]migrChapter, error) {
+func numberedChapters(ctx context.Context, tx *sql.Tx, uid model.UserID, manga model.MangaID, activeOnly bool) ([]migrChapter, error) {
 	var exists bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM manga WHERE id = ?)`, manga).Scan(&exists); err != nil {
 		return nil, err
@@ -167,7 +168,8 @@ func numberedChapters(ctx context.Context, tx *sql.Tx, uid model.UserID, manga m
 			OR EXISTS (SELECT 1 FROM user_meta u WHERE u.user_id = ?1 AND u.scope = 'chapter' AND u.target_id = c.id)
 			OR EXISTS (SELECT 1 FROM read_event e WHERE e.user_id = ?1 AND e.chapter_id = c.id)
 		FROM chapter c LEFT JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
-		WHERE c.manga_id = ?2 ORDER BY c.id`, uid, manga)
+		WHERE c.manga_id = ?2 AND (NOT ?3 OR c.missing_since IS NULL)
+		ORDER BY c.id`, uid, manga, activeOnly)
 	if err != nil {
 		return nil, err
 	}

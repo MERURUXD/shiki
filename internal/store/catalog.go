@@ -33,9 +33,14 @@ func fillFromList(col, empty string) string {
 		` OR initialized = 0) THEN excluded.` + col + ` ELSE ` + col + ` END`
 }
 
+const (
+	nextMangaID   = `(SELECT max(coalesce((SELECT max(id) FROM manga), 0), id) + 1 FROM catalog_id_floor WHERE kind = 'manga')`
+	nextChapterID = `(SELECT max(coalesce((SELECT max(id) FROM chapter), 0), id) + 1 FROM catalog_id_floor WHERE kind = 'chapter')`
+)
+
 var browseUpsert = `INSERT INTO manga
-	(source_id, url, title, author, artist, description, genres, status, thumbnail_url, web_url, created_at)
-	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	(id, source_id, url, title, author, artist, description, genres, status, thumbnail_url, web_url, created_at)
+	VALUES (` + nextMangaID + `, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT (source_id, url) DO UPDATE SET ` +
 	fillFromList("title", "''") + `, ` + fillFromList("author", "''") + `, ` +
 	fillFromList("artist", "''") + `, ` + fillFromList("description", "''") + `, ` +
@@ -207,8 +212,8 @@ func (db *DB) SyncChapters(ctx context.Context, manga model.MangaID, chapters []
 			return nil
 		}
 		st, err := tx.PrepareContext(ctx, `INSERT INTO chapter
-			(manga_id, url, name, scanlator, number, source_order, uploaded_at, fetched_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			(id, manga_id, url, name, scanlator, number, source_order, uploaded_at, fetched_at)
+			VALUES (`+nextChapterID+`, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (manga_id, url) DO UPDATE SET
 				name = excluded.name, scanlator = excluded.scanlator, number = excluded.number,
 				source_order = excluded.source_order, uploaded_at = excluded.uploaded_at,

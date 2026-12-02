@@ -151,3 +151,74 @@ func TestMigrateKeepsSkippedChaptersUnread(t *testing.T) {
 		t.Fatalf("states = %+v", st)
 	}
 }
+
+func TestMigrateIgnoresMissingTargetChapters(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	fromChapter := f.chapters[0]
+	at := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+	if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{fromChapter}, StatePatch{
+		Read: ptr(true), Bookmarked: ptr(true), LastPage: ptr(7), ReadAt: at,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if skipped, err := f.db.RecordReading(ctx, f.alice, []ReadSession{{Chapter: fromChapter, StartedAt: at, Duration: time.Minute}}); err != nil || skipped != 0 {
+		t.Fatalf("record reading: skipped=%d, err=%v", skipped, err)
+	}
+
+	src, err := f.db.UpsertSource(ctx, model.Source{Key: "alternate", Kind: model.SourcePlugin, Name: "Alternate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms, err := f.db.AddBrowsedManga(ctx, src, []model.MangaInfo{{URL: "/fiction", Title: "Fiction"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	to := ms[0].ID
+	listed := model.ChapterInfo{URL: "alternate/2", Name: "Chapter 2", Number: 2}
+	if _, err := f.db.SyncChapters(ctx, to, []model.ChapterInfo{
+		{URL: "alternate/1", Name: "Chapter 1", Number: 1},
+		{URL: "alternate/0.5", Name: "Chapter 0.5", Number: 0.5},
+		listed,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.SyncChapters(ctx, to, []model.ChapterInfo{listed}); err != nil {
+		t.Fatal(err)
+	}
+	chapters := chaptersByURL(t, f.db, to)
+	for _, url := range []string{"alternate/1", "alternate/0.5"} {
+		if c, ok := chapters[url]; !ok || c.MissingSince.IsZero() {
+			t.Fatalf("setup: expected %s to exist and be missing", url)
+		}
+	}
+
+	res, err := f.db.MigrateManga(ctx, f.alice, f.manga, to, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (MigrateResult{Unmatched: 1}); res != want {
+		t.Errorf("migrate = %+v, want %+v", res, want)
+	}
+	states, err := f.db.ChapterStates(ctx, f.alice, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(states) != 0 {
+		t.Errorf("target received chapter states: %+v", states)
+	}
+	history, _, err := f.db.History(ctx, f.alice, HistoryQuery{Limit: 20, PerChapter: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 1 || history[0].Chapter.ID != fromChapter {
+		t.Errorf("history = %+v, want only old chapter %d", history, fromChapter)
+	}
+	stats, err := f.db.Stats(ctx, f.alice, StatsQuery{Top: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if top := stats.TopManga; len(top) != 1 || top[0].Manga.ID != f.manga || top[0].Duration != time.Minute {
+		t.Errorf("top manga = %+v, want one minute on old manga %d", top, f.manga)
+	}
+}
