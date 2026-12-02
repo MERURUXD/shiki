@@ -1,8 +1,8 @@
 name: code-review
 
-# Reviews pull requests with OpenCodeReview and posts inline comments plus one
-# summary comment. Collaborators can ask for a fresh review by commenting
-# `/open-code-review` on the pull request.
+# Reviews a pull request with OpenCodeReview only on request: a collaborator
+# comments `/open-code-review` on it. Posts inline comments plus one summary
+# comment. Opening a pull request or pushing to it does not start a review.
 #
 # Model settings (Settings -> Secrets and variables -> Actions):
 #   secret    OCR_LLM_URL            API base URL of the model provider
@@ -15,10 +15,8 @@ name: code-review
 # Until the two secrets and the model are set, the job only leaves a warning.
 
 on:
-  # `pull_request`, not `pull_request_target`: secrets are only given to branches
-  # pushed to this repository, so a fork can never run with the API key.
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+  # Reviews run only on request. A comment on a fork's pull request still never
+  # runs with the API key (see Resolve pull request).
   issue_comment:
     types: [created]
 
@@ -26,22 +24,18 @@ permissions:
   contents: read
   pull-requests: write
 
-# Matching events share one group per pull request, so a new push cancels the
-# stale review. Any other comment lands in its own group and cannot cancel it.
+# A new request on a pull request cancels the review still running for it. Any
+# other comment lands in its own group and cannot cancel it.
 concurrency:
   group: >-
     ${{
       (
-        github.event_name == 'pull_request'
-        || (
-          github.event_name == 'issue_comment'
-          && github.event.issue.pull_request
-          && github.event.comment.user.type != 'Bot'
-          && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
-          && startsWith(github.event.comment.body, '/open-code-review')
-        )
+        github.event.issue.pull_request
+        && github.event.comment.user.type != 'Bot'
+        && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+        && startsWith(github.event.comment.body, '/open-code-review')
       )
-      && format('code-review-{0}', github.event.pull_request.number || github.event.issue.number)
+      && format('code-review-{0}', github.event.issue.number)
       || format('code-review-noop-{0}', github.run_id)
     }}
   cancel-in-progress: true
@@ -49,19 +43,10 @@ concurrency:
 jobs:
   review:
     if: >-
-      (
-        github.event_name == 'pull_request'
-        && !github.event.pull_request.draft
-        && github.event.pull_request.head.repo.full_name == github.repository
-        && github.event.pull_request.user.login != 'dependabot[bot]'
-      )
-      || (
-        github.event_name == 'issue_comment'
-        && github.event.issue.pull_request
-        && github.event.comment.user.type != 'Bot'
-        && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
-        && startsWith(github.event.comment.body, '/open-code-review')
-      )
+      github.event.issue.pull_request
+      && github.event.comment.user.type != 'Bot'
+      && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+      && startsWith(github.event.comment.body, '/open-code-review')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -74,7 +59,7 @@ jobs:
       # A comment event carries no pull request refs, so look them up.
       - name: Resolve pull request
         id: pr
-        if: env.HAS_MODEL == 'true' && github.event_name == 'issue_comment'
+        if: env.HAS_MODEL == 'true'
         # actions/github-script v9.0.0
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
         with:
@@ -95,7 +80,7 @@ jobs:
       # The action reviews the diff from git objects and never runs code from
       # the pull request.
       - name: Review
-        if: env.HAS_MODEL == 'true' && (github.event_name != 'issue_comment' || steps.pr.outputs.same_repo == 'true')
+        if: env.HAS_MODEL == 'true' && steps.pr.outputs.same_repo == 'true'
         # alibaba/open-code-review v1.14.6
         uses: alibaba/open-code-review@9791d18ca4efa33e750492351ca764d655128d81
         with:
@@ -108,17 +93,15 @@ jobs:
           # OpenAI-compatible APIs reject, so send none unless one is configured.
           llm_extra_body: ${{ vars.OCR_LLM_EXTRA_BODY || '{}' }}
           language: Chinese
-          background: ${{ steps.pr.outputs.title || github.event.pull_request.title }}
+          background: ${{ steps.pr.outputs.title }}
           base_ref: ${{ steps.pr.outputs.base_ref }}
           head_sha: ${{ steps.pr.outputs.head_sha }}
           sticky_summary: 'true'
-          # Later pushes only review the new commits and skip lines that already
-          # carry a comment.
+          # Lines that already carry a comment are not commented on again.
           checkpoint_range: 'true'
           incremental: 'true'
-          # A same-head rerun would otherwise be a no-op, so a comment asks for a
-          # full review of the whole pull request.
-          full_review: ${{ github.event_name == 'issue_comment' }}
+          # Every request reviews the whole pull request.
+          full_review: 'true'
           # Up to two review rounds per file group.
           effort: medium
           # Low-severity findings go to the summary instead of inline threads.
