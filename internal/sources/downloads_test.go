@@ -101,9 +101,9 @@ func TestDownloadedChapterNeedsNoPlugin(t *testing.T) {
 	if d.Pages != 3 || d.Size == 0 || !strings.HasPrefix(d.File, fmt.Sprint(e.chapter)+"-") {
 		t.Fatalf("download = %+v", d)
 	}
-	if got := rep.states(e.chapter); !slices.Equal(got, []store.DownloadState{store.DownloadDownloading, store.DownloadDone}) {
-		t.Fatalf("reported %v", got)
-	}
+	// The report of the finished download follows the row's commit.
+	want := []store.DownloadState{store.DownloadDownloading, store.DownloadDone}
+	waitFor(t, "the done report", func() bool { return slices.Equal(rep.states(e.chapter), want) })
 	if e.cache.Size() != 0 {
 		t.Fatal("the download filled the reader cache")
 	}
@@ -375,7 +375,6 @@ func TestPauseRequeuesAndResumes(t *testing.T) {
 	if d := e.waitState(t, store.DownloadDone); d.Tries != 1 {
 		t.Fatalf("resumed download = %+v", d)
 	}
-	if got := rep.states(e.chapter); !slices.Equal(got, []store.DownloadState{store.DownloadDownloading, store.DownloadQueued, store.DownloadDownloading, store.DownloadDone}) {
-		t.Fatalf("reports = %v", got)
-	}
+	want := []store.DownloadState{store.DownloadDownloading, store.DownloadQueued, store.DownloadDownloading, store.DownloadDone}
+	waitFor(t, "the done report", func() bool { return slices.Equal(rep.states(e.chapter), want) })
 }
