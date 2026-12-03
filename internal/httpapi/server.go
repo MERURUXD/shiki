@@ -53,6 +53,11 @@ type server struct {
 	log  *slog.Logger
 	jobs *jobs.Manager
 	bus  *events.Bus
+	// Order stream registration against password changes, which revoke every old session.
+	eventAdmission sync.RWMutex
+	// Keep handlers registered until they return, even if the bus drops a subscriber.
+	eventMu      sync.Mutex
+	eventStreams map[model.UserID]map[*eventStream]struct{}
 	// logins throttles password checks; see loginlimit.go.
 	logins *loginLimiter
 	// downloader orders pauses and resumes with their events, so the last
@@ -74,19 +79,30 @@ type Handler struct {
 	s *server
 }
 
+var errStopping = &httpError{http.StatusServiceUnavailable, api.CodeInternal, "server is shutting down"}
+
 // CloseStreams ends open event streams and turns away requests waiting
 // for a backup turn, which would otherwise keep an http.Server.Shutdown
 // waiting. Register it with RegisterOnShutdown.
 func (h *Handler) CloseStreams() {
-	h.s.stop.Do(func() { close(h.s.stopping) })
-	h.s.bus.Close()
+	s := h.s
+	s.stop.Do(func() {
+		s.eventMu.Lock()
+		defer s.eventMu.Unlock()
+		close(s.stopping)
+		for _, streams := range s.eventStreams {
+			for stream := range streams {
+				stream.cancel()
+			}
+		}
+	})
+	s.bus.Close()
 }
 
 // Close stops running jobs, waits for them, and ends event streams.
 func (h *Handler) Close() {
-	h.s.stop.Do(func() { close(h.s.stopping) })
+	h.CloseStreams()
 	h.s.jobs.Close()
-	h.s.bus.Close()
 }
 
 func New(cfg Config) *Handler {
@@ -149,6 +165,7 @@ func New(cfg Config) *Handler {
 
 	s.libraryRoutes(user)
 	s.backupRoutes(user)
+	user("GET /api/v1/events", s.events)
 	s.updateRoutes(user)
 	s.statsRoutes(user)
 	s.settingsRoutes(user, admin)

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"errors"
@@ -20,6 +21,10 @@ const (
 	refreshPrefix = "shk_r_"
 )
 
+type sessionKey struct{}
+
+var errInactiveAccessToken = &httpError{http.StatusUnauthorized, api.CodeUnauthorized, "token expired or revoked"}
+
 func (s *server) authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.LocalUser != nil {
@@ -31,9 +36,9 @@ func (s *server) authenticate(next http.Handler) http.Handler {
 			writeError(w, http.StatusUnauthorized, api.CodeUnauthorized, "authentication required")
 			return
 		}
-		u, err := s.DB.AccessTokenUser(r.Context(), auth.Digest(token))
+		u, session, err := s.DB.AccessTokenIdentity(r.Context(), auth.Digest(token))
 		if errors.Is(err, model.ErrNotFound) {
-			writeError(w, http.StatusUnauthorized, api.CodeUnauthorized, "token expired or revoked")
+			writeError(w, errInactiveAccessToken.status, errInactiveAccessToken.code, errInactiveAccessToken.msg)
 			return
 		}
 		if err != nil && r.Context().Err() != nil {
@@ -44,7 +49,8 @@ func (s *server) authenticate(next http.Handler) http.Handler {
 			writeError(w, http.StatusInternalServerError, api.CodeInternal, "internal error")
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(withUser(r.Context(), u)))
+		ctx := context.WithValue(withUser(r.Context(), u), sessionKey{}, session)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
@@ -196,8 +202,12 @@ func (s *server) refresh(w http.ResponseWriter, r *http.Request) error {
 
 func (s *server) logout(w http.ResponseWriter, r *http.Request) error {
 	if token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
-		if err := s.DB.RevokeSession(r.Context(), auth.Digest(token)); err != nil {
+		session, err := s.DB.RevokeSession(r.Context(), auth.Digest(token))
+		if err != nil {
 			return err
+		}
+		if session != "" {
+			s.stopUserEventStreams(currentUser(r).ID, session)
 		}
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -255,7 +265,15 @@ func (s *server) setPassword(w http.ResponseWriter, r *http.Request, uid model.U
 	if err != nil {
 		return err
 	}
-	if err := s.DB.SetPassword(r.Context(), uid, hash); err != nil {
+	// A new session can be created as soon as the password change commits.
+	// Its streams must register after the old streams have been stopped.
+	s.eventAdmission.Lock()
+	err = s.DB.SetPassword(r.Context(), uid, hash)
+	if err == nil {
+		s.stopUserEventStreams(uid, "")
+	}
+	s.eventAdmission.Unlock()
+	if err != nil {
 		return err
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -303,9 +321,11 @@ func (s *server) deleteUser(w http.ResponseWriter, r *http.Request) error {
 	if model.UserID(id) == currentUser(r).ID {
 		return badRequest("cannot delete yourself")
 	}
-	if err := s.DB.DeleteUser(r.Context(), model.UserID(id)); err != nil {
+	uid := model.UserID(id)
+	if err := s.DB.DeleteUser(r.Context(), uid); err != nil {
 		return err
 	}
+	s.stopUserEventStreams(uid, "")
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }

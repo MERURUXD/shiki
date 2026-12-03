@@ -89,6 +89,33 @@ func TestInProcessCancelAfterHeaders(t *testing.T) {
 	}
 }
 
+func TestInProcessCloseBodyCancelsIdleHandler(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		<-r.Context().Done()
+		close(done)
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://shiki.in-process/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.InProcess(h).RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := resp.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("closing the response body did not cancel the idle handler")
+	}
+}
+
 // TestInProcessBodilessResponses: a HEAD request and a 204 or 304 reply
 // carry no body in process, as over TCP, whatever the handler writes.
 func TestInProcessBodilessResponses(t *testing.T) {

@@ -24,7 +24,8 @@ func (t inProcess) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Body == nil {
 		req.Body = http.NoBody
 	}
-	sreq := req.Clone(req.Context())
+	ctx, cancel := context.WithCancel(req.Context())
+	sreq := req.Clone(ctx)
 	sreq.RequestURI = req.URL.RequestURI()
 	sreq.RemoteAddr = "in-process"
 	if sreq.Host == "" {
@@ -36,8 +37,9 @@ func (t inProcess) RoundTrip(req *http.Request) (*http.Response, error) {
 	stopCancellation := context.AfterFunc(sreq.Context(), func() {
 		pw.CloseWithError(sreq.Context().Err())
 	})
-	w := &pipeResponse{header: http.Header{}, body: pw, ready: make(chan struct{}), declared: -1, head: req.Method == "HEAD"}
+	w := &pipeResponse{header: http.Header{}, body: pw, request: ctx, ready: make(chan struct{}), declared: -1, head: req.Method == "HEAD"}
 	go func() {
+		defer cancel()
 		defer stopCancellation()
 		defer func() {
 			if p := recover(); p != nil {
@@ -65,6 +67,7 @@ func (t inProcess) RoundTrip(req *http.Request) (*http.Response, error) {
 	case <-w.ready:
 	case <-req.Context().Done():
 		pr.CloseWithError(req.Context().Err())
+		cancel()
 		return nil, req.Context().Err()
 	}
 	resp := &http.Response{
@@ -74,7 +77,7 @@ func (t inProcess) RoundTrip(req *http.Request) (*http.Response, error) {
 		ProtoMajor:    1,
 		ProtoMinor:    1,
 		Header:        w.sent,
-		Body:          pr,
+		Body:          &pipeBody{PipeReader: pr, cancel: cancel},
 		ContentLength: w.declared,
 		Request:       req,
 	}
@@ -91,15 +94,27 @@ func (t inProcess) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
+type pipeBody struct {
+	*io.PipeReader
+	cancel context.CancelFunc
+}
+
+func (b *pipeBody) Close() error {
+	// Closing the reader unblocks writes. Cancel also wakes idle handlers.
+	defer b.cancel()
+	return b.PipeReader.Close()
+}
+
 // pipeResponse is the handler's side of an in-process response. Writes
 // block until the client reads, which is what flushing means here.
 type pipeResponse struct {
-	header http.Header
-	sent   http.Header
-	body   *io.PipeWriter
-	once   sync.Once
-	ready  chan struct{}
-	status int
+	header  http.Header
+	sent    http.Header
+	body    *io.PipeWriter
+	request context.Context
+	once    sync.Once
+	ready   chan struct{}
+	status  int
 	// declared is the Content-Length the handler set, or -1.
 	declared, written int64
 	head              bool
@@ -149,3 +164,9 @@ func bodyAllowed(status int) bool {
 func (w *pipeResponse) hasBody() bool { return !w.head && bodyAllowed(w.status) }
 
 func (w *pipeResponse) Flush() { w.start(http.StatusOK) }
+
+// CloseOnContextDone lets a streaming handler end a blocked write when the
+// stream ends independently of the request. Preserve request cancellation errors.
+func (w *pipeResponse) CloseOnContextDone(ctx context.Context) func() bool {
+	return context.AfterFunc(ctx, func() { w.body.CloseWithError(w.request.Err()) })
+}

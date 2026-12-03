@@ -49,8 +49,8 @@ const (
 	// CodeUpstream: a source site, its plugin or a plugin repository
 	// failed; the message says which and how.
 	CodeUpstream = "upstream"
-	// CodeTooManyRequests: too many failed logins from this address, or
-	// the server is busy checking passwords; Retry-After says when to try.
+	// CodeTooManyRequests: a rate or concurrency limit was reached.
+	// Login responses include Retry-After.
 	CodeTooManyRequests = "too_many_requests"
 )
 

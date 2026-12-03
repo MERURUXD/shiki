@@ -37,7 +37,6 @@ func (s *server) backupRoutes(user route) {
 	user("GET /api/v1/backup/export", s.exportBackup)
 	user("GET /api/v1/jobs", s.listJobs)
 	user("GET /api/v1/jobs/{id}", s.getJob)
-	user("GET /api/v1/events", s.events)
 }
 
 // backupTurn waits for the server's one backup slot, so concurrent imports
@@ -61,8 +60,6 @@ func (s *server) backupTurn(ctx context.Context) (release func(), err error) {
 		return nil, errStopping
 	}
 }
-
-var errStopping = &httpError{http.StatusServiceUnavailable, api.CodeInternal, "server is shutting down"}
 
 // readBackup decodes a backup sent as the raw request body in a backup
 // turn; release ends the turn once the backup is dropped.
@@ -263,56 +260,4 @@ func (s *server) toAPIJob(j jobs.Job) api.Job {
 		out.Result = raw
 	}
 	return out
-}
-
-const heartbeat = 25 * time.Second
-
-// events streams the user's events as server-sent events. When the stream
-// ends, the client should reconnect and reload what it shows: events missed
-// in between are not replayed.
-func (s *server) events(w http.ResponseWriter, r *http.Request) error {
-	ch, stop := s.bus.Subscribe(currentUser(r).ID)
-	defer stop()
-	rc := http.NewResponseController(w)
-	h := w.Header()
-	h.Set("Content-Type", "text/event-stream")
-	h.Set("Cache-Control", "no-cache")
-	h.Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
-	// The first comment tells the client the subscription is live.
-	if !send(w, rc, ": ok\n\n") {
-		return nil
-	}
-	tick := time.NewTicker(heartbeat)
-	defer tick.Stop()
-	for {
-		var msg string
-		select {
-		case <-r.Context().Done():
-			return nil
-		case <-tick.C:
-			msg = ": ping\n\n"
-		case ev, ok := <-ch:
-			if !ok {
-				return nil
-			}
-			data, err := json.Marshal(ev)
-			if err != nil {
-				return err
-			}
-			msg = "event: " + ev.Type + "\ndata: " + string(data) + "\n\n"
-		}
-		if !send(w, rc, msg) {
-			return nil
-		}
-	}
-}
-
-// send writes and flushes one SSE message, reporting whether the client is
-// still there.
-func send(w io.Writer, rc *http.ResponseController, msg string) bool {
-	if _, err := io.WriteString(w, msg); err != nil {
-		return false
-	}
-	return rc.Flush() == nil
 }

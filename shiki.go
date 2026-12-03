@@ -214,9 +214,8 @@ func (s *Server) enter() bool {
 // Shutdown is Close for a host that calls Handler in process, where no
 // http.Server keeps track of requests: it turns new requests away, ends
 // event streams, waits for the requests in flight and then closes. If ctx
-// ends first it closes anyway and reports ctx's error. A response body the
-// host stops reading holds its request in flight, so read or close every
-// body.
+// ends first it closes anyway and reports ctx's error. Outside event streams,
+// an unread response body can hold its request in flight, so read or close it.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.gate.Lock()
 	s.draining = true

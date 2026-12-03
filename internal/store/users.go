@@ -15,10 +15,10 @@ const LocalUserName = "local"
 
 const userColumns = `id, name, role, is_local, created_at`
 
-func scanUser(row interface{ Scan(...any) error }) (model.User, error) {
+func scanUser(row interface{ Scan(...any) error }, extra ...any) (model.User, error) {
 	var u model.User
 	var created int64
-	err := row.Scan(&u.ID, &u.Name, &u.Role, &u.IsLocal, &created)
+	err := row.Scan(append([]any{&u.ID, &u.Name, &u.Role, &u.IsLocal, &created}, extra...)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return u, model.ErrNotFound
 	}

@@ -263,6 +263,40 @@ func TestShutdownInProcess(t *testing.T) {
 	open(t, Options{DataDir: dir, Embedded: true}).Close()
 }
 
+func TestShutdownInProcessWithUnreadEvents(t *testing.T) {
+	s := open(t, Options{DataDir: t.TempDir(), Embedded: true})
+	closed := false
+	t.Cleanup(func() {
+		if !closed {
+			s.Close()
+		}
+	})
+	hc := &http.Client{Transport: client.InProcess(s.Handler())}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://shiki.in-process/api/v1/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("stream status = %d, want 200", resp.StatusCode)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	err = s.Shutdown(ctx)
+	closed = true
+	if err != nil {
+		t.Fatalf("shutdown with unread events: %v", err)
+	}
+	if _, err := resp.Body.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("read after shutdown: %v, want EOF", err)
+	}
+}
+
 // blockingBody signals its first Read, then blocks until released.
 type blockingBody struct {
 	reading chan struct{}

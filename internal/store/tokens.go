@@ -65,9 +65,25 @@ func insertPair(ctx context.Context, tx *sql.Tx, uid model.UserID, session []byt
 
 // AccessTokenUser returns the user owning an unexpired access token.
 func (db *DB) AccessTokenUser(ctx context.Context, digest []byte) (model.User, error) {
-	return scanUser(db.r.QueryRowContext(ctx, `SELECT u.id, u.name, u.role, u.is_local, u.created_at
+	u, _, err := db.AccessTokenIdentity(ctx, digest)
+	return u, err
+}
+
+// AccessTokenIdentity returns the user and session of an unexpired access token.
+func (db *DB) AccessTokenIdentity(ctx context.Context, digest []byte) (model.User, string, error) {
+	var session string
+	u, err := scanUser(db.r.QueryRowContext(ctx, `SELECT u.id, u.name, u.role, u.is_local, u.created_at, t.session
 		FROM token t JOIN users u ON u.id = t.user_id
-		WHERE t.digest = ? AND t.kind = 'access' AND t.expires_at > ?`, digest, now()))
+		WHERE t.digest = ? AND t.kind = 'access' AND t.expires_at > ?`, digest, now()), &session)
+	return u, session, err
+}
+
+// SessionExists checks whether a session still has tokens after stream registration.
+func (db *DB) SessionExists(ctx context.Context, uid model.UserID, session string) (bool, error) {
+	var exists bool
+	err := db.r.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM token WHERE session = ? AND user_id = ?)`,
+		[]byte(session), uid).Scan(&exists)
+	return exists, err
 }
 
 // RotateRefresh issues a session's next token pair when its unexpired
@@ -103,11 +119,19 @@ func (db *DB) RotateRefresh(ctx context.Context, refresh []byte, next TokenPair)
 	return u, err
 }
 
-// RevokeSession deletes every token of the session the given token
-// (access or refresh) belongs to.
-func (db *DB) RevokeSession(ctx context.Context, digest []byte) error {
-	_, err := db.w.ExecContext(ctx, `DELETE FROM token WHERE session = (SELECT session FROM token WHERE digest = ?)`, digest)
-	return err
+// RevokeSession deletes every token of the session the given token belongs to
+// and returns the session ID. An unknown token returns an empty session ID.
+func (db *DB) RevokeSession(ctx context.Context, digest []byte) (string, error) {
+	var session string
+	err := db.tx(ctx, func(tx *sql.Tx) error {
+		err := tx.QueryRowContext(ctx, `DELETE FROM token WHERE session = (SELECT session FROM token WHERE digest = ?)
+			RETURNING session`, digest).Scan(&session)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	})
+	return session, err
 }
 
 // Credentials returns a user and their password hash by name. A user

@@ -33,6 +33,7 @@ type env struct {
 	t   *testing.T
 	db  *store.DB
 	s   *server
+	h   *Handler
 	url string
 	log *syncBuffer
 }
@@ -73,6 +74,7 @@ func newEnv(t *testing.T, mutate func(*Config)) *env {
 	h := New(cfg)
 	t.Cleanup(h.Close)
 	e.s = h.s
+	e.h = h
 	ts := httptest.NewServer(h)
 	t.Cleanup(ts.Close)
 	e.url = ts.URL
