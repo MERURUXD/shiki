@@ -189,6 +189,8 @@ func expected() *mihon.Backup {
 	b.Categories[0].Order, b.Categories[1].Order = 0, 1
 	b.Manga[0].Categories = []int64{0, 1}
 	b.Manga[0].History = b.Manga[0].History[:2]
+	// The backup's only Suwayomi account becomes the user's own.
+	b.Manga[0].Chapters[0].Meta = map[string]string{"sukimi.pageBookmarks.1": "3", "sukimi.pageBookmarks": "3"}
 	return b
 }
 

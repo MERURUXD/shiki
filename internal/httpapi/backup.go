@@ -154,7 +154,7 @@ func (s *server) importBackup(w http.ResponseWriter, r *http.Request) error {
 }
 
 func toAPIImportResult(rep backup.Report) api.ImportResult {
-	out := api.ImportResult{Manga: rep.Manga, Chapters: rep.Chapters, OrphanHistory: rep.OrphanHistory,
+	out := api.ImportResult{Manga: rep.Manga, Chapters: rep.Chapters, OrphanHistory: rep.OrphanHistory, MetaAccounts: rep.MetaAccounts,
 		UnknownCategory: rep.UnknownCategory, Failed: make([]api.ImportFailure, len(rep.Failed))}
 	for i, f := range rep.Failed {
 		out.Failed[i] = api.ImportFailure{Title: f.Title, URL: f.URL, Error: f.Err}

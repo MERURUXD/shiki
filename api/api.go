@@ -766,6 +766,12 @@ type ImportResult struct {
 	Failed          []ImportFailure `json:"failed"`
 	OrphanHistory   int             `json:"orphanHistory"`
 	UnknownCategory int             `json:"unknownCategory"`
+	// MetaAccounts lists the Suwayomi account numbers found on Sukimi's
+	// per-account chapter meta (sukimi.pageBookmarks.<account>) when there
+	// were several: those keys were kept as they are. With a single
+	// account, each such key also gets a bare copy, which is what Sukimi
+	// reads on Shiki.
+	MetaAccounts []int64 `json:"metaAccounts,omitempty"`
 }
 
 // Job states.

@@ -59,6 +59,10 @@ type Report struct {
 	Failed          []Failure
 	OrphanHistory   int // unmatched history in successfully imported manga
 	UnknownCategory int // unmatched category references in successfully imported manga
+	// MetaAccounts lists the Suwayomi accounts Sukimi's per-account chapter
+	// meta was kept for, when there were several and none was made the
+	// user's own. With one account, its keys are copied bare.
+	MetaAccounts []int64
 }
 
 type Failure struct {
@@ -134,6 +138,15 @@ func Import(ctx context.Context, db *store.DB, uid model.UserID, b *mihon.Backup
 		return rep, fmt.Errorf("backup: source fields: %w", err)
 	}
 
+	account := int64(-1)
+	switch accounts := metaAccounts(b); len(accounts) {
+	case 0:
+	case 1:
+		account = accounts[0]
+	default:
+		rep.MetaAccounts = accounts
+	}
+
 	sources := map[int64]model.SourceID{}
 	for i, m := range b.Manga {
 		if err := ctx.Err(); err != nil {
@@ -152,7 +165,7 @@ func Import(ctx context.Context, db *store.DB, uid model.UserID, b *mihon.Backup
 		var in store.ImportManga
 		var orphans, unknownCats int
 		if importErr == nil {
-			in, orphans, unknownCats, importErr = toImport(m, byOrder, catIDs)
+			in, orphans, unknownCats, importErr = toImport(m, byOrder, catIDs, account)
 			if importErr == nil {
 				_, importErr = db.ImportManga(ctx, uid, src, in)
 			}
@@ -249,7 +262,9 @@ func globalMeta(kv map[string]string) map[model.MetaKey]string {
 	return out
 }
 
-func toImport(m mihon.Manga, byOrder map[int64]string, catIDs map[string]model.CategoryID) (in store.ImportManga, orphanHistory, unknownCats int, err error) {
+// toImport converts one manga. account, if not negative, is the Suwayomi
+// account whose per-account chapter meta becomes the user's own.
+func toImport(m mihon.Manga, byOrder map[int64]string, catIDs map[string]model.CategoryID, account int64) (in store.ImportManga, orphanHistory, unknownCats int, err error) {
 	tracks, residue, err := splitTracks(m.Unknown)
 	if err != nil {
 		return in, 0, 0, err
@@ -297,7 +312,7 @@ func toImport(m mihon.Manga, byOrder map[int64]string, catIDs map[string]model.C
 			LastPage:       int(max(min(c.LastPageRead, 1<<31-1), 0)),
 			LastReadAt:     millis(h.LastRead),
 			ReadDuration:   time.Duration(h.ReadDuration) * time.Millisecond,
-			Meta:           c.Meta,
+			Meta:           withBareKeys(c.Meta, account),
 			Residue:        c.Unknown,
 			HistoryResidue: h.Unknown,
 		})
