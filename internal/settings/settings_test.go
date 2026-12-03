@@ -369,3 +369,24 @@ func TestUserChangesAreReportedInOrder(t *testing.T) {
 		t.Fatalf("an unchanged write was reported: %v, %v", reported, err)
 	}
 }
+
+// TestDeleteAfterReadIsStoredAsTheStoreReadsIt: the store checks followers'
+// DeleteAfterRead in SQL, as DeleteAfterReadKey stored as true.
+func TestDeleteAfterReadIsStoredAsTheStoreReadsIt(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	s, _ := Open(ctx, db, nil)
+	alice, _ := db.CreateUser(ctx, "alice", model.RoleUser, "")
+	if _, err := s.UpdateUser(ctx, alice.ID, func(u *User) { u.DeleteAfterRead = true }); err != nil {
+		t.Fatal(err)
+	}
+	if stored, err := db.UserSettings(ctx, alice.ID); err != nil || stored[DeleteAfterReadKey] != "true" {
+		t.Fatalf("stored = %v, %v", stored, err)
+	}
+	if _, err := s.UpdateUser(ctx, alice.ID, func(u *User) { u.DeleteAfterRead = false }); err != nil {
+		t.Fatal(err)
+	}
+	if stored, err := db.UserSettings(ctx, alice.ID); err != nil || len(stored) != 0 {
+		t.Fatalf("stored after turning it off = %v, %v", stored, err)
+	}
+}

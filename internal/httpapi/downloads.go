@@ -1,10 +1,12 @@
 package httpapi
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/settings"
 	"github.com/MERURUXD/shiki/internal/sources"
 )
 
@@ -171,4 +173,39 @@ func (s *server) deleteDownloads(w http.ResponseWriter, r *http.Request) error {
 	}
 	writeJSON(w, http.StatusOK, out)
 	return nil
+}
+
+// deleteReadDownloads deletes the downloads of chapters the user just
+// finished reading, when the user asked for that and nobody else following
+// the manga wants them kept. The read is stored already, so a failure is
+// only logged.
+func (s *server) deleteReadDownloads(ctx context.Context, uid model.UserID, chapters []model.ChapterID) {
+	if s.Sources == nil || s.Settings == nil {
+		return
+	}
+	// Only a fast way out: the store checks everyone's setting, the
+	// reader's too, as it deletes.
+	u, err := s.Settings.User(ctx, uid)
+	if err != nil || !u.DeleteAfterRead {
+		if err != nil {
+			s.log.Warn("could not read settings to delete read downloads", "err", err)
+		}
+		return
+	}
+	manga, err := s.Sources.DeleteReadDownloads(ctx, uid, chapters, settings.DeleteAfterReadKey)
+	if err != nil {
+		s.log.Warn("deleting read downloads failed", "err", err)
+		return
+	}
+	// The reader hears of its manga from the read itself.
+	byUser, err := s.DB.FollowedManga(ctx, manga)
+	if err != nil {
+		s.log.Warn("could not tell followers about deleted downloads", "err", err)
+		return
+	}
+	for other, ids := range byUser {
+		if other != uid {
+			s.changed(other, ids, api.EventManga)
+		}
+	}
 }

@@ -484,6 +484,80 @@ func TestDownloadsOverAPI(t *testing.T) {
 	}
 }
 
+// TestDeleteAfterReadOverAPI: finishing a chapter in a reader deletes its
+// download once every follower of the manga wants read downloads deleted
+// and has read it; marking chapters read by hand deletes nothing.
+func TestDeleteAfterReadOverAPI(t *testing.T) {
+	ctx := context.Background()
+	admin, reader, _ := pluginServerOver(t, false)
+	if _, err := admin.UploadPlugin(ctx, plugintest.Fiction(t, nil)); err != nil {
+		t.Fatal(err)
+	}
+	srcs, _ := reader.Sources(ctx)
+	page := must[api.BrowsePage](t)(reader.Browse(ctx, srcs[0].ID, api.BrowseRequest{Listing: api.ListingPopular, Page: 1}))
+	d := must[api.MangaDetail](t)(reader.RefreshManga(ctx, page.Manga[0].ID))
+	manga, ch := d.Manga.ID, d.Chapters[0].ID
+	for _, c := range []*client.Client{admin, reader} {
+		if err := c.AddToLibrary(ctx, manga); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s := must[api.UserSettings](t)(reader.UpdateSettings(ctx, api.UserSettingsPatch{DeleteAfterRead: ptr(true)})); !s.DeleteAfterRead {
+		t.Fatalf("settings = %+v", s)
+	}
+	if _, err := reader.EnqueueDownloads(ctx, ch); err != nil {
+		t.Fatal(err)
+	}
+	downloaded := func() bool {
+		return must[api.MangaDetail](t)(reader.Manga(ctx, manga)).Chapters[0].Downloaded
+	}
+	for deadline := time.Now().Add(10 * time.Second); !downloaded(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the chapter never downloaded")
+		}
+	}
+	at := time.Now().UTC()
+	finish := func(c *client.Client) {
+		t.Helper()
+		if _, err := c.PatchChapters(ctx, api.PatchChapters{ChapterIDs: []int64{ch}, Read: ptr(true), ReadAt: &at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mark := func(c *client.Client) {
+		t.Helper()
+		if _, err := c.PatchChapters(ctx, api.PatchChapters{ChapterIDs: []int64{ch}, Read: ptr(true)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	finish(reader)
+	if !downloaded() {
+		t.Fatal("deleted though the admin follows the manga and keeps downloads")
+	}
+	must[api.UserSettings](t)(admin.UpdateSettings(ctx, api.UserSettingsPatch{DeleteAfterRead: ptr(true)}))
+	mark(admin)
+	if !downloaded() {
+		t.Fatal("marking read by hand deleted the download")
+	}
+	evCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	events := must[<-chan api.Event](t)(admin.Events(evCtx))
+	finish(reader)
+	if downloaded() {
+		t.Fatal("both followers read it and want it deleted, yet it stayed")
+	}
+	for {
+		select {
+		case ev := <-events:
+			if ev.Type == api.EventManga && ev.Changed != nil && slices.Contains(ev.Changed.MangaIDs, manga) {
+				return
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("the other follower was not told the manga changed")
+		}
+	}
+}
+
 func TestLibraryUpdateOverAPI(t *testing.T) {
 	ctx := context.Background()
 	admin, reader, _ := pluginServerOver(t, false)

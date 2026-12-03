@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -388,6 +389,10 @@ func (s *server) patchChapters(w http.ResponseWriter, r *http.Request) error {
 	for _, count := range counts {
 		out.Manga = append(out.Manga, api.MangaUnread{ID: int64(count.ID), UnreadCount: count.Unread})
 		manga = append(manga, count.ID)
+	}
+	if req.Read != nil && *req.Read && req.ReadAt != nil {
+		// Before the change events, so the reader reloads without them.
+		s.deleteReadDownloads(context.WithoutCancel(r.Context()), uid, chapters)
 	}
 	if len(manga) > 0 {
 		s.changed(uid, manga, api.EventManga)

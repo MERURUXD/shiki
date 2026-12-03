@@ -114,7 +114,16 @@ type User struct {
 	AutoDownloadSkipUnread      bool            `json:"autoDownloadSkipUnread"`
 	AutoDownloadLimit           int             `json:"autoDownloadLimit"`
 	AutoDownloadIgnoreReuploads bool            `json:"autoDownloadIgnoreReuploads"`
+
+	// DeleteAfterRead deletes the downloads of chapters the user finishes
+	// reading, once every follower of the manga agrees (see
+	// store.DeleteReadDownloads, which reads it as DeleteAfterReadKey).
+	DeleteAfterRead bool `json:"deleteAfterRead"`
 }
+
+// DeleteAfterReadKey is the stored key of User.DeleteAfterRead, for the
+// store to check every follower's choice in the transaction that deletes.
+const DeleteAfterReadKey = "deleteAfterRead"
 
 // DefaultUser turns on the update skip rules, as Mihon's defaults do, and
 // leaves automatic downloads off with Suwayomi's defaults.

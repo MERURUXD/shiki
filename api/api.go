@@ -714,6 +714,15 @@ type UserSettings struct {
 	// AutoDownloadIgnoreReuploads (default false) leaves out new chapters
 	// numbered below the highest number the source listed before.
 	AutoDownloadIgnoreReuploads bool `json:"autoDownloadIgnoreReuploads"`
+
+	// DeleteAfterRead (default false) deletes a chapter's download once the
+	// caller finishes it in a reader: PATCH /chapters with read true and a
+	// readAt. Marking chapters read without readAt (by hand, in bulk, from
+	// a tracker) deletes nothing. Downloads are shared, so a download goes
+	// only when everyone who has the manga in their library has this on
+	// and has read the chapter, nobody bookmarked it, and the source still
+	// lists it.
+	DeleteAfterRead bool `json:"deleteAfterRead"`
 }
 
 // UserSettingsPatch changes the given settings of the caller.
@@ -727,6 +736,7 @@ type UserSettingsPatch struct {
 	AutoDownloadSkipUnread      *bool   `json:"autoDownloadSkipUnread,omitempty"`
 	AutoDownloadLimit           *int    `json:"autoDownloadLimit,omitempty"`
 	AutoDownloadIgnoreReuploads *bool   `json:"autoDownloadIgnoreReuploads,omitempty"`
+	DeleteAfterRead             *bool   `json:"deleteAfterRead,omitempty"`
 }
 
 type MetaKey struct {

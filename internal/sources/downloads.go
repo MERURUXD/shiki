@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -180,6 +181,27 @@ func (m *Manager) DeleteDownloads(ctx context.Context, ids []model.ChapterID) ([
 		return nil, err
 	}
 	m.cleanDownloads(gone)
+	return manga, nil
+}
+
+// DeleteReadDownloads deletes the downloads of chapters reader has just
+// finished that nobody wants kept (see store.DeleteReadDownloads), stopping
+// any still running, and returns the manga they belong to.
+func (m *Manager) DeleteReadDownloads(ctx context.Context, reader model.UserID, chapters []model.ChapterID, optIn string) ([]model.MangaID, error) {
+	if m.dl.dir == "" {
+		return nil, nil
+	}
+	gone, err := m.cfg.DB.DeleteReadDownloads(ctx, reader, chapters, optIn)
+	if err != nil {
+		return nil, err
+	}
+	m.cleanDownloads(gone)
+	var manga []model.MangaID
+	for _, d := range gone {
+		if !slices.Contains(manga, d.MangaID) {
+			manga = append(manga, d.MangaID)
+		}
+	}
 	return manga, nil
 }
 

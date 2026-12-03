@@ -67,6 +67,7 @@ func (s *server) patchUserSettings(w http.ResponseWriter, r *http.Request) error
 		set(&c.AutoDownloadSkipUnread, p.AutoDownloadSkipUnread)
 		set(&c.AutoDownloadLimit, p.AutoDownloadLimit)
 		set(&c.AutoDownloadIgnoreReuploads, p.AutoDownloadIgnoreReuploads)
+		set(&c.DeleteAfterRead, p.DeleteAfterRead)
 	})
 	if err != nil {
 		return err
@@ -105,5 +106,7 @@ func toAPIUserSettings(u settings.User) api.UserSettings {
 		AutoDownloadSkipUnread:      u.AutoDownloadSkipUnread,
 		AutoDownloadLimit:           u.AutoDownloadLimit,
 		AutoDownloadIgnoreReuploads: u.AutoDownloadIgnoreReuploads,
+
+		DeleteAfterRead: u.DeleteAfterRead,
 	}
 }

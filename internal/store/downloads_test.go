@@ -325,3 +325,90 @@ func TestDownloadRetryMigration(t *testing.T) {
 		}
 	}
 }
+
+// TestDeleteReadDownloads: a download goes only when the reader and every
+// follower of the manga want read downloads deleted and have read the
+// chapter, nobody bookmarked it, and the source still lists it.
+func TestDeleteReadDownloads(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	c0, c1 := f.chapters[0], f.chapters[1]
+	for _, c := range f.chapters {
+		f.db.EnqueueDownloads(ctx, []model.ChapterID{c})
+		f.db.StartDownload(ctx, c)
+		f.db.FinishDownload(ctx, c, fmt.Sprintf("%d.cbz", c), 2, 20)
+	}
+	read := func(uid model.UserID, c model.ChapterID) {
+		t.Helper()
+		if err := f.db.PatchChapterStates(ctx, uid, []model.ChapterID{c}, StatePatch{Read: ptr(true)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// deleted stores who has the setting on, as the settings service
+	// would, and deletes as reader.
+	deleted := func(reader model.UserID, deleting ...model.UserID) []model.ChapterID {
+		t.Helper()
+		for _, u := range []model.UserID{f.alice, f.bob} {
+			values := map[string]string{}
+			if slices.Contains(deleting, u) {
+				values["deleteAfterRead"] = "true"
+			}
+			if err := f.db.ReplaceUserSettings(ctx, u, values); err != nil {
+				t.Fatal(err)
+			}
+		}
+		gone, err := f.db.DeleteReadDownloads(ctx, reader, []model.ChapterID{c0, c1}, "deleteAfterRead")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []model.ChapterID
+		for _, d := range gone {
+			ids = append(ids, d.ChapterID)
+		}
+		return ids
+	}
+
+	read(f.alice, c0)
+	if got := deleted(f.alice, f.bob); got != nil {
+		t.Fatalf("the reader does not delete read downloads, yet %v went", got)
+	}
+	if got := deleted(f.alice, f.alice, f.bob); got != nil {
+		t.Fatalf("bob has not read it, yet %v went", got)
+	}
+	read(f.bob, c0)
+	if got := deleted(f.alice, f.alice); got != nil {
+		t.Fatalf("bob follows the manga and keeps downloads, yet %v went", got)
+	}
+	f.db.PatchChapterStates(ctx, f.bob, []model.ChapterID{c0}, StatePatch{Bookmarked: ptr(true)})
+	if got := deleted(f.alice, f.alice, f.bob); got != nil {
+		t.Fatalf("bob bookmarked it, yet %v went", got)
+	}
+	f.db.PatchChapterStates(ctx, f.bob, []model.ChapterID{c0}, StatePatch{Bookmarked: ptr(false)})
+	if got := deleted(f.alice, f.alice, f.bob); !slices.Equal(got, []model.ChapterID{c0}) {
+		t.Fatalf("deleted %v, want only the chapter both read", got)
+	}
+	if _, err := f.db.Download(ctx, c0); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("download still there: %v", err)
+	}
+
+	// Without followers only the reader counts, and a chapter the source
+	// withdrew stays.
+	f.db.RemoveFromLibrary(ctx, f.alice, f.manga)
+	f.db.RemoveFromLibrary(ctx, f.bob, f.manga)
+	read(f.alice, c1)
+	f.db.SyncChapters(ctx, f.manga, []model.ChapterInfo{{URL: "fiction/1", Name: "第1话", Number: 1}})
+	if got := deleted(f.alice, f.alice); got != nil {
+		t.Fatalf("a chapter the source withdrew was deleted: %v", got)
+	}
+	f.db.SyncChapters(ctx, f.manga, []model.ChapterInfo{{URL: "fiction/1", Name: "第1话", Number: 1}, {URL: "fiction/2", Name: "第2话", Number: 2}})
+	if got := deleted(f.alice, f.alice); !slices.Equal(got, []model.ChapterID{c1}) {
+		t.Fatalf("deleted %v, want the chapter alice read alone", got)
+	}
+
+	// A download still queued when the chapter is read goes too, or its
+	// file would arrive afterwards and stay.
+	f.db.EnqueueDownloads(ctx, []model.ChapterID{c0})
+	if got := deleted(f.alice, f.alice); !slices.Equal(got, []model.ChapterID{c0}) {
+		t.Fatalf("deleted %v, want the queued download of the chapter read", got)
+	}
+}
