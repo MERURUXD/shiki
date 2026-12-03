@@ -29,9 +29,14 @@ import (
 	"github.com/MERURUXD/shiki/internal/store"
 )
 
+type pluginRuntime interface {
+	Load(context.Context, []byte) (*plugin.Plugin, error)
+	ImageClient() *http.Client
+}
+
 type Config struct {
 	DB      *store.DB
-	Runtime *plugin.Runtime
+	Runtime pluginRuntime
 	// Dir holds installed plugin modules.
 	Dir string
 	// HTTP fetches repository files. Repositories are added by an admin,
@@ -63,8 +68,9 @@ type Manager struct {
 	installMu sync.Mutex // serialises installs, updates and uninstalls
 	filesMu   sync.RWMutex
 
-	mu     sync.Mutex // guards loaded; held while a module loads
+	mu     sync.Mutex // guards loaded and cold
 	loaded map[string]*plugin.Plugin
+	cold   *coldLoad // at most one cold load across all plugin IDs
 
 	// Images. ctx lives as long as the manager and bounds background
 	// work, which wg tracks.
@@ -88,6 +94,13 @@ type Manager struct {
 	updating      map[model.SourceID]chan struct{} // one library update per source at a time
 
 	onChange atomic.Pointer[func([]model.MangaID)]
+}
+
+type coldLoad struct {
+	id          string
+	done        chan struct{}
+	uninstalled bool  // guarded by Manager.mu
+	err         error // published by closing done
 }
 
 // OnMangaChange sets the function told when shared manga changed: a
@@ -222,16 +235,70 @@ func (m *Manager) removePluginFile(id, sum string) {
 // pluginFor returns the loaded plugin, loading it from its file on first
 // use. A module that no longer matches its recorded hash is refused.
 func (m *Manager) pluginFor(ctx context.Context, id string) (*plugin.Plugin, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if p := m.loaded[id]; p != nil {
-		return p, nil
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if m.ctx.Err() != nil {
+			return nil, plugin.ErrClosed
+		}
+		m.mu.Lock()
+		if p := m.loaded[id]; p != nil {
+			m.mu.Unlock()
+			return p, nil
+		}
+		load := m.cold
+		if load == nil {
+			load = &coldLoad{id: id, done: make(chan struct{})}
+			if !m.background(func() { m.runColdLoad(load) }) {
+				m.mu.Unlock()
+				return nil, plugin.ErrClosed
+			}
+			m.cold = load
+		}
+		m.mu.Unlock()
+		select {
+		case <-load.done:
+			if load.id == id && load.err != nil {
+				return nil, load.err
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-m.ctx.Done():
+			return nil, plugin.ErrClosed
+		}
 	}
+}
+
+func (m *Manager) runColdLoad(load *coldLoad) {
+	// Request cancellation releases the waiter. The shared load belongs to the
+	// manager, whose Close waits for it before the caller closes the runtime.
+	p, err := m.loadPlugin(m.ctx, load.id)
+	m.mu.Lock()
+	if !load.uninstalled && m.loaded[load.id] == nil && m.ctx.Err() == nil {
+		load.err = err
+		if p != nil {
+			m.loaded[load.id] = p
+			p = nil
+		}
+	}
+	m.cold = nil
+	close(load.done)
+	m.mu.Unlock()
+	if p != nil {
+		p.Close()
+	}
+}
+
+func (m *Manager) loadPlugin(ctx context.Context, id string) (*plugin.Plugin, error) {
 	rec, err := m.cfg.DB.Plugin(ctx, id)
 	if err != nil {
 		return nil, err
 	}
+	// Windows cannot delete the module while ReadFile has it open.
+	m.filesMu.RLock()
 	b, err := os.ReadFile(m.modulePath(rec.ID, rec.SHA256))
+	m.filesMu.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("%w: plugin %s: %v", model.ErrUnavailable, id, err)
 	}
@@ -246,7 +313,6 @@ func (m *Manager) pluginFor(ctx context.Context, id string) (*plugin.Plugin, err
 		p.Close()
 		return nil, fmt.Errorf("%w: plugin %s: module reports %s %s", model.ErrUnavailable, id, man.ID, man.Version)
 	}
-	m.loaded[id] = p
 	return p, nil
 }
 
@@ -402,6 +468,9 @@ func (m *Manager) Uninstall(ctx context.Context, id string) error {
 	m.mu.Lock()
 	p := m.loaded[id]
 	delete(m.loaded, id)
+	if m.cold != nil && m.cold.id == id {
+		m.cold.uninstalled = true
+	}
 	m.mu.Unlock()
 	if p != nil {
 		p.Close()
