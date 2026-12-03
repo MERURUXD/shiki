@@ -194,6 +194,8 @@ func build(ctx context.Context, keyPath, name, out string, modules []string, std
 		return err
 	}
 	fmt.Fprint(stdout, built.String())
+	// Admins add the repository with it, and keygen printed it only once.
+	fmt.Fprintln(stdout, "public key:", sources.FormatPublicKey(key.Public().(ed25519.PublicKey)))
 	return nil
 }
 

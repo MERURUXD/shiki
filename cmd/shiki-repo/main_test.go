@@ -107,8 +107,12 @@ func TestBuildUpdatesRepositoryUnderReadOnlyParent(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"Fiction", "Updated"} {
+		stdout.Reset()
 		if err := build(t.Context(), key, name, dist, []string{mod}, &stdout); err != nil {
 			t.Fatal(err)
+		}
+		if !strings.Contains(stdout.String(), "public key: "+sources.FormatPublicKey(pub)+"\n") {
+			t.Fatalf("build printed %q, without the public key", stdout.String())
 		}
 		data, err := os.ReadFile(filepath.Join(dist, "index.json"))
 		if err != nil {
