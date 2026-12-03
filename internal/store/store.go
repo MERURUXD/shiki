@@ -31,8 +31,9 @@ var ErrSchemaTooNew = errors.New("store: database schema is newer than this buil
 var ErrNotShiki = errors.New("store: database was not made by Shiki")
 
 type DB struct {
-	w *sql.DB
-	r *sql.DB
+	w    *sql.DB
+	r    *sql.DB
+	path string
 }
 
 // Open opens or creates the database at path and applies pending
@@ -45,7 +46,7 @@ func Open(ctx context.Context, path string) (*DB, error) {
 	}
 	w.SetMaxOpenConns(1)
 	w.SetConnMaxIdleTime(0)
-	db := &DB{w: w}
+	db := &DB{w: w, path: path}
 	if err := db.checkOwn(ctx); err != nil {
 		w.Close()
 		return nil, fmt.Errorf("store: open %s: %w", path, err)

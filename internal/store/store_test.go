@@ -401,3 +401,37 @@ func upgradeFrom(t *testing.T, version int, rows ...string) *DB {
 	}
 	return openAt(t, path)
 }
+
+// TestSnapshotLetsWritesGoOn: a backup copies one read snapshot without
+// taking the write lock, so an open write neither blocks it nor ends up
+// in it.
+func TestSnapshotLetsWritesGoOn(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	if _, err := db.CreateUser(ctx, "alice", model.RoleUser, ""); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.w.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO users (name, role, created_at) VALUES ('bob', 'user', 0)`); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "copy.db")
+	sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := db.Snapshot(sctx, path); err != nil {
+		t.Fatalf("snapshot during a write: %v", err)
+	}
+	c, err := sql.Open(driverName, plainDSN(path, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var names string
+	if err := c.QueryRowContext(ctx, `SELECT group_concat(name) FROM users`).Scan(&names); err != nil || names != "alice" {
+		t.Fatalf("copied users %q, %v", names, err)
+	}
+}

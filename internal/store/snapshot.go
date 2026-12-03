@@ -39,7 +39,15 @@ func plainDSN(path string, readOnly bool) string {
 // Password hashes and secret source settings stay: a server restored from
 // it must keep its accounts and sources.
 func (db *DB) Snapshot(ctx context.Context, path string) error {
-	if _, err := db.w.ExecContext(ctx, `VACUUM INTO ?`, path); err != nil {
+	// A connection of its own: on the writer the copy would hold up every
+	// write, and the readers are query_only, which refuses VACUUM INTO.
+	// Read-only, it copies one read snapshot while writes go on.
+	src, err := sql.Open(driverName, plainDSN(db.path, true))
+	if err != nil {
+		return err
+	}
+	_, err = src.ExecContext(ctx, `VACUUM INTO ?`, path)
+	if err = errors.Join(err, src.Close()); err != nil {
 		return fmt.Errorf("store: snapshot: %w", err)
 	}
 	c, err := sql.Open(driverName, plainDSN(path, false))
