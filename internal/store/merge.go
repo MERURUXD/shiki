@@ -66,13 +66,17 @@ func mergeChapter(ctx context.Context, tx *sql.Tx, from, to int64) error {
 // chapterReferenced reports whether anything still points at a chapter.
 func chapterReferenced(ctx context.Context, tx *sql.Tx, id int64) (bool, error) {
 	var n int
-	err := tx.QueryRowContext(ctx, `SELECT
-		EXISTS (SELECT 1 FROM chapter_state WHERE chapter_id = ?1) OR
-		EXISTS (SELECT 1 FROM read_event WHERE chapter_id = ?1) OR
-		EXISTS (SELECT 1 FROM user_meta WHERE scope = 'chapter' AND target_id = ?1) OR
-		EXISTS (SELECT 1 FROM download WHERE chapter_id = ?1)`, id).Scan(&n)
+	err := tx.QueryRowContext(ctx, chapterReferencedQuery, id).Scan(&n)
 	return n != 0, err
 }
+
+// chapterReferencedQuery finds anything of a chapter by index (see
+// migration 0022): every chapter a site moved runs it.
+const chapterReferencedQuery = `SELECT
+	EXISTS (SELECT 1 FROM chapter_state WHERE chapter_id = ?1) OR
+	EXISTS (SELECT 1 FROM read_event WHERE chapter_id = ?1) OR
+	EXISTS (SELECT 1 FROM user_meta WHERE scope = 'chapter' AND target_id = ?1) OR
+	EXISTS (SELECT 1 FROM download WHERE chapter_id = ?1)`
 
 // mergeManga moves everything of manga from onto manga to and deletes from.
 // Chapters with the same URL are merged; the rest move over with their ids.

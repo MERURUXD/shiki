@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,9 +16,11 @@ import (
 )
 
 // BenchmarkLibraryScale measures what grows with the size of one user's
-// library: listing it, exporting it, and syncing the chapters of the manga
-// still running. Libraries are a few hundred to a few thousand manga, of
-// which about a hundred are still getting chapters.
+// library: listing it, exporting it, syncing the chapters of the manga
+// still running, reading the updates feed, sites moving chapters to new
+// URLs, and how far the WAL grows while a long read holds it. Libraries
+// are a few hundred to a few thousand manga, of which about a hundred are
+// still getting chapters.
 //
 //	SHIKI_SCALE=500 go test ./internal/backup -run '^$' -bench LibraryScale -benchtime 2x
 func BenchmarkLibraryScale(b *testing.B) {
@@ -33,7 +36,8 @@ func BenchmarkLibraryScale(b *testing.B) {
 	for _, n := range sizes {
 		b.Run(strconv.Itoa(n), func(b *testing.B) {
 			ctx := context.Background()
-			db, err := store.Open(ctx, filepath.Join(b.TempDir(), "shiki.db"))
+			dir := b.TempDir()
+			db, err := store.Open(ctx, filepath.Join(dir, "shiki.db"))
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -113,6 +117,76 @@ func BenchmarkLibraryScale(b *testing.B) {
 						}
 					}
 					next++
+				}
+			})
+			b.Run("updates-page", func(b *testing.B) {
+				for range b.N {
+					if es, _, err := db.Updates(ctx, u.ID, store.UpdateCursor{}, 50); err != nil || len(es) == 0 {
+						b.Fatalf("updates: %d, %v", len(es), err)
+					}
+				}
+			})
+			// A site moves one chapter of every running manga to a new URL;
+			// the read ones carry state over, which checks every table that
+			// can reference the old chapter.
+			moved := 0
+			b.Run("sync-moved-one-active", func(b *testing.B) {
+				for range b.N {
+					moved++
+					for _, m := range all[:min(active, n)] {
+						l := list(m, next-1)
+						l[0].URL = fmt.Sprintf("%s/0-moved-%d", m.URL, moved)
+						res, err := db.SyncChapters(ctx, m.ID, l)
+						if err != nil || res.Transferred != 1 {
+							b.Fatalf("sync: %+v, %v", res, err)
+						}
+					}
+				}
+			})
+			// While a long read (an export, a backup) holds a snapshot,
+			// checkpoints cannot get past it and the WAL keeps every write.
+			b.Run("wal-under-reader", func(b *testing.B) {
+				path := filepath.Join(dir, "shiki.db")
+				reader, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?_pragma=query_only(1)")
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer reader.Close()
+				walSize := func() int64 {
+					fi, err := os.Stat(path + "-wal")
+					if err != nil {
+						b.Fatal(err)
+					}
+					return fi.Size()
+				}
+				for range b.N {
+					tx, err := reader.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+					if err != nil {
+						b.Fatal(err)
+					}
+					var c int
+					if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM chapter`).Scan(&c); err != nil {
+						b.Fatal(err)
+					}
+					before := walSize()
+					for range 10 {
+						for _, m := range all[:min(active, n)] {
+							if _, err := db.SyncChapters(ctx, m.ID, list(m, next)); err != nil {
+								b.Fatal(err)
+							}
+						}
+						next++
+					}
+					held := walSize()
+					tx.Rollback()
+					for _, m := range all[:min(active, n)] {
+						if _, err := db.SyncChapters(ctx, m.ID, list(m, next)); err != nil {
+							b.Fatal(err)
+						}
+					}
+					next++
+					fmt.Fprintf(os.Stderr, "wal with %d manga: %d KiB, %d KiB after 10 rounds under a reader, %d KiB after it ends and one more round\n",
+						n, before>>10, held>>10, walSize()>>10)
 				}
 			})
 		})

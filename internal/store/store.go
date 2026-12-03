@@ -74,6 +74,9 @@ func (db *DB) Close() error {
 
 const busyTimeout = 10 * time.Second
 
+// walSizeLimit is what the WAL file is cut back to when it starts over.
+const walSizeLimit = 64 << 20
+
 func dsn(path string, readOnly bool) string {
 	q := url.Values{}
 	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", busyTimeout.Milliseconds()))
@@ -82,6 +85,10 @@ func dsn(path string, readOnly bool) string {
 		q.Add("_pragma", "query_only(1)")
 	} else {
 		q.Add("_pragma", "synchronous(NORMAL)")
+		// A long read (an export, a backup) keeps checkpoints from getting
+		// past it, so the WAL takes every write meanwhile; once it is reused
+		// from the start, cut the file back rather than keep the peak.
+		q.Add("_pragma", fmt.Sprintf("journal_size_limit(%d)", walSizeLimit))
 		// Take the write lock when a transaction begins. A deferred
 		// transaction that reads first and then writes cannot wait for
 		// another process's writer: SQLite fails the upgrade with BUSY at

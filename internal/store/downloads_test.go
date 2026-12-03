@@ -302,8 +302,10 @@ func TestDownloadRetryMigration(t *testing.T) {
 	if err := f.db.w.QueryRowContext(ctx, `SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&path); err != nil {
 		t.Fatal(err)
 	}
-	// Back to the schema before the migration.
-	for _, q := range []string{`ALTER TABLE download DROP COLUMN retry_at`, `DELETE FROM schema_migrations WHERE version = 21`} {
+	// Back to the schema before the migration, undoing the later ones too:
+	// migrations run from the highest version applied.
+	for _, q := range []string{`DROP INDEX chapter_state_chapter`, `DROP INDEX read_event_by_chapter`, `DROP INDEX user_meta_target`,
+		`ALTER TABLE download DROP COLUMN retry_at`, `DELETE FROM schema_migrations WHERE version >= 21`} {
 		if _, err := f.db.w.ExecContext(ctx, q); err != nil {
 			t.Fatal(err)
 		}
