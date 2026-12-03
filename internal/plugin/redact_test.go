@@ -58,3 +58,22 @@ func TestRedactURL(t *testing.T) {
 		}
 	}
 }
+
+func TestRedactSecrets(t *testing.T) {
+	for _, tc := range []struct {
+		msg     string
+		secrets []string
+		want    string
+	}{
+		{"password fictional-pass refused", []string{"fictional-pass"}, "password *** refused"},
+		{"token abc and abcdef", []string{"abc", "abcdef"}, "token *** and ***"},
+		// A secret holding a URL delimiter keeps it, so the query is still cut.
+		{"GET https://site.test/image?token=private failed", []string{"?token="}, "GET https://site.test/image failed"},
+		{"GET https://fictional:pw@site.test/a failed", []string{"fictional:pw"}, "GET https://site.test/a failed"},
+		{"secret ?? refused", []string{"??"}, "secret *** refused"},
+	} {
+		if got := redactURLs(redactSecrets(tc.msg, tc.secrets)); got != tc.want {
+			t.Errorf("%q with %q = %q, want %q", tc.msg, tc.secrets, got, tc.want)
+		}
+	}
+}

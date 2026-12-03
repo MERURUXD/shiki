@@ -733,11 +733,13 @@ type callState struct {
 // do runs one call. Prefs travel inside the request and are never logged.
 func (p *Plugin) do(ctx context.Context, c call, out any) error {
 	st := &callState{p: p}
+	var secrets []string
 	if c.Source != "" {
 		if st.src = p.sources[c.Source]; st.src == nil {
 			return fmt.Errorf("%w: plugin %s has no source %q", ErrUnknownSource, p.man.ID, c.Source)
 		}
 		c.Prefs = effectivePrefs(st.src.info, c.Prefs)
+		secrets = c.secrets(st.src.info)
 		if c.Method == "login" {
 			st.src = st.src.withOwnCookies()
 		}
@@ -761,7 +763,7 @@ func (p *Plugin) do(ctx context.Context, c call, out any) error {
 		if ctx.Err() != nil {
 			return &Error{Plugin: p.man.ID, Code: "timeout", Message: c.Method + " did not finish in time", Err: ctx.Err()}
 		}
-		p.rt.log.Warn("plugin crashed", "plugin", p.man.ID, "method", c.Method, "err", err, "stderr", in.stderr.String())
+		p.rt.log.Warn("plugin crashed", "plugin", p.man.ID, "method", c.Method, "err", err, "stderr", redactSecrets(in.stderr.String(), secrets))
 		return &Error{Plugin: p.man.ID, Code: "crashed", Message: c.Method + " crashed", Err: err}
 	}
 	var rep struct {
@@ -772,7 +774,7 @@ func (p *Plugin) do(ctx context.Context, c call, out any) error {
 		return fmt.Errorf("plugin %s: bad reply: %w", p.man.ID, err)
 	}
 	if rep.Error != nil {
-		return &Error{Plugin: p.man.ID, Code: rep.Error.Code, Message: redactURLs(rep.Error.Message)}
+		return &Error{Plugin: p.man.ID, Code: rep.Error.Code, Message: redactURLs(redactSecrets(rep.Error.Message, secrets))}
 	}
 	if err := json.Unmarshal(rep.Result, out); err != nil {
 		return fmt.Errorf("plugin %s: bad %s result: %w", p.man.ID, c.Method, err)

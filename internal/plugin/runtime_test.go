@@ -116,6 +116,21 @@ func TestErrorURLsRedacted(t *testing.T) {
 	}
 }
 
+// TestErrorSecretsRedacted checks that a refusal echoing the password of the
+// login form or a stored token reaches Shiki without them.
+func TestErrorSecretsRedacted(t *testing.T) {
+	site := http.NewServeMux()
+	site.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"error":"password fictional-pass and token fictional-token refused for alice"}`)
+	})
+	p := load(t, newRuntime(t, plugin.Config{Transport: plugintest.Site(t, site)}), nil)
+	_, err := p.Login(context.Background(), "fiction", map[string]string{"token": "fictional-token"},
+		map[string]string{"user": "alice", "password": "fictional-pass"})
+	if err == nil || err.Error() != "plugin fiction: login refused: password *** and token *** refused for alice" {
+		t.Fatalf("login refused = %v", err)
+	}
+}
+
 // TestPluginLogin checks that a login keeps only secret preferences.
 func TestPluginLogin(t *testing.T) {
 	ctx := context.Background()

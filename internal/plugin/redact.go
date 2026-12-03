@@ -1,7 +1,9 @@
 package plugin
 
 import (
+	"cmp"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -55,3 +57,39 @@ func redactURL(s string) string {
 		}
 	}
 }
+
+// secrets lists the secret values a call hands the plugin: stored secret
+// preferences and the secret fields of a login form. A plugin or its site
+// may echo them back in an error, which must not carry them on.
+func (c call) secrets(s SourceInfo) []string {
+	var out []string
+	add := func(fields []Field, values map[string]string) {
+		for _, f := range ValueFields(fields) {
+			if v := values[f.Key]; f.Type == FieldSecret && v != "" {
+				out = append(out, v)
+			}
+		}
+	}
+	add(s.Preferences, c.Prefs)
+	add(s.Login, c.Form)
+	return out
+}
+
+// redactSecrets masks every occurrence of the given values in msg, longest
+// first so a secret containing another is masked whole. It runs before
+// redactURLs and keeps the URL delimiters a secret holds, so a secret such
+// as "?token=" cannot hide the query that follows it from redactURLs.
+func redactSecrets(msg string, secrets []string) string {
+	secrets = slices.SortedFunc(slices.Values(secrets), func(a, b string) int { return cmp.Compare(len(b), len(a)) })
+	for _, v := range secrets {
+		mask := urlText.ReplaceAllString(v, "***")
+		if mask == v {
+			mask = "***"
+		}
+		msg = strings.ReplaceAll(msg, v, mask)
+	}
+	return msg
+}
+
+// urlText is what redactURLs does not cut at.
+var urlText = regexp.MustCompile(`[^?#/@]+`)
