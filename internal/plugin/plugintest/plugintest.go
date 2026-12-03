@@ -45,9 +45,16 @@ func Build(t testing.TB, dir string, vars map[string]string) []byte {
 		return b
 	}
 	out := filepath.Join(t.TempDir(), "plugin.wasm")
-	cmd := exec.Command("go", "build", "-buildmode=c-shared", "-trimpath", "-ldflags=-s "+strings.Join(ld, " "), "-o", out, ".")
+	goTool := "go"
+	if root := runtime.GOROOT(); root != "" {
+		goTool = filepath.Join(root, "bin", goTool)
+		if runtime.GOOS == "windows" {
+			goTool += ".exe"
+		}
+	}
+	cmd := exec.Command(goTool, "build", "-buildmode=c-shared", "-trimpath", "-ldflags=-s "+strings.Join(ld, " "), "-o", out, ".")
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0", "GOPROXY=off", "GOFLAGS=-mod=mod", "GOWORK=off")
+	cmd.Env = append(cmd.Environ(), "GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0", "GOPROXY=off", "GOTOOLCHAIN=local", "GOFLAGS=-mod=mod", "GOWORK=off")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
