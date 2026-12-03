@@ -1,0 +1,56 @@
+package plugin
+
+import "testing"
+
+func TestRedactURLs(t *testing.T) {
+	for in, want := range map[string]string{
+		"HTTP 403 from https://api.site.test/chapter/1?token=abc&sign=x":                       "HTTP 403 from https://api.site.test/chapter/1",
+		`Get "https://user:pass@img.site.test/a.jpg?e=1#frag": dial tcp: refused`:              `Get "https://img.site.test/a.jpg": dial tcp: refused`,
+		"decode http://h.test?x=1: unexpected end; then ftp://u@f.test/p#a done":               "decode http://h.test unexpected end; then ftp://f.test/p done",
+		"用户权限不足，请提升用户等级":                                                                       "用户权限不足，请提升用户等级",
+		"see https://site.test/a/b.":                                                           "see https://site.test/a/b.",
+		"<https://site.test/x?k=v>":                                                            "<https://site.test/x>",
+		"https://a.test/x,https://user:pass@b.test/y and http://c.test/?n=https://u:p@d.test/": "https://a.test/x,https://b.test/y and http://c.test/",
+		"https://@site.test/?a=b":                                                              "https://site.test/",
+		// Relative and protocol-relative URLs.
+		"GET /image?token=secret failed":                   "GET /image failed",
+		"fetch //user:pass@host.test/image: refused":       "fetch //host.test/image: refused",
+		`page "/img/1.webp#sig", url=/a?b, (/c?d)`:         `page "/img/1.webp", url=/a (/c`,
+		"/first?x then a/b?c and 1/2? or why?":             "/first then a/b and 1/2? or why?",
+		`invalid URL "http:opaque?token=secret"`:           `invalid URL "http:opaque"`,
+		"mailto:user@example.test?token=secret, issue #12": "mailto:user@example.test issue ",
+		"urn:x:y#frag":                                      "urn:x:y",
+		"//u:p@a.test/x,//v:q@b.test/y":                     "//a.test/x,//b.test/y",
+		"https://site.test/user's?token=secret":             "https://site.test/user's",
+		"https://o'neil:pw@site.test/a":                     "https://site.test/a",
+		"'https://site.test/a?k=v' and 'https://s.test/b'.": "'https://site.test/a and 'https://s.test/b'.",
+		"comment // nothing here":                           "comment // nothing here",
+		// Whatever follows a cut goes with it, punctuation included.
+		"GET image?token=secret failed":         "GET image failed",
+		"redirected to ?token=secret":           "redirected to ",
+		"https://h.test/x?token=abc!!! retry":   "https://h.test/x retry",
+		"x?token=') then":                       "x then",
+		"[why?](https://h.test/x?token=secret)": "[why",
+		"https://h.test/x?!!! then":             "https://h.test/x then",
+		"what?! and x#":                         "what and x",
+	} {
+		if got := redactURLs(in); got != want {
+			t.Errorf("redactURLs(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestRedactURL(t *testing.T) {
+	for in, want := range map[string]string{
+		"/image?token=secret#x":          "/image",
+		"img/1.webp":                     "img/1.webp",
+		"img/1.webp?sig=s":               "img/1.webp",
+		"ftp://u:p@h.test/a?b":           "ftp://h.test/a",
+		"//u:p@h.test/a":                 "//h.test/a",
+		"data:image/png;base64,AAAA?x=1": "data:image/png;base64,AAAA",
+	} {
+		if got := redactURL(in); got != want {
+			t.Errorf("redactURL(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

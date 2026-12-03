@@ -94,6 +94,28 @@ func load(t *testing.T, rt *plugin.Runtime, vars map[string]string) *plugin.Plug
 	return p
 }
 
+// TestErrorURLsRedacted checks that a site's refusal reaches Shiki without
+// the query of the URL it refused, where sites put tokens and signatures.
+func TestErrorURLsRedacted(t *testing.T) {
+	site := http.NewServeMux()
+	site.HandleFunc("GET /search", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "no", http.StatusForbidden)
+	})
+	p := load(t, newRuntime(t, plugin.Config{Transport: plugintest.Site(t, site)}), nil)
+	_, err := p.Search(context.Background(), "fiction", nil, plugin.SearchQuery{Query: "fictional-secret", Page: 1})
+	if err == nil || !strings.Contains(err.Error(), "HTTP 403 from https://api.fiction.test/search") || strings.Contains(err.Error(), "fictional-secret") {
+		t.Fatalf("search refused = %v", err)
+	}
+	// A page URL Shiki refuses is reported without its query either.
+	site.HandleFunc("GET /chapter/9", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"images":["/img/1.webp?token=fictional-secret"]}`)
+	})
+	_, err = p.Pages(context.Background(), "fiction", nil, "/c/9")
+	if err == nil || !strings.Contains(err.Error(), `page URL "/img/1.webp"`) || strings.Contains(err.Error(), "fictional-secret") {
+		t.Fatalf("relative page URL = %v", err)
+	}
+}
+
 // TestPluginLogin checks that a login keeps only secret preferences.
 func TestPluginLogin(t *testing.T) {
 	ctx := context.Background()

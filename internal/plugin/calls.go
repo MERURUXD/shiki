@@ -66,7 +66,8 @@ func (p *Plugin) Pages(ctx context.Context, source string, prefs map[string]stri
 	}
 	for _, pg := range out {
 		if u, err := url.Parse(pg.URL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return nil, p.invalid(fmt.Sprintf("page URL %q", pg.URL))
+			bad := redactURL(pg.URL) // whole, so a path without a leading slash is redacted too
+			return nil, p.invalid(fmt.Sprintf("page URL %q", bad))
 		}
 		if err := ValidHeaders(pg.Headers); err != nil {
 			return nil, p.invalid("page " + err.Error())
@@ -116,5 +117,5 @@ func (p *Plugin) checkManga(m Manga) error {
 }
 
 func (p *Plugin) invalid(what string) error {
-	return &Error{Plugin: p.man.ID, Code: "failed", Message: "invalid result: " + what}
+	return &Error{Plugin: p.man.ID, Code: "failed", Message: redactURLs("invalid result: " + what)}
 }

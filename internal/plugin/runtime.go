@@ -89,7 +89,8 @@ var ErrUnsupported = errors.New("plugin: unsupported")
 
 // Error is a failed plugin call: one the plugin reported (codes
 // unsupported, http, failed, panic), or one the host saw (timeout, crashed).
-// Message is safe to show; Err holds the host-side cause.
+// Message is safe to show: URLs in it keep no query, fragment or user
+// info. Err holds the host-side cause.
 type Error struct {
 	Plugin  string
 	Code    string
@@ -771,7 +772,7 @@ func (p *Plugin) do(ctx context.Context, c call, out any) error {
 		return fmt.Errorf("plugin %s: bad reply: %w", p.man.ID, err)
 	}
 	if rep.Error != nil {
-		return &Error{Plugin: p.man.ID, Code: rep.Error.Code, Message: rep.Error.Message}
+		return &Error{Plugin: p.man.ID, Code: rep.Error.Code, Message: redactURLs(rep.Error.Message)}
 	}
 	if err := json.Unmarshal(rep.Result, out); err != nil {
 		return fmt.Errorf("plugin %s: bad %s result: %w", p.man.ID, c.Method, err)
