@@ -33,6 +33,10 @@ func TestRedactURLs(t *testing.T) {
 		"[why?](https://h.test/x?token=secret)": "[why",
 		"https://h.test/x?!!! then":             "https://h.test/x then",
 		"what?! and x#":                         "what and x",
+		// Unspaced text is one word, so a site message loses what follows
+		// an ASCII mark; a full-width "？" or "＃" is no delimiter.
+		"第#3话不存在，请稍后重试": "第",
+		"用户不存在？请检查账号":   "用户不存在？请检查账号",
 	} {
 		if got := redactURLs(in); got != want {
 			t.Errorf("redactURLs(%q) = %q, want %q", in, got, want)
