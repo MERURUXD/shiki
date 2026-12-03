@@ -24,13 +24,17 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // ErrMiss reports a key the cache does not hold.
 var ErrMiss = errors.New("not cached")
 
 const (
-	magic = "shiki-image-1"
+	magic          = "shiki-image-1"
+	maxContentType = 4 << 10
+	// Leave room for the magic, ETag, length, and delimiters.
+	maxEntryHeader = maxContentType + 128
 	// touchAfter limits how often a hit rewrites the file's mtime.
 	touchAfter = 10 * time.Minute
 )
@@ -54,7 +58,14 @@ func (im *Image) Close() error {
 
 // FromBytes wraps image bytes that are already in memory.
 func FromBytes(contentType string, data []byte, at time.Time) *Image {
-	return &Image{ContentType: contentType, ETag: ETag(data), ModTime: at, Size: int64(len(data)), Body: bytes.NewReader(data)}
+	return &Image{ContentType: boundedContentType(contentType), ETag: ETag(data), ModTime: at, Size: int64(len(data)), Body: bytes.NewReader(data)}
+}
+
+func boundedContentType(contentType string) string {
+	if len(contentType) > maxContentType {
+		return "application/octet-stream"
+	}
+	return contentType
 }
 
 // ETag is the strong entity tag of image bytes.
@@ -134,7 +145,7 @@ func readEntry(f *os.File) (*Image, error) {
 	if err != nil {
 		return nil, err
 	}
-	line, err := bufio.NewReaderSize(io.LimitReader(f, 512), 512).ReadString('\n')
+	line, err := bufio.NewReaderSize(io.LimitReader(f, maxEntryHeader), 512).ReadString('\n')
 	if err != nil {
 		return nil, fmt.Errorf("bad header: %w", err)
 	}
@@ -147,21 +158,21 @@ func readEntry(f *os.File) (*Image, error) {
 	if err != nil || head+n != info.Size() {
 		return nil, errors.New("truncated entry")
 	}
-	return &Image{ContentType: fields[1], ETag: fields[2], ModTime: info.ModTime(), Size: n,
+	return &Image{ContentType: boundedContentType(fields[1]), ETag: fields[2], ModTime: info.ModTime(), Size: n,
 		Body: io.NewSectionReader(f, head, n), closer: f}, nil
 }
 
 // Put stores data under key. On Windows a file being served cannot be
 // replaced; Put then fails and the old entry stays.
 func (c *Cache) Put(key, contentType string, data []byte) error {
-	if strings.ContainsAny(contentType, " \t\r\n") || contentType == "" {
+	if contentType == "" || strings.ContainsFunc(contentType, unicode.IsSpace) {
 		return fmt.Errorf("invalid content type %q", contentType)
 	}
 	p := c.path(key)
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
-	header := fmt.Sprintf("%s %s %s %d\n", magic, contentType, ETag(data), len(data))
+	header := fmt.Sprintf("%s %s %s %d\n", magic, boundedContentType(contentType), ETag(data), len(data))
 	tmp, err := os.CreateTemp(filepath.Dir(p), ".tmp-*")
 	if err != nil {
 		return err

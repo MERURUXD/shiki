@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -56,6 +57,86 @@ func TestPutGet(t *testing.T) {
 	}
 	if err := c.Put("b", "bad type", data); err == nil {
 		t.Fatal("content type with a space")
+	}
+}
+
+func TestLongContentTypeSurvivesCache(t *testing.T) {
+	for _, tc := range []struct {
+		name, declared, want string
+	}{
+		{"long", "image/" + strings.Repeat("x", 600), "image/" + strings.Repeat("x", 600)},
+		{"oversized", "image/" + strings.Repeat("x", 5000), "application/octet-stream"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			c, err := Open(dir, 1<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := []byte{0, 1, 2, 3}
+			fresh := FromBytes(tc.declared, data, time.Now())
+			if err := c.Put("cover", tc.declared, data); err != nil {
+				t.Fatal(err)
+			}
+			cached, body := read(t, c, "cover")
+			if fresh.ContentType != tc.want || cached.ContentType != tc.want {
+				t.Fatalf("Content-Type mismatch: fresh length %d, cached length %d, want type of length %d",
+					len(fresh.ContentType), len(cached.ContentType), len(tc.want))
+			}
+			if cached.ETag != fresh.ETag || cached.Size != fresh.Size || !bytes.Equal(body, data) {
+				t.Fatal("cache changed the ETag, size, or body")
+			}
+			c, err = Open(dir, 1<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cached, body = read(t, c, "cover")
+			if cached.ContentType != tc.want || cached.ETag != fresh.ETag || !bytes.Equal(body, data) {
+				t.Fatal("reopened cache changed the Content-Type, ETag, or body")
+			}
+		})
+	}
+}
+
+func TestLegacyContentTypeHeaders(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte{0, 1, 2, 3}
+	longType := "image/" + strings.Repeat("a", 600)
+	for key, contentType := range map[string]string{"long": longType, "oversized": "image/" + strings.Repeat("a", 5000)} {
+		p := c.path(key)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		entry := fmt.Appendf(nil, "shiki-image-1 %s %s %d\n", contentType, ETag(data), len(data))
+		if err := os.WriteFile(p, append(entry, data...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err = Open(dir, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if im, got := read(t, c, "long"); im.ContentType != longType || !bytes.Equal(got, data) {
+		t.Fatal("legacy long entry changed")
+	}
+	if im, err := c.Get("oversized"); !errors.Is(err, ErrMiss) {
+		if im != nil {
+			im.Close()
+		}
+		t.Fatalf("oversized legacy header: %v", err)
+	}
+	if c.Has("oversized") {
+		t.Fatal("unreadable legacy entry was kept")
+	}
+	if err := c.Put("oversized", "image/"+strings.Repeat("a", 5000), data); err != nil {
+		t.Fatal(err)
+	}
+	if im, got := read(t, c, "oversized"); im.ContentType != "application/octet-stream" || !bytes.Equal(got, data) {
+		t.Fatal("replacement did not survive")
 	}
 }
 
