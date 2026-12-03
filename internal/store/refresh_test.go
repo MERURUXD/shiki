@@ -255,6 +255,40 @@ func TestMergeCoversEveryReference(t *testing.T) {
 			t.Errorf("%s references %s: handle it in merge.go and list it here", from, to)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ids kept without a foreign key, which the query above cannot see.
+	unlinked := map[string]string{
+		"user_meta.target_id":           "a manga, chapter or category by scope; merge.go moves chapter meta",
+		"source_alias.mihon_id":         "a Mihon source, not a row",
+		"mihon_source_residue.mihon_id": "a Mihon source, not a row",
+		"track.remote_id":               "the tracker's entry",
+		"track.library_id":              "the tracker's list entry",
+		"instance.id":                   "this database's own id",
+		"user_id_floor.id":              "the largest user id ever given",
+		"catalog_id_floor.id":           "the largest catalog id ever given",
+	}
+	cols, err := db.r.Query(`SELECT m.name, c.name FROM sqlite_master m, pragma_table_info(m.name) c
+		WHERE m.type = 'table' AND (c.name LIKE '%\_id' ESCAPE '\' OR c.name = 'id') AND NOT (c.name = 'id' AND c.pk = 1)
+		AND NOT EXISTS (SELECT 1 FROM pragma_foreign_key_list(m.name) f WHERE f."from" = c.name)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cols.Close()
+	for cols.Next() {
+		var table, col string
+		if err := cols.Scan(&table, &col); err != nil {
+			t.Fatal(err)
+		}
+		if unlinked[table+"."+col] == "" {
+			t.Errorf("%s.%s holds an id without a foreign key: if it names a chapter or manga, handle it in merge.go; list it here", table, col)
+		}
+	}
+	if err := cols.Err(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // TestSyncReportsNews: New holds the added chapters that are news, oldest

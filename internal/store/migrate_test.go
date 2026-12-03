@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -302,5 +304,54 @@ func TestMigrateRepeatsWithScanlatorVersions(t *testing.T) {
 	}
 	if old, _ := f.db.ChapterStates(ctx, f.alice, f.manga); !old[f.chapters[0]].LastReadAt.IsZero() || !old[f.chapters[0]].Read {
 		t.Fatalf("old state = %+v", old[f.chapters[0]])
+	}
+}
+
+// TestMigrateFailingLateChangesNothing: a migration that fails after
+// copying states and the library entry leaves both manga as they were.
+func TestMigrateFailingLateChangesNothing(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	f.db.SyncChapters(ctx, f.manga, []model.ChapterInfo{{URL: "fiction/1", Name: "1", Number: 1}})
+	old := chaptersByURL(t, f.db, f.manga)
+	if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{old["fiction/1"].ID}, StatePatch{Read: ptr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.AddToLibrary(ctx, f.alice, f.manga); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := f.db.CreateCategory(ctx, f.alice, "追更")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetMangaCategories(ctx, f.alice, f.manga, []model.CategoryID{cat.ID}); err != nil {
+		t.Fatal(err)
+	}
+	src, _ := f.db.UpsertSource(ctx, model.Source{Key: "other", Kind: model.SourcePlugin, Name: "Other"})
+	ms, _ := f.db.AddBrowsedManga(ctx, src, []model.MangaInfo{{URL: "/o", Title: "Fiction"}})
+	f.db.SyncChapters(ctx, ms[0].ID, []model.ChapterInfo{{URL: "o/1", Name: "1", Number: 1}})
+
+	// The writer is a single connection, so a temporary trigger on it
+	// sees the migration's writes.
+	if _, err := f.db.w.ExecContext(ctx, `CREATE TEMP TRIGGER fail_late BEFORE INSERT ON category_manga
+		BEGIN SELECT RAISE(ABORT, 'injected'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.MigrateManga(ctx, f.alice, f.manga, ms[0].ID, true); err == nil || !strings.Contains(err.Error(), "injected") {
+		t.Fatalf("migrate = %v, want the injected failure", err)
+	}
+	if _, err := f.db.w.ExecContext(ctx, `DROP TRIGGER temp.fail_late`); err != nil {
+		t.Fatal(err)
+	}
+
+	if st, _ := f.db.ChapterStates(ctx, f.alice, ms[0].ID); len(st) != 0 {
+		t.Fatalf("target states = %+v", st)
+	}
+	if st, _ := f.db.ChapterStates(ctx, f.alice, f.manga); !st[old["fiction/1"].ID].Read {
+		t.Fatalf("old states = %+v", st)
+	}
+	lib, _ := f.db.Library(ctx, f.alice)
+	if len(lib) != 1 || lib[0].MangaID != f.manga || !slices.Equal(lib[0].Categories, []model.CategoryID{cat.ID}) {
+		t.Fatalf("library = %+v", lib)
 	}
 }

@@ -87,7 +87,7 @@ func TestConcurrentWritesAndReads(t *testing.T) {
 	for i := range 16 {
 		wg.Go(func() {
 			uid := []model.UserID{f.alice, f.bob}[i%2]
-			if err := f.db.PatchChapterStates(ctx, uid, f.chapters, StatePatch{LastPage: ptr(i)}); err != nil {
+			if err := f.db.PatchChapterStates(ctx, uid, f.chapters, StatePatch{LastPage: ptr(i + 1)}); err != nil {
 				errs <- err
 			}
 			if _, err := f.db.ChapterStates(ctx, uid, f.manga); err != nil {
@@ -103,8 +103,11 @@ func TestConcurrentWritesAndReads(t *testing.T) {
 	if err := <-errs; err != nil {
 		t.Fatal(err)
 	}
-	got, _ := f.db.ChapterStates(ctx, f.alice, f.manga)
-	if len(got) != 2 || !slices.Contains([]int{0, 2, 4, 6, 8, 10, 12, 14}, got[f.chapters[0]].LastPage) {
-		t.Fatalf("alice's states = %+v", got)
+	// Alice wrote odd pages and bob even ones; none is the unset 0.
+	for uid, wrote := range map[model.UserID][]int{f.alice: {1, 3, 5, 7, 9, 11, 13, 15}, f.bob: {2, 4, 6, 8, 10, 12, 14, 16}} {
+		got, _ := f.db.ChapterStates(ctx, uid, f.manga)
+		if len(got) != 2 || !slices.Contains(wrote, got[f.chapters[0]].LastPage) || got[f.chapters[0]].LastPage != got[f.chapters[1]].LastPage {
+			t.Fatalf("user %d's states = %+v", uid, got)
+		}
 	}
 }

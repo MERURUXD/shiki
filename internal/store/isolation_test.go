@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -83,8 +84,20 @@ func TestCategoriesAreIsolated(t *testing.T) {
 		t.Fatalf("bob cannot reuse a name alice uses: %v", err)
 	}
 
+	// Bob's own link must survive his refused change, which replaces the
+	// manga's categories only if every one is his.
+	mine, err := f.db.CreateCategory(ctx, f.bob, "我的")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetMangaCategories(ctx, f.bob, f.manga, []model.CategoryID{mine.ID}); err != nil {
+		t.Fatal(err)
+	}
 	if err := f.db.SetMangaCategories(ctx, f.bob, f.manga, []model.CategoryID{fav.ID}); !errors.Is(err, model.ErrNotFound) {
 		t.Fatalf("bob linking alice's category = %v, want ErrNotFound", err)
+	}
+	if lib, _ := f.db.Library(ctx, f.bob); len(lib) != 1 || !slices.Equal(lib[0].Categories, []model.CategoryID{mine.ID}) {
+		t.Fatalf("bob's library after the refused change = %+v", lib)
 	}
 	if err := f.db.DeleteCategory(ctx, f.bob, fav.ID); !errors.Is(err, model.ErrNotFound) {
 		t.Fatalf("bob deleting alice's category = %v, want ErrNotFound", err)
