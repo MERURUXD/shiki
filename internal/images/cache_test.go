@@ -163,6 +163,35 @@ func TestDamagedEntriesAreMisses(t *testing.T) {
 	}
 }
 
+func TestDamagedEntryCleanupKeepsReplacement(t *testing.T) {
+	// Keep the previous file at a different path so the same replacement
+	// state can be tested on filesystems that refuse to rename open files.
+	previous := filepath.Join(t.TempDir(), "previous")
+	if err := os.WriteFile(previous, []byte("damaged"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	damaged, err := os.Open(previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer damaged.Close()
+	c, err := Open(t.TempDir(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Put("cover", "image/png", []byte("replacement")); err != nil {
+		t.Fatal(err)
+	}
+	size := c.Size()
+	c.remove(c.path("cover"), damaged)
+	if _, err := damaged.Read(make([]byte, 1)); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("read after cleanup = %v, want a closed file", err)
+	}
+	if _, got := read(t, c, "cover"); string(got) != "replacement" || c.Size() != size {
+		t.Fatalf("replacement = %q, cache size = %d, want %d", got, c.Size(), size)
+	}
+}
+
 func TestEvictionDropsLeastRecentlyUsed(t *testing.T) {
 	dir := t.TempDir()
 	img := bytes.Repeat([]byte{1}, 1000)
@@ -213,6 +242,53 @@ func TestEvictionDropsLeastRecentlyUsed(t *testing.T) {
 	}
 	if _, err := os.Stat(again.path("newest")); err != nil {
 		t.Fatal("lowering the cap dropped the newest entry")
+	}
+}
+
+func TestEvictionAccountsForConcurrentWrites(t *testing.T) {
+	dir := t.TempDir()
+	const max = 64 << 10
+	c, err := Open(dir, max)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := bytes.Repeat([]byte{1}, 480)
+	for i := range 80 {
+		if err := c.Put(fmt.Sprintf("old-%d", i), "image/webp", data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for worker := range 8 {
+		wg.Go(func() {
+			<-start
+			for i := range 16 {
+				key := fmt.Sprintf("new-%d-%d", worker, i)
+				if err := c.Put(key, "image/webp", data); err != nil {
+					t.Errorf("put %s: %v", key, err)
+					return
+				}
+				if i%2 == 0 {
+					c.Delete(key)
+				}
+			}
+		})
+	}
+	const loweredMax = max / 2
+	wg.Go(func() {
+		<-start
+		c.SetMax(loweredMax)
+	})
+	close(start)
+	wg.Wait()
+
+	reopened, err := Open(dir, loweredMax)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, onDisk := c.Size(), reopened.Size(); got != onDisk || onDisk > loweredMax {
+		t.Fatalf("cache reports %d bytes, disk contains %d, cap %d", got, onDisk, loweredMax)
 	}
 }
 
@@ -429,24 +505,3 @@ func TestFlightStopped(t *testing.T) {
 
 // TestCapLoweredDuringEvictionIsMet: an eviction already under way may aim
 // at the old cap, so a lower one set meanwhile gets another pass.
-func TestCapLoweredDuringEvictionIsMet(t *testing.T) {
-	c, _ := Open(t.TempDir(), 10000)
-	for i := range 5 {
-		if err := c.Put(fmt.Sprint(i), "image/webp", bytes.Repeat([]byte{1}, 1000)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	c.mu.Lock()
-	c.evicting = true // as if a Put were evicting right now
-	c.mu.Unlock()
-	c.SetMax(2000)
-	c.evict() // that eviction going on
-	if c.Size() > 2000 {
-		t.Fatalf("size %d after the cap dropped to 2000", c.Size())
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.evicting || c.lowered {
-		t.Fatal("eviction state left set")
-	}
-}

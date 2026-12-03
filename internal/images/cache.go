@@ -77,14 +77,11 @@ func ETag(data []byte) string {
 // Cache is a size-capped image cache in one directory.
 type Cache struct {
 	dir string
-	max int64
 
-	mu       sync.Mutex
-	size     int64
-	evicting bool
-	// lowered says the cap dropped during an eviction, which may have
-	// aimed at the old one, so another pass is due.
-	lowered bool
+	// Serialize changes to entry files with size updates and eviction scans.
+	mu   sync.Mutex
+	max  int64
+	size int64
 }
 
 // Open opens or creates the cache in dir, holding at most max bytes.
@@ -126,12 +123,16 @@ func (c *Cache) Get(key string) (*Image, error) {
 	if err != nil {
 		return nil, err
 	}
-	im, err := readEntry(f)
+	info, err := f.Stat()
 	if err != nil {
 		f.Close()
+		return nil, err
+	}
+	im, err := readEntry(f, info)
+	if err != nil {
 		// A torn or foreign file is worth nothing; drop it so the next
-		// fetch can replace it.
-		c.remove(p)
+		// fetch can replace it. A concurrent put may have already done so.
+		c.remove(p, f)
 		return nil, ErrMiss
 	}
 	if now := time.Now(); now.Sub(im.ModTime) > touchAfter {
@@ -140,11 +141,7 @@ func (c *Cache) Get(key string) (*Image, error) {
 	return im, nil
 }
 
-func readEntry(f *os.File) (*Image, error) {
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
+func readEntry(f *os.File, info fs.FileInfo) (*Image, error) {
 	line, err := bufio.NewReaderSize(io.LimitReader(f, maxEntryHeader), 512).ReadString('\n')
 	if err != nil {
 		return nil, fmt.Errorf("bad header: %w", err)
@@ -191,27 +188,22 @@ func (c *Cache) Put(key, contentType string, data []byte) error {
 		now := time.Now()
 		err = os.Chtimes(tmp.Name(), now, now)
 	}
-	var old int64
-	if info, serr := os.Stat(p); serr == nil {
-		old = info.Size()
-	}
-	if err == nil {
-		err = os.Rename(tmp.Name(), p)
-	}
 	if err != nil {
 		os.Remove(tmp.Name())
 		return err
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	var old int64
+	if info, err := os.Stat(p); err == nil {
+		old = info.Size()
+	}
+	if err := os.Rename(tmp.Name(), p); err != nil {
+		os.Remove(tmp.Name())
+		return err
+	}
 	c.size += int64(len(header)+len(data)) - old
-	over := c.size > c.max && !c.evicting
-	if over {
-		c.evicting = true
-	}
-	c.mu.Unlock()
-	if over {
-		c.evict()
-	}
+	c.evictIfOverCap()
 	return nil
 }
 
@@ -222,17 +214,24 @@ func (c *Cache) Has(key string) bool {
 }
 
 // Delete drops key's entry if it can.
-func (c *Cache) Delete(key string) { c.remove(c.path(key)) }
+func (c *Cache) Delete(key string) { c.remove(c.path(key), nil) }
 
-func (c *Cache) remove(p string) {
+func (c *Cache) remove(p string, damaged *os.File) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	info, err := os.Stat(p)
-	if err != nil {
-		return
+	if damaged != nil {
+		// Keep the identity pinned until the comparison, then close the
+		// handle before removing the file so this also works on Windows.
+		original, statErr := damaged.Stat()
+		same := err == nil && statErr == nil && os.SameFile(original, info)
+		damaged.Close()
+		if !same {
+			return
+		}
 	}
-	if os.Remove(p) == nil {
-		c.mu.Lock()
+	if err == nil && os.Remove(p) == nil {
 		c.size -= info.Size()
-		c.mu.Unlock()
 	}
 }
 
@@ -240,18 +239,9 @@ func (c *Cache) remove(p string) {
 // it.
 func (c *Cache) SetMax(max int64) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.max = max
-	if c.evicting {
-		c.lowered = true
-		c.mu.Unlock()
-		return
-	}
-	over := c.size > c.max
-	c.evicting = over
-	c.mu.Unlock()
-	if over {
-		c.evict()
-	}
+	c.evictIfOverCap()
 }
 
 // Size is the bytes the cache currently holds.
@@ -261,24 +251,13 @@ func (c *Cache) Size() int64 {
 	return c.size
 }
 
-// evict removes the least recently used files until the cache is at 90%
-// of its cap, again if the cap was lowered meanwhile. Files that cannot be
-// removed, such as ones being served on Windows, are skipped.
-func (c *Cache) evict() {
-	for {
-		c.evictOnce()
-		c.mu.Lock()
-		again := c.lowered
-		c.lowered = false
-		c.evicting = again
-		c.mu.Unlock()
-		if !again {
-			return
-		}
+// evictIfOverCap removes the least recently used files down to 90% of
+// the cap. It skips files that cannot be removed, such as ones being
+// served on Windows. The caller must hold c.mu through the scan and removals.
+func (c *Cache) evictIfOverCap() {
+	if c.size <= c.max {
+		return
 	}
-}
-
-func (c *Cache) evictOnce() {
 	type entry struct {
 		path string
 		at   time.Time
@@ -297,9 +276,7 @@ func (c *Cache) evictOnce() {
 		return nil
 	})
 	slices.SortFunc(all, func(a, b entry) int { return a.at.Compare(b.at) })
-	c.mu.Lock()
 	target := c.max / 10 * 9
-	c.mu.Unlock()
 	for _, e := range all {
 		if total <= target {
 			break
@@ -308,7 +285,5 @@ func (c *Cache) evictOnce() {
 			total -= e.size
 		}
 	}
-	c.mu.Lock()
 	c.size = total
-	c.mu.Unlock()
 }
