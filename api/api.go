@@ -562,8 +562,10 @@ type MangaTime struct {
 
 // MigrateRequest moves the caller's data on a manga to TargetID, usually
 // the same series on another source. The target's chapters are refreshed
-// first. RemoveOld takes the old manga out of the library; its reading
-// state stays either way.
+// first. RemoveOld takes the old manga out of the library, and its
+// chapters whose data a target chapter took out of history, where they
+// would show twice; whether they are read, pages and bookmarks stay either
+// way.
 type MigrateRequest struct {
 	TargetID  int64 `json:"targetId"`
 	RemoveOld bool  `json:"removeOld"`

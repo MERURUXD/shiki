@@ -25,7 +25,7 @@ func TestMigrateManga(t *testing.T) {
 	at := time.UnixMilli(1_700_000_000_000)
 	f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{c1}, StatePatch{Read: ptr(true), Bookmarked: ptr(true), ReadAt: at})
 	f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{c2}, StatePatch{LastPage: ptr(5), ReadAt: at.Add(time.Hour)})
-	f.db.PatchChapterStates(ctx, f.bob, []model.ChapterID{c2}, StatePatch{Read: ptr(true)})
+	f.db.PatchChapterStates(ctx, f.bob, []model.ChapterID{c2}, StatePatch{Read: ptr(true), ReadAt: at})
 	f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{
 		{Scope: model.MetaManga, TargetID: int64(f.manga), Key: "reader.mode"}: "webtoon",
 		{Scope: model.MetaChapter, TargetID: int64(c1), Key: "pageBookmarks"}:  "[3]",
@@ -61,6 +61,17 @@ func TestMigrateManga(t *testing.T) {
 	tick()
 	before := readTime(t, f.db, f.alice)
 
+	targetRows := func() string {
+		t.Helper()
+		var out string
+		if err := f.db.r.QueryRow(`SELECT group_concat(chapter_id || ':' || read || ':' || bookmarked || ':' || last_page || ':' ||
+			coalesce(last_read_at, '-') || ':' || updated_at, ' ') FROM (SELECT * FROM chapter_state
+			WHERE user_id = ? AND chapter_id IN (SELECT id FROM chapter WHERE manga_id = ?) ORDER BY chapter_id)`, f.alice, to).Scan(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	var first string
 	for run := range 2 {
 		res, err := f.db.MigrateManga(ctx, f.alice, f.manga, to, true)
 		want := MigrateResult{Matched: 2, MarkedRead: 1}
@@ -69,6 +80,12 @@ func TestMigrateManga(t *testing.T) {
 		}
 		if err != nil || res != want {
 			t.Fatalf("run %d: %+v, %v", run, res, err)
+		}
+		if run == 0 {
+			first = targetRows()
+			tick()
+		} else if got := targetRows(); got != first {
+			t.Fatalf("a repeated migration changed the target:\n got %s\nwant %s", got, first)
 		}
 	}
 	chs := chaptersByURL(t, f.db, to)
@@ -82,8 +99,11 @@ func TestMigrateManga(t *testing.T) {
 	if !st[chs["o/0.5"].ID].Read || st[chs["o/3"].ID].Read || st[chs["o/x"].ID].Read {
 		t.Fatalf("states = %+v", st)
 	}
-	if old, _ := f.db.ChapterStates(ctx, f.alice, f.manga); !old[c1].Read || old[c2].LastPage != 5 {
-		t.Fatalf("old states changed: %+v", old)
+	// Removed from the library, the old manga leaves history; the rest of
+	// its state stays.
+	if old, _ := f.db.ChapterStates(ctx, f.alice, f.manga); !old[c1].Read || !old[c1].Bookmarked || old[c2].LastPage != 5 ||
+		!old[c1].LastReadAt.IsZero() || !old[c2].LastReadAt.IsZero() {
+		t.Fatalf("old states = %+v", old)
 	}
 	if got := readTime(t, f.db, f.alice); got != before {
 		t.Fatalf("read time %d, was %d", got, before)
@@ -121,8 +141,8 @@ func TestMigrateManga(t *testing.T) {
 	if st, _ := f.db.ChapterStates(ctx, f.bob, to); len(st) != 0 {
 		t.Fatalf("bob got states: %+v", st)
 	}
-	if st, _ := f.db.ChapterStates(ctx, f.bob, f.manga); !st[c2].Read {
-		t.Fatal("bob lost his state")
+	if st, _ := f.db.ChapterStates(ctx, f.bob, f.manga); !st[c2].Read || !st[c2].LastReadAt.Equal(at) {
+		t.Fatalf("bob lost his state: %+v", st[c2])
 	}
 }
 
@@ -220,5 +240,67 @@ func TestMigrateIgnoresMissingTargetChapters(t *testing.T) {
 	}
 	if top := stats.TopManga; len(top) != 1 || top[0].Manga.ID != f.manga || top[0].Duration != time.Minute {
 		t.Errorf("top manga = %+v, want one minute on old manga %d", top, f.manga)
+	}
+}
+
+// TestMigrateKeepingOldKeepsHistory: without removeOld the old manga stays
+// in the library and in history.
+func TestMigrateKeepingOldKeepsHistory(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	at := time.UnixMilli(1_700_000_000_000)
+	f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{f.chapters[0]}, StatePatch{Read: ptr(true), ReadAt: at})
+	src, _ := f.db.UpsertSource(ctx, model.Source{Key: "other", Kind: model.SourcePlugin, Name: "Other"})
+	ms, _ := f.db.AddBrowsedManga(ctx, src, []model.MangaInfo{{URL: "/o", Title: "Fiction"}})
+	f.db.SyncChapters(ctx, ms[0].ID, []model.ChapterInfo{{URL: "o/1", Name: "1", Number: 1}})
+	if _, err := f.db.MigrateManga(ctx, f.alice, f.manga, ms[0].ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if old, _ := f.db.ChapterStates(ctx, f.alice, f.manga); !old[f.chapters[0]].LastReadAt.Equal(at) {
+		t.Fatalf("old state = %+v", old[f.chapters[0]])
+	}
+	if lib, _ := f.db.Library(ctx, f.alice); len(lib) != 2 {
+		t.Fatalf("library = %+v", lib)
+	}
+}
+
+// TestMigrateRepeatsWithScanlatorVersions: one old chapter that goes to
+// several target versions of its number leaves history once, and a repeated
+// migration changes none of the targets.
+func TestMigrateRepeatsWithScanlatorVersions(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	at := time.UnixMilli(1_700_000_000_000)
+	f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{f.chapters[0]}, StatePatch{Read: ptr(true), ReadAt: at})
+	src, _ := f.db.UpsertSource(ctx, model.Source{Key: "other", Kind: model.SourcePlugin, Name: "Other"})
+	ms, _ := f.db.AddBrowsedManga(ctx, src, []model.MangaInfo{{URL: "/o", Title: "Fiction"}})
+	to := ms[0].ID
+	f.db.SyncChapters(ctx, to, []model.ChapterInfo{
+		{URL: "o/1a", Name: "1", Number: 1, Scanlator: "A"}, {URL: "o/1b", Name: "1", Number: 1, Scanlator: "B"},
+	})
+	rows := func() string {
+		t.Helper()
+		var out string
+		if err := f.db.r.QueryRow(`SELECT group_concat(chapter_id || ':' || read || ':' || coalesce(last_read_at, '-') || ':' || updated_at, ' ')
+			FROM (SELECT * FROM chapter_state WHERE user_id = ? AND chapter_id IN (SELECT id FROM chapter WHERE manga_id = ?) ORDER BY chapter_id)`,
+			f.alice, to).Scan(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	tick()
+	if res, err := f.db.MigrateManga(ctx, f.alice, f.manga, to, true); err != nil || res.Matched != 2 {
+		t.Fatalf("first: %+v, %v", res, err)
+	}
+	first := rows()
+	tick()
+	if _, err := f.db.MigrateManga(ctx, f.alice, f.manga, to, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := rows(); got != first {
+		t.Fatalf("a repeated migration changed the targets:\n got %s\nwant %s", got, first)
+	}
+	if old, _ := f.db.ChapterStates(ctx, f.alice, f.manga); !old[f.chapters[0]].LastReadAt.IsZero() || !old[f.chapters[0]].Read {
+		t.Fatalf("old state = %+v", old[f.chapters[0]])
 	}
 }

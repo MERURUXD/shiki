@@ -22,9 +22,12 @@ type MigrateResult struct {
 }
 
 // MigrateManga copies a user's data on manga from to manga to, as when
-// the user moves a series to another source. It never removes anything:
-// the old manga keeps its state for the user, so a migration can be redone
-// or undone by hand. Only with removeOld does from leave the library.
+// the user moves a series to another source. The old manga keeps its state
+// for the user, so a migration can be redone or undone by hand. Only with
+// removeOld does from leave the library, and its matched chapters leave
+// history, which would otherwise list them twice: their last read times,
+// now on the target, are forgotten. Read, page, bookmarks and backup fields
+// stay, and unmatched chapters keep their history.
 //
 // Only active target chapters are eligible for matching or marking read.
 // Chapters match by number, never by an unknown (negative) one. A matched
@@ -68,6 +71,8 @@ func (db *DB) MigrateManga(ctx context.Context, uid model.UserID, from, to model
 		}
 		t := now()
 		taken := map[float64]bool{}
+		type move struct{ from, to int64 }
+		var moved []move // old chapters and the target chapter that took their data
 		for _, c := range target {
 			if c.number < 0 {
 				continue
@@ -90,6 +95,7 @@ func (db *DB) MigrateManga(ctx context.Context, uid model.UserID, from, to model
 				if err := copyChapterData(ctx, tx, uid, o.id, c.id); err != nil {
 					return err
 				}
+				moved = append(moved, move{o.id, c.id})
 			}
 			res.Matched++
 		}
@@ -117,6 +123,35 @@ func (db *DB) MigrateManga(ctx context.Context, uid model.UserID, from, to model
 		if removeOld {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM library_entry WHERE user_id = ? AND manga_id = ?`, uid, from); err != nil {
 				return err
+			}
+			cleared := map[int64]bool{}
+			for _, m := range moved {
+				if cleared[m.from] {
+					continue
+				}
+				res, err := tx.ExecContext(ctx, `UPDATE chapter_state SET last_read_at = NULL, updated_at = ?3
+					WHERE user_id = ?1 AND chapter_id = ?2 AND last_read_at IS NOT NULL`, uid, m.from, t)
+				if err != nil {
+					return err
+				}
+				n, err := res.RowsAffected()
+				if err != nil {
+					return err
+				}
+				cleared[m.from] = n > 0
+			}
+			// Every target an old chapter went to takes the same time
+			// (one old chapter may go to several, such as scanlator
+			// versions), so a repeated migration copying the old state
+			// over changes nothing.
+			for _, m := range moved {
+				if !cleared[m.from] {
+					continue
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE chapter_state SET updated_at = max(updated_at, ?3)
+					WHERE user_id = ?1 AND chapter_id = ?2`, uid, m.to, t); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
