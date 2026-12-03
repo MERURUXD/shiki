@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -195,6 +196,9 @@ func TestBackupRejectsBadUploads(t *testing.T) {
 	e := newEnv(t, nil)
 	tok := e.setupAdmin().AccessToken
 	for _, path := range []string{"/api/v1/backup/validate", "/api/v1/backup/import"} {
+		if resp := e.post(path, tok, nil); resp.StatusCode != 400 {
+			t.Fatalf("%s empty: %d", path, resp.StatusCode)
+		}
 		if resp := e.post(path, tok, []byte("not a backup")); resp.StatusCode != 400 {
 			t.Fatalf("%s garbage: %d", path, resp.StatusCode)
 		}
@@ -219,6 +223,42 @@ func TestBackupRejectsBadUploads(t *testing.T) {
 	if len(list) != 0 {
 		t.Fatalf("rejected uploads started jobs: %+v", list)
 	}
+}
+
+func TestEmptyLibraryBackupRoundTrip(t *testing.T) {
+	e := newEnv(t, nil)
+	tok := e.setupAdmin().AccessToken
+	req, err := http.NewRequest("GET", e.url+"/api/v1/backup/export", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != 200 || len(data) == 0 {
+		t.Fatalf("empty library export: %d, %d bytes, %v", resp.StatusCode, len(data), err)
+	}
+	if resp := e.post("/api/v1/backup/validate", tok, data); resp.StatusCode != 200 {
+		t.Fatalf("empty library validation: %d", resp.StatusCode)
+	}
+	if resp := e.post("/api/v1/backup/import", tok, data); resp.StatusCode != 202 {
+		t.Fatalf("empty library import: %d", resp.StatusCode)
+	}
+}
+
+func TestBackupExportRejectsOversizedLibrary(t *testing.T) {
+	e := newEnv(t, nil)
+	tok := e.setupAdmin().AccessToken
+	manga, _ := e.seedManga("budget", 1)
+	e.want(204, "PUT", "/api/v1/library/"+strconv.FormatInt(manga, 10), tok, nil, nil)
+	old := maxBackupExport
+	maxBackupExport = 1024
+	defer func() { maxBackupExport = old }()
+	e.want(413, "GET", "/api/v1/backup/export", tok, nil, nil)
 }
 
 // TestBackupsDecodeOneAtATime: a backup waits while another is held, so

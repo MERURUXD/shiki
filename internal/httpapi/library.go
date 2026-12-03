@@ -461,13 +461,13 @@ func (s *server) deleteHistory(w http.ResponseWriter, r *http.Request) error {
 		return badRequest("give exactly one of chapterIds and mangaIds, each at most %d, or all", maxBatch)
 	}
 	uid := currentUser(r).ID
-	n, err := s.DB.ClearHistory(r.Context(), uid, c)
+	n, changed, err := s.DB.ClearHistoryWithActivity(r.Context(), uid, c)
 	if err != nil {
 		return err
 	}
 	switch {
-	case n == 0:
-	case c.Chapters != nil:
+	case !changed:
+	case len(c.Chapters) > 0:
 		// History is cleared either way; a failed lookup is logged there
 		s.chaptersChanged(r.Context(), uid, c.Chapters)
 	default:

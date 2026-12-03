@@ -18,7 +18,10 @@ func mergeChapter(ctx context.Context, tx *sql.Tx, from, to int64) error {
 	for _, q := range []string{
 		// The merged chapter was known since the earlier of the two, so a
 		// changed URL does not show as a new chapter.
-		`UPDATE chapter SET fetched_at = min(fetched_at, (SELECT fetched_at FROM chapter WHERE id = ?1)) WHERE id = ?2`,
+		`UPDATE chapter SET
+			fetched_at = min(fetched_at, (SELECT fetched_at FROM chapter WHERE id = ?1)),
+			page_count = coalesce(nullif(page_count, 0), (SELECT page_count FROM chapter WHERE id = ?1))
+			WHERE id = ?2`,
 		`INSERT INTO chapter_state (user_id, chapter_id, read, bookmarked, last_page, last_read_at, updated_at, residue, history_residue)
 			SELECT user_id, ?2, read, bookmarked, last_page, last_read_at, updated_at, residue, history_residue
 			FROM chapter_state WHERE chapter_id = ?1
@@ -31,9 +34,12 @@ func mergeChapter(ctx context.Context, tx *sql.Tx, from, to int64) error {
 				residue = coalesce(residue, excluded.residue),
 				history_residue = coalesce(history_residue, excluded.history_residue)`,
 		`DELETE FROM chapter_state WHERE chapter_id = ?1`,
-		// Imported events are unique per (user, chapter, time); a clash
-		// means the destination already has that very event.
-		`UPDATE OR IGNORE read_event SET chapter_id = ?2 WHERE chapter_id = ?1`,
+		// A backup stores the chapter's cumulative reading time.
+		`INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms, imported)
+			SELECT user_id, ?2, read_at, duration_ms, 1 FROM read_event WHERE chapter_id = ?1 AND imported = 1
+			ON CONFLICT (user_id, chapter_id) WHERE imported = 1 DO UPDATE SET
+				read_at = max(read_at, excluded.read_at), duration_ms = max(duration_ms, excluded.duration_ms)`,
+		`UPDATE OR IGNORE read_event SET chapter_id = ?2 WHERE chapter_id = ?1 AND imported = 0`,
 		`DELETE FROM read_event WHERE chapter_id = ?1`,
 		`UPDATE OR IGNORE user_meta SET target_id = ?2 WHERE scope = 'chapter' AND target_id = ?1`,
 		`DELETE FROM user_meta WHERE scope = 'chapter' AND target_id = ?1`,

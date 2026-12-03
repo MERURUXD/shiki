@@ -1,13 +1,13 @@
 package httpapi
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"slices"
 	"strconv"
 	"time"
@@ -17,6 +17,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/backup/mihon"
 	"github.com/MERURUXD/shiki/internal/jobs"
 	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/store"
 )
 
 // Backup limits: the upload as sent, and the memory a backup may take
@@ -27,6 +28,7 @@ import (
 var (
 	maxBackupUpload int64 = 256 << 20
 	maxBackupMemory int64 = 512 << 20
+	maxBackupExport int64 = 512 << 20 // estimated before loading the export snapshot
 )
 
 const jobBackupImport = "backup.import"
@@ -160,11 +162,9 @@ func toAPIImportResult(rep backup.Report) api.ImportResult {
 	return out
 }
 
-// exportBackup sends a Mihon-compatible backup, built whole in a backup
-// turn to send its length. The turn ends before sending, which a client
-// may draw out; what is held then, the compressed bytes, is bounded by
-// one export per user at a time and a deadline on sending. Manga that
-// Mihon could not place are counted in the X-Shiki-Skipped header.
+// exportBackup sends a Mihon-compatible backup from a temporary compressed
+// file. The memory budget applies during the backup turn, before sending.
+// Manga that Mihon could not place are counted in X-Shiki-Skipped.
 func (s *server) exportBackup(w http.ResponseWriter, r *http.Request) error {
 	uid := currentUser(r).ID
 	s.exportMu.Lock()
@@ -179,15 +179,16 @@ func (s *server) exportBackup(w http.ResponseWriter, r *http.Request) error {
 		delete(s.exporting, uid)
 		s.exportMu.Unlock()
 	}()
-	buf, rep, err := s.encodeExport(r.Context(), uid)
+	file, size, skipped, err := s.encodeExport(r.Context(), uid)
 	if err != nil {
 		return err
 	}
+	defer removeExport(file)
 	// At least 32 KiB/s, as a client that stops reading would otherwise
 	// hold the bytes for good. The deadline is the connection's, so it is
 	// cleared for whatever request comes next on it. An in-process response
 	// takes none: its reader is the host, whose cancelling ends the write.
-	send := time.Minute + time.Duration(buf.Len()>>15)*time.Second
+	send := time.Minute + time.Duration(size>>15)*time.Second
 	rc := http.NewResponseController(w)
 	if rc.SetWriteDeadline(time.Now().Add(send)) == nil {
 		// net/http writes the buffered tail once the handler returns, so
@@ -201,29 +202,52 @@ func (s *server) exportBackup(w http.ResponseWriter, r *http.Request) error {
 	h := w.Header()
 	h.Set("Content-Type", "application/octet-stream")
 	h.Set("Content-Disposition", `attachment; filename="`+name+`"`)
-	h.Set("Content-Length", strconv.Itoa(buf.Len()))
-	h.Set("X-Shiki-Skipped", strconv.Itoa(len(rep.NoMihonSource)))
+	h.Set("Content-Length", strconv.FormatInt(size, 10))
+	h.Set("X-Shiki-Skipped", strconv.Itoa(skipped))
 	// Once headers are out a failed write cannot be reported; the client sees
 	// a short body.
-	_, _ = io.Copy(w, buf)
+	_, _ = io.Copy(w, file)
 	return nil
 }
 
-func (s *server) encodeExport(ctx context.Context, uid model.UserID) (*bytes.Buffer, backup.ExportReport, error) {
+func removeExport(file *os.File) {
+	file.Close()
+	os.Remove(file.Name())
+}
+
+func (s *server) encodeExport(ctx context.Context, uid model.UserID) (_ *os.File, _ int64, _ int, err error) {
 	release, err := s.backupTurn(ctx)
 	if err != nil {
-		return nil, backup.ExportReport{}, err
+		return nil, 0, 0, err
 	}
 	defer release()
-	b, rep, err := backup.Export(ctx, s.DB, uid)
+	b, rep, err := backup.ExportWithin(ctx, s.DB, uid, maxBackupExport)
+	if errors.Is(err, store.ErrExportTooLarge) {
+		return nil, 0, 0, &httpError{http.StatusRequestEntityTooLarge, api.CodeTooLarge, err.Error()}
+	}
 	if err != nil {
-		return nil, rep, err
+		return nil, 0, 0, err
 	}
-	var buf bytes.Buffer
-	if err := mihon.Encode(&buf, b); err != nil {
-		return nil, rep, err
+	file, err := os.CreateTemp("", "shiki-export-*.tachibk")
+	if err != nil {
+		return nil, 0, 0, err
 	}
-	return &buf, rep, nil
+	defer func() {
+		if err != nil {
+			removeExport(file)
+		}
+	}()
+	if err := mihon.Encode(file, b); err != nil {
+		return nil, 0, 0, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return nil, 0, 0, err
+	}
+	return file, info.Size(), len(rep.NoMihonSource), nil
 }
 
 func (s *server) listJobs(w http.ResponseWriter, r *http.Request) error {

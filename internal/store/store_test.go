@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
 )
@@ -332,6 +333,43 @@ func TestUpgradeKeepsChapterAndBackupHistoryData(t *testing.T) {
 		len(c.HistoryResidue) != 0 || len(got.SourceResidue) != 0 || !bytes.Equal(got.BackupResidue, []byte{0x50, 2}) {
 		t.Fatalf("export after upgrade: chapter=%+v, backup residue=%x, source residue=%+v", c, got.BackupResidue, got.SourceResidue)
 	}
+}
+
+func TestUpgradeCombinesMihonReadingSnapshots(t *testing.T) {
+	ctx := t.Context()
+	db := upgradeFrom(t, 18,
+		`INSERT INTO users (id, name, role, created_at) VALUES (1, 'alice', 'user', 0)`,
+		`INSERT INTO source (id, key, kind, name) VALUES (1, 'fake', 'plugin', 'Fake')`,
+		`INSERT INTO manga (id, source_id, url, title, created_at) VALUES (1, 1, '/m', 'M', 0)`,
+		`INSERT INTO chapter (id, manga_id, url, name, fetched_at) VALUES (1, 1, '/c', 'C', 0)`,
+		`INSERT INTO chapter_state (user_id, chapter_id, read, last_read_at, updated_at) VALUES (1, 1, 1, 4000, 4000)`,
+		`INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms, imported)
+			VALUES (1, 1, 2000, 80, 1), (1, 1, 4000, 100, 1), (1, 1, 1000, 40, 1),
+			       (1, 1, 3000, 10, 0), (1, 1, 5000, 20, 0)`,
+	)
+	check := func(want time.Duration) {
+		t.Helper()
+		s, err := db.Stats(ctx, 1, StatsQuery{Top: 1})
+		if err != nil || s.Duration != want {
+			t.Fatalf("stats duration = %v, want %v (%v)", s.Duration, want, err)
+		}
+	}
+	check(120 * time.Millisecond)
+	var count int
+	if err := db.r.QueryRowContext(ctx, `SELECT count(*) FROM read_event WHERE imported = 1`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("imported snapshots after migration = %d, %v", count, err)
+	}
+	if err := db.PatchChapterStates(ctx, 1, []model.ChapterID{1}, StatePatch{Read: ptr(false)}); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := db.Stats(ctx, 1, StatsQuery{})
+	if err != nil || stats.ChaptersRead != 1 {
+		t.Fatalf("marking unread erased a past read: %+v, %v", stats, err)
+	}
+	if n, err := db.ClearHistory(ctx, 1, HistoryClear{Chapters: []model.ChapterID{1}}); err != nil || n != 1 {
+		t.Fatalf("clear history = %d, %v", n, err)
+	}
+	check(0)
 }
 
 // upgradeFrom builds a database at the given version holding rows, then

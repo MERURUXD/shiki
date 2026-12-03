@@ -422,7 +422,8 @@ type MangaDetail struct {
 
 // PatchChapters changes the listed fields of several chapters' states;
 // omitted fields stay as they are. ReadAt records a read at that time,
-// which must be after 1970; LastPage is 0-based.
+// which must be after 1970; LastPage is 0-based. Changing Read preserves
+// past reading activity. The history delete endpoint clears it explicitly.
 type PatchChapters struct {
 	ChapterIDs []int64    `json:"chapterIds"`
 	Read       *bool      `json:"read,omitempty"`

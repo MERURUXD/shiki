@@ -11,6 +11,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -139,18 +140,28 @@ func Import(ctx context.Context, db *store.DB, uid model.UserID, b *mihon.Backup
 			return rep, err
 		}
 		src, ok := sources[m.Source]
+		var importErr error
 		if !ok {
-			if src, err = db.ResolveMihonSource(ctx, m.Source, names[m.Source]); err != nil {
-				return rep, fmt.Errorf("backup: source %d: %w", m.Source, err)
+			src, importErr = db.ResolveMihonSource(ctx, m.Source, names[m.Source])
+			if importErr == nil {
+				sources[m.Source] = src
+			} else {
+				importErr = fmt.Errorf("source %d: %w", m.Source, importErr)
 			}
-			sources[m.Source] = src
 		}
-		in, orphans, unknownCats, err := toImport(m, byOrder, catIDs)
-		if err == nil {
-			_, err = db.ImportManga(ctx, uid, src, in)
+		var in store.ImportManga
+		var orphans, unknownCats int
+		if importErr == nil {
+			in, orphans, unknownCats, importErr = toImport(m, byOrder, catIDs)
+			if importErr == nil {
+				_, importErr = db.ImportManga(ctx, uid, src, in)
+			}
 		}
-		if err != nil {
-			rep.Failed = append(rep.Failed, Failure{Title: m.Title, URL: m.URL, Err: err.Error()})
+		if importErr != nil {
+			if err := ctx.Err(); err != nil {
+				return rep, err
+			}
+			rep.Failed = append(rep.Failed, Failure{Title: m.Title, URL: m.URL, Err: importErr.Error()})
 		} else {
 			rep.Manga++
 			rep.Chapters += len(in.Chapters)
@@ -266,7 +277,8 @@ func toImport(m mihon.Manga, byOrder map[int64]string, catIDs map[string]model.C
 	for _, h := range m.History {
 		cur := history[h.URL]
 		cur.LastRead = max(cur.LastRead, h.LastRead)
-		cur.ReadDuration += h.ReadDuration
+		const maxDuration = math.MaxInt64 / int64(time.Millisecond)
+		cur.ReadDuration += min(max(0, h.ReadDuration), maxDuration-cur.ReadDuration)
 		cur.Unknown = append(cur.Unknown, h.Unknown...)
 		history[h.URL] = cur
 	}
@@ -319,8 +331,13 @@ type ExportReport struct {
 
 // Export builds a Mihon-compatible backup of the user's data.
 func Export(ctx context.Context, db *store.DB, uid model.UserID) (*mihon.Backup, ExportReport, error) {
+	return ExportWithin(ctx, db, uid, 0)
+}
+
+// ExportWithin builds a backup after checking the store's export budget.
+func ExportWithin(ctx context.Context, db *store.DB, uid model.UserID, budget int64) (*mihon.Backup, ExportReport, error) {
 	var rep ExportReport
-	data, err := db.ExportUser(ctx, uid)
+	data, err := db.ExportUserWithin(ctx, uid, budget)
 	if err != nil {
 		return nil, rep, err
 	}

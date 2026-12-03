@@ -60,11 +60,29 @@ type ExportChapter struct {
 // ExportUser collects the user's library, the manga they have read, track,
 // keep meta or imported data for, and all of their categories and meta.
 func (db *DB) ExportUser(ctx context.Context, uid model.UserID) (*UserExport, error) {
+	return db.ExportUserWithin(ctx, uid, 0)
+}
+
+// ErrExportTooLarge means the user's export would exceed its memory budget.
+var ErrExportTooLarge = errors.New("backup export exceeds its memory budget")
+
+// ExportUserWithin checks a positive budget in the same read transaction
+// that loads the backup, before allocating the export object graph.
+func (db *DB) ExportUserWithin(ctx context.Context, uid model.UserID, budget int64) (*UserExport, error) {
 	tx, err := db.r.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
+	if budget > 0 {
+		var size int64
+		if err := tx.QueryRowContext(ctx, exportSizeQuery, uid).Scan(&size); err != nil {
+			return nil, err
+		}
+		if size > budget {
+			return nil, ErrExportTooLarge
+		}
+	}
 
 	out := &UserExport{}
 	meta, err := userMeta(ctx, tx, uid)
@@ -118,16 +136,38 @@ func (db *DB) ExportUser(ctx context.Context, uid model.UserID) (*UserExport, er
 	return out, nil
 }
 
-func exportedMangaIDs(ctx context.Context, q querier, uid model.UserID) ([]model.MangaID, error) {
-	rows, err := q.QueryContext(ctx, `
-		SELECT manga_id FROM library_entry WHERE user_id = ?1
+const exportedMangaQuery = `SELECT manga_id FROM library_entry WHERE user_id = ?1
 		UNION SELECT c.manga_id FROM chapter_state s JOIN chapter c ON c.id = s.chapter_id WHERE s.user_id = ?1
 		UNION SELECT manga_id FROM manga_residue WHERE user_id = ?1
 		UNION SELECT manga_id FROM mihon_orphan_history WHERE user_id = ?1
 		UNION SELECT manga_id FROM track WHERE user_id = ?1
 		UNION SELECT m.id FROM user_meta u JOIN manga m ON m.id = u.target_id WHERE u.user_id = ?1 AND u.scope = 'manga'
-		UNION SELECT c.manga_id FROM user_meta u JOIN chapter c ON c.id = u.target_id WHERE u.user_id = ?1 AND u.scope = 'chapter'
-		ORDER BY 1`, uid)
+		UNION SELECT c.manga_id FROM user_meta u JOIN chapter c ON c.id = u.target_id WHERE u.user_id = ?1 AND u.scope = 'chapter'`
+
+// Each row pays for the Go objects, slice growth, maps and protobuf framing.
+// Strings and blobs are counted in bytes with room for decoding and encoding
+// copies. Count records even when they are eventually skipped by the encoder,
+// since the export snapshot still loads them.
+const exportSizeQuery = `WITH manga_ids(id) AS MATERIALIZED (` + exportedMangaQuery + `), payload(bytes) AS (
+	SELECT length(CAST(m.url AS BLOB)) + length(CAST(m.title AS BLOB)) + length(CAST(m.author AS BLOB)) +
+		length(CAST(m.artist AS BLOB)) + length(CAST(m.description AS BLOB)) + length(CAST(m.genres AS BLOB)) +
+		length(CAST(m.thumbnail_url AS BLOB)) + length(CAST(m.web_url AS BLOB)) + length(CAST(s.name AS BLOB))
+		FROM manga m JOIN manga_ids x ON x.id = m.id JOIN source s ON s.id = m.source_id
+	UNION ALL SELECT length(CAST(c.url AS BLOB)) + length(CAST(c.name AS BLOB)) + length(CAST(c.scanlator AS BLOB))
+		FROM chapter c JOIN manga_ids x ON x.id = c.manga_id
+	UNION ALL SELECT coalesce(length(residue), 0) + coalesce(length(history_residue), 0) FROM chapter_state WHERE user_id = ?1
+	UNION ALL SELECT length(CAST(name AS BLOB)) + coalesce(length(residue), 0) FROM category WHERE user_id = ?1
+	UNION ALL SELECT 0 FROM category_manga WHERE user_id = ?1
+	UNION ALL SELECT length(CAST(key AS BLOB)) + length(CAST(value AS BLOB)) FROM user_meta WHERE user_id = ?1
+	UNION ALL SELECT length(CAST(title AS BLOB)) + length(CAST(url AS BLOB)) + coalesce(length(backup), 0) FROM track WHERE user_id = ?1
+	UNION ALL SELECT length(data) FROM manga_residue WHERE user_id = ?1
+	UNION ALL SELECT length(data) FROM backup_residue WHERE user_id = ?1
+	UNION ALL SELECT length(CAST(name AS BLOB)) + length(data) FROM mihon_source_residue WHERE user_id = ?1
+	UNION ALL SELECT length(CAST(url AS BLOB)) + length(data) FROM mihon_orphan_history WHERE user_id = ?1
+) SELECT coalesce(sum(1024 + 8 * bytes), 0) FROM payload`
+
+func exportedMangaIDs(ctx context.Context, q querier, uid model.UserID) ([]model.MangaID, error) {
+	rows, err := q.QueryContext(ctx, exportedMangaQuery+` ORDER BY 1`, uid)
 	if err != nil {
 		return nil, err
 	}
@@ -235,8 +275,11 @@ type exportState struct {
 }
 
 func exportStates(ctx context.Context, q querier, uid model.UserID, manga model.MangaID) (map[model.ChapterID]exportState, error) {
-	rows, err := q.QueryContext(ctx, `SELECT s.chapter_id, s.read, s.bookmarked, s.last_page, s.last_read_at, s.updated_at, s.residue, s.history_residue,
-			(SELECT coalesce(sum(duration_ms), 0) FROM read_event e WHERE e.user_id = s.user_id AND e.chapter_id = s.chapter_id)
+	rows, err := q.QueryContext(ctx, `SELECT s.chapter_id, s.read, s.bookmarked, s.last_page,
+			nullif(max(coalesce(s.last_read_at, 0), coalesce((SELECT max(read_at) FROM read_event e
+				WHERE e.user_id = s.user_id AND e.chapter_id = s.chapter_id), 0)), 0),
+			s.updated_at, s.residue, s.history_residue,
+			(SELECT coalesce(sum(duration_ms), 0) FROM counted_read_event e WHERE e.user_id = s.user_id AND e.chapter_id = s.chapter_id)
 		FROM chapter_state s JOIN chapter c ON c.id = s.chapter_id
 		WHERE s.user_id = ? AND c.manga_id = ?`, uid, manga)
 	if err != nil {

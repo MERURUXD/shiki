@@ -124,7 +124,8 @@ func (db *DB) Stats(ctx context.Context, uid model.UserID, q StatsQuery) (Stats,
 		return days[d]
 	}
 	rows, err := db.r.QueryContext(ctx, `SELECT date((read_at + ?4) / 1000, 'unixepoch') AS day, sum(duration_ms), count(*)
-		FROM read_event WHERE user_id = ?1 AND read_at >= ?2 AND read_at < ?3
+		FROM counted_read_event WHERE user_id = ?1 AND read_at >= ?2 AND read_at < ?3
+		AND (imported = 0 OR duration_ms > 0)
 		GROUP BY day ORDER BY day`, uid, since, until, off)
 	if err != nil {
 		return s, err
@@ -146,7 +147,7 @@ func (db *DB) Stats(ctx context.Context, uid model.UserID, q StatsQuery) (Stats,
 		return s, err
 	}
 	rows, err = db.r.QueryContext(ctx, `SELECT date((last_read_at + ?4) / 1000, 'unixepoch') AS day, count(*)
-		FROM chapter_state WHERE user_id = ?1 AND read = 1 AND last_read_at >= ?2 AND last_read_at < ?3
+		FROM chapter_state WHERE user_id = ?1 AND last_read_at >= ?2 AND last_read_at < ?3
 		GROUP BY day ORDER BY day`, uid, since, until, off)
 	if err != nil {
 		return s, err
@@ -174,7 +175,7 @@ func (db *DB) Stats(ctx context.Context, uid model.UserID, q StatsQuery) (Stats,
 		return s, nil
 	}
 	rows, err = db.r.QueryContext(ctx, `SELECT `+mangaColumns+`, t.ms FROM (
-			SELECT c.manga_id, sum(e.duration_ms) AS ms FROM read_event e JOIN chapter c ON c.id = e.chapter_id
+			SELECT c.manga_id, sum(e.duration_ms) AS ms FROM counted_read_event e JOIN chapter c ON c.id = e.chapter_id
 			WHERE e.user_id = ?1 AND e.read_at >= ?2 AND e.read_at < ?3
 			GROUP BY c.manga_id HAVING ms > 0 ORDER BY ms DESC, c.manga_id LIMIT ?4) t
 		JOIN manga m ON m.id = t.manga_id ORDER BY t.ms DESC, m.id`, uid, since, until, q.Top)

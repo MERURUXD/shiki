@@ -3,12 +3,14 @@ package backup
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/MERURUXD/shiki/internal/backup/mihon"
@@ -73,12 +75,14 @@ type env struct {
 	db    *store.DB
 	alice model.UserID
 	bob   model.UserID
+	path  string
 }
 
 func newEnv(t *testing.T) env {
 	t.Helper()
 	ctx := context.Background()
-	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "shiki.db"))
+	path := filepath.Join(t.TempDir(), "shiki.db")
+	db, err := store.Open(ctx, path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +95,7 @@ func newEnv(t *testing.T) env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return env{ctx, db, a.ID, b.ID}
+	return env{ctx, db, a.ID, b.ID, path}
 }
 
 func (e env) mustImport(t *testing.T, uid model.UserID, b *mihon.Backup) Report {
@@ -116,6 +120,64 @@ func (e env) mustExport(t *testing.T, uid model.UserID) *mihon.Backup {
 		t.Fatalf("export skipped %v", rep.NoMihonSource)
 	}
 	return b
+}
+
+func TestMihonSnapshotsAndLocalReadingRoundTrip(t *testing.T) {
+	e := newEnv(t)
+	b := &mihon.Backup{Manga: []mihon.Manga{{
+		Source: copyID, URL: "/comic", Title: "Fiction", Favorite: true,
+		Chapters: []mihon.Chapter{{URL: "/one", Name: "One", Read: true}},
+		History:  []mihon.History{{URL: "/one", LastRead: 4000, ReadDuration: 100}},
+	}}}
+	e.mustImport(t, e.alice, b)
+	b.Manga[0].History[0].LastRead = 3000
+	b.Manga[0].History[0].ReadDuration = 80
+	e.mustImport(t, e.alice, b)
+	exported, err := e.db.ExportUser(t.Context(), e.alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := exported.Manga[0].Chapters[0].ID
+	if _, err := e.db.RecordReading(t.Context(), e.alice, []store.ReadSession{
+		{Chapter: id, StartedAt: time.UnixMilli(3000), Duration: 10 * time.Millisecond},
+		{Chapter: id, StartedAt: time.UnixMilli(5000), Duration: 20 * time.Millisecond},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	first := e.mustExport(t, e.alice)
+	if got := first.Manga[0].History[0]; got.ReadDuration != 120 || got.LastRead != 5000 {
+		t.Fatalf("exported history = %+v", got)
+	}
+	e.mustImport(t, e.alice, first)
+	if got := e.mustExport(t, e.alice).Manga[0].History[0]; got.ReadDuration != 120 || got.LastRead != 5000 {
+		t.Fatalf("history after re-import = %+v", got)
+	}
+}
+
+func TestImportContinuesAfterSourceResolutionFails(t *testing.T) {
+	e := newEnv(t)
+	conn, err := sql.Open("sqlite", e.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(e.ctx, `CREATE TRIGGER refuse_source BEFORE INSERT ON source_alias
+		WHEN NEW.mihon_id = 42 BEGIN SELECT RAISE(ABORT, 'source is unavailable'); END`); err != nil {
+		t.Fatal(err)
+	}
+	b := &mihon.Backup{Manga: []mihon.Manga{
+		{Source: 42, URL: "/first", Title: "First"},
+		{Source: 42, URL: "/second", Title: "Second"},
+		{Source: 43, URL: "/third", Title: "Third", Favorite: true},
+	}}
+	var progress []int
+	rep, err := Import(e.ctx, e.db, e.alice, b, func(done, _ int) { progress = append(progress, done) })
+	if err != nil || rep.Manga != 1 || len(rep.Failed) != 2 || !slices.Equal(progress, []int{1, 2, 3}) {
+		t.Fatalf("import report = %+v, progress = %v, %v", rep, progress, err)
+	}
+	if exported := e.mustExport(t, e.alice); len(exported.Manga) != 1 || exported.Manga[0].URL != "/third" {
+		t.Fatalf("exported manga after partial import = %+v", exported.Manga)
+	}
 }
 
 // expected is what a lossless round trip must give back: the input with

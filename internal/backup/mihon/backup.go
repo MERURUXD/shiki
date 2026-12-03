@@ -95,7 +95,14 @@ var ErrTooLarge = errors.New("mihon: backup exceeds size limit")
 // live heap; the process may hold up to about twice that before a GC.
 func Decode(r io.Reader, limit int64) (*Backup, error) {
 	br := bufio.NewReader(r)
-	if magic, _ := br.Peek(2); bytes.Equal(magic, []byte{0x1f, 0x8b}) {
+	magic, err := br.Peek(2)
+	if len(magic) == 0 {
+		if err == io.EOF {
+			return nil, errors.New("mihon: backup file is empty")
+		}
+		return nil, fmt.Errorf("mihon: %w", err)
+	}
+	if bytes.Equal(magic, []byte{0x1f, 0x8b}) {
 		zr, err := gzip.NewReader(br)
 		if err != nil {
 			return nil, fmt.Errorf("mihon: %w", err)

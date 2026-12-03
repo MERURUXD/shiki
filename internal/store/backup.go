@@ -311,7 +311,8 @@ func prepareChapterImport(ctx context.Context, tx *sql.Tx) (*chapterImport, erro
 				 coalesce(excluded.residue, residue),
 				 coalesce(excluded.history_residue, history_residue))`},
 		{&st.event, `INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms, imported)
-			VALUES (?, ?, ?, ?, 1) ON CONFLICT DO NOTHING`},
+			VALUES (?, ?, ?, ?, 1) ON CONFLICT (user_id, chapter_id) WHERE imported = 1
+			DO UPDATE SET read_at = max(read_at, excluded.read_at), duration_ms = max(duration_ms, excluded.duration_ms)`},
 		{&st.meta, upsertMetaSQL},
 	} {
 		var err error

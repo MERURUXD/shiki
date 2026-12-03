@@ -375,40 +375,45 @@ type HistoryClear struct {
 }
 
 // ClearHistory forgets when the user read the chapters, which takes them
-// out of history and of the day counts of stats. Whether they are read,
+// out of history and of the reading time and day counts of stats. Whether they are read,
 // the page reached and bookmarks stay. It returns how many chapters left
 // history.
 func (db *DB) ClearHistory(ctx context.Context, uid model.UserID, c HistoryClear) (int, error) {
+	n, _, err := db.ClearHistoryWithActivity(ctx, uid, c)
+	return n, err
+}
+
+// ClearHistoryWithActivity also reports whether visible history or reading
+// statistics changed, including sessions that had no visible history entry.
+func (db *DB) ClearHistoryWithActivity(ctx context.Context, uid model.UserID, c HistoryClear) (int, bool, error) {
 	var chapters, orphans string
-	args := []any{uid, now()}
-	orphanArgs := []any{uid}
+	args := []any{sql.Named("user", uid)}
 	switch {
 	case c.All:
 	case c.Chapters != nil:
 		list, err := json.Marshal(c.Chapters)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
-		chapters = ` AND chapter_id IN (SELECT value FROM json_each(?3))`
-		args = append(args, string(list))
-		orphans = ` AND (manga_id, url) IN (SELECT manga_id, url FROM chapter WHERE id IN (SELECT value FROM json_each(?2)))`
-		orphanArgs = append(orphanArgs, string(list))
+		chapters = ` AND chapter_id IN (SELECT value FROM json_each(:ids))`
+		orphans = ` AND (manga_id, url) IN (SELECT manga_id, url FROM chapter WHERE id IN (SELECT value FROM json_each(:ids)))`
+		args = append(args, sql.Named("ids", string(list)))
 	case c.Manga != nil:
 		list, err := json.Marshal(c.Manga)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
-		chapters = ` AND chapter_id IN (SELECT id FROM chapter WHERE manga_id IN (SELECT value FROM json_each(?3)))`
-		args = append(args, string(list))
-		orphans = ` AND manga_id IN (SELECT value FROM json_each(?2))`
-		orphanArgs = append(orphanArgs, string(list))
+		chapters = ` AND chapter_id IN (SELECT id FROM chapter WHERE manga_id IN (SELECT value FROM json_each(:ids)))`
+		orphans = ` AND manga_id IN (SELECT value FROM json_each(:ids))`
+		args = append(args, sql.Named("ids", string(list)))
 	default:
-		return 0, nil
+		return 0, false, nil
 	}
-	var n int64
+	var n, activity int64
 	err := db.tx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `UPDATE chapter_state SET last_read_at = NULL, history_residue = NULL, updated_at = ?2
-			WHERE user_id = ?1 AND last_read_at IS NOT NULL`+chapters, args...)
+		updateArgs := append(args, sql.Named("updated", now()))
+		res, err := tx.ExecContext(ctx, `UPDATE chapter_state SET last_read_at = NULL, history_residue = NULL, updated_at = :updated
+			WHERE user_id = :user AND last_read_at IS NOT NULL`+chapters, updateArgs...)
 		if err != nil {
 			return err
 		}
@@ -417,14 +422,21 @@ func (db *DB) ClearHistory(ctx context.Context, uid model.UserID, c HistoryClear
 		}
 		// Unknown-only entries can exist without a recorded read time. They
 		// are cleared too, but were never counted in visible history.
-		if _, err := tx.ExecContext(ctx, `UPDATE chapter_state SET history_residue = NULL, updated_at = ?2
-			WHERE user_id = ?1 AND last_read_at IS NULL AND history_residue IS NOT NULL`+chapters, args...); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE chapter_state SET history_residue = NULL, updated_at = :updated
+			WHERE user_id = :user AND last_read_at IS NULL AND history_residue IS NOT NULL`+chapters, updateArgs...); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `DELETE FROM mihon_orphan_history WHERE user_id = ?1`+orphans, orphanArgs...)
+		events, err := tx.ExecContext(ctx, `DELETE FROM read_event WHERE user_id = :user`+chapters, args...)
+		if err != nil {
+			return err
+		}
+		if activity, err = events.RowsAffected(); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `DELETE FROM mihon_orphan_history WHERE user_id = :user`+orphans, args...)
 		return err
 	})
-	return int(n), err
+	return int(n), n > 0 || activity > 0, err
 }
 
 // ChaptersOf lists the chapters of each manga with the user's state on
