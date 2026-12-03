@@ -117,6 +117,7 @@ func (s source) Search(env *sdk.Env, q sdk.SearchQuery) (sdk.MangaPage, error) {
 	case "panic":
 		panic("fiction panics")
 	case "exit":
+		fmt.Fprint(os.Stderr, arg)
 		os.Exit(3)
 	case "fetch":
 		resp, err := env.Do(&sdk.Request{URL: arg})

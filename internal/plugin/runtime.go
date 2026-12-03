@@ -646,31 +646,45 @@ func mustJSON(v any) []byte {
 	return b
 }
 
-// tail keeps the last max bytes written to it.
+// tail keeps the last max bytes written to it in a ring. next is the
+// next write position and, when the buffer is full, the oldest byte.
 type tail struct {
-	mu  sync.Mutex
-	max int
-	buf []byte
+	mu   sync.Mutex
+	max  int
+	buf  []byte
+	next int
 }
 
 func (t *tail) Write(b []byte) (int, error) {
+	n := len(b)
+	b = b[max(0, n-t.max):]
+	if len(b) == 0 {
+		return n, nil
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.buf = append(t.buf, b...)
-	if over := len(t.buf) - t.max; over > 0 {
-		t.buf = append(t.buf[:0], t.buf[over:]...)
+	if t.buf == nil {
+		t.buf = make([]byte, 0, t.max)
 	}
-	return len(b), nil
+	t.buf = t.buf[:min(t.max, len(t.buf)+len(b))]
+	first := copy(t.buf[t.next:], b)
+	copy(t.buf, b[first:])
+	t.next = (t.next + len(b)) % t.max
+	return n, nil
 }
 
 func (t *tail) reset() {
 	t.mu.Lock()
 	t.buf = t.buf[:0]
+	t.next = 0
 	t.mu.Unlock()
 }
 
 func (t *tail) String() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return string(t.buf)
+	if len(t.buf) < t.max || t.next == 0 {
+		return string(t.buf)
+	}
+	return string(t.buf[t.next:]) + string(t.buf[:t.next])
 }

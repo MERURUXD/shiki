@@ -251,6 +251,25 @@ func TestLogs(t *testing.T) {
 	}
 }
 
+func TestCrashStderr(t *testing.T) {
+	var buf syncBuffer
+	rt := newRuntime(t, plugin.Config{Log: slog.New(slog.NewJSONHandler(&buf, nil))})
+	p := load(t, rt, nil)
+	const diagnostic = "fiction: could not open catalog\n"
+	_, err := p.Search(t.Context(), "fiction", nil, plugin.SearchQuery{Query: "exit:" + diagnostic})
+	var pe *plugin.Error
+	if !errors.As(err, &pe) || pe.Code != "crashed" {
+		t.Fatalf("exit: %v; want a plugin crash", err)
+	}
+	var line map[string]any
+	if err := json.Unmarshal([]byte(buf.String()), &line); err != nil {
+		t.Fatalf("log %q: %v", buf.String(), err)
+	}
+	if line["msg"] != "plugin crashed" || line["stderr"] != diagnostic {
+		t.Fatalf("crash log = %v; want stderr %q", line, diagnostic)
+	}
+}
+
 func TestLoadRejects(t *testing.T) {
 	rt := newRuntime(t, plugin.Config{})
 	ctx := context.Background()
