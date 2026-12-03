@@ -884,6 +884,11 @@ type Downloader struct {
 	Full bool `json:"full"`
 }
 
+// DownloaderChange is the body of PUT /downloader: what a client may set.
+type DownloaderChange struct {
+	Paused bool `json:"paused"`
+}
+
 // DownloadMove moves a chapter to index To of the queue GET /downloads
 // lists, clamped to the queue; the others keep their order.
 type DownloadMove struct {

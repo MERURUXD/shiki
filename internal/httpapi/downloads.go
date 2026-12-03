@@ -53,7 +53,7 @@ func (s *server) setDownloader(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	var req api.Downloader
+	var req api.DownloaderChange
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
 	}

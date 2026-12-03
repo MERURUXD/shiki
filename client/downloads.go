@@ -37,7 +37,7 @@ func (c *Client) Downloader(ctx context.Context) (api.Downloader, error) {
 
 // SetDownloadsPaused pauses or resumes every download on the server.
 func (c *Client) SetDownloadsPaused(ctx context.Context, paused bool) error {
-	return c.call(ctx, "PUT", "/api/v1/downloader", jsonBody(api.Downloader{Paused: paused}), nil)
+	return c.call(ctx, "PUT", "/api/v1/downloader", jsonBody(api.DownloaderChange{Paused: paused}), nil)
 }
 
 // DeleteDownloads (admin) also deletes finished downloads and their files,
