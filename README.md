@@ -33,3 +33,9 @@ go test ./...
 ```
 
 Plugin integration tests use the installed Go toolchain to build fixture modules for WASI. The server module's `go.mod` declares the required toolchain version.
+
+`go test ./...` also fails when `THIRD_PARTY_LICENSES.txt` no longer matches the dependencies; regenerate it with `go run ./internal/tools/licenses`.
+
+## License
+
+Shiki is licensed under the [Apache License 2.0](LICENSE). Release archives include [NOTICE](NOTICE) and [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt), the licenses of the code compiled into the binaries.

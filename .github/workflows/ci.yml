@@ -63,16 +63,17 @@ jobs:
             version="$GITHUB_REF_NAME"
           fi
           mkdir -p dist
+          cp LICENSE NOTICE THIRD_PARTY_LICENSES.txt dist/
           go build -trimpath -ldflags "-X github.com/MERURUXD/shiki.Version=$version" -o "dist/$SHIKI_EXECUTABLE" ./cmd/shiki
           node .github/scripts/check-binary-version.cjs "dist/$SHIKI_EXECUTABLE" "$version"
       - name: Package Linux binary
         if: github.ref_type == 'tag' && runner.os == 'Linux'
         shell: bash
-        run: tar -C dist -czf dist/shiki-linux-amd64.tar.gz shiki
+        run: tar -C dist -czf dist/shiki-linux-amd64.tar.gz shiki LICENSE NOTICE THIRD_PARTY_LICENSES.txt
       - name: Package Windows binary
         if: github.ref_type == 'tag' && runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path dist/shiki.exe -DestinationPath dist/shiki-windows-amd64.zip
+        run: Compress-Archive -Path dist/shiki.exe, dist/LICENSE, dist/NOTICE, dist/THIRD_PARTY_LICENSES.txt -DestinationPath dist/shiki-windows-amd64.zip
       - uses: actions/upload-artifact@v6
         if: github.ref_type == 'tag'
         with:
