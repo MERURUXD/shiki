@@ -53,4 +53,73 @@ func TestKeygenAndBuild(t *testing.T) {
 	if b, _ := os.ReadFile(key); !strings.HasPrefix(string(b), keyPrefix) {
 		t.Fatal("key file format")
 	}
+
+	// When a later module fails, an existing signed index and its files
+	// stay in place. A first build also leaves no half-built output directory.
+	broken := filepath.Join(dir, "missing.wasm")
+	for _, target := range []string{dist, filepath.Join(dir, "new-dist")} {
+		err := run(ctx, []string{"build", "-key", key, "-name", "changed", "-out", target, mod, broken}, &out)
+		if !os.IsNotExist(err) {
+			t.Fatalf("build with missing file = %v", err)
+		}
+		if target != dist {
+			if _, err := os.Stat(target); !os.IsNotExist(err) {
+				t.Fatalf("failed build left an output directory: %v", err)
+			}
+		}
+	}
+	if got, err := os.ReadFile(filepath.Join(dist, "index.json")); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("failed update changed index: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dist, "index.json.sig")); err != nil || !bytes.Equal(got, sig) {
+		t.Fatalf("failed update changed signature: %v", err)
+	}
+}
+
+func TestBuildUpdatesRepositoryUnderReadOnlyParent(t *testing.T) {
+	dir := t.TempDir()
+	parent := filepath.Join(dir, "parent")
+	dist := filepath.Join(parent, "dist")
+	if err := os.MkdirAll(dist, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(parent, 0o755) })
+	if f, err := os.CreateTemp(parent, "probe-"); err == nil {
+		f.Close()
+		os.Remove(f.Name())
+		t.Skip("directory mode does not prevent this user from writing to the parent")
+	} else if !os.IsPermission(err) {
+		t.Fatal(err)
+	}
+	key, mod := filepath.Join(dir, "repo.key"), filepath.Join(dir, "fiction.wasm")
+	var stdout bytes.Buffer
+	if err := keygen(key, &stdout); err != nil {
+		t.Fatal(err)
+	}
+	pub, err := sources.ParsePublicKey(stdout.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mod, plugintest.Fiction(t, nil), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"Fiction", "Updated"} {
+		if err := build(t.Context(), key, name, dist, []string{mod}, &stdout); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join(dist, "index.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig, err := os.ReadFile(filepath.Join(dist, "index.json.sig"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ix, err := sources.VerifyIndex(pub, data, sig); err != nil || ix.Name != name {
+			t.Fatalf("signed index = %+v, %v", ix, err)
+		}
+	}
 }

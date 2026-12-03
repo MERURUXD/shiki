@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/MERURUXD/shiki/internal/datadir"
 	"github.com/MERURUXD/shiki/internal/fsutil"
 	"github.com/MERURUXD/shiki/internal/plugin"
 	"github.com/MERURUXD/shiki/internal/sources"
@@ -100,14 +101,50 @@ func hexSum(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func lockRepository(out string) (*datadir.Lock, string, error) {
+	if _, err := os.Stat(out); errors.Is(err, os.ErrNotExist) {
+		lock, err := datadir.Acquire(out)
+		if err != nil {
+			return nil, "", err
+		}
+		out = lock.Path()
+		_, err = os.Stat(out)
+		if errors.Is(err, os.ErrNotExist) {
+			// Stage next to a new repository so the first publication can rename
+			// the completed directory into place.
+			return lock, filepath.Dir(out), nil
+		}
+		lock.Close()
+		if err != nil {
+			return nil, "", err
+		}
+	} else if err != nil {
+		return nil, "", err
+	}
+	// Updating an existing repository only requires write access to it.
+	lock, err := datadir.AcquireInPlace(out)
+	if err != nil {
+		return nil, "", err
+	}
+	return lock, lock.Path(), nil
+}
+
 func build(ctx context.Context, keyPath, name, out string, modules []string, stdout io.Writer) error {
 	key, err := readKey(keyPath)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(out, 0o755); err != nil {
+	lock, stageParent, err := lockRepository(out)
+	if err != nil {
 		return err
 	}
+	defer lock.Close()
+	out = lock.Path()
+	stage, err := os.MkdirTemp(stageParent, ".shiki-repo-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
 	rt, err := plugin.NewRuntime(ctx, plugin.Config{})
 	if err != nil {
 		return err
@@ -115,6 +152,8 @@ func build(ctx context.Context, keyPath, name, out string, modules []string, std
 	defer rt.Close(ctx)
 	ix := sources.Index{Name: name}
 	seen := map[string]bool{}
+	var assets []sources.IndexFile
+	var built strings.Builder
 	for _, path := range modules {
 		wasm, err := os.ReadFile(path)
 		if err != nil {
@@ -131,26 +170,110 @@ func build(ctx context.Context, keyPath, name, out string, modules []string, std
 		}
 		seen[m.ID] = true
 		file := m.ID + "-" + m.Version + ".wasm"
-		if err := fsutil.WriteFileAtomic(filepath.Join(out, file), wasm, 0o644); err != nil {
+		if err := fsutil.WriteFileAtomic(filepath.Join(stage, file), wasm, 0o644); err != nil {
 			return err
 		}
 		e := sources.IndexEntryFor(m, hexSum(wasm), int64(len(wasm)), file)
+		assets = append(assets, sources.IndexFile{URL: file, SHA256: e.SHA256})
 		if len(m.Icon) > 0 {
 			icon := m.ID + "-" + m.Version + iconExt[plugin.IconType(m.Icon)]
-			if err := fsutil.WriteFileAtomic(filepath.Join(out, icon), m.Icon, 0o644); err != nil {
+			if err := fsutil.WriteFileAtomic(filepath.Join(stage, icon), m.Icon, 0o644); err != nil {
 				return err
 			}
 			e.Icon = &sources.IndexFile{URL: icon, SHA256: hexSum(m.Icon)}
+			assets = append(assets, *e.Icon)
 		}
 		ix.Plugins = append(ix.Plugins, e)
-		fmt.Fprintf(stdout, "%s %s (%d sources)\n", m.ID, m.Version, len(m.Sources))
+		fmt.Fprintf(&built, "%s %s (%d sources)\n", m.ID, m.Version, len(m.Sources))
 	}
 	data, sig, err := sources.SignIndex(key, ix)
 	if err != nil {
 		return err
 	}
-	if err := fsutil.WriteFileAtomic(filepath.Join(out, "index.json"), data, 0o644); err != nil {
+	if err := publishIndex(out, stage, assets, data, sig); err != nil {
 		return err
 	}
-	return fsutil.WriteFileAtomic(filepath.Join(out, "index.json.sig"), sig, 0o644)
+	fmt.Fprint(stdout, built.String())
+	return nil
+}
+
+func publishIndex(out, stage string, assets []sources.IndexFile, data, sig []byte) (err error) {
+	const index, signature = "index.json", "index.json.sig"
+	if _, err := os.Stat(out); errors.Is(err, os.ErrNotExist) {
+		if err := fsutil.WriteFileAtomic(filepath.Join(stage, index), data, 0o644); err != nil {
+			return err
+		}
+		if err := fsutil.WriteFileAtomic(filepath.Join(stage, signature), sig, 0o644); err != nil {
+			return err
+		}
+		if err := os.Chmod(stage, 0o755); err != nil {
+			return err
+		}
+		return os.Rename(stage, out)
+	} else if err != nil {
+		return err
+	}
+
+	// Previously published module versions stay immutable, so the old
+	// signed index remains valid until the new one is ready.
+	var missing []string
+	for _, asset := range assets {
+		path := filepath.Join(out, asset.URL)
+		f, err := os.Open(path)
+		if errors.Is(err, os.ErrNotExist) {
+			missing = append(missing, asset.URL)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		hash := sha256.New()
+		_, err = io.Copy(hash, f)
+		f.Close()
+		if err != nil {
+			return err
+		}
+		if hex.EncodeToString(hash.Sum(nil)) != asset.SHA256 {
+			return fmt.Errorf("%s already exists with different content; publish a new plugin version", path)
+		}
+	}
+
+	paths := []string{filepath.Join(out, signature), filepath.Join(out, index)}
+	replacements := [][]byte{sig, data}
+	previous := make([][]byte, len(paths))
+	for i, path := range paths {
+		previous[i], err = os.ReadFile(path)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	added, written := 0, 0
+	defer func() {
+		if err == nil {
+			return
+		}
+		for i := written - 1; i >= 0; i-- {
+			if previous[i] != nil {
+				err = errors.Join(err, fsutil.WriteFileAtomic(paths[i], previous[i], 0o644))
+			} else if e := os.Remove(paths[i]); e != nil && !errors.Is(e, os.ErrNotExist) {
+				err = errors.Join(err, e)
+			}
+		}
+		for _, name := range missing[:added] {
+			err = errors.Join(err, os.Remove(filepath.Join(out, name)))
+		}
+	}()
+	for _, name := range missing {
+		if err := os.Rename(filepath.Join(stage, name), filepath.Join(out, name)); err != nil {
+			return err
+		}
+		added++
+	}
+	for i, path := range paths {
+		written++ // A parent-directory sync can fail after the file was replaced.
+		if err := fsutil.WriteFileAtomic(path, replacements[i], 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
 }

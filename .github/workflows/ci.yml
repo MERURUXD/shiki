@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    name: Test and build (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            platform: linux-amd64
+            executable: shiki
+          - runner: windows-latest
+            platform: windows-amd64
+            executable: shiki.exe
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            sdk/go.mod
+      - name: Check Go formatting
+        shell: bash
+        run: |
+          unformatted=$(gofmt -l .)
+          if [[ -n "$unformatted" ]]; then
+            printf '%s\n' "$unformatted"
+            exit 1
+          fi
+      - name: Check server module
+        shell: bash
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+      - name: Check SDK module
+        shell: bash
+        working-directory: sdk
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+      - name: Build and verify the versioned binary
+        shell: bash
+        env:
+          SHIKI_EXECUTABLE: ${{ matrix.executable }}
+        run: |
+          version="$GITHUB_SHA"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version="$GITHUB_REF_NAME"
+          fi
+          mkdir -p dist
+          go build -trimpath -ldflags "-X github.com/MERURUXD/shiki.Version=$version" -o "dist/$SHIKI_EXECUTABLE" ./cmd/shiki
+          node .github/scripts/check-binary-version.cjs "dist/$SHIKI_EXECUTABLE" "$version"
+      - name: Package Linux binary
+        if: github.ref_type == 'tag' && runner.os == 'Linux'
+        shell: bash
+        run: tar -C dist -czf dist/shiki-linux-amd64.tar.gz shiki
+      - name: Package Windows binary
+        if: github.ref_type == 'tag' && runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path dist/shiki.exe -DestinationPath dist/shiki-windows-amd64.zip
+      - uses: actions/upload-artifact@v6
+        if: github.ref_type == 'tag'
+        with:
+          name: shiki-${{ github.ref_name }}-${{ matrix.platform }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error

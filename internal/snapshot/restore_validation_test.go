@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -14,6 +15,33 @@ import (
 
 	"github.com/MERURUXD/shiki/internal/store"
 )
+
+func TestRestoreDirectoryRollsBackFailedPromotion(t *testing.T) {
+	dir := t.TempDir()
+	target, stage := filepath.Join(dir, "data"), filepath.Join(dir, "stage")
+	for _, path := range []string{target, stage} {
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	marker := filepath.Join(target, "old-data")
+	if err := os.WriteFile(marker, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	blocked := errors.New("promotion blocked")
+	_, err := restoreDirectory(stage, target, func(from, to string) error {
+		if from == stage {
+			return blocked
+		}
+		return os.Rename(from, to)
+	})
+	if !errors.Is(err, blocked) {
+		t.Fatalf("restore error = %v", err)
+	}
+	if got, err := os.ReadFile(marker); err != nil || string(got) != "original" {
+		t.Fatalf("previous data was not restored: %q, %v", got, err)
+	}
+}
 
 func openValidationDB(t *testing.T, ctx context.Context, dbPath string) *store.DB {
 	t.Helper()

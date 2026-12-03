@@ -21,11 +21,13 @@ import (
 )
 
 func main() {
-	run := serve
+	var err error
 	if len(os.Args) > 1 && os.Args[1] == "restore" {
-		run = restore
+		err = restore(os.Args[2:])
+	} else {
+		err = serve()
 	}
-	if err := run(); err != nil {
+	if err != nil {
 		slog.Error("shiki exited", "err", err)
 		os.Exit(1)
 	}
@@ -35,10 +37,15 @@ const dataDirHelp = "data directory (if its parent is read-only, pre-create a wr
 
 // restore runs with the server stopped: it moves the data directory
 // aside and unpacks the archive in its place.
-func restore() error {
-	fs := flag.NewFlagSet("restore", flag.ExitOnError)
+func restore(args []string) error {
+	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
 	dataDir := fs.String("data", "data", "data directory to restore into (its parent must be writable)")
-	fs.Parse(os.Args[2:])
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
 	if fs.NArg() != 1 {
 		return errors.New("usage: shiki restore -data DIR ARCHIVE")
 	}

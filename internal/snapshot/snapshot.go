@@ -282,17 +282,28 @@ func Restore(ctx context.Context, archive, dataDir string) (aside string, err er
 	if err := unpack(ctx, archive, tmp); err != nil {
 		return "", err
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return restoreDirectory(tmp, dataDir, os.Rename)
+}
+
+func restoreDirectory(tmp, dataDir string, rename func(string, string) error) (string, error) {
+	var aside string
 	if _, err := os.Stat(dataDir); err == nil {
 		aside = fmt.Sprintf("%s.before-restore-%s", dataDir, time.Now().Format("20060102-150405"))
-		if err := os.Rename(dataDir, aside); err != nil {
+		if err := rename(dataDir, aside); err != nil {
 			return "", fmt.Errorf("snapshot: moving the old data directory aside (is the server still running?): %w", err)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
-	if err := os.Rename(tmp, dataDir); err != nil {
+	if err := rename(tmp, dataDir); err != nil {
+		err = fmt.Errorf("snapshot: promoting the restored data directory: %w", err)
 		if aside != "" {
-			err = errors.Join(err, os.Rename(aside, dataDir))
+			if rollbackErr := rename(aside, dataDir); rollbackErr != nil {
+				err = errors.Join(err, fmt.Errorf("snapshot: restoring the previous data directory from %q: %w", aside, rollbackErr))
+			}
 		}
 		return "", err
 	}

@@ -24,28 +24,49 @@ type Lock struct {
 // It creates missing parent directories. The caller can create or replace
 // the data directory at Lock.Path while holding the lease.
 func Acquire(path string) (*Lock, error) {
-	if path == "" {
-		return nil, errors.New("data directory path is empty")
-	}
-	abs, err := filepath.Abs(path)
+	target, err := leaseTarget(path)
 	if err != nil {
-		return nil, fmt.Errorf("resolve data directory %q: %w", path, err)
-	}
-	target, err := resolveDirectory(abs)
-	if err != nil {
-		return nil, fmt.Errorf("resolve data directory %q: %w", abs, err)
+		return nil, err
 	}
 	parent := filepath.Dir(target)
-	if target == parent {
-		return nil, fmt.Errorf("cannot lease a filesystem root %q", target)
-	}
 	if err := os.MkdirAll(parent, 0o700); err != nil {
 		return nil, fmt.Errorf("create data directory parent: %w", err)
 	}
 
 	// Restore can replace the data directory. The lock must stay at the same
 	// path and keep its identity across directory swaps and lease releases.
-	lockPath := filepath.Join(parent, "."+filepath.Base(target)+".shiki.lock")
+	return acquireLock(target, filepath.Join(parent, "."+filepath.Base(target)+".shiki.lock"))
+}
+
+// AcquireInPlace leases a directory using a lock file inside it. The
+// directory must already exist and stay in place while the lock is held.
+func AcquireInPlace(path string) (*Lock, error) {
+	target, err := leaseTarget(path)
+	if err != nil {
+		return nil, err
+	}
+	return acquireLock(target, filepath.Join(target, ".shiki.lock"))
+}
+
+func leaseTarget(path string) (string, error) {
+	if path == "" {
+		return "", errors.New("data directory path is empty")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve data directory %q: %w", path, err)
+	}
+	target, err := resolveDirectory(abs)
+	if err != nil {
+		return "", fmt.Errorf("resolve data directory %q: %w", abs, err)
+	}
+	if target == filepath.Dir(target) {
+		return "", fmt.Errorf("cannot lease a filesystem root %q", target)
+	}
+	return target, nil
+}
+
+func acquireLock(target, lockPath string) (*Lock, error) {
 	file, err := openLockFile(lockPath)
 	if err != nil {
 		return nil, fmt.Errorf("open data directory lock %q: %w", lockPath, err)
