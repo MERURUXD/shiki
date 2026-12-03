@@ -1,8 +1,53 @@
 package plugin
 
+import (
+	"context"
+	"sync/atomic"
+	"time"
+
+	"github.com/tetratelabs/wazero"
+)
+
 // SetMaxManifestReply lowers the manifest size limit for a test.
 func SetMaxManifestReply(n uint32) (restore func()) {
 	old := maxManifestReply
 	maxManifestReply = n
 	return func() { maxManifestReply = old }
 }
+
+// HeldModule is a module compiled under HoldCompiles. It must not be
+// instantiated: wazero only instantiates its own type.
+type HeldModule struct {
+	wazero.CompiledModule
+	Closed atomic.Bool
+}
+
+func (m *HeldModule) Close(ctx context.Context) error {
+	m.Closed.Store(true)
+	return m.CompiledModule.Close(ctx)
+}
+
+// HoldCompiles makes every compile wait for release before it starts, as a
+// module wazero cannot stop compiling would, then compile regardless of the
+// deadline and report the module on done. started counts the compiles
+// that reached wazero.
+func HoldCompiles(release <-chan struct{}, done chan<- *HeldModule) (restore func(), started func() int) {
+	old := compileModule
+	var n atomic.Int32
+	compileModule = func(ctx context.Context, rt wazero.Runtime, wasm []byte) (wazero.CompiledModule, error) {
+		n.Add(1)
+		<-release
+		c, err := old(context.WithoutCancel(ctx), rt, wasm)
+		if err != nil {
+			done <- nil
+			return nil, err
+		}
+		m := &HeldModule{CompiledModule: c}
+		done <- m
+		return m, nil
+	}
+	return func() { compileModule = old }, func() int { return int(n.Load()) }
+}
+
+// SetCompileTimeout changes how long the next compiles may take.
+func SetCompileTimeout(r *Runtime, d time.Duration) { r.cfg.CompileTimeout = d }

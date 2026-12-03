@@ -177,8 +177,100 @@ func TestGuestFailures(t *testing.T) {
 	if d := time.Since(start); d > 5*time.Second {
 		t.Fatalf("runaway guest stopped after %v", d)
 	}
+	// A sleeping guest blocks in the host, out of reach of wazero's own
+	// context checks; the timeout must still end the call.
+	start = time.Now()
+	if _, err := p.Search(ctx, "fiction", nil, plugin.SearchQuery{Query: "sleep:"}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("sleep: %v", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("sleeping guest stopped after %v", d)
+	}
 	if _, err := p.Popular(ctx, "fiction", nil, 1); err != nil {
 		t.Fatalf("plugin unusable after failures: %v", err)
+	}
+}
+
+// TestCompileTimeout: compiling stops at the deadline. No compilation
+// cache, so the module really compiles.
+// TestCompileTimeout holds a compile past its deadline, as a module wazero
+// cannot stop compiling would. Loading it gives up at the deadline, other
+// plugins keep serving, the runtime closes, and the module that compiles
+// in the end is freed.
+func TestCompileTimeout(t *testing.T) {
+	// No compilation cache: with one, wazero keeps its engine past the
+	// runtime, and a compile outliving the runtime would go unnoticed.
+	rt, err := plugin.NewRuntime(context.Background(), plugin.Config{Transport: fictionSite(t, nil)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, done := make(chan struct{}), make(chan *plugin.HeldModule, 32)
+	defer close(release)
+
+	// A caller that already gave up starts no compile, even with slots
+	// free (select may still pick a free slot over its done context): such
+	// a compile would sit in the held seam with its slot, and the plain
+	// load after it could not get one.
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	restore, _ := plugin.HoldCompiles(release, done)
+	for range 20 {
+		if _, err := rt.Load(gone, plugintest.Fiction(t, map[string]string{"version": "1.9.0"})); !errors.Is(err, context.Canceled) {
+			restore()
+			t.Fatalf("load after giving up = %v", err)
+		}
+	}
+	restore()
+	plugin.SetCompileTimeout(rt, 30*time.Second)
+	other, err := rt.Load(context.Background(), plugintest.Fiction(t, nil))
+	if err != nil {
+		t.Fatalf("load after cancelled loads: %v", err)
+	}
+
+	plugin.SetCompileTimeout(rt, 100*time.Millisecond)
+	restore, started := plugin.HoldCompiles(release, done)
+	defer restore()
+
+	// Two compiles overrun and hold both compile slots; a third never
+	// starts.
+	for _, v := range []string{"2.0.0", "2.0.1", "2.0.2"} {
+		start := time.Now()
+		if _, err := rt.Load(context.Background(), plugintest.Fiction(t, map[string]string{"version": v})); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("load %s = %v, want the compile deadline", v, err)
+		}
+		if d := time.Since(start); d > 5*time.Second {
+			t.Fatalf("load %s gave up after %v", v, d)
+		}
+	}
+	// A caller that gives up while waiting for a slot leaves nothing queued:
+	// its compile never runs once the slots free up.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	_, err = rt.Load(ctx, plugintest.Fiction(t, map[string]string{"version": "2.0.3"}))
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("load giving up = %v", err)
+	}
+	if _, err := other.Search(context.Background(), "fiction", nil, plugin.SearchQuery{}); err != nil {
+		t.Fatalf("another plugin: %v", err)
+	}
+	if err := rt.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	release <- struct{}{}
+	release <- struct{}{}
+	for range 2 {
+		m := <-done
+		if m == nil {
+			t.Fatal("held compile failed")
+		}
+		for deadline := time.Now().Add(5 * time.Second); !m.Closed.Load(); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("the late module was not freed")
+			}
+		}
+	}
+	if n := started(); n != 2 {
+		t.Fatalf("%d compiles started, want only the two that overran", n)
 	}
 }
 

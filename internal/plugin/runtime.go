@@ -18,10 +18,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
+	"github.com/tetratelabs/wazero/experimental"
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
 )
 
@@ -32,6 +34,12 @@ type Config struct {
 	Log      *slog.Logger
 	// CallTimeout bounds one plugin call including its HTTP requests.
 	CallTimeout time.Duration
+	// CompileTimeout bounds how long callers wait for a module to compile.
+	// wazero cannot stop all of compiling (decoding, validation and the
+	// functions already in progress run on), so a crafted module may keep
+	// compiling past it in the background; maxModuleSize where plugins are
+	// installed bounds that work.
+	CompileTimeout time.Duration
 	// IdleTimeout is how long an unused instance, and then an unused
 	// compiled module, is kept.
 	IdleTimeout time.Duration
@@ -51,9 +59,19 @@ const (
 	maxGuestReply    = 64 << 20
 	maxResponseBody  = 8 << 20
 	maxLogLine       = 2 << 10
+	// compileWorkers compiles a module in parallel; with maxCompiles it
+	// bounds the CPU compiling takes.
+	compileWorkers = 2
+	// maxCompiles bounds the modules compiling at once across plugins.
+	maxCompiles = 2
 	// instantiateTimeout bounds a module's start functions.
 	instantiateTimeout = 30 * time.Second
 )
+
+// compileModule is a seam for tests that hold a compile in progress.
+var compileModule = func(ctx context.Context, rt wazero.Runtime, wasm []byte) (wazero.CompiledModule, error) {
+	return rt.CompileModule(ctx, wasm)
+}
 
 // maxManifestReply caps a plugin's manifest, icon included. The manifest
 // is stored and parsed again whenever sources are listed, so it is held
@@ -92,8 +110,16 @@ type Runtime struct {
 	mu      sync.Mutex
 	plugins map[*Plugin]struct{}
 	closed  bool
-	stop    chan struct{}
-	done    chan struct{}
+	// compiling counts compiles still running. wazero's runtime must not
+	// close under one (it would panic), so a Close that finds any leaves
+	// freeing to the last of them, setting freeLater.
+	compiling int
+	freeLater bool
+	// compileSlots bounds the compiles running at once, including those
+	// still running after their callers gave up.
+	compileSlots chan struct{}
+	stop         chan struct{}
+	done         chan struct{}
 }
 
 func NewRuntime(ctx context.Context, cfg Config) (*Runtime, error) {
@@ -102,6 +128,9 @@ func NewRuntime(ctx context.Context, cfg Config) (*Runtime, error) {
 	}
 	if cfg.CallTimeout <= 0 {
 		cfg.CallTimeout = time.Minute
+	}
+	if cfg.CompileTimeout <= 0 {
+		cfg.CompileTimeout = 2 * time.Minute
 	}
 	if cfg.IdleTimeout <= 0 {
 		cfg.IdleTimeout = 5 * time.Minute
@@ -113,7 +142,7 @@ func NewRuntime(ctx context.Context, cfg Config) (*Runtime, error) {
 		cfg.MemoryLimit = 256 << 20
 	}
 	r := &Runtime{cfg: cfg, log: cfg.Log, transport: cfg.Transport, plugins: map[*Plugin]struct{}{},
-		stop: make(chan struct{}), done: make(chan struct{})}
+		compileSlots: make(chan struct{}, maxCompiles), stop: make(chan struct{}), done: make(chan struct{})}
 	if r.transport == nil {
 		r.transport = guardedTransport()
 	}
@@ -161,6 +190,17 @@ func (r *Runtime) Close(ctx context.Context) error {
 	for _, p := range ps {
 		p.Close()
 	}
+	r.mu.Lock()
+	later := r.compiling > 0
+	r.freeLater = later
+	r.mu.Unlock()
+	if later {
+		return nil
+	}
+	return r.free(ctx)
+}
+
+func (r *Runtime) free(ctx context.Context) error {
 	err := r.rt.Close(ctx)
 	if r.cache != nil {
 		err = errors.Join(err, r.cache.Close(ctx))
@@ -171,6 +211,52 @@ func (r *Runtime) Close(ctx context.Context) error {
 		t.CloseIdleConnections()
 	}
 	return err
+}
+
+// admitCompile waits for a compile slot for the caller, before any compile
+// goroutine exists, so callers that give up leave nothing queued behind.
+// The slot is given back by endCompile. It returns the deadline the
+// compile must keep: waiting and compiling share one CompileTimeout.
+func (r *Runtime) admitCompile(ctx context.Context) (time.Time, error) {
+	deadline := time.Now().Add(r.cfg.CompileTimeout)
+	t := time.NewTimer(time.Until(deadline))
+	defer t.Stop()
+	select {
+	case r.compileSlots <- struct{}{}:
+	case <-ctx.Done():
+		return deadline, ctx.Err()
+	case <-t.C:
+		return deadline, fmt.Errorf("plugin: compile: waiting for a slot: %w", context.DeadlineExceeded)
+	case <-r.stop:
+		return deadline, ErrClosed
+	}
+	// select picks at random among ready cases, so the slot may have won
+	// over a caller that already gave up.
+	if err := ctx.Err(); err != nil {
+		<-r.compileSlots
+		return deadline, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		<-r.compileSlots
+		return deadline, ErrClosed
+	}
+	r.compiling++
+	return deadline, nil
+}
+
+func (r *Runtime) endCompile() {
+	<-r.compileSlots
+	r.mu.Lock()
+	r.compiling--
+	free := r.compiling == 0 && r.freeLater
+	r.mu.Unlock()
+	if free {
+		if err := r.free(context.Background()); err != nil {
+			r.log.Warn("closing the plugin runtime failed", "err", err)
+		}
+	}
 }
 
 func (r *Runtime) reaper() {
@@ -249,7 +335,9 @@ func (p *Plugin) readManifest(ctx context.Context) (Manifest, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, p.rt.cfg.CallTimeout)
 	defer cancel()
+	unbind := in.serve(ctx)
 	res, err := in.mod.ExportedFunction("shiki_abi").Call(ctx)
+	unbind()
 	if err != nil {
 		p.release(in, false)
 		return Manifest{}, fmt.Errorf("plugin: read ABI: %w", err)
@@ -282,12 +370,22 @@ type Plugin struct {
 	sources map[string]*sourceState
 	sem     chan struct{}
 
-	mu       sync.Mutex
-	compiled wazero.CompiledModule // nil while idle
-	idle     []*instance
-	live     int
-	lastUsed time.Time
-	closed   bool
+	mu        sync.Mutex
+	compiled  wazero.CompiledModule // nil while idle
+	compiling *compileCall          // the compile callers are waiting on
+	idle      []*instance
+	live      int
+	lastUsed  time.Time
+	closed    bool
+}
+
+// compileCall is one compile of a plugin's module, shared by every caller
+// that needs it. Callers stop waiting at its deadline even when wazero
+// does not.
+type compileCall struct {
+	deadline <-chan struct{}
+	done     chan struct{}
+	err      error
 }
 
 type sourceState struct {
@@ -301,6 +399,30 @@ type instance struct {
 	alloc, free, run api.Function
 	stderr           *tail
 	lastUsed         time.Time
+	// wake is the Done channel of the call the instance is serving. A
+	// sleeping guest waits in the host, where wazero's own context checks
+	// cannot reach it, so sleep watches this instead.
+	wake atomic.Pointer[<-chan struct{}]
+}
+
+// serve ties guest sleeps to ctx until the returned func is called.
+func (in *instance) serve(ctx context.Context) func() {
+	done := ctx.Done()
+	in.wake.Store(&done)
+	return func() { in.wake.Store(nil) }
+}
+
+func (in *instance) sleep(ns int64) {
+	t := time.NewTimer(time.Duration(ns))
+	defer t.Stop()
+	var done <-chan struct{}
+	if d := in.wake.Load(); d != nil {
+		done = *d
+	}
+	select {
+	case <-t.C:
+	case <-done:
+	}
 }
 
 func (p *Plugin) Manifest() Manifest { return p.man }
@@ -334,24 +456,114 @@ func (p *Plugin) acquire(ctx context.Context) (*instance, error) {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed {
-		<-p.sem
-		return nil, ErrClosed
-	}
-	if n := len(p.idle); n > 0 {
-		in := p.idle[n-1]
-		p.idle = p.idle[:n-1]
-		return in, nil
-	}
-	in, err := p.instantiateLocked(ctx)
+	in, err := p.take(ctx)
 	if err != nil {
 		<-p.sem
-		return nil, err
 	}
-	p.live++
-	return in, nil
+	return in, err
+}
+
+func (p *Plugin) take(ctx context.Context) (*instance, error) {
+	for {
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return nil, ErrClosed
+		}
+		if n := len(p.idle); n > 0 {
+			in := p.idle[n-1]
+			p.idle = p.idle[:n-1]
+			p.mu.Unlock()
+			return in, nil
+		}
+		if p.compiled != nil {
+			in, err := p.instantiateLocked(ctx)
+			if err == nil {
+				p.live++
+			}
+			p.mu.Unlock()
+			return in, err
+		}
+		call := p.compiling
+		if call == nil {
+			p.mu.Unlock()
+			deadline, err := p.rt.admitCompile(ctx)
+			if err != nil {
+				return nil, err
+			}
+			p.mu.Lock()
+			if p.closed || p.compiled != nil || p.compiling != nil || len(p.idle) > 0 {
+				// Things changed while waiting; give the slot back and
+				// look again.
+				p.mu.Unlock()
+				p.rt.endCompile()
+				continue
+			}
+			call = p.compile(deadline)
+		}
+		p.mu.Unlock()
+		select {
+		case <-call.done:
+			if call.err != nil {
+				return nil, call.err
+			}
+		case <-call.deadline:
+			// The deadline also ends once a compile is done, so done is
+			// what tells whether it finished in time.
+			select {
+			case <-call.done:
+				if call.err != nil {
+					return nil, call.err
+				}
+				continue
+			default:
+				return nil, fmt.Errorf("plugin: compile: %w", context.DeadlineExceeded)
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// compile starts compiling the module off the lock. The compile is not
+// tied to any one caller, so a caller giving up does not fail it for the
+// others; a result that arrives after the plugin closed is freed. The
+// caller holds a slot from admitCompile, which the compile gives back.
+func (p *Plugin) compile(deadline time.Time) *compileCall {
+	cctx, cancel := context.WithDeadline(context.Background(), deadline)
+	call := &compileCall{deadline: cctx.Done(), done: make(chan struct{})}
+	p.compiling = call
+	go func() {
+		defer p.rt.endCompile()
+		defer cancel()
+		// The slot taken by admitCompile is held until wazero returns, past
+		// the deadline if need be, so compiles that overran cannot pile up.
+		// wazero checks for cancellation between functions only when it
+		// compiles with several workers.
+		c, err := compileModule(experimental.WithCompilationWorkers(cctx, compileWorkers), p.rt.rt, p.wasm)
+		if err == nil {
+			if err = checkExports(c); err != nil {
+				_ = c.Close(context.Background())
+			}
+		} else {
+			err = fmt.Errorf("plugin: compile: %w", err)
+		}
+		p.mu.Lock()
+		p.compiling = nil
+		if err == nil && p.closed {
+			_ = c.Close(context.Background())
+			err = ErrClosed
+		} else if err == nil {
+			p.compiled = c
+			// Its callers are about to use it; the reaper must not take it
+			// for idle by the time of the plugin's last call.
+			p.lastUsed = time.Now()
+		}
+		call.err = err
+		p.mu.Unlock()
+		close(call.done)
+	}()
+	return call
 }
 
 func (p *Plugin) release(in *instance, healthy bool) {
@@ -425,35 +637,26 @@ func checkExports(c wazero.CompiledModule) error {
 }
 
 func (p *Plugin) instantiateLocked(ctx context.Context) (*instance, error) {
-	if p.compiled == nil {
-		c, err := p.rt.rt.CompileModule(ctx, p.wasm)
-		if err != nil {
-			return nil, fmt.Errorf("plugin: compile: %w", err)
-		}
-		if err := checkExports(c); err != nil {
-			_ = c.Close(ctx)
-			return nil, err
-		}
-		p.compiled = c
-	}
-	stderr := &tail{max: 4 << 10}
+	in := &instance{stderr: &tail{max: 4 << 10}}
 	mc := wazero.NewModuleConfig().
 		WithName("").
 		WithStartFunctions("_initialize").
-		WithStderr(stderr).
+		WithStderr(in.stderr).
 		WithStdout(io.Discard).
 		WithSysWalltime().
 		WithSysNanotime().
-		WithSysNanosleep().
+		WithNanosleep(in.sleep).
 		WithRandSource(rand.Reader)
 	ictx, cancel := context.WithTimeout(ctx, instantiateTimeout)
 	defer cancel()
+	defer in.serve(ictx)()
 	mod, err := p.rt.rt.InstantiateModule(ictx, p.compiled, mc)
 	if err != nil {
 		return nil, fmt.Errorf("plugin: instantiate: %w", err)
 	}
-	return &instance{mod: mod, alloc: mod.ExportedFunction("shiki_alloc"), free: mod.ExportedFunction("shiki_free"),
-		run: mod.ExportedFunction("shiki_call"), stderr: stderr}, nil
+	in.mod, in.alloc, in.free, in.run = mod, mod.ExportedFunction("shiki_alloc"), mod.ExportedFunction("shiki_free"),
+		mod.ExportedFunction("shiki_call")
+	return in, nil
 }
 
 func (in *instance) close() { _ = in.mod.Close(context.Background()) }
@@ -462,6 +665,7 @@ func (in *instance) close() { _ = in.mod.Close(context.Background()) }
 // invoke calls the guest and returns its reply, refusing one over limit
 // bytes before copying it.
 func (in *instance) invoke(ctx context.Context, req []byte, limit uint32) ([]byte, error) {
+	defer in.serve(ctx)()
 	ptr, err := writeGuest(ctx, in.mod, req)
 	if err != nil {
 		return nil, err

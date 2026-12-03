@@ -114,6 +114,8 @@ func (s source) Search(env *sdk.Env, q sdk.SearchQuery) (sdk.MangaPage, error) {
 		for {
 			sink++
 		}
+	case "sleep":
+		time.Sleep(time.Hour)
 	case "panic":
 		panic("fiction panics")
 	case "exit":
