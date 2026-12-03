@@ -164,9 +164,9 @@ type SyncResult struct {
 	IDs         []model.ChapterID // per input chapter
 	Added       int
 	Missing     int  // newly marked missing
-	Transferred int  // new chapters that took over a missing chapter's user data
+	Transferred int  // listed chapters that took over a missing chapter's user data
 	Updated     int  // listed chapters whose name, number, order or upload time changed
-	Ambiguous   int  // new chapters whose possible predecessor was not unique
+	Ambiguous   int  // possible URL replacements whose match was ambiguous
 	First       bool // the manga had no chapters before: none of them is news
 	// New lists the chapters that are news: added, taking over no missing
 	// chapter, and not part of the first list. Oldest first.
@@ -182,10 +182,12 @@ func (r SyncResult) Changed() bool { return r.Added+r.Missing+r.Updated > 0 }
 // SyncChapters makes the stored chapter list of a manga match a fresh one
 // from its source, keyed by URL. Stored chapters keep their ids; chapters
 // the source no longer lists are marked missing, never deleted while they
-// carry user data. A new chapter takes over the user data of a missing one
-// when exactly one missing chapter has its number (and scanlator, when both
-// have one) and that chapter matches no other new one; the emptied missing
-// row is then removed. This covers sites and imports that changed URL form.
+// carry user data. A newly listed chapter may take over after a URL change
+// if the number and scanlator yield a unique pairing. A chapter that was
+// already listed can also take over when an older matching URL disappears
+// after an overlap and their identifying metadata agrees. Transferring user
+// data leaves the predecessor marked missing so a replay of the old list
+// cannot make it look like a newly listed chapter.
 //
 // An empty list for a manga with listed chapters is refused: it is far more
 // likely a broken response than a manga that lost every chapter.
@@ -225,7 +227,7 @@ func (db *DB) SyncChapters(ctx context.Context, manga model.MangaID, chapters []
 		defer st.Close()
 		t := now()
 		seen := map[string]model.ChapterID{}
-		var added []syncChapter
+		listed := make([]syncListing, 0, len(chapters))
 		for _, c := range chapters {
 			if c.URL == "" {
 				return fmt.Errorf("%w: chapter URL is required", model.ErrInvalid)
@@ -234,9 +236,14 @@ func (db *DB) SyncChapters(ctx context.Context, manga model.MangaID, chapters []
 				res.IDs = append(res.IDs, id)
 				continue
 			}
+			e, ok := existing[c.URL]
 			var id model.ChapterID
+			uploaded := nullMillis(c.UploadedAt)
+			if !uploaded.Valid {
+				uploaded = e.uploaded
+			}
 			err := st.QueryRowContext(ctx, manga, c.URL, c.Name, c.Scanlator, c.Number, c.SourceOrder,
-				nullMillis(c.UploadedAt), t).Scan(&id)
+				uploaded, t).Scan(&id)
 			if isForeignKeyViolation(err) {
 				return fmt.Errorf("%w: manga %d", model.ErrNotFound, manga)
 			}
@@ -245,13 +252,18 @@ func (db *DB) SyncChapters(ctx context.Context, manga model.MangaID, chapters []
 			}
 			seen[c.URL] = id
 			res.IDs = append(res.IDs, id)
-			e, ok := existing[c.URL]
+			sameIdentity := e.number == c.Number && e.scanlator == c.Scanlator && e.name == c.Name
+			listed = append(listed, syncListing{
+				syncChapter: syncChapter{
+					id: int64(id), number: c.Number, scanlator: c.Scanlator, name: c.Name, order: c.SourceOrder, uploaded: uploaded,
+				},
+				added:  !ok,
+				stable: ok && !e.missing && sameIdentity && !conflictingUploadDates(e.uploaded, uploaded),
+			})
 			switch {
 			case !ok:
-				added = append(added, syncChapter{id: int64(id), number: c.Number, scanlator: c.Scanlator, order: c.SourceOrder})
 				res.Added++
-			case e.missing || e.name != c.Name || e.scanlator != c.Scanlator || e.number != c.Number ||
-				e.order != c.SourceOrder || e.uploaded != nullMillis(c.UploadedAt):
+			case e.missing || !sameIdentity || e.order != c.SourceOrder || e.uploaded != uploaded:
 				res.Updated++
 			}
 		}
@@ -265,16 +277,18 @@ func (db *DB) SyncChapters(ctx context.Context, manga model.MangaID, chapters []
 					return err
 				}
 				res.Missing++
+			} else {
+				used, err := chapterReferenced(ctx, tx, e.id)
+				if err != nil {
+					return err
+				}
+				if !used {
+					continue
+				}
 			}
-			used, err := chapterReferenced(ctx, tx, e.id)
-			if err != nil {
-				return err
-			}
-			if used {
-				gone = append(gone, e)
-			}
+			gone = append(gone, e)
 		}
-		fresh, err := reconcile(ctx, tx, added, gone, &res)
+		fresh, err := reconcile(ctx, tx, listed, gone, &res)
 		if err != nil || res.First {
 			return err
 		}
@@ -297,8 +311,14 @@ type syncChapter struct {
 	scanlator string
 	order     int
 	missing   bool
-	name      string        // only for stored chapters
-	uploaded  sql.NullInt64 // only for stored chapters
+	name      string
+	uploaded  sql.NullInt64
+}
+
+type syncListing struct {
+	syncChapter
+	added  bool
+	stable bool
 }
 
 func syncedChapters(ctx context.Context, tx *sql.Tx, manga model.MangaID) (map[string]syncChapter, error) {
@@ -325,41 +345,66 @@ func successor(a, b syncChapter) bool {
 	return a.number >= 0 && a.number == b.number && (a.scanlator == "" || b.scanlator == "" || a.scanlator == b.scanlator)
 }
 
-// reconcile moves user data from missing chapters (gone, all carrying data)
-// to new chapters (added) where the pairing is unambiguous both ways, and
-// returns the added chapters that took over none.
-func reconcile(ctx context.Context, tx *sql.Tx, added, gone []syncChapter, res *SyncResult) (fresh []syncChapter, err error) {
-	for _, a := range added {
-		var match []syncChapter
-		for _, g := range gone {
-			if successor(a, g) {
-				match = append(match, g)
-			}
+func conflictingUploadDates(a, b sql.NullInt64) bool {
+	return a.Valid && b.Valid && a.Int64 != b.Int64
+}
+
+// reconcile returns the added chapters that took over no user data.
+func reconcile(ctx context.Context, tx *sql.Tx, listed []syncListing, gone []syncChapter, res *SyncResult) ([]syncChapter, error) {
+	goneByNumber := map[float64][]syncChapter{}
+	for _, c := range gone {
+		if c.number >= 0 {
+			goneByNumber[c.number] = append(goneByNumber[c.number], c)
 		}
-		if len(match) == 0 {
-			fresh = append(fresh, a)
+	}
+	listedByNumber := map[float64][]syncChapter{}
+	for _, c := range listed {
+		if len(goneByNumber[c.number]) > 0 {
+			listedByNumber[c.number] = append(listedByNumber[c.number], c.syncChapter)
+		}
+	}
+	var fresh []syncChapter
+	for _, c := range listed {
+		if !c.added && !c.stable {
 			continue
 		}
-		rivals := 0
-		if len(match) == 1 {
-			for _, b := range added {
-				if successor(b, match[0]) {
-					rivals++
-				}
+		var predecessor syncChapter
+		matches, eligible := 0, false
+		for _, g := range goneByNumber[c.number] {
+			if !successor(c.syncChapter, g) {
+				continue
 			}
+			predecessor = g
+			matches++
+			// A retained URL must have overlapped its predecessor. Newer IDs
+			// keep older lists from moving progress back to a previous URL.
+			eligible = eligible || c.added || (!g.missing && g.id < c.id && c.name != "" &&
+				c.name == g.name && c.scanlator == g.scanlator && !conflictingUploadDates(c.uploaded, g.uploaded))
 		}
-		if len(match) > 1 || rivals > 1 {
+		// Any plausible edition can make a pair ambiguous, regardless of
+		// whether it carries data or can itself take over a missing chapter.
+		switch {
+		case !eligible:
+		case matches > 1 || slices.ContainsFunc(listedByNumber[c.number], func(other syncChapter) bool {
+			return other.id != c.id && successor(other, predecessor)
+		}):
 			res.Ambiguous++
-			fresh = append(fresh, a)
-			continue
+		default:
+			used, err := chapterReferenced(ctx, tx, predecessor.id)
+			if err != nil {
+				return nil, err
+			}
+			if used {
+				if err := mergeChapter(ctx, tx, predecessor.id, c.id); err != nil {
+					return nil, err
+				}
+				res.Transferred++
+				continue
+			}
 		}
-		if err := mergeChapter(ctx, tx, match[0].id, a.id); err != nil {
-			return nil, err
+		if c.added {
+			fresh = append(fresh, c.syncChapter)
 		}
-		if _, err := deleteChapterIfUnreferenced(ctx, tx, match[0].id); err != nil {
-			return nil, err
-		}
-		res.Transferred++
 	}
 	return fresh, nil
 }

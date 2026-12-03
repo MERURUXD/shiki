@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -443,9 +444,22 @@ func TestImportThenInstallKeepsReadingData(t *testing.T) {
 	if fmt.Sprint(before) != fmt.Sprint(after) {
 		t.Fatalf("reading data changed:\nbefore %v\nafter  %v", before, after)
 	}
-	chs, _ := e.db.Chapters(e.ctx, id)
-	if len(chs) != 3 || chs[0].URL != "/c/c3" {
-		t.Fatalf("chapters = %+v", chs)
+	chs, err := e.db.Chapters(e.ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listed []string
+	missing := map[string]bool{}
+	for _, ch := range chs {
+		if ch.MissingSince.IsZero() {
+			listed = append(listed, ch.URL)
+		} else {
+			missing[ch.URL] = true
+		}
+	}
+	if !slices.Equal(listed, []string{"/c/c3", "/c/c2", "/c/c1"}) ||
+		len(missing) != 3 || !missing["/old/1/1"] || !missing["/old/1/2"] || !missing["/old/1/3"] {
+		t.Fatalf("listed chapters = %v, missing chapters = %v", listed, missing)
 	}
 
 	if err := e.m.Uninstall(e.ctx, "fiction"); err != nil {

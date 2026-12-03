@@ -1,0 +1,336 @@
+package store
+
+import (
+	"testing"
+	"time"
+
+	"github.com/MERURUXD/shiki/internal/model"
+)
+
+func syncReconcileChapters(t *testing.T, f fixture, chapters ...model.ChapterInfo) SyncResult {
+	t.Helper()
+	result, err := f.db.SyncChapters(t.Context(), f.manga, chapters)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+func TestSyncChaptersReconcilesStagedURLChange(t *testing.T) {
+	f := newFixture(t)
+	old := model.ChapterInfo{URL: "fiction/1", Number: 1, Name: "Chapter 1", Scanlator: "Team A"}
+	replacement := old
+	replacement.URL = "mirror/fiction/1"
+	keep := model.ChapterInfo{URL: "fiction/2", Number: 2, Name: "Chapter 2"}
+	at := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+	if err := f.db.PatchChapterStates(t.Context(), f.alice, f.chapters[:1], StatePatch{
+		Read: ptr(true), Bookmarked: ptr(true), LastPage: ptr(7), ReadAt: at,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	overlap := syncReconcileChapters(t, f, old, replacement, keep)
+	if overlap.Transferred != 0 {
+		t.Fatalf("overlap transferred=%d, want 0 while both URLs are listed", overlap.Transferred)
+	}
+	if again := syncReconcileChapters(t, f, replacement, keep, old); again.Transferred != 0 || again.Changed() {
+		t.Fatalf("second overlap sync = %+v", again)
+	}
+	id := overlap.IDs[1]
+	if err := f.db.PatchChapterStates(t.Context(), f.bob, []model.ChapterID{id}, StatePatch{LastPage: ptr(3)}); err != nil {
+		t.Fatal(err)
+	}
+
+	after := syncReconcileChapters(t, f, replacement, keep, replacement)
+	retry := syncReconcileChapters(t, f, replacement, keep)
+	states, err := f.db.ChapterStates(t.Context(), f.alice, f.manga)
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, _, err := f.db.History(t.Context(), f.alice, HistoryQuery{Limit: 20, PerChapter: true})
+	if err != nil || len(history) != 1 {
+		t.Fatalf("history entries=%d, err=%v; want 1", len(history), err)
+	}
+	s := states[id]
+	if after.Transferred != 1 || retry.Transferred != 0 || !s.Read || !s.Bookmarked || s.LastPage != 7 ||
+		!s.LastReadAt.Equal(at) || history[0].Chapter.ID != id || !history[0].Chapter.MissingSince.IsZero() {
+		t.Fatalf("drop/retry transfers=%d/%d; replacement read=%t bookmark=%t page=%d; history URL=%q missing=%t; want transfers=1/0, read=true, bookmark=true, page=7, history URL=%q",
+			after.Transferred, retry.Transferred, s.Read, s.Bookmarked, s.LastPage, history[0].Chapter.URL,
+			!history[0].Chapter.MissingSince.IsZero(), replacement.URL)
+	}
+	if after.Added != 0 || after.Missing != 1 || after.Ambiguous != 0 || len(after.New) != 0 ||
+		after.IDs[0] != id || after.IDs[2] != id || retry.Changed() {
+		t.Fatalf("drop sync = %+v, retry = %+v", after, retry)
+	}
+	if predecessor := chaptersByURL(t, f.db, f.manga)[old.URL]; predecessor.ID != f.chapters[0] || predecessor.MissingSince.IsZero() {
+		t.Fatalf("predecessor = %+v, want its original ID marked missing", predecessor)
+	}
+	bob, err := f.db.ChapterStates(t.Context(), f.bob, f.manga)
+	if b := bob[id]; err != nil || b.LastPage != 3 || b.Read || b.Bookmarked {
+		t.Fatalf("other user's state = %+v, err=%v", b, err)
+	}
+
+	direct := replacement
+	direct.URL = "other/fiction/1"
+	next := syncReconcileChapters(t, f, direct, keep)
+	nextRetry := syncReconcileChapters(t, f, direct, keep)
+	states, err = f.db.ChapterStates(t.Context(), f.alice, f.manga)
+	if err != nil || next.Transferred != 1 || len(next.New) != 0 || !states[next.IDs[0]].Bookmarked ||
+		nextRetry.IDs[0] != next.IDs[0] || nextRetry.Transferred != 0 || nextRetry.Changed() {
+		t.Fatalf("direct change after staged change = %+v, retry = %+v, states = %+v, err = %v", next, nextRetry, states, err)
+	}
+}
+
+func TestSyncChaptersDoesNotGuessURLReplacement(t *testing.T) {
+	old := model.ChapterInfo{URL: "fiction/1", Number: 1, Name: "Chapter 1", Scanlator: "Team A"}
+	replacement := old
+	replacement.URL = "mirror/fiction/1"
+	rival := replacement
+	rival.URL = "alternate/fiction/1"
+	rival.Scanlator = ""
+	otherTeam := rival
+	otherTeam.Scanlator = "Team B"
+	keep := model.ChapterInfo{URL: "fiction/2", Number: 2, Name: "Chapter 2"}
+	newNumber := replacement
+	newNumber.Number = 3
+	newTitle := replacement
+	newTitle.Name = "Revised edition"
+	unknownOld, unknownReplacement := old, replacement
+	unknownOld.Number, unknownReplacement.Number = -1, -1
+	datedOld, datedReplacement := old, replacement
+	datedOld.UploadedAt = time.Date(2026, 11, 6, 0, 0, 0, 0, time.UTC)
+	datedReplacement.UploadedAt = datedOld.UploadedAt.AddDate(0, 0, 1)
+
+	for _, tc := range []struct {
+		name   string
+		lists  [][]model.ChapterInfo
+		latest []model.ChapterInfo
+	}{
+		{
+			name:   "unreferenced missing predecessor blocks direct match",
+			lists:  [][]model.ChapterInfo{{old, rival}},
+			latest: []model.ChapterInfo{replacement},
+		},
+		{
+			name:   "unreferenced missing predecessor blocks staged match",
+			lists:  [][]model.ChapterInfo{{old, replacement, rival}},
+			latest: []model.ChapterInfo{replacement},
+		},
+		{
+			name:   "retained and new successors both match",
+			lists:  [][]model.ChapterInfo{{old, replacement}},
+			latest: []model.ChapterInfo{replacement, rival},
+		},
+		{
+			name:   "two retained successors match",
+			lists:  [][]model.ChapterInfo{{old, replacement, rival}},
+			latest: []model.ChapterInfo{replacement, rival},
+		},
+		{
+			name:   "returning URL had no overlap",
+			lists:  [][]model.ChapterInfo{{old, replacement}, {old}},
+			latest: []model.ChapterInfo{replacement},
+		},
+		{
+			name:   "ambiguous drop cannot be resolved on retry",
+			lists:  [][]model.ChapterInfo{{old, replacement, rival}, {replacement, rival}},
+			latest: []model.ChapterInfo{replacement},
+		},
+		{
+			name:   "retained URL cannot claim a previously missing chapter",
+			lists:  [][]model.ChapterInfo{{old, newNumber}, {newNumber}, {replacement}},
+			latest: []model.ChapterInfo{replacement},
+		},
+		{
+			name:   "same number appears only after renumbering",
+			lists:  [][]model.ChapterInfo{{old, newNumber}},
+			latest: []model.ChapterInfo{replacement},
+		},
+		{
+			name:   "different chapter title",
+			lists:  [][]model.ChapterInfo{{old, newTitle}},
+			latest: []model.ChapterInfo{newTitle},
+		},
+		{
+			name:   "different scanlator",
+			lists:  [][]model.ChapterInfo{{old, otherTeam}},
+			latest: []model.ChapterInfo{otherTeam},
+		},
+		{
+			name:   "unknown scanlator is not an exact staged match",
+			lists:  [][]model.ChapterInfo{{old, rival}},
+			latest: []model.ChapterInfo{rival},
+		},
+		{
+			name:   "unknown chapter number",
+			lists:  [][]model.ChapterInfo{{unknownOld, unknownReplacement}},
+			latest: []model.ChapterInfo{unknownReplacement},
+		},
+		{
+			name:   "different known upload dates",
+			lists:  [][]model.ChapterInfo{{datedOld, datedReplacement}},
+			latest: []model.ChapterInfo{datedReplacement},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			id := f.chapters[0]
+			if err := f.db.PatchChapterStates(t.Context(), f.alice, []model.ChapterID{id}, StatePatch{
+				Bookmarked: ptr(true), LastPage: ptr(7),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for _, list := range tc.lists {
+				if got := syncReconcileChapters(t, f, append(list, keep)...); got.Transferred != 0 {
+					t.Fatalf("setup transferred data: %+v", got)
+				}
+			}
+			got := syncReconcileChapters(t, f, append(tc.latest, keep)...)
+			states, err := f.db.ChapterStates(t.Context(), f.alice, f.manga)
+			oldChapter, chapterErr := f.db.Chapter(t.Context(), id)
+			if got.Transferred != 0 || err != nil || !states[id].Bookmarked || states[id].LastPage != 7 ||
+				chapterErr != nil || oldChapter.MissingSince.IsZero() {
+				t.Fatalf("drop transfers=%d; predecessor present=%t missing=%t state=%+v; want transfers=0 and predecessor missing with its bookmark and page 7",
+					got.Transferred, chapterErr == nil, !oldChapter.MissingSince.IsZero(), states[id])
+			}
+			for _, candidate := range got.IDs {
+				if s := states[candidate]; s.Bookmarked || s.LastPage != 0 {
+					t.Fatalf("listed chapter %d received predecessor state: %+v", candidate, s)
+				}
+			}
+		})
+	}
+}
+
+func TestSyncChaptersDoesNotMoveProgressBackToOlderURL(t *testing.T) {
+	f := newFixture(t)
+	old := model.ChapterInfo{URL: "fiction/1", Number: 1, Name: "Chapter 1", Scanlator: "Team A"}
+	keep := model.ChapterInfo{URL: "fiction/2", Number: 2, Name: "Chapter 2"}
+	replacement := old
+	replacement.URL = "mirror/fiction/1"
+	id := syncReconcileChapters(t, f, old, replacement, keep).IDs[1]
+	if err := f.db.PatchChapterStates(t.Context(), f.alice, []model.ChapterID{id}, StatePatch{Bookmarked: ptr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	got := syncReconcileChapters(t, f, old, keep)
+	states, err := f.db.ChapterStates(t.Context(), f.alice, f.manga)
+	if err != nil || got.Transferred != 0 || !states[id].Bookmarked || states[got.IDs[0]].Bookmarked {
+		t.Fatalf("older list transferred %d; older bookmarked=%t newer bookmarked=%t, err=%v",
+			got.Transferred, states[got.IDs[0]].Bookmarked, states[id].Bookmarked, err)
+	}
+}
+
+func TestSyncChaptersKeepsStateAfterURLReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		staged  bool
+		overlap bool
+	}{
+		{name: "staged change then old URL", staged: true},
+		{name: "staged change then replayed overlap", staged: true, overlap: true},
+		{name: "direct change then old URL"},
+		{name: "direct change then replayed overlap", overlap: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			old := model.ChapterInfo{URL: "fiction/1", Number: 1, Name: "Chapter 1", Scanlator: "Team A"}
+			keep := model.ChapterInfo{URL: "fiction/2", Number: 2, Name: "Chapter 2"}
+			current := old
+			current.URL = "mirror/fiction/1"
+			oldID := f.chapters[0]
+			readAt := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+			if err := f.db.PatchChapterStates(t.Context(), f.alice, []model.ChapterID{oldID}, StatePatch{
+				Read: ptr(true), Bookmarked: ptr(true), LastPage: ptr(7), ReadAt: readAt,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.staged {
+				syncReconcileChapters(t, f, old, current, keep)
+			}
+			transfer := syncReconcileChapters(t, f, current, keep)
+			if transfer.Transferred != 1 || len(transfer.New) != 0 {
+				t.Fatalf("initial transfer = %+v, want one transfer and no news", transfer)
+			}
+			currentID := transfer.IDs[0]
+			for i := range 3 {
+				if tc.overlap {
+					syncReconcileChapters(t, f, old, current, keep)
+				}
+				replay := syncReconcileChapters(t, f, old, keep)
+				states, err := f.db.ChapterStates(t.Context(), f.alice, f.manga)
+				if err != nil {
+					t.Fatal(err)
+				}
+				previous, latest := states[replay.IDs[0]], states[currentID]
+				if replay.Transferred != 0 || previous.Read || previous.Bookmarked ||
+					!latest.Read || !latest.Bookmarked || latest.LastPage != 7 || !latest.LastReadAt.Equal(readAt) {
+					t.Fatalf("replay %d transferred=%d, old read=%t bookmark=%t, current read=%t bookmark=%t page=%d; want 0, false, false, true, true, 7",
+						i, replay.Transferred, previous.Read, previous.Bookmarked, latest.Read, latest.Bookmarked, latest.LastPage)
+				}
+				if replay.IDs[0] != oldID || replay.Added != 0 || len(replay.New) != 0 {
+					t.Fatalf("replay %d reused URL %q with result %+v, want original ID %d and no news", i, old.URL, replay, oldID)
+				}
+				if got := syncReconcileChapters(t, f, current, keep); got.IDs[0] != currentID || got.Transferred != 0 || got.Added != 0 {
+					t.Fatalf("restore %d = %+v, want existing chapter %d without a transfer", i, got, currentID)
+				}
+			}
+			history, _, err := f.db.History(t.Context(), f.alice, HistoryQuery{Limit: 20, PerChapter: true})
+			if err != nil || len(history) != 1 || history[0].Chapter.ID != currentID || !history[0].Chapter.MissingSince.IsZero() {
+				t.Fatalf("history = %+v, err=%v, want one entry for listed chapter %d", history, err, currentID)
+			}
+		})
+	}
+}
+
+func TestSyncChaptersKeepsUploadDateAcrossOmissions(t *testing.T) {
+	f := newFixture(t)
+	old := model.ChapterInfo{URL: "fiction/1", Number: 1, Name: "Chapter 1", Scanlator: "Team A",
+		UploadedAt: time.Date(2026, 11, 6, 0, 0, 0, 0, time.UTC)}
+	keep := model.ChapterInfo{URL: "fiction/2", Number: 2, Name: "Chapter 2"}
+	current := old
+	current.URL = "mirror/fiction/1"
+	current.UploadedAt = old.UploadedAt.AddDate(0, 0, 1)
+	oldID, oldDate, currentDate := f.chapters[0], old.UploadedAt, current.UploadedAt
+	if err := f.db.PatchChapterStates(t.Context(), f.alice, []model.ChapterID{oldID}, StatePatch{
+		Bookmarked: ptr(true), LastPage: ptr(7),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	currentID := syncReconcileChapters(t, f, old, current, keep).IDs[1]
+	old.UploadedAt, current.UploadedAt = time.Time{}, time.Time{}
+	first := syncReconcileChapters(t, f, old, current, keep)
+	second := syncReconcileChapters(t, f, old, current, keep)
+	got := syncReconcileChapters(t, f, current, keep)
+	states, err := f.db.ChapterStates(t.Context(), f.alice, f.manga)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Transferred != 0 || states[currentID].Bookmarked || !states[oldID].Bookmarked {
+		t.Fatalf("after two date omissions: transferred=%d, old bookmark=%t, current bookmark=%t; want 0, true, false",
+			got.Transferred, states[oldID].Bookmarked, states[currentID].Bookmarked)
+	}
+	if first.Changed() || second.Changed() {
+		t.Fatalf("date omissions reported changes: first=%+v, second=%+v", first, second)
+	}
+	chapters := chaptersByURL(t, f.db, f.manga)
+	if !chapters[old.URL].UploadedAt.Equal(oldDate) || !chapters[current.URL].UploadedAt.Equal(currentDate) {
+		t.Fatalf("upload dates = %v and %v, want %v and %v", chapters[old.URL].UploadedAt, chapters[current.URL].UploadedAt, oldDate, currentDate)
+	}
+}
+
+func TestSyncChaptersIgnoresUnreferencedHistoricalURL(t *testing.T) {
+	f := newFixture(t)
+	keep := model.ChapterInfo{URL: "fiction/2", Number: 2, Name: "Chapter 2"}
+	moved := model.ChapterInfo{URL: "mirror/fiction/1", Number: 1, Name: "Chapter 1", Scanlator: "Team A"}
+	oldID := syncReconcileChapters(t, f, moved, keep).IDs[0]
+	if err := f.db.PatchChapterStates(t.Context(), f.alice, []model.ChapterID{oldID}, StatePatch{Bookmarked: ptr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	moved.URL = "other/fiction/1"
+	got := syncReconcileChapters(t, f, moved, keep)
+	states, err := f.db.ChapterStates(t.Context(), f.alice, f.manga)
+	if err != nil || got.Transferred != 1 || len(got.New) != 0 || !states[got.IDs[0]].Bookmarked {
+		t.Fatalf("second URL change transferred %d with %d new chapters, bookmarked=%t, err=%v",
+			got.Transferred, len(got.New), states[got.IDs[0]].Bookmarked, err)
+	}
+}

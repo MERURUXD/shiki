@@ -155,8 +155,10 @@ func TestSyncTransfersUserData(t *testing.T) {
 		t.Fatalf("sync = %+v", res)
 	}
 	chs := chaptersByURL(t, f.db, f.manga)
-	if _, ok := chs["fiction/1"]; ok || len(chs) != 3 {
-		t.Fatalf("emptied predecessors not removed: %+v", chs)
+	for i, url := range []string{"fiction/1", "fiction/2"} {
+		if old := chs[url]; old.ID != f.chapters[i] || old.MissingSince.IsZero() {
+			t.Fatalf("predecessor %q = %+v, want original ID %d marked missing", url, old, f.chapters[i])
+		}
 	}
 	a, _ := f.db.ChapterStates(ctx, f.alice, f.manga)
 	b, _ := f.db.ChapterStates(ctx, f.bob, f.manga)
@@ -212,15 +214,12 @@ func TestSyncLeavesAmbiguousMatches(t *testing.T) {
 	if !states[res.IDs[0]].Read || states[res.IDs[1]].Read || states[res.IDs[2]].Read {
 		t.Fatalf("states = %+v", states)
 	}
-	// Chapters left with data stay, marked missing.
+	// Every withdrawn URL keeps its original chapter ID.
 	chs := chaptersByURL(t, f.db, f.manga)
-	for _, url := range []string{"c/6", "d/6", "x/9", "b/5", "z/7"} {
+	for _, url := range []string{"a/5", "b/5", "c/6", "d/6", "x/9", "z/7"} {
 		if chs[url].MissingSince.IsZero() {
 			t.Errorf("%s not kept as missing", url)
 		}
-	}
-	if _, ok := chs["a/5"]; ok {
-		t.Error("emptied a/5 not removed")
 	}
 }
 

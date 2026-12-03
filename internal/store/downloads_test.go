@@ -124,12 +124,15 @@ func TestSyncKeepsDownloads(t *testing.T) {
 		t.Fatalf("sync = %+v, %v", res, err)
 	}
 	chs := chaptersByURL(t, f.db, f.manga)
-	if _, ok := chs["fiction/1"]; ok {
-		t.Fatal("emptied predecessor kept")
+	if old := chs["fiction/1"]; old.ID != c1 || old.MissingSince.IsZero() {
+		t.Fatalf("predecessor = %+v, want chapter %d marked missing", old, c1)
 	}
 	d, err := f.db.Download(ctx, chs["new/1"].ID)
 	if err != nil || d.File != "c1.cbz" || d.State != DownloadDone {
 		t.Fatalf("download after transfer = %+v, %v", d, err)
+	}
+	if states := downloadStates(t, f.db); len(states) != 1 {
+		t.Fatalf("download states after transfer = %v, want only the successor", states)
 	}
 }
 

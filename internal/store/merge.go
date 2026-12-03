@@ -65,17 +65,6 @@ func chapterReferenced(ctx context.Context, tx *sql.Tx, id int64) (bool, error) 
 	return n != 0, err
 }
 
-// deleteChapterIfUnreferenced removes a chapter row nothing points at any
-// more. A chapter that still carries data stays, marked missing.
-func deleteChapterIfUnreferenced(ctx context.Context, tx *sql.Tx, id int64) (bool, error) {
-	used, err := chapterReferenced(ctx, tx, id)
-	if err != nil || used {
-		return false, err
-	}
-	_, err = tx.ExecContext(ctx, `DELETE FROM chapter WHERE id = ?`, id)
-	return err == nil, err
-}
-
 // mergeManga moves everything of manga from onto manga to and deletes from.
 // Chapters with the same URL are merged; the rest move over with their ids.
 func mergeManga(ctx context.Context, tx *sql.Tx, from, to int64) error {

@@ -291,15 +291,16 @@ func TestRefreshMovesARunningDownload(t *testing.T) {
 	if err != nil || res.Transferred != 1 {
 		t.Fatalf("sync = %+v, %v", res, err)
 	}
-	chs, _ := e.db.Chapters(e.ctx, e.manga)
-	if len(chs) != 1 || chs[0].URL != next {
-		t.Fatalf("chapters = %+v", chs)
+	chs, err := e.db.Chapters(e.ctx, e.manga)
+	if err != nil || len(chs) != 2 || chs[0].ID != old.ID || chs[0].MissingSince.IsZero() ||
+		chs[1].URL != next || !chs[1].MissingSince.IsZero() {
+		t.Fatalf("chapters = %+v, err=%v; want the old chapter marked missing and the successor listed", chs, err)
 	}
-	if d, err := e.db.Download(e.ctx, chs[0].ID); err != nil || d.State != store.DownloadQueued {
+	if d, err := e.db.Download(e.ctx, chs[1].ID); err != nil || d.State != store.DownloadQueued {
 		t.Fatalf("moved download = %+v, %v", d, err)
 	}
 	close(e.site.gate)
-	e.chapter = chs[0].ID
+	e.chapter = chs[1].ID
 	d := e.waitState(t, store.DownloadDone)
 	waitFor(t, "only the successor's file", func() bool { return slices.Equal(e.files(t), []string{d.File}) })
 }
