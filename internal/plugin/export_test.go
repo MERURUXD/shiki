@@ -51,3 +51,11 @@ func HoldCompiles(release <-chan struct{}, done chan<- *HeldModule) (restore fun
 
 // SetCompileTimeout changes how long the next compiles may take.
 func SetCompileTimeout(r *Runtime, d time.Duration) { r.cfg.CompileTimeout = d }
+
+// Resident reports what p holds in memory: its compiled module and the
+// instances it keeps alive.
+func Resident(p *Plugin) (compiled bool, live int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.compiled != nil, p.live
+}

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -293,6 +294,20 @@ func TestDialGuard(t *testing.T) {
 	}
 }
 
+// TestHostRefusesBadRequestBuffers: a plugin handing the host a request
+// outside its memory, or past the size limit, gets an error back, and the
+// host reads nothing.
+func TestHostRefusesBadRequestBuffers(t *testing.T) {
+	rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil)})
+	p := load(t, rt, nil)
+	for _, q := range []string{"rawhttp:4294967280:64", "rawhttp:16:" + strconv.Itoa(4<<20+1)} {
+		page, err := p.Search(context.Background(), "fiction", nil, plugin.SearchQuery{Query: q})
+		if err != nil || len(page.Manga) != 1 || page.Manga[0].Title != "=bad request buffer" {
+			t.Errorf("%s = %+v, %v", q, page, err)
+		}
+	}
+}
+
 func TestPoolConcurrencyAndIdle(t *testing.T) {
 	var hits atomic.Int32
 	rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, &hits), IdleTimeout: 50 * time.Millisecond, MaxInstances: 2})
@@ -314,7 +329,18 @@ func TestPoolConcurrencyAndIdle(t *testing.T) {
 	if hits.Load() != 8 {
 		t.Fatalf("%d requests", hits.Load())
 	}
-	time.Sleep(200 * time.Millisecond) // instances and the compiled module are dropped
+	if compiled, live := plugin.Resident(p); !compiled || live == 0 {
+		t.Fatalf("after use: compiled %v, %d instances", compiled, live)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		compiled, live := plugin.Resident(p)
+		if !compiled && live == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("idle plugin still holds compiled %v, %d instances", compiled, live)
+		}
+	}
 	if _, err := p.Popular(context.Background(), "fiction", nil, 1); err != nil {
 		t.Fatalf("after idle: %v", err)
 	}

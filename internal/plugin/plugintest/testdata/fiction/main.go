@@ -134,6 +134,11 @@ func (s source) Search(env *sdk.Env, q sdk.SearchQuery) (sdk.MangaPage, error) {
 		return sdk.MangaPage{Manga: []sdk.Manga{{URL: "/pref", Title: "=" + env.Pref(arg)}}}, nil
 	case "bad":
 		return sdk.MangaPage{Manga: []sdk.Manga{{Title: "no url"}}}, nil
+	case "rawhttp": // rawhttp:<pointer>:<length>
+		ps, ns, _ := strings.Cut(arg, ":")
+		p, _ := strconv.ParseUint(ps, 10, 32)
+		n, _ := strconv.ParseUint(ns, 10, 32)
+		return sdk.MangaPage{Manga: []sdk.Manga{{URL: "/raw", Title: "=" + rawRequest(uint32(p), uint32(n))}}}, nil
 	case "filters": // what the structured filters and preferences read as
 		order, sorted := sdk.ParseSort(q.Filter("order"))
 		title := fmt.Sprintf("done=%s order=%v/%v tags=%q langs=%q", sdk.ParseTriState(q.Filter("done")), order, sorted,
