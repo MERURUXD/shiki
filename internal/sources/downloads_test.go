@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -438,4 +439,94 @@ func TestPauseRequeuesAndResumes(t *testing.T) {
 	}
 	want := []store.DownloadState{store.DownloadDownloading, store.DownloadQueued, store.DownloadDownloading, store.DownloadDone}
 	waitFor(t, "the done report", func() bool { return slices.Equal(rep.states(e.chapter), want) })
+}
+
+// TestDownloadsStopAtCap: once finished downloads take the cap, queued
+// ones wait and everyone is told; freeing space or raising the cap lets
+// them go on.
+func TestDownloadsStopAtCap(t *testing.T) {
+	e := newImageEnv(t, 1, false)
+	e.cfg.DownloadsMaxBytes = 1 // any finished chapter fills it
+	e.restart(t)
+	var changes atomic.Int32
+	e.m.OnDownloaderChange(func() { changes.Add(1) })
+	e.site.chapters.Store(3)
+	if _, err := e.m.Refresh(e.ctx, e.manga); err != nil {
+		t.Fatal(err)
+	}
+	chs, _ := e.db.Chapters(e.ctx, e.manga)
+	if len(chs) != 3 {
+		t.Fatalf("chapters = %d", len(chs))
+	}
+	state := func(id model.ChapterID) store.DownloadState {
+		d, err := e.db.Download(e.ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d.State
+	}
+
+	e.m.EnqueueDownloads(e.ctx, []model.ChapterID{chs[0].ID})
+	waitFor(t, "the first chapter", func() bool { return state(chs[0].ID) == store.DownloadDone })
+	e.m.EnqueueDownloads(e.ctx, []model.ChapterID{chs[1].ID, chs[2].ID})
+	waitFor(t, "the queue to stop", func() bool { return e.m.DownloadsFull() && changes.Load() == 1 })
+	time.Sleep(50 * time.Millisecond) // a dispatcher that ignored the cap would have started by now
+	if s := state(chs[1].ID); s != store.DownloadQueued {
+		t.Fatalf("over the cap, the next download is %s", s)
+	}
+
+	// While paused, the flag still follows the cap.
+	if err := e.m.PauseDownloads(); err != nil {
+		t.Fatal(err)
+	}
+	e.m.SetDownloadsMax(0)
+	waitFor(t, "paused, the flag to clear without a cap", func() bool { return !e.m.DownloadsFull() })
+	e.m.SetDownloadsMax(1)
+	waitFor(t, "paused, the flag to come back with the cap", func() bool { return e.m.DownloadsFull() })
+	if err := e.m.ResumeDownloads(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A deleted download whose file stays (Windows keeps a file that is
+	// being read; a directory in its place fails anywhere) frees nothing.
+	first, err := e.db.Download(e.ctx, chs[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := filepath.Join(e.cfg.Downloads, first.File)
+	if err := os.Remove(held); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(held, "open"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.m.RemoveDownloads(e.ctx, []model.ChapterID{chs[0].ID}, true); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if s := state(chs[1].ID); s != store.DownloadQueued || !e.m.DownloadsFull() {
+		t.Fatalf("with the file still there, the next download is %s, full %v", s, e.m.DownloadsFull())
+	}
+
+	// Once the file goes, the space is free: one more gets through and
+	// fills it again.
+	if err := os.Remove(filepath.Join(held, "open")); err != nil {
+		t.Fatal(err)
+	}
+	e.m.SetDownloadsMax(1) // wakes the dispatcher rather than wait for its retry
+	waitFor(t, "the second chapter", func() bool { return state(chs[1].ID) == store.DownloadDone })
+	if _, err := os.Stat(held); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the deleted file is still there: %v", err)
+	}
+	waitFor(t, "the queue to stop again", func() bool { return e.m.DownloadsFull() })
+	if s := state(chs[2].ID); s != store.DownloadQueued {
+		t.Fatalf("over the cap again, the last download is %s", s)
+	}
+
+	// No cap: the rest goes.
+	e.m.SetDownloadsMax(0)
+	waitFor(t, "the last chapter", func() bool { return state(chs[2].ID) == store.DownloadDone })
+	if e.m.DownloadsFull() {
+		t.Fatal("still full without a cap")
+	}
 }

@@ -42,6 +42,9 @@ type Server struct {
 	DownloadsAtOnce int `json:"downloadsAtOnce"`
 	// ImageCacheMiB caps the image cache.
 	ImageCacheMiB int `json:"imageCacheMiB"`
+	// DownloadsMaxMiB stops new downloads once finished ones take that
+	// much; 0 for no cap.
+	DownloadsMaxMiB int `json:"downloadsMaxMiB"`
 	// Proxy carries every outbound request; empty goes direct. See
 	// netproxy.Parse for the form.
 	Proxy string `json:"proxy"`
@@ -69,6 +72,8 @@ func (s Server) Validate() error {
 		return invalid("downloadsAtOnce must be 1 to 10")
 	case s.ImageCacheMiB < 64 || s.ImageCacheMiB > 1<<20:
 		return invalid("imageCacheMiB must be 64 to 1048576")
+	case s.DownloadsMaxMiB != 0 && (s.DownloadsMaxMiB < 64 || s.DownloadsMaxMiB > 1<<30):
+		return invalid("downloadsMaxMiB must be 0 (no cap) or 64 to 1073741824")
 	}
 	_, err := netproxy.Parse(s.Proxy)
 	return err
@@ -83,6 +88,9 @@ func (s Server) LibraryUpdateInterval() time.Duration {
 }
 
 func (s Server) ImageCacheBytes() int64 { return int64(s.ImageCacheMiB) << 20 }
+
+// DownloadsMaxBytes is DownloadsMaxMiB in bytes; 0 for no cap.
+func (s Server) DownloadsMaxBytes() int64 { return int64(s.DownloadsMaxMiB) << 20 }
 
 // ProxyURL is Proxy parsed; nil for none. Only valid settings take effect.
 func (s Server) ProxyURL() *url.URL {

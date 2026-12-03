@@ -658,6 +658,13 @@ type ServerSettings struct {
 	DownloadsAtOnce int `json:"downloadsAtOnce"`
 	// ImageCacheMiB caps the image cache, at least 64 (default 1024).
 	ImageCacheMiB int `json:"imageCacheMiB"`
+	// DownloadsMaxMiB caps the space finished downloads take: once they
+	// take that much, no download starts (Downloader.Full) until some are
+	// deleted or the cap is raised. Running downloads finish, so the
+	// total can pass the cap by up to DownloadsAtOnce chapters; lowering
+	// it below what is used deletes nothing. 0 (the default) for no cap,
+	// else at least 64.
+	DownloadsMaxMiB int `json:"downloadsMaxMiB"`
 	// Proxy carries every request the server makes: plugin requests,
 	// images, plugin repositories and trackers. It is scheme://host:port
 	// with scheme http, https, socks5 or socks5h, without credentials; ""
@@ -680,6 +687,7 @@ type ServerSettingsPatch struct {
 	UpdateSourcesAtOnce        *int    `json:"updateSourcesAtOnce,omitempty"`
 	DownloadsAtOnce            *int    `json:"downloadsAtOnce,omitempty"`
 	ImageCacheMiB              *int    `json:"imageCacheMiB,omitempty"`
+	DownloadsMaxMiB            *int    `json:"downloadsMaxMiB,omitempty"`
 	Proxy                      *string `json:"proxy,omitempty"`
 }
 
@@ -860,6 +868,9 @@ type DownloadRequest struct {
 // the queue and none starts until it is resumed or the server restarts.
 type Downloader struct {
 	Paused bool `json:"paused"`
+	// Full says finished downloads have reached the server's
+	// DownloadsMaxMiB, so queued downloads wait. Clients cannot set it.
+	Full bool `json:"full"`
 }
 
 // DownloadMove moves a chapter to index To of the queue GET /downloads

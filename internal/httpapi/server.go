@@ -139,6 +139,7 @@ func New(cfg Config) *Handler {
 	}
 	if s.Sources != nil {
 		s.Sources.OnDownload(s.publishDownload)
+		s.Sources.OnDownloaderChange(s.publishDownloader)
 		s.Sources.OnMangaChange(s.sharedMangaChanged)
 	}
 

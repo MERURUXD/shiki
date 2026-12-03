@@ -331,6 +331,17 @@ func TestSettings(t *testing.T) {
 				t.Fatalf("proxy %q: %v", bad, err)
 			}
 		}
+		if def.DownloadsMaxMiB != 0 {
+			t.Fatalf("downloads capped by default: %+v", def)
+		}
+		if set = must[api.ServerSettings](t)(c.UpdateServerSettings(ctx, api.ServerSettingsPatch{DownloadsMaxMiB: ptr(2048)})); set.DownloadsMaxMiB != 2048 {
+			t.Fatalf("downloads cap = %+v", set)
+		}
+		for _, bad := range []int{-1, 10} {
+			if _, err := c.UpdateServerSettings(ctx, api.ServerSettingsPatch{DownloadsMaxMiB: ptr(bad)}); !client.IsCode(err, api.CodeInvalid) {
+				t.Fatalf("downloads cap %d: %v", bad, err)
+			}
+		}
 
 		mine := must[api.UserSettings](t)(c.Settings(ctx))
 		if !mine.UpdateSkipUnread || mine.UpdateDefaultCategory != "unset" || mine.AutoDownload || !mine.AutoDownloadSkipUnread ||

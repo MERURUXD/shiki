@@ -50,6 +50,8 @@ type Config struct {
 	// changes; zero means 3.
 	DownloadsAtOnce     int
 	UpdateSourcesAtOnce int
+	// DownloadsMaxBytes starts the cap SetDownloadsMax changes; 0 for none.
+	DownloadsMaxBytes int64
 	// DownloadRetries are the waits before a failed download tries again,
 	// one per retry; nil means 30 seconds, then 2 minutes.
 	DownloadRetries []time.Duration
@@ -132,11 +134,12 @@ func New(cfg Config) (*Manager, error) {
 	m := &Manager{cfg: cfg, log: cfg.Log, loaded: map[string]*plugin.Plugin{},
 		ctx: ctx, cancel: cancel, cache: cfg.Images, images: cfg.Runtime.ImageClient(),
 		lists: map[model.ChapterID]pageList{}, prefetchSlots: make(chan struct{}, 4), updating: map[model.SourceID]chan struct{}{},
-		dl: downloads{dir: cfg.Downloads, wake: make(chan struct{}, 1),
+		dl: downloads{dir: cfg.Downloads, wake: make(chan struct{}, 1), unremoved: map[string]int64{},
 			running: map[model.ChapterID]context.CancelFunc{}, progress: map[model.ChapterID][2]int{}}}
 	m.fetches.Go, m.listFlight.Go = m.background, m.background
 	m.fetches.Context, m.listFlight.Context = ctx, ctx
 	m.SetLimits(cfg.DownloadsAtOnce, cfg.UpdateSourcesAtOnce)
+	m.dl.maxBytes.Store(cfg.DownloadsMaxBytes)
 	if m.dl.dir != "" {
 		if err := m.startDownloads(); err != nil {
 			m.Close()

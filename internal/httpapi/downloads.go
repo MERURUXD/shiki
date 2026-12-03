@@ -44,7 +44,7 @@ func (s *server) downloaderState(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, api.Downloader{Paused: m.DownloadsPaused()})
+	writeJSON(w, http.StatusOK, downloaderState(m))
 	return nil
 }
 
@@ -67,9 +67,24 @@ func (s *server) setDownloader(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	s.bus.Broadcast(api.Event{Type: api.EventDownloader, Downloader: &req})
-	writeJSON(w, http.StatusOK, req)
+	state := downloaderState(m)
+	s.bus.Broadcast(api.Event{Type: api.EventDownloader, Downloader: &state})
+	writeJSON(w, http.StatusOK, state)
 	return nil
+}
+
+func downloaderState(m *sources.Manager) api.Downloader {
+	return api.Downloader{Paused: m.DownloadsPaused(), Full: m.DownloadsFull()}
+}
+
+// publishDownloader tells everyone the queue stopped or resumed for lack
+// of space. It holds the lock pause and resume hold, so each event carries
+// the state as of its turn.
+func (s *server) publishDownloader() {
+	s.downloader.Lock()
+	defer s.downloader.Unlock()
+	state := downloaderState(s.Sources)
+	s.bus.Broadcast(api.Event{Type: api.EventDownloader, Downloader: &state})
 }
 
 func (s *server) publishDownload(p sources.DownloadProgress) {

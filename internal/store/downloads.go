@@ -315,6 +315,13 @@ func (db *DB) MoveDownload(ctx context.Context, id model.ChapterID, to int) erro
 	})
 }
 
+// DownloadedBytes is the size of all finished downloads.
+func (db *DB) DownloadedBytes(ctx context.Context) (int64, error) {
+	var n int64
+	err := db.r.QueryRowContext(ctx, `SELECT coalesce(sum(size), 0) FROM download WHERE state = 'done'`).Scan(&n)
+	return n, err
+}
+
 // DeleteReadDownloads deletes the downloads of chapters that reader has
 // just read and nobody wants kept, and returns them; files are the
 // caller's to remove. Queued and running downloads go too, or the file

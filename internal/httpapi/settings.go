@@ -32,6 +32,7 @@ func (s *server) patchServerSettings(w http.ResponseWriter, r *http.Request) err
 		set(&c.UpdateSourcesAtOnce, p.UpdateSourcesAtOnce)
 		set(&c.DownloadsAtOnce, p.DownloadsAtOnce)
 		set(&c.ImageCacheMiB, p.ImageCacheMiB)
+		set(&c.DownloadsMaxMiB, p.DownloadsMaxMiB)
 		set(&c.Proxy, p.Proxy)
 	})
 	if err != nil {
@@ -90,6 +91,7 @@ func toAPIServerSettings(c settings.Server) api.ServerSettings {
 		UpdateSourcesAtOnce:        c.UpdateSourcesAtOnce,
 		DownloadsAtOnce:            c.DownloadsAtOnce,
 		ImageCacheMiB:              c.ImageCacheMiB,
+		DownloadsMaxMiB:            c.DownloadsMaxMiB,
 		Proxy:                      c.Proxy,
 	}
 }

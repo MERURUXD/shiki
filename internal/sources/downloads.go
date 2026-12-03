@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"path"
@@ -54,13 +55,91 @@ type downloads struct {
 	// atOnce is how many chapters download at once, never two of one
 	// source: the queue is the only throttle on image requests.
 	atOnce atomic.Int64
+	// maxBytes stops new downloads once finished ones take that much; 0
+	// for no cap.
+	maxBytes atomic.Int64
 
 	mu sync.Mutex
 	// paused starts no download; it lasts until resumed or a restart.
-	paused   bool
-	running  map[model.ChapterID]context.CancelFunc
-	progress map[model.ChapterID][2]int
-	notify   func(DownloadProgress)
+	paused bool
+	// full says finished downloads reached maxBytes when the dispatcher
+	// last looked.
+	full bool
+	// unremoved holds the files of deleted downloads that could not be
+	// removed yet, with their sizes: they still take space under maxBytes
+	// until a retry removes them.
+	unremoved map[string]int64
+	changed   func() // told when full changes
+	running   map[model.ChapterID]context.CancelFunc
+	progress  map[model.ChapterID][2]int
+	notify    func(DownloadProgress)
+}
+
+// OnDownloaderChange sets the function told when the queue as a whole
+// stops or resumes for lack of space (DownloadsFull). It must not block.
+func (m *Manager) OnDownloaderChange(fn func()) {
+	m.dl.mu.Lock()
+	m.dl.changed = fn
+	m.dl.mu.Unlock()
+}
+
+// DownloadsFull reports whether finished downloads have reached the cap,
+// so queued ones wait.
+func (m *Manager) DownloadsFull() bool {
+	m.dl.mu.Lock()
+	defer m.dl.mu.Unlock()
+	return m.dl.full
+}
+
+// SetDownloadsMax changes the cap on the space finished downloads take; 0
+// for none. Lowering it deletes nothing, it only keeps new downloads from
+// starting.
+func (m *Manager) SetDownloadsMax(bytes int64) {
+	m.dl.maxBytes.Store(max(bytes, 0))
+	m.wakeDownloads()
+}
+
+func (m *Manager) setFull(full bool) {
+	m.dl.mu.Lock()
+	fn := m.dl.changed
+	if m.dl.full == full {
+		fn = nil
+	}
+	m.dl.full = full
+	m.dl.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// overCap reports whether finished downloads, and deleted ones whose files
+// are still there, take the cap or more.
+func (m *Manager) overCap(unremoved int64) (bool, error) {
+	limit := m.dl.maxBytes.Load()
+	if limit <= 0 {
+		return false, nil
+	}
+	used, err := m.cfg.DB.DownloadedBytes(m.ctx)
+	return used+unremoved >= limit, err
+}
+
+// removeUnremoved tries again to remove the files deletions left behind,
+// and reports how much space those still left take.
+func (m *Manager) removeUnremoved() int64 {
+	m.dl.mu.Lock()
+	files := maps.Clone(m.dl.unremoved)
+	m.dl.mu.Unlock()
+	var left int64
+	for file, size := range files {
+		if err := os.Remove(filepath.Join(m.dl.dir, file)); err == nil || errors.Is(err, os.ErrNotExist) {
+			m.dl.mu.Lock()
+			delete(m.dl.unremoved, file)
+			m.dl.mu.Unlock()
+		} else {
+			left += size
+		}
+	}
+	return left
 }
 
 // OnDownload sets the function told about every download change. It must
@@ -127,8 +206,13 @@ func (m *Manager) startDownloads() error {
 	}
 	for _, e := range entries {
 		if !e.IsDir() && !keep[e.Name()] {
-			if err := os.Remove(filepath.Join(m.dl.dir, e.Name())); err != nil {
-				m.log.Warn("removing a leftover download file failed", "file", e.Name(), "err", err)
+			if err := os.Remove(filepath.Join(m.dl.dir, e.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+				m.log.Warn("removing a leftover download file failed; trying again later", "file", e.Name(), "err", err)
+				if info, err := e.Info(); err == nil {
+					m.dl.mu.Lock()
+					m.dl.unremoved[e.Name()] = info.Size()
+					m.dl.mu.Unlock()
+				}
 			}
 		}
 	}
@@ -213,15 +297,19 @@ func (m *Manager) cleanDownloads(gone []store.Download) {
 		}
 		m.dl.mu.Unlock()
 		if d.File != "" {
-			// Windows keeps a file that is being read; the next start
-			// sweeps it.
+			// Windows keeps a file that is being read; the dispatcher
+			// tries again, and so does the next start.
 			if err := os.Remove(filepath.Join(m.dl.dir, d.File)); err != nil && !errors.Is(err, os.ErrNotExist) {
-				m.log.Warn("removing a download file failed; it goes at the next start", "chapter", d.ChapterID, "err", err)
+				m.log.Warn("removing a download file failed; trying again later", "chapter", d.ChapterID, "err", err)
+				m.dl.mu.Lock()
+				m.dl.unremoved[d.File] = d.Size
+				m.dl.mu.Unlock()
 			}
 		}
 	}
 	if len(gone) > 0 {
 		m.report(DownloadProgress{})
+		m.wakeDownloads() // space for the queue, perhaps
 	}
 }
 
@@ -322,11 +410,29 @@ func (m *Manager) dispatch() {
 	busy := map[model.SourceID]bool{}
 	finished := make(chan model.SourceID)
 	running := 0
-	var retry <-chan time.Time // after a database error
-	var due <-chan time.Time   // when the next failed download may try again
+	var retry <-chan time.Time  // after a database error
+	var due <-chan time.Time    // when the next failed download may try again
+	var remove <-chan time.Time // when to try again to remove deleted files
 	for {
+		remove = nil
+		unremoved := m.removeUnremoved()
+		if unremoved > 0 {
+			remove = time.After(retryAfter)
+		}
+		// Fullness is kept current while paused or busy too, for clients
+		// to show. Running downloads finish though they may pass the cap;
+		// the next waits until space is freed or the cap is raised.
+		full, err := m.overCap(unremoved)
+		if err != nil {
+			if m.ctx.Err() == nil {
+				m.log.Error("measuring finished downloads failed", "err", err)
+				retry = time.After(retryAfter)
+			}
+		} else {
+			m.setFull(full)
+		}
 		maxDownloads := int(m.dl.atOnce.Load())
-		if running < maxDownloads && !m.DownloadsPaused() {
+		if err == nil && running < maxDownloads && !full && !m.DownloadsPaused() {
 			queue, err := m.cfg.DB.Downloads(m.ctx, store.DownloadQueued)
 			if err != nil && m.ctx.Err() == nil {
 				m.log.Error("reading the download queue failed", "err", err)
@@ -404,6 +510,7 @@ func (m *Manager) dispatch() {
 			retry = nil
 		case <-due:
 			due = nil
+		case <-remove:
 		}
 	}
 }

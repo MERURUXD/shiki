@@ -124,7 +124,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	}
 	pluginDir := filepath.Join(opts.DataDir, "plugins")
 	s.sources, err = sources.New(sources.Config{DB: db, Runtime: s.plugins, Dir: pluginDir, Images: cache, HTTP: &http.Client{Transport: s.outbound, Timeout: 2 * time.Minute},
-		Downloads: filepath.Join(opts.DataDir, "downloads"), DownloadsAtOnce: set.DownloadsAtOnce,
+		Downloads: filepath.Join(opts.DataDir, "downloads"), DownloadsAtOnce: set.DownloadsAtOnce, DownloadsMaxBytes: set.DownloadsMaxBytes(),
 		UpdateSourcesAtOnce: set.UpdateSourcesAtOnce, NewChapterDownloads: s.settings.NewChapterDownloads, Log: log})
 	if err != nil {
 		return fail(err)
@@ -164,6 +164,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		proxy.Set(set.ProxyURL())
 		cache.SetMax(set.ImageCacheBytes())
 		s.sources.SetLimits(set.DownloadsAtOnce, set.UpdateSourcesAtOnce)
+		s.sources.SetDownloadsMax(set.DownloadsMaxBytes())
 		s.backups.SetSchedule(set.BackupInterval(), set.BackupKeep)
 		s.updates.SetEvery(set.LibraryUpdateInterval())
 	})
