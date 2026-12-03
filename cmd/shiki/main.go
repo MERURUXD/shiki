@@ -92,10 +92,8 @@ func serve() error {
 	go func() { errc <- hs.ListenAndServe() }()
 	slog.Info("shiki listening", "addr", *addr)
 
-	select {
-	case err := <-errc:
+	if err := waitForShutdown(ctx, stop, errc); err != nil {
 		return err
-	case <-ctx.Done():
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -120,4 +118,15 @@ func serve() error {
 		return err
 	}
 	return nil
+}
+
+func waitForShutdown(ctx context.Context, stop context.CancelFunc, errc <-chan error) error {
+	select {
+	case err := <-errc:
+		return err
+	case <-ctx.Done():
+		// A second signal should still stop a stalled graceful shutdown.
+		stop()
+		return nil
+	}
 }
