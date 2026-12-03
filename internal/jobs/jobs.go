@@ -192,10 +192,14 @@ func (m *Manager) trim(owner model.UserID, kind string) {
 func (m *Manager) prune() {
 	cutoff := time.Now().Add(-m.Keep)
 	for id, j := range m.jobs {
-		if j.State != Running && !j.Finished.After(cutoff) {
+		if j.expired(cutoff) {
 			delete(m.jobs, id)
 		}
 	}
+}
+
+func (j *Job) expired(cutoff time.Time) bool {
+	return j.State != Running && !j.Finished.After(cutoff)
 }
 
 // Get returns one of the owner's jobs or of everyone's; other users' jobs
@@ -204,7 +208,7 @@ func (m *Manager) Get(owner model.UserID, id string) (Job, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	j, ok := m.jobs[id]
-	if !ok || j.Owner != owner && j.Owner != Everyone {
+	if !ok || (j.Owner != owner && j.Owner != Everyone) || j.expired(time.Now().Add(-m.Keep)) {
 		return Job{}, fmt.Errorf("%w: job %s", model.ErrNotFound, id)
 	}
 	return *j, nil

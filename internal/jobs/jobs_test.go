@@ -156,6 +156,9 @@ func TestPrune(t *testing.T) {
 	m.Keep = 0
 	j, _ := m.Start(1, "k", func(context.Context, func(int, int)) (any, error) { return nil, nil })
 	rec.wait(t)
+	if _, err := m.Get(1, j.ID); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("expired job %s still retrievable: %v", j.ID, err)
+	}
 	if got := m.List(1); len(got) != 0 {
 		t.Fatalf("expired job %s still listed: %+v", j.ID, got)
 	}
