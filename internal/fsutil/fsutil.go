@@ -4,13 +4,21 @@ package fsutil
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 // WriteFileAtomic writes data to path through a temporary file in the same
 // directory and a rename, so readers see the old file or the new one, never
 // a partial write.
+// It then syncs the parent directory on non-Windows systems. A directory sync
+// error means the file was replaced but the rename's durability is uncertain.
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
-	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	return writeFileAtomic(path, data, perm, syncParentDir)
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode, syncDir func(string) error) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
 	}
@@ -30,6 +38,20 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	}
 	if err != nil {
 		os.Remove(tmp)
+		return err
 	}
-	return err
+	return syncDir(dir)
+}
+
+func syncParentDir(path string) error {
+	if runtime.GOOS == "windows" {
+		// os.File.Sync cannot portably flush a directory on Windows.
+		return nil
+	}
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
