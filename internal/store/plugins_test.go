@@ -167,7 +167,7 @@ func TestInstallRenamedSourceKeepsData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.db.SetSourceSettings(ctx, old, map[string]string{"mirror": "keep-me"}); err != nil {
+	if _, err := f.db.w.ExecContext(ctx, `INSERT INTO source_setting (source_id, key, value) VALUES (?, 'mirror', 'keep-me')`, old); err != nil {
 		t.Fatal(err)
 	}
 	ms, _ := f.db.AddBrowsedManga(ctx, old, []model.MangaInfo{{URL: "/comic/a", Title: "A"}})
@@ -348,10 +348,7 @@ func TestInstallConflictsAndUninstall(t *testing.T) {
 			site2 = s.ID
 		}
 	}
-	if err := f.db.SetSourceSettings(ctx, site, map[string]string{"mirror": "b"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.db.SetSourceSettings(ctx, site2, map[string]string{"k": "v"}); err != nil {
+	if _, err := f.db.w.ExecContext(ctx, `INSERT INTO source_setting (source_id, key, value) VALUES (?, 'mirror', 'b'), (?, 'k', 'v')`, site, site2); err != nil {
 		t.Fatal(err)
 	}
 	// An update that drops site2 releases it.

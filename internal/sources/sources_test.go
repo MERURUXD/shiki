@@ -382,6 +382,9 @@ func TestSettings(t *testing.T) {
 	if err := e.m.SetSettings(e.ctx, src, map[string]*string{"mirror": &b, "token": &secret}); err != nil {
 		t.Fatal(err)
 	}
+	if err := e.m.SetSettings(e.ctx, src, map[string]*string{"mirror": ptr("a"), "nope": nil}); !errors.Is(err, model.ErrInvalid) {
+		t.Fatalf("unknown reset key: %v", err)
+	}
 	got, err := e.m.Settings(e.ctx, src)
 	if err != nil || len(got) != 3 || got[0].Value != "b" || !got[0].Set || got[1].Value != "" || !got[1].Set {
 		t.Fatalf("settings = %+v, %v", got, err)
@@ -395,6 +398,67 @@ func TestSettings(t *testing.T) {
 	}
 	if got, _ := e.m.Settings(e.ctx, src); got[0].Value != "a" || got[0].Set || !got[1].Set {
 		t.Fatalf("after reset = %+v", got)
+	}
+}
+
+func TestSettingsPatchLeavesUnmentionedRowsUntouched(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.m.InstallFile(e.ctx, plugintest.Fiction(t, nil)); err != nil {
+		t.Fatal(err)
+	}
+	src := e.sourceID(t, "fiction")
+	if err := e.m.SetSettings(e.ctx, src, map[string]*string{"mirror": ptr("b"), "token": ptr("synthetic")}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", filepath.Join(filepath.Dir(e.dir), "shiki.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { raw.Close() })
+	// Fail on a whole-source rewrite without depending on goroutine scheduling.
+	if _, err := raw.Exec(`CREATE TRIGGER protect_mirror BEFORE DELETE ON source_setting
+		WHEN OLD.key = 'mirror' BEGIN SELECT RAISE(ABORT, 'patch deleted an unrelated setting'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.m.SetSettings(e.ctx, src, map[string]*string{"langs": ptr(`["en"]`), "token": nil}); err != nil {
+		t.Fatalf("patch langs and reset token: %v", err)
+	}
+	got, err := e.m.Settings(e.ctx, src)
+	if err != nil || len(got) != 3 || got[0].Value != "b" || !got[0].Set || got[1].Set || got[2].Value != `["en"]` || !got[2].Set {
+		t.Fatalf("settings after patch = %+v, %v", got, err)
+	}
+}
+
+func TestSettingsPatchAfterSourceRename(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.m.InstallFile(e.ctx, plugintest.Fiction(t, map[string]string{"mihonIDs": "42"})); err != nil {
+		t.Fatal(err)
+	}
+	old := e.sourceID(t, "fiction")
+	if err := e.m.SetSettings(e.ctx, old, map[string]*string{"mirror": ptr("b")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.m.InstallFile(e.ctx, plugintest.Fiction(t, map[string]string{
+		"mihonIDs": "42", "version": "1.1.0", "sourceKey": "renamed",
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.m.SetSettings(e.ctx, old, map[string]*string{"mirror": nil}); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("patch old source: %v", err)
+	}
+	src := e.sourceID(t, "renamed")
+	if err := e.m.SetSettings(e.ctx, src, map[string]*string{"langs": ptr(`["en"]`)}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := e.m.Settings(e.ctx, src)
+	if err != nil || len(got) != 3 || got[0].Value != "b" || !got[0].Set || got[2].Value != `["en"]` || !got[2].Set {
+		t.Fatalf("settings after rename and patch = %+v, %v", got, err)
+	}
+	if err := e.m.Uninstall(e.ctx, "fiction"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.m.SetSettings(e.ctx, src, map[string]*string{"mirror": ptr("b")}); !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("patch unowned source: %v", err)
 	}
 }
 

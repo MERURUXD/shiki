@@ -318,7 +318,28 @@ func scanPlugin(row interface{ Scan(...any) error }) (PluginRecord, error) {
 }
 
 func (db *DB) Plugin(ctx context.Context, id string) (PluginRecord, error) {
-	return scanPlugin(db.r.QueryRowContext(ctx, `SELECT `+pluginColumns+` FROM plugin WHERE id = ?`, id))
+	return getPlugin(ctx, db.r, id)
+}
+
+func getPlugin(ctx context.Context, q querier, id string) (PluginRecord, error) {
+	return scanPlugin(q.QueryRowContext(ctx, `SELECT `+pluginColumns+` FROM plugin WHERE id = ?`, id))
+}
+
+// SourcePlugin returns the source and its serving plugin.
+func (db *DB) SourcePlugin(ctx context.Context, id model.SourceID) (model.Source, PluginRecord, error) {
+	return getSourcePlugin(ctx, db.r, id)
+}
+
+func getSourcePlugin(ctx context.Context, q querier, id model.SourceID) (model.Source, PluginRecord, error) {
+	src, err := getSource(ctx, q, id)
+	if err != nil {
+		return src, PluginRecord{}, err
+	}
+	if src.PluginID == "" {
+		return src, PluginRecord{}, fmt.Errorf("%w: no installed plugin serves %s", model.ErrUnavailable, src.Name)
+	}
+	rec, err := getPlugin(ctx, q, src.PluginID)
+	return src, rec, err
 }
 
 // PluginIcon returns the icon of an installed plugin.
@@ -468,16 +489,25 @@ func (db *DB) SourceSettings(ctx context.Context, src model.SourceID) (map[strin
 	return out, rows.Err()
 }
 
-// SetSourceSettings replaces a source's preference values.
-func (db *DB) SetSourceSettings(ctx context.Context, src model.SourceID, values map[string]string) error {
+// PatchSourceSettings validates against the serving plugin within the write
+// transaction so an install or uninstall cannot change the declaration before
+// the patch commits. A nil value deletes the corresponding stored preference.
+func (db *DB) PatchSourceSettings(ctx context.Context, id model.SourceID, patch map[string]*string, validate func(model.Source, PluginRecord) error) error {
 	return db.tx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM source_setting WHERE source_id = ?`, src); err != nil {
+		src, rec, err := getSourcePlugin(ctx, tx, id)
+		if err != nil {
 			return err
 		}
-		for k, v := range values {
-			_, err := tx.ExecContext(ctx, `INSERT INTO source_setting (source_id, key, value) VALUES (?, ?, ?)`, src, k, v)
-			if isForeignKeyViolation(err) {
-				return fmt.Errorf("%w: source %d", model.ErrNotFound, src)
+		if err := validate(src, rec); err != nil {
+			return err
+		}
+		for k, v := range patch {
+			if v == nil {
+				_, err = tx.ExecContext(ctx, `DELETE FROM source_setting WHERE source_id = ? AND key = ?`, id, k)
+			} else {
+				_, err = tx.ExecContext(ctx, `INSERT INTO source_setting (source_id, key, value) VALUES (?, ?, ?)
+					ON CONFLICT (source_id, key) DO UPDATE SET value = excluded.value
+					WHERE source_setting.value <> excluded.value`, id, k, *v)
 			}
 			if err != nil {
 				return err

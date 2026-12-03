@@ -786,45 +786,35 @@ func (m *Manager) Settings(ctx context.Context, id model.SourceID) ([]Setting, e
 // SetSettings changes preference values: a nil value resets a key to its
 // default. Keys not mentioned keep their values.
 func (m *Manager) SetSettings(ctx context.Context, id model.SourceID, patch map[string]*string) error {
-	info, err := m.declared(ctx, id)
-	if err != nil {
-		return err
-	}
-	stored, err := m.cfg.DB.SourceSettings(ctx, id)
-	if err != nil {
-		return err
-	}
-	for k, v := range patch {
-		f, ok := findField(info.Preferences, k)
-		if !ok {
-			return fmt.Errorf("%w: unknown preference %q", model.ErrInvalid, k)
+	return m.cfg.DB.PatchSourceSettings(ctx, id, patch, func(src model.Source, rec store.PluginRecord) error {
+		info, err := declaredSource(src, rec)
+		if err != nil {
+			return err
 		}
-		if v == nil {
-			delete(stored, k)
-			continue
+		for k, v := range patch {
+			f, ok := findField(info.Preferences, k)
+			if !ok {
+				return fmt.Errorf("%w: unknown preference %q", model.ErrInvalid, k)
+			}
+			if v != nil && !f.ValidValue(*v) {
+				return fmt.Errorf("%w: invalid value for preference %q", model.ErrInvalid, k)
+			}
 		}
-		if !f.ValidValue(*v) {
-			return fmt.Errorf("%w: invalid value for preference %q", model.ErrInvalid, k)
-		}
-		stored[k] = *v
-	}
-	return m.cfg.DB.SetSourceSettings(ctx, id, stored)
+		return nil
+	})
 }
 
 // declared returns what the serving plugin's stored manifest says about a
 // source.
 func (m *Manager) declared(ctx context.Context, id model.SourceID) (plugin.SourceInfo, error) {
-	src, err := m.cfg.DB.Source(ctx, id)
+	src, rec, err := m.cfg.DB.SourcePlugin(ctx, id)
 	if err != nil {
 		return plugin.SourceInfo{}, err
 	}
-	if src.PluginID == "" {
-		return plugin.SourceInfo{}, fmt.Errorf("%w: no installed plugin serves %s", model.ErrUnavailable, src.Name)
-	}
-	rec, err := m.cfg.DB.Plugin(ctx, src.PluginID)
-	if err != nil {
-		return plugin.SourceInfo{}, err
-	}
+	return declaredSource(src, rec)
+}
+
+func declaredSource(src model.Source, rec store.PluginRecord) (plugin.SourceInfo, error) {
 	man, err := Manifest(rec)
 	if err != nil {
 		return plugin.SourceInfo{}, err

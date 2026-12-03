@@ -208,6 +208,9 @@ func TestPluginsAndBrowsing(t *testing.T) {
 		t.Fatalf("user reads settings: %v", err)
 	}
 	tok := "secret-token"
+	if err := reader.SetSourceSettings(ctx, src, map[string]*string{"token": &tok}); !client.IsCode(err, api.CodeForbidden) {
+		t.Fatalf("user patches settings: %v", err)
+	}
 	if err := admin.SetSourceSettings(ctx, src, map[string]*string{"token": &tok}); err != nil {
 		t.Fatal(err)
 	}
