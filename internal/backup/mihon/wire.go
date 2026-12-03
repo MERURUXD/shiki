@@ -129,16 +129,20 @@ func (d *decoder) int64s(f field, dst *[]int64) error {
 	return fmt.Errorf("field %d: wire type %d for repeated integer", f.num, f.typ)
 }
 
-// decoder tracks how much memory a backup being decoded may still take.
-// Everything it copies out of the wire bytes is charged before the copy.
-type decoder struct{ left int64 }
+type memoryBudget struct{ left int64 }
 
-func (d *decoder) charge(n int) error {
-	d.left -= int64(n)
-	if d.left < 0 {
+func (b *memoryBudget) charge(n int) error {
+	b.left -= int64(n)
+	if b.left < 0 {
 		return ErrTooLarge
 	}
 	return nil
+}
+
+// Everything the decoder copies out of the wire bytes is charged before the copy.
+type decoder struct {
+	memoryBudget
+	categoryResidueBytes int
 }
 
 func (d *decoder) str(f field, dst *string) error {

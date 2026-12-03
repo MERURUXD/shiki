@@ -7,8 +7,10 @@
 package backup
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -70,19 +72,54 @@ type Failure struct {
 // called after each manga.
 func Import(ctx context.Context, db *store.DB, uid model.UserID, b *mihon.Backup, progress func(done, total int)) (Report, error) {
 	var rep Report
+	names := sourceNames(b)
+	sourceResidue, err := nestedResidue(b, names)
+	if err != nil {
+		return rep, err
+	}
+	// Import also accepts backups constructed without the wire decoder.
+	residueBytes := 0
+	for _, c := range b.Categories {
+		if len(c.Unknown) > mihon.MaxCategoryResidueBytes-residueBytes {
+			return rep, fmt.Errorf("backup: categories: %w", mihon.ErrTooLarge)
+		}
+		residueBytes += len(c.Unknown)
+	}
 	cats := make([]store.ImportCategory, 0, len(b.Categories))
 	byOrder := map[int64]string{}
+	byName := map[string]int{}
 	ordered := slices.Clone(b.Categories)
-	slices.SortStableFunc(ordered, func(x, y mihon.Category) int { return int(x.Order - y.Order) })
+	slices.SortStableFunc(ordered, func(x, y mihon.Category) int { return cmp.Compare(x.Order, y.Order) })
 	for _, c := range ordered {
-		cats = append(cats, store.ImportCategory{Name: c.Name, Flags: c.Flags, Meta: c.Meta, Residue: c.Unknown})
+		if c.Name == "" {
+			continue
+		}
 		// Manga name categories by order; Mihon takes the first category
-		// of an order that several share. A nameless one is not imported.
-		if _, ok := byOrder[c.Order]; !ok && c.Name != "" {
+		// of an order that several share.
+		if _, ok := byOrder[c.Order]; !ok {
 			byOrder[c.Order] = c.Name
 		}
+		if i, ok := byName[c.Name]; ok {
+			cat := &cats[i]
+			// Shiki has one category per name and can store one flags value.
+			if cat.Flags == 0 {
+				cat.Flags = c.Flags
+			}
+			// Preserve occurrences from every same-name category in this
+			// upload. Deduplication applies between imports.
+			cat.Residue = append(cat.Residue, c.Unknown...)
+			if cat.Meta == nil && len(c.Meta) > 0 {
+				cat.Meta = make(map[string]string, len(c.Meta))
+			}
+			maps.Copy(cat.Meta, c.Meta)
+			continue
+		}
+		byName[c.Name] = len(cats)
+		cats = append(cats, store.ImportCategory{
+			Name: c.Name, Flags: c.Flags, Meta: maps.Clone(c.Meta), Residue: slices.Clip(c.Unknown),
+		})
 	}
-	catIDs, err := db.ImportCategories(ctx, uid, cats)
+	catIDs, err := db.ImportCategories(ctx, uid, cats, mihon.MaxCategoryResidueBytes, mihon.MergeCategoryResidue)
 	if err != nil {
 		return rep, fmt.Errorf("backup: categories: %w", err)
 	}
@@ -92,8 +129,10 @@ func Import(ctx context.Context, db *store.DB, uid model.UserID, b *mihon.Backup
 	if err := db.SetBackupResidue(ctx, uid, b.Unknown); err != nil {
 		return rep, fmt.Errorf("backup: %w", err)
 	}
+	if err := db.ImportMihonSourceResidue(ctx, uid, sourceResidue, mihon.MaxHistorySourceResidueBytes); err != nil {
+		return rep, fmt.Errorf("backup: source fields: %w", err)
+	}
 
-	names := sourceNames(b)
 	sources := map[int64]model.SourceID{}
 	for i, m := range b.Manga {
 		if err := ctx.Err(); err != nil {
@@ -123,6 +162,40 @@ func Import(ctx context.Context, db *store.DB, uid model.UserID, b *mihon.Backup
 		}
 	}
 	return rep, nil
+}
+
+func nestedResidue(b *mihon.Backup, names map[int64]string) ([]store.MihonSourceResidue, error) {
+	remaining := mihon.MaxHistorySourceResidueBytes
+	for _, m := range b.Manga {
+		for _, h := range m.History {
+			if len(h.Unknown) != 0 {
+				// Pay for the history record and its URL in case it has no chapter.
+				remaining -= 128 + len(h.URL) + len(h.Unknown)
+				if remaining < 0 {
+					return nil, fmt.Errorf("backup: history fields: %w", mihon.ErrTooLarge)
+				}
+			}
+		}
+	}
+	var sources []store.MihonSourceResidue
+	byID := map[int64]int{}
+	for _, s := range b.Sources {
+		if len(s.Unknown) == 0 {
+			continue
+		}
+		remaining -= 64 + len(names[s.SourceID]) + len(s.Unknown)
+		if remaining < 0 {
+			return nil, fmt.Errorf("backup: source fields: %w", mihon.ErrTooLarge)
+		}
+		i, ok := byID[s.SourceID]
+		if !ok {
+			i = len(sources)
+			byID[s.SourceID] = i
+			sources = append(sources, store.MihonSourceResidue{ID: s.SourceID, Name: names[s.SourceID]})
+		}
+		sources[i].Data = append(sources[i].Data, s.Unknown...)
+	}
+	return sources, nil
 }
 
 func sourceNames(b *mihon.Backup) map[int64]string {
@@ -189,11 +262,13 @@ func toImport(m mihon.Manga, byOrder map[int64]string, catIDs map[string]model.C
 		in.Categories = append(in.Categories, id)
 	}
 
-	type hist struct{ last, dur int64 }
-	history := map[string]hist{}
+	history := map[string]mihon.History{}
 	for _, h := range m.History {
 		cur := history[h.URL]
-		history[h.URL] = hist{last: max(cur.last, h.LastRead), dur: cur.dur + h.ReadDuration}
+		cur.LastRead = max(cur.LastRead, h.LastRead)
+		cur.ReadDuration += h.ReadDuration
+		cur.Unknown = append(cur.Unknown, h.Unknown...)
+		history[h.URL] = cur
 	}
 	for _, c := range m.Chapters {
 		h := history[c.URL]
@@ -203,15 +278,28 @@ func toImport(m mihon.Manga, byOrder map[int64]string, catIDs map[string]model.C
 				URL: c.URL, Name: c.Name, Scanlator: c.Scanlator, Number: float64(c.ChapterNumber),
 				SourceOrder: int(c.SourceOrder), UploadedAt: millis(c.DateUpload),
 			},
-			FetchedAt:    millis(c.DateFetch),
-			Read:         c.Read,
-			Bookmarked:   c.Bookmark,
-			LastPage:     int(max(min(c.LastPageRead, 1<<31-1), 0)),
-			LastReadAt:   millis(h.last),
-			ReadDuration: time.Duration(h.dur) * time.Millisecond,
-			Meta:         c.Meta,
-			Residue:      c.Unknown,
+			FetchedAt:      millis(c.DateFetch),
+			Read:           c.Read,
+			Bookmarked:     c.Bookmark,
+			LastPage:       int(max(min(c.LastPageRead, 1<<31-1), 0)),
+			LastReadAt:     millis(h.LastRead),
+			ReadDuration:   time.Duration(h.ReadDuration) * time.Millisecond,
+			Meta:           c.Meta,
+			Residue:        c.Unknown,
+			HistoryResidue: h.Unknown,
 		})
+	}
+	orphans := map[string][]mihon.History{}
+	for _, h := range m.History {
+		if _, unmatched := history[h.URL]; unmatched && len(h.Unknown) > 0 {
+			orphans[h.URL] = append(orphans[h.URL], h)
+		}
+	}
+	if len(orphans) > 0 {
+		in.OrphanHistory = make(map[string][]byte, len(orphans))
+		for url, records := range orphans {
+			in.OrphanHistory[url] = mihon.MarshalOrphanHistory(records)
+		}
 	}
 	return in, len(history), unknownCats, nil
 }
@@ -243,6 +331,10 @@ func Export(ctx context.Context, db *store.DB, uid model.UserID) (*mihon.Backup,
 		b.Categories = append(b.Categories, mihon.Category{Name: c.Name, Order: int64(c.Sort), Flags: c.Flags, Meta: c.Meta, Unknown: c.Residue})
 	}
 	seen := map[int64]bool{}
+	sourceResidue := make(map[int64][]byte, len(data.SourceResidue))
+	for _, s := range data.SourceResidue {
+		sourceResidue[s.ID] = s.Data
+	}
 	for _, m := range data.Manga {
 		if !m.HasMihonSource {
 			rep.NoMihonSource = append(rep.NoMihonSource, m.Title)
@@ -250,7 +342,7 @@ func Export(ctx context.Context, db *store.DB, uid model.UserID) (*mihon.Backup,
 		}
 		if !seen[m.MihonSource] {
 			seen[m.MihonSource] = true
-			b.Sources = append(b.Sources, mihon.Source{Name: m.SourceName, SourceID: m.MihonSource})
+			b.Sources = append(b.Sources, mihon.Source{Name: m.SourceName, SourceID: m.MihonSource, Unknown: sourceResidue[m.MihonSource]})
 		}
 		unknown, err := joinTracks(m.Residue, m.Tracks)
 		if err != nil {
@@ -277,15 +369,53 @@ func Export(ctx context.Context, db *store.DB, uid model.UserID) (*mihon.Backup,
 			}
 			if c.HasState {
 				bc.Read, bc.Bookmark, bc.LastPageRead = c.State.Read, c.State.Bookmarked, int64(c.State.LastPage)
-				if !c.State.LastReadAt.IsZero() {
-					bm.History = append(bm.History, mihon.History{
-						URL: c.URL, LastRead: c.State.LastReadAt.UnixMilli(), ReadDuration: c.ReadDuration.Milliseconds(),
-					})
+			}
+			if stored := m.OrphanHistory[c.URL]; len(stored) > 0 || !c.State.LastReadAt.IsZero() || len(c.HistoryResidue) > 0 {
+				h, err := exportChapterHistory(c, stored)
+				if err != nil {
+					return nil, rep, fmt.Errorf("backup: manga %q history fields: %w", m.Title, err)
 				}
+				bm.History = append(bm.History, h)
+				delete(m.OrphanHistory, c.URL)
 			}
 			bm.Chapters = append(bm.Chapters, bc)
 		}
+		for _, url := range slices.Sorted(maps.Keys(m.OrphanHistory)) {
+			records, err := mihon.UnmarshalOrphanHistory(m.OrphanHistory[url])
+			if err != nil {
+				return nil, rep, fmt.Errorf("backup: manga %q history fields: %w", m.Title, err)
+			}
+			bm.History = append(bm.History, records...)
+		}
 		b.Manga = append(b.Manga, bm)
 	}
+	for _, s := range data.SourceResidue {
+		if !seen[s.ID] {
+			b.Sources = append(b.Sources, mihon.Source{Name: s.Name, SourceID: s.ID, Unknown: s.Data})
+		}
+	}
 	return b, rep, nil
+}
+
+func exportChapterHistory(c store.ExportChapter, stored []byte) (mihon.History, error) {
+	h := mihon.History{URL: c.URL, Unknown: c.HistoryResidue}
+	if !c.State.LastReadAt.IsZero() {
+		h.LastRead = c.State.LastReadAt.UnixMilli()
+		h.ReadDuration = c.ReadDuration.Milliseconds()
+	}
+	if len(stored) == 0 {
+		return h, nil
+	}
+	records, err := mihon.UnmarshalOrphanHistory(stored)
+	if err != nil {
+		return h, err
+	}
+	// The formerly unmatched records were never imported into Shiki's
+	// reading history. Carry their unknown fields without adding their time.
+	var unknown []byte
+	for _, record := range records {
+		unknown = append(unknown, record.Unknown...)
+	}
+	h.Unknown, err = mihon.MergeHistoryResidue(h.Unknown, unknown)
+	return h, err
 }

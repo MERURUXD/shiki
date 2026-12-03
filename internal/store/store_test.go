@@ -308,6 +308,32 @@ func TestUpgradeKeepsCategories(t *testing.T) {
 	}
 }
 
+func TestUpgradeKeepsChapterAndBackupHistoryData(t *testing.T) {
+	ctx := context.Background()
+	db := upgradeFrom(t, 17,
+		`INSERT INTO users (id, name, role, created_at) VALUES (1, 'alice', 'user', 0)`,
+		`INSERT INTO source (id, key, kind, name) VALUES (1, 'fake', 'plugin', 'Fake')`,
+		`INSERT INTO source_alias (source_id, mihon_id) VALUES (1, 42)`,
+		`INSERT INTO manga (id, source_id, url, title, created_at) VALUES (1, 1, '/m', 'M', 0)`,
+		`INSERT INTO chapter (id, manga_id, url, name, fetched_at) VALUES (1, 1, '/c', 'C', 0)`,
+		`INSERT INTO chapter_state (user_id, chapter_id, read, last_read_at, updated_at, residue)
+			VALUES (1, 1, 1, 2000, 3000, x'5001')`,
+		`INSERT INTO backup_residue (user_id, data, imported_at) VALUES (1, x'5002', 3000)`,
+	)
+	got, err := db.ExportUser(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Manga) != 1 || len(got.Manga[0].Chapters) != 1 {
+		t.Fatalf("exported manga = %+v", got.Manga)
+	}
+	c := got.Manga[0].Chapters[0]
+	if !c.State.Read || c.State.LastReadAt.UnixMilli() != 2000 || !bytes.Equal(c.Residue, []byte{0x50, 1}) ||
+		len(c.HistoryResidue) != 0 || len(got.SourceResidue) != 0 || !bytes.Equal(got.BackupResidue, []byte{0x50, 2}) {
+		t.Fatalf("export after upgrade: chapter=%+v, backup residue=%x, source residue=%+v", c, got.BackupResidue, got.SourceResidue)
+	}
+}
+
 // upgradeFrom builds a database at the given version holding rows, then
 // opens it, which upgrades it to the latest.
 func upgradeFrom(t *testing.T, version int, rows ...string) *DB {

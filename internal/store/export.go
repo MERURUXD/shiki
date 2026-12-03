@@ -16,6 +16,7 @@ type UserExport struct {
 	Manga         []ExportManga
 	GlobalMeta    map[string]string
 	BackupResidue []byte
+	SourceResidue []MihonSourceResidue
 }
 
 type ExportCategory struct {
@@ -36,6 +37,7 @@ type ExportManga struct {
 	Tracks         []ExportTrack // by tracker
 	Meta           map[string]string
 	Residue        []byte
+	OrphanHistory  map[string][]byte
 }
 
 // ExportTrack is a track record with the backup entry it was imported
@@ -47,11 +49,12 @@ type ExportTrack struct {
 
 type ExportChapter struct {
 	model.Chapter
-	State        model.ChapterState
-	HasState     bool
-	ReadDuration time.Duration
-	Meta         map[string]string
-	Residue      []byte
+	State          model.ChapterState
+	HasState       bool
+	ReadDuration   time.Duration
+	Meta           map[string]string
+	Residue        []byte
+	HistoryResidue []byte
 }
 
 // ExportUser collects the user's library, the manga they have read, track,
@@ -72,6 +75,13 @@ func (db *DB) ExportUser(ctx context.Context, uid model.UserID) (*UserExport, er
 
 	err = tx.QueryRowContext(ctx, `SELECT data FROM backup_residue WHERE user_id = ?`, uid).Scan(&out.BackupResidue)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	if out.SourceResidue, err = exportMihonSourceResidue(ctx, tx, uid); err != nil {
+		return nil, err
+	}
+	orphanHistory, err := exportMihonOrphanHistory(ctx, tx, uid)
+	if err != nil {
 		return nil, err
 	}
 
@@ -102,6 +112,7 @@ func (db *DB) ExportUser(ctx context.Context, uid model.UserID) (*UserExport, er
 		if err != nil {
 			return nil, err
 		}
+		m.OrphanHistory = orphanHistory[id]
 		out.Manga = append(out.Manga, m)
 	}
 	return out, nil
@@ -112,6 +123,7 @@ func exportedMangaIDs(ctx context.Context, q querier, uid model.UserID) ([]model
 		SELECT manga_id FROM library_entry WHERE user_id = ?1
 		UNION SELECT c.manga_id FROM chapter_state s JOIN chapter c ON c.id = s.chapter_id WHERE s.user_id = ?1
 		UNION SELECT manga_id FROM manga_residue WHERE user_id = ?1
+		UNION SELECT manga_id FROM mihon_orphan_history WHERE user_id = ?1
 		UNION SELECT manga_id FROM track WHERE user_id = ?1
 		UNION SELECT m.id FROM user_meta u JOIN manga m ON m.id = u.target_id WHERE u.user_id = ?1 AND u.scope = 'manga'
 		UNION SELECT c.manga_id FROM user_meta u JOIN chapter c ON c.id = u.target_id WHERE u.user_id = ?1 AND u.scope = 'chapter'
@@ -187,6 +199,7 @@ func exportManga(ctx context.Context, tx *sql.Tx, uid model.UserID, id model.Man
 		ec := ExportChapter{Chapter: c, Meta: meta[metaTarget{model.MetaChapter, int64(c.ID)}]}
 		if s, ok := states[c.ID]; ok {
 			ec.State, ec.HasState, ec.ReadDuration, ec.Residue = s.ChapterState, true, s.duration, s.residue
+			ec.HistoryResidue = s.historyResidue
 		}
 		m.Chapters = append(m.Chapters, ec)
 	}
@@ -216,12 +229,13 @@ func exportTracks(ctx context.Context, q querier, uid model.UserID, manga model.
 
 type exportState struct {
 	model.ChapterState
-	duration time.Duration
-	residue  []byte
+	duration       time.Duration
+	residue        []byte
+	historyResidue []byte
 }
 
 func exportStates(ctx context.Context, q querier, uid model.UserID, manga model.MangaID) (map[model.ChapterID]exportState, error) {
-	rows, err := q.QueryContext(ctx, `SELECT s.chapter_id, s.read, s.bookmarked, s.last_page, s.last_read_at, s.updated_at, s.residue,
+	rows, err := q.QueryContext(ctx, `SELECT s.chapter_id, s.read, s.bookmarked, s.last_page, s.last_read_at, s.updated_at, s.residue, s.history_residue,
 			(SELECT coalesce(sum(duration_ms), 0) FROM read_event e WHERE e.user_id = s.user_id AND e.chapter_id = s.chapter_id)
 		FROM chapter_state s JOIN chapter c ON c.id = s.chapter_id
 		WHERE s.user_id = ? AND c.manga_id = ?`, uid, manga)
@@ -234,7 +248,7 @@ func exportStates(ctx context.Context, q querier, uid model.UserID, manga model.
 		var s exportState
 		var readAt sql.NullInt64
 		var updated, dur int64
-		if err := rows.Scan(&s.ChapterID, &s.Read, &s.Bookmarked, &s.LastPage, &readAt, &updated, &s.residue, &dur); err != nil {
+		if err := rows.Scan(&s.ChapterID, &s.Read, &s.Bookmarked, &s.LastPage, &readAt, &updated, &s.residue, &s.historyResidue, &dur); err != nil {
 			return nil, err
 		}
 		s.LastReadAt, s.UpdatedAt, s.duration = fromNullMillis(readAt), fromMillis(updated), time.Duration(dur)*time.Millisecond

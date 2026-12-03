@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -61,20 +62,61 @@ type ImportCategory struct {
 	Residue []byte
 }
 
-// ImportCategories creates the user's missing categories in the given
-// order, matched by name, and returns every category's id by name.
-func (db *DB) ImportCategories(ctx context.Context, uid model.UserID, cats []ImportCategory) (map[string]model.CategoryID, error) {
+// ImportCategories creates the user's missing categories in the given order
+// and merges existing categories by name. mergeResidue preserves the stored
+// bytes and may add at most maxGrowth bytes to them.
+func (db *DB) ImportCategories(ctx context.Context, uid model.UserID, cats []ImportCategory, residueLimit int, mergeResidue func(existing, incoming []byte, maxGrowth int) ([]byte, error)) (map[string]model.CategoryID, error) {
 	ids := map[string]model.CategoryID{}
 	err := db.tx(ctx, func(tx *sql.Tx) error {
+		var remaining int
+		readRemaining := residueLimit
+		if slices.ContainsFunc(cats, func(c ImportCategory) bool { return c.Name != "" && len(c.Residue) > 0 }) {
+			var stored int64
+			if err := tx.QueryRowContext(ctx, `SELECT coalesce(sum(length(residue)), 0)
+				FROM category WHERE user_id = ?`, uid).Scan(&stored); err != nil {
+				return err
+			}
+			// Legacy data may exceed the budget. Allow zero-growth imports.
+			remaining = int(max(0, int64(residueLimit)-stored))
+		}
 		for _, c := range cats {
 			if c.Name == "" {
 				continue
 			}
+			residue := c.Residue
+			if len(residue) > 0 {
+				var existing []byte
+				var size int
+				// Legacy rows may already exceed the aggregate limit.
+				// Bound the total bytes loaded for comparisons as well.
+				err := tx.QueryRowContext(ctx, `SELECT coalesce(length(residue), 0),
+					CASE WHEN length(residue) <= ? THEN residue END
+					FROM category WHERE user_id = ? AND name = ?`,
+					readRemaining, uid, c.Name).Scan(&size, &existing)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+				if size > readRemaining {
+					return fmt.Errorf("stored category residue exceeds %d-byte merge read limit", residueLimit)
+				}
+				readRemaining -= size
+				residue, err = mergeResidue(existing, residue, remaining)
+				if err != nil {
+					return err
+				}
+				growth := len(residue) - size
+				remaining -= growth
+				if growth == 0 {
+					residue = nil
+				}
+			}
 			var id model.CategoryID
 			err := tx.QueryRowContext(ctx, `INSERT INTO category (user_id, name, sort, flags, residue)
 				VALUES (?1, ?2, (SELECT coalesce(max(sort), -1) + 1 FROM category WHERE user_id = ?1), ?3, ?4)
-				ON CONFLICT (user_id, name) DO UPDATE SET residue = coalesce(excluded.residue, residue)
-				RETURNING id`, uid, c.Name, c.Flags, nilIfEmpty(c.Residue)).Scan(&id)
+				ON CONFLICT (user_id, name) DO UPDATE SET
+					flags = CASE WHEN flags = 0 THEN excluded.flags ELSE flags END,
+					residue = coalesce(excluded.residue, residue)
+				RETURNING id`, uid, c.Name, c.Flags, nilIfEmpty(residue)).Scan(&id)
 			if isForeignKeyViolation(err) {
 				return fmt.Errorf("%w: user %d", model.ErrNotFound, uid)
 			}
@@ -92,14 +134,15 @@ func (db *DB) ImportCategories(ctx context.Context, uid model.UserID, cats []Imp
 }
 
 type ImportManga struct {
-	Info       model.MangaInfo
-	InLibrary  bool
-	AddedAt    time.Time
-	Categories []model.CategoryID
-	Chapters   []ImportChapter
-	Tracks     []ImportTrack
-	Meta       map[string]string
-	Residue    []byte
+	Info          model.MangaInfo
+	InLibrary     bool
+	AddedAt       time.Time
+	Categories    []model.CategoryID
+	Chapters      []ImportChapter
+	Tracks        []ImportTrack
+	Meta          map[string]string
+	Residue       []byte
+	OrphanHistory map[string][]byte
 }
 
 // ImportTrack is a track record from a backup, with the entry it was read
@@ -112,19 +155,20 @@ type ImportTrack struct {
 }
 
 type ImportChapter struct {
-	Info         model.ChapterInfo
-	FetchedAt    time.Time
-	Read         bool
-	Bookmarked   bool
-	LastPage     int
-	LastReadAt   time.Time
-	ReadDuration time.Duration
-	Meta         map[string]string
-	Residue      []byte
+	Info           model.ChapterInfo
+	FetchedAt      time.Time
+	Read           bool
+	Bookmarked     bool
+	LastPage       int
+	LastReadAt     time.Time
+	ReadDuration   time.Duration
+	Meta           map[string]string
+	Residue        []byte
+	HistoryResidue []byte
 }
 
 func (c ImportChapter) hasState() bool {
-	return c.Read || c.Bookmarked || c.LastPage > 0 || !c.LastReadAt.IsZero() || len(c.Residue) > 0
+	return c.Read || c.Bookmarked || c.LastPage > 0 || !c.LastReadAt.IsZero() || len(c.Residue) > 0 || len(c.HistoryResidue) > 0
 }
 
 // ImportManga merges one imported manga for the user in a single
@@ -200,6 +244,12 @@ func (db *DB) ImportManga(ctx context.Context, uid model.UserID, src model.Sourc
 		if err := setMetaTx(ctx, tx, uid, model.MetaManga, int64(mid), m.Meta); err != nil {
 			return err
 		}
+		for url, data := range m.OrphanHistory {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO mihon_orphan_history (user_id, manga_id, url, data) VALUES (?, ?, ?, ?)
+				ON CONFLICT DO UPDATE SET data = excluded.data`, uid, mid, url, data); err != nil {
+				return err
+			}
+		}
 		if len(m.Residue) > 0 {
 			_, err := tx.ExecContext(ctx, `INSERT INTO manga_residue (user_id, manga_id, data) VALUES (?, ?, ?)
 				ON CONFLICT DO UPDATE SET data = excluded.data`, uid, mid, m.Residue)
@@ -243,21 +293,23 @@ func prepareChapterImport(ctx context.Context, tx *sql.Tx) (*chapterImport, erro
 			ON CONFLICT (manga_id, url) DO UPDATE SET name = iif(name = '', excluded.name, name)
 			RETURNING id`},
 		{&st.state, `INSERT INTO chapter_state
-			(user_id, chapter_id, read, bookmarked, last_page, last_read_at, updated_at, residue)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			(user_id, chapter_id, read, bookmarked, last_page, last_read_at, updated_at, residue, history_residue)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (user_id, chapter_id) DO UPDATE SET
 				read = read OR excluded.read,
 				bookmarked = bookmarked OR excluded.bookmarked,
 				last_page = max(last_page, excluded.last_page),
 				last_read_at = nullif(max(coalesce(last_read_at, 0), coalesce(excluded.last_read_at, 0)), 0),
 				residue = coalesce(excluded.residue, residue),
+				history_residue = coalesce(excluded.history_residue, history_residue),
 				updated_at = excluded.updated_at
-			WHERE (read, bookmarked, last_page, last_read_at, residue) IS NOT
+			WHERE (read, bookmarked, last_page, last_read_at, residue, history_residue) IS NOT
 				(read OR excluded.read,
 				 bookmarked OR excluded.bookmarked,
 				 max(last_page, excluded.last_page),
 				 nullif(max(coalesce(last_read_at, 0), coalesce(excluded.last_read_at, 0)), 0),
-				 coalesce(excluded.residue, residue))`},
+				 coalesce(excluded.residue, residue),
+				 coalesce(excluded.history_residue, history_residue))`},
 		{&st.event, `INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms, imported)
 			VALUES (?, ?, ?, ?, 1) ON CONFLICT DO NOTHING`},
 		{&st.meta, upsertMetaSQL},
@@ -295,7 +347,7 @@ func (st *chapterImport) importChapter(ctx context.Context, uid model.UserID, mi
 	}
 	if c.hasState() {
 		if _, err := st.state.ExecContext(ctx, uid, cid, c.Read, c.Bookmarked, max(c.LastPage, 0),
-			nullMillis(c.LastReadAt), stamp, nilIfEmpty(c.Residue)); err != nil {
+			nullMillis(c.LastReadAt), stamp, nilIfEmpty(c.Residue), nilIfEmpty(c.HistoryResidue)); err != nil {
 			return err
 		}
 	}

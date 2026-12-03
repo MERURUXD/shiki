@@ -185,7 +185,7 @@ func Encode(w io.Writer, b *Backup) error {
 
 func unmarshal(data []byte, budget int64) (*Backup, error) {
 	var b Backup
-	d := &decoder{left: budget}
+	d := &decoder{memoryBudget: memoryBudget{left: budget}}
 	err := forEachField(data, func(f field) error {
 		switch f.num {
 		case 1:
@@ -377,6 +377,10 @@ func (d *decoder) category(data []byte) (Category, error) {
 		case 9000:
 			return mapEntry(d, f, &c.Meta)
 		}
+		if len(f.raw) > MaxCategoryResidueBytes-d.categoryResidueBytes {
+			return ErrTooLarge
+		}
+		d.categoryResidueBytes += len(f.raw)
 		return d.keep(&c.Unknown, f)
 	})
 	return c, err

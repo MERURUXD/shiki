@@ -379,8 +379,9 @@ type HistoryClear struct {
 // the page reached and bookmarks stay. It returns how many chapters left
 // history.
 func (db *DB) ClearHistory(ctx context.Context, uid model.UserID, c HistoryClear) (int, error) {
-	q := `UPDATE chapter_state SET last_read_at = NULL, updated_at = ?2 WHERE user_id = ?1 AND last_read_at IS NOT NULL`
+	var chapters, orphans string
 	args := []any{uid, now()}
+	orphanArgs := []any{uid}
 	switch {
 	case c.All:
 	case c.Chapters != nil:
@@ -388,25 +389,39 @@ func (db *DB) ClearHistory(ctx context.Context, uid model.UserID, c HistoryClear
 		if err != nil {
 			return 0, err
 		}
-		q += ` AND chapter_id IN (SELECT value FROM json_each(?3))`
+		chapters = ` AND chapter_id IN (SELECT value FROM json_each(?3))`
 		args = append(args, string(list))
+		orphans = ` AND (manga_id, url) IN (SELECT manga_id, url FROM chapter WHERE id IN (SELECT value FROM json_each(?2)))`
+		orphanArgs = append(orphanArgs, string(list))
 	case c.Manga != nil:
 		list, err := json.Marshal(c.Manga)
 		if err != nil {
 			return 0, err
 		}
-		q += ` AND chapter_id IN (SELECT id FROM chapter WHERE manga_id IN (SELECT value FROM json_each(?3)))`
+		chapters = ` AND chapter_id IN (SELECT id FROM chapter WHERE manga_id IN (SELECT value FROM json_each(?3)))`
 		args = append(args, string(list))
+		orphans = ` AND manga_id IN (SELECT value FROM json_each(?2))`
+		orphanArgs = append(orphanArgs, string(list))
 	default:
 		return 0, nil
 	}
 	var n int64
 	err := db.tx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, q, args...)
+		res, err := tx.ExecContext(ctx, `UPDATE chapter_state SET last_read_at = NULL, history_residue = NULL, updated_at = ?2
+			WHERE user_id = ?1 AND last_read_at IS NOT NULL`+chapters, args...)
 		if err != nil {
 			return err
 		}
-		n, err = res.RowsAffected()
+		if n, err = res.RowsAffected(); err != nil {
+			return err
+		}
+		// Unknown-only entries can exist without a recorded read time. They
+		// are cleared too, but were never counted in visible history.
+		if _, err := tx.ExecContext(ctx, `UPDATE chapter_state SET history_residue = NULL, updated_at = ?2
+			WHERE user_id = ?1 AND last_read_at IS NULL AND history_residue IS NOT NULL`+chapters, args...); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `DELETE FROM mihon_orphan_history WHERE user_id = ?1`+orphans, orphanArgs...)
 		return err
 	})
 	return int(n), err

@@ -19,8 +19,8 @@ func mergeChapter(ctx context.Context, tx *sql.Tx, from, to int64) error {
 		// The merged chapter was known since the earlier of the two, so a
 		// changed URL does not show as a new chapter.
 		`UPDATE chapter SET fetched_at = min(fetched_at, (SELECT fetched_at FROM chapter WHERE id = ?1)) WHERE id = ?2`,
-		`INSERT INTO chapter_state (user_id, chapter_id, read, bookmarked, last_page, last_read_at, updated_at, residue)
-			SELECT user_id, ?2, read, bookmarked, last_page, last_read_at, updated_at, residue
+		`INSERT INTO chapter_state (user_id, chapter_id, read, bookmarked, last_page, last_read_at, updated_at, residue, history_residue)
+			SELECT user_id, ?2, read, bookmarked, last_page, last_read_at, updated_at, residue, history_residue
 			FROM chapter_state WHERE chapter_id = ?1
 			ON CONFLICT (user_id, chapter_id) DO UPDATE SET
 				read = max(read, excluded.read),
@@ -28,7 +28,8 @@ func mergeChapter(ctx context.Context, tx *sql.Tx, from, to int64) error {
 				last_page = max(last_page, excluded.last_page),
 				last_read_at = coalesce(max(last_read_at, excluded.last_read_at), last_read_at, excluded.last_read_at),
 				updated_at = max(updated_at, excluded.updated_at),
-				residue = coalesce(residue, excluded.residue)`,
+				residue = coalesce(residue, excluded.residue),
+				history_residue = coalesce(history_residue, excluded.history_residue)`,
 		`DELETE FROM chapter_state WHERE chapter_id = ?1`,
 		// Imported events are unique per (user, chapter, time); a clash
 		// means the destination already has that very event.
@@ -114,6 +115,9 @@ func mergeManga(ctx context.Context, tx *sql.Tx, from, to int64) error {
 		`INSERT OR IGNORE INTO manga_residue (user_id, manga_id, data)
 			SELECT user_id, ?2, data FROM manga_residue WHERE manga_id = ?1`,
 		`DELETE FROM manga_residue WHERE manga_id = ?1`,
+		`INSERT OR IGNORE INTO mihon_orphan_history (user_id, manga_id, url, data)
+			SELECT user_id, ?2, url, data FROM mihon_orphan_history WHERE manga_id = ?1`,
+		`DELETE FROM mihon_orphan_history WHERE manga_id = ?1`,
 		// The destination's own record on a tracker wins.
 		`UPDATE OR IGNORE track SET manga_id = ?2 WHERE manga_id = ?1`,
 		`DELETE FROM track WHERE manga_id = ?1`,

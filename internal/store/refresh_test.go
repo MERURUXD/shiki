@@ -229,7 +229,7 @@ func TestMergeCoversEveryReference(t *testing.T) {
 	db := openTest(t)
 	handled := map[string][]string{
 		"chapter":           {"chapter_state", "read_event", "download"},
-		"manga":             {"chapter", "library_entry", "manga_residue", "track"},
+		"manga":             {"chapter", "library_entry", "manga_residue", "mihon_orphan_history", "track"},
 		"library_entry":     {"category_manga"},
 		"source":            {"manga", "source_alias", "source_setting"},
 		"users":             nil, // per-user rows, not catalog references

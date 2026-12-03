@@ -103,6 +103,8 @@ func (db *DB) MigrateManga(ctx context.Context, uid model.UserID, from, to model
 				SELECT user_id, scope, ?3, key, value FROM user_meta WHERE user_id = ?1 AND scope = 'manga' AND target_id = ?2`,
 			`INSERT OR IGNORE INTO manga_residue (user_id, manga_id, data)
 				SELECT user_id, ?3, data FROM manga_residue WHERE user_id = ?1 AND manga_id = ?2`,
+			`INSERT OR IGNORE INTO mihon_orphan_history (user_id, manga_id, url, data)
+				SELECT user_id, ?3, url, data FROM mihon_orphan_history WHERE user_id = ?1 AND manga_id = ?2`,
 			copyTracks,
 			`INSERT INTO library_entry (user_id, manga_id, added_at) VALUES (?1, ?3, ?4) ON CONFLICT DO NOTHING`,
 			`INSERT OR IGNORE INTO category_manga (user_id, category_id, manga_id)
@@ -125,8 +127,8 @@ func (db *DB) MigrateManga(ctx context.Context, uid model.UserID, from, to model
 // copyChapterData merges one user's data on chapter from into chapter to.
 func copyChapterData(ctx context.Context, tx *sql.Tx, uid model.UserID, from, to int64) error {
 	for _, q := range []string{
-		`INSERT INTO chapter_state (user_id, chapter_id, read, bookmarked, last_page, last_read_at, updated_at, residue)
-			SELECT user_id, ?3, read, bookmarked, last_page, last_read_at, updated_at, residue
+		`INSERT INTO chapter_state (user_id, chapter_id, read, bookmarked, last_page, last_read_at, updated_at, residue, history_residue)
+			SELECT user_id, ?3, read, bookmarked, last_page, last_read_at, updated_at, residue, history_residue
 			FROM chapter_state WHERE user_id = ?1 AND chapter_id = ?2
 			ON CONFLICT (user_id, chapter_id) DO UPDATE SET
 				read = max(read, excluded.read),
@@ -134,6 +136,7 @@ func copyChapterData(ctx context.Context, tx *sql.Tx, uid model.UserID, from, to
 				last_page = max(last_page, excluded.last_page),
 				last_read_at = coalesce(max(last_read_at, excluded.last_read_at), last_read_at, excluded.last_read_at),
 				residue = coalesce(residue, excluded.residue),
+				history_residue = coalesce(history_residue, excluded.history_residue),
 				updated_at = max(updated_at, excluded.updated_at)`,
 		`INSERT OR IGNORE INTO user_meta (user_id, scope, target_id, key, value)
 			SELECT user_id, scope, ?3, key, value FROM user_meta WHERE user_id = ?1 AND scope = 'chapter' AND target_id = ?2`,
