@@ -8,10 +8,12 @@ import (
 	"github.com/MERURUXD/shiki/internal/model"
 )
 
-// lockSourceUpdate waits until no other library update is refreshing
-// src's manga, so that however many updates overlap (a user's and the
-// scheduled one, or two users'), a site sees one refresh at a time.
-func (m *Manager) lockSourceUpdate(ctx context.Context, src model.SourceID) (unlock func(), ok bool) {
+// lockSource waits for src's turn to refresh a manga, so that however
+// many refreshes overlap (library updates of several users and the
+// scheduled one, a reader refreshing a manga, a migration), a site sees one
+// at a time. Turns go in the order they were asked for, so a lone refresh
+// waits for the manga in progress, not for a whole update.
+func (m *Manager) lockSource(ctx context.Context, src model.SourceID) (unlock func(), ok bool) {
 	m.updatingMu.Lock()
 	lock, found := m.updating[src]
 	if !found {
@@ -89,13 +91,6 @@ func (m *Manager) UpdateManga(ctx context.Context, ids []model.MangaID, progress
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			// Taken before a slot, so waiting for another update does not
-			// hold one.
-			unlock, ok := m.lockSourceUpdate(ctx, src)
-			if !ok {
-				return
-			}
-			defer unlock()
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():

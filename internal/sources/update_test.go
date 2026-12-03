@@ -3,6 +3,7 @@ package sources_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -48,9 +49,9 @@ func TestUpdateMangaGoesOnPastFailures(t *testing.T) {
 	}
 }
 
-// TestOverlappingUpdatesTakeTurnsPerSource: two updates running at once
-// (say a user's and the scheduled one) never refresh one source's manga
-// at the same time.
+// TestOverlappingUpdatesTakeTurnsPerSource: updates running at once (say
+// a user's and the scheduled one) and lone refreshes never refresh one
+// source's manga at the same time.
 func TestOverlappingUpdatesTakeTurnsPerSource(t *testing.T) {
 	e := newImageEnv(t, 1, false)
 	e.site.slowDetail.Store(true)
@@ -61,9 +62,39 @@ func TestOverlappingUpdatesTakeTurnsPerSource(t *testing.T) {
 				t.Errorf("update = %+v, %v", rep, err)
 			}
 		})
+		wg.Go(func() {
+			if _, err := e.m.Refresh(e.ctx, e.manga); err != nil {
+				t.Errorf("refresh: %v", err)
+			}
+		})
 	}
 	wg.Wait()
 	if n := e.site.maxInDet.Load(); n != 1 {
 		t.Fatalf("%d refreshes of one source at once", n)
 	}
+}
+
+// TestLoneRefreshTakesTheNextTurn: a reader refreshing one manga waits for
+// the refresh in progress on its source, not for the whole update.
+func TestLoneRefreshTakesTheNextTurn(t *testing.T) {
+	e := newImageEnv(t, 1, false)
+	e.site.slowDetail.Store(true)
+	updated := make(chan struct{})
+	go func() {
+		defer close(updated)
+		ids := slices.Repeat([]model.MangaID{e.manga}, 8) // 8 turns of 50 ms
+		if _, err := e.m.UpdateManga(e.ctx, ids, nil); err != nil {
+			t.Error(err)
+		}
+	}()
+	waitFor(t, "the update to start", func() bool { return e.site.inDetail.Load() == 1 })
+	if _, err := e.m.Refresh(e.ctx, e.manga); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-updated:
+		t.Fatal("the lone refresh waited for the whole update")
+	default:
+	}
+	<-updated
 }

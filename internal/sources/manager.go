@@ -738,12 +738,18 @@ func findField(fields []plugin.Field, key string) (plugin.Field, bool) {
 }
 
 // Refresh fetches a manga's details and chapter list from its source and
-// merges them into the catalog.
+// merges them into the catalog. Refreshes of one source's manga take turns,
+// whether alone or in library updates.
 func (m *Manager) Refresh(ctx context.Context, id model.MangaID) (store.SyncResult, error) {
 	manga, err := m.cfg.DB.Manga(ctx, id)
 	if err != nil {
 		return store.SyncResult{}, err
 	}
+	unlock, ok := m.lockSource(ctx, manga.SourceID)
+	if !ok {
+		return store.SyncResult{}, ctx.Err()
+	}
+	defer unlock()
 	src, p, _, err := m.source(ctx, manga.SourceID)
 	if err != nil {
 		return store.SyncResult{}, err
