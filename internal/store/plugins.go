@@ -94,6 +94,18 @@ type InstallResult struct {
 	Released    []string // source keys the plugin no longer serves
 }
 
+// maxStoredManifestSize bounds the JSON that source listings repeatedly read.
+const maxStoredManifestSize = 1 << 20
+
+// CheckManifestSize rejects a manifest that would exceed the stored JSON
+// budget, including any defaults filled by the host.
+func (rec PluginRecord) CheckManifestSize() error {
+	if len(rec.Manifest) > maxStoredManifestSize {
+		return fmt.Errorf("%w: stored plugin manifest exceeds %d bytes", model.ErrInvalid, maxStoredManifestSize)
+	}
+	return nil
+}
+
 // InstallPlugin records a plugin and the sources it serves, in one
 // transaction. It refuses a plugin bound to another repository, a source key
 // served by another installed plugin, and a Mihon id answered by a source
@@ -102,6 +114,9 @@ type InstallResult struct {
 // and settings of a source the update renames. A source the update drops
 // is released, and a Mihon id it no longer declares is given up.
 func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []PluginSource) (InstallResult, error) {
+	if err := rec.CheckManifestSize(); err != nil {
+		return InstallResult{}, err
+	}
 	var res InstallResult
 	err := db.tx(ctx, func(tx *sql.Tx) error {
 		var repo sql.NullInt64

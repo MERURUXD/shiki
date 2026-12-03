@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -33,6 +34,28 @@ func importForeign(t *testing.T, f fixture, mihon int64, url string) (model.Sour
 		t.Fatal(err)
 	}
 	return src, ms[0].ID, res.IDs
+}
+
+func TestInstallPluginManifestSize(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	const manifest = `{"abi":1,"id":"fiction","version":"1.0.0","sources":[{"key":"fiction","name":"虚构漫画","lang":"zh"}]}`
+	const limit = 1 << 20
+	rec := PluginRecord{ID: "fiction", Version: "1.0.0", Manifest: []byte(manifest + strings.Repeat(" ", limit-len(manifest)))}
+	if _, err := f.db.InstallPlugin(ctx, rec, nil); err != nil {
+		t.Fatalf("manifest at byte limit: %v", err)
+	}
+	update := PluginRecord{ID: rec.ID, Version: "1.1.0", Manifest: append(slices.Clone(rec.Manifest), ' ')}
+	if _, err := f.db.InstallPlugin(ctx, update, nil); !errors.Is(err, model.ErrInvalid) {
+		t.Errorf("manifest over byte limit: got %v, want ErrInvalid", err)
+	}
+	got, err := f.db.Plugin(ctx, rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Version != rec.Version || !slices.Equal(got.Manifest, rec.Manifest) {
+		t.Errorf("original registration changed: version %s, manifest %d bytes", got.Version, len(got.Manifest))
+	}
 }
 
 func TestInstallTakesOverForeignSource(t *testing.T) {

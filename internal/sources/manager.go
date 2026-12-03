@@ -340,9 +340,6 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 	if old.SHA256 != "" && !reusesModule && path == m.modulePath(old.ID, old.SHA256) {
 		return Installed{}, fmt.Errorf("%w: %s has a module filename collision", model.ErrConflict, man.ID)
 	}
-	if err := fsutil.WriteFileAtomic(path, wasm, 0o600); err != nil {
-		return Installed{}, err
-	}
 	stored := man
 	stored.Icon = nil
 	// Without HTML escaping each '<' in a manifest takes one byte in the
@@ -354,13 +351,19 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 	if err := enc.Encode(stored); err != nil {
 		return Installed{}, err
 	}
-	manifest := bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})
+	rec := store.PluginRecord{ID: man.ID, RepoID: repoID, Version: man.Version, SHA256: sum,
+		Manifest: bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), Icon: man.Icon}
+	if err := rec.CheckManifestSize(); err != nil {
+		return Installed{}, err
+	}
+	if err := fsutil.WriteFileAtomic(path, wasm, 0o600); err != nil {
+		return Installed{}, err
+	}
 	var srcs []store.PluginSource
 	for _, s := range man.Sources {
 		srcs = append(srcs, store.PluginSource{Key: s.Key, Name: s.Name, Lang: s.Lang, NSFW: s.NSFW, MihonIDs: s.MihonIDs})
 	}
-	res, err := m.cfg.DB.InstallPlugin(ctx, store.PluginRecord{ID: man.ID, RepoID: repoID, Version: man.Version, SHA256: sum,
-		Manifest: manifest, Icon: man.Icon}, srcs)
+	res, err := m.cfg.DB.InstallPlugin(ctx, rec, srcs)
 	if err != nil {
 		if !reusesModule {
 			os.Remove(path)
