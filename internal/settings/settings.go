@@ -224,6 +224,10 @@ func (s *Service) UpdateUser(ctx context.Context, uid model.UserID, change func(
 	if err := next.Validate(); err != nil {
 		return cur, err
 	}
+	if next == cur {
+		_, err := s.db.User(ctx, uid)
+		return cur, err
+	}
 	if err := s.db.ReplaceUserSettings(ctx, uid, encode(DefaultUser(), next)); err != nil {
 		return cur, err
 	}
