@@ -117,7 +117,7 @@ type Service struct {
 	now      func() time.Time
 
 	mu     sync.Mutex
-	renews map[renewKey]*sync.Mutex
+	renews map[renewKey]chan struct{} // one renewal at a time; a waiter can give up
 
 	loginChanged atomic.Pointer[func(model.UserID)]
 }
@@ -150,7 +150,7 @@ func New(db *store.DB, log *slog.Logger, trackers ...Tracker) *Service {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Service{db: db, log: log, trackers: trackers, now: time.Now, renews: map[renewKey]*sync.Mutex{}}
+	return &Service{db: db, log: log, trackers: trackers, now: time.Now, renews: map[renewKey]chan struct{}{}}
 }
 
 // HTTPClient is what tracker clients use unless given another.
@@ -270,14 +270,18 @@ func (s *Service) renew(ctx context.Context, uid model.UserID, t Tracker, stale 
 	// a new login meanwhile.
 	s.mu.Lock()
 	k := renewKey{uid, id}
-	mu := s.renews[k]
-	if mu == nil {
-		mu = &sync.Mutex{}
-		s.renews[k] = mu
+	turn := s.renews[k]
+	if turn == nil {
+		turn = make(chan struct{}, 1)
+		s.renews[k] = turn
 	}
 	s.mu.Unlock()
-	mu.Lock()
-	defer mu.Unlock()
+	select {
+	case turn <- struct{}{}:
+	case <-ctx.Done():
+		return model.TrackerLogin{}, ctx.Err()
+	}
+	defer func() { <-turn }()
 	l, err := s.usableLogin(ctx, uid, t)
 	if err != nil || l.AccessToken != stale && !s.renewable(l) {
 		return l, err

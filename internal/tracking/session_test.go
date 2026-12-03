@@ -2,10 +2,10 @@ package tracking
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -42,9 +42,9 @@ func TestLoginReplacedDuringRenewalIsKept(t *testing.T) {
 	}
 
 	// Hold the renewal as if another call were renewing.
-	mu := &sync.Mutex{}
-	s.renews[renewKey{u.ID, model.TrackerBangumi}] = mu
-	mu.Lock()
+	turn := make(chan struct{}, 1)
+	s.renews[renewKey{u.ID, model.TrackerBangumi}] = turn
+	turn <- struct{}{}
 	got := make(chan model.TrackerLogin)
 	errs := make(chan error, 1)
 	go func() {
@@ -61,7 +61,7 @@ func TestLoginReplacedDuringRenewalIsKept(t *testing.T) {
 	if err := db.SaveTrackerLogin(ctx, u.ID, pasted); err != nil {
 		t.Fatal(err)
 	}
-	mu.Unlock()
+	<-turn
 	if err := <-errs; err != nil {
 		t.Fatal(err)
 	}
@@ -73,5 +73,32 @@ func TestLoginReplacedDuringRenewalIsKept(t *testing.T) {
 	}
 	if calls.Load() != 0 {
 		t.Fatal("renewed a login that was replaced")
+	}
+}
+
+// TestRenewalWaitEndsWithTheCall: a call waiting for another's renewal
+// gives up when it is cancelled rather than outlive it by a tracker call.
+func TestRenewalWaitEndsWithTheCall(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "shiki.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	u, _ := db.CreateUser(ctx, "alice", model.RoleUser, "")
+	bgm := NewBangumi(BangumiConfig{ClientID: "c", Secret: "s", RedirectURL: "http://127.0.0.1/cb",
+		APIURL: "http://127.0.0.1:1", OAuthURL: "http://127.0.0.1:1/oauth", UA: "shiki-test"})
+	s := New(db, nil, bgm)
+	due := model.TrackerLogin{Tracker: model.TrackerBangumi, RemoteUser: "fictional_reader", Username: "a",
+		AccessToken: "old-access", RefreshToken: "old-refresh", ExpiresAt: time.Now().Add(time.Minute)}
+	if err := db.SaveTrackerLogin(ctx, u.ID, due); err != nil {
+		t.Fatal(err)
+	}
+	s.renews[renewKey{u.ID, model.TrackerBangumi}] = make(chan struct{}, 1)
+	s.renews[renewKey{u.ID, model.TrackerBangumi}] <- struct{}{} // never released
+	cctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	if _, err := s.session(cctx, u.ID, bgm); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("session = %v, want the call's deadline", err)
 	}
 }
