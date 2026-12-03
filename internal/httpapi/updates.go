@@ -77,14 +77,9 @@ func (s *server) updateLibrary(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	j, err := s.jobs.Start(uid, jobLibraryUpdate, func(ctx context.Context, progress func(int, int)) (any, error) {
-		rep, err := m.UpdateManga(ctx, ids, progress)
+		rep, err := s.updateManga(ctx, m, ids, progress, req.CategoryID == nil, uid)
 		if err != nil {
 			return nil, err
-		}
-		if req.CategoryID == nil && len(rep.Failed) == 0 && rep.Unavailable == 0 {
-			if err := s.DB.SetLibraryUpdated(ctx, time.Now(), uid); err != nil {
-				return nil, err
-			}
 		}
 		return updateResult(rep, skipped), nil
 	})
@@ -107,13 +102,8 @@ func (h *Handler) UpdateEveryLibrary(ctx context.Context, ids []model.MangaID) (
 	var rep sources.UpdateReport
 	j, err := s.jobs.Run(ctx, jobs.Everyone, jobLibraryUpdate, func(ctx context.Context, progress func(int, int)) (any, error) {
 		var err error
-		if rep, err = m.UpdateManga(ctx, ids, progress); err != nil {
+		if rep, err = s.updateManga(ctx, m, ids, progress, true); err != nil {
 			return nil, err
-		}
-		if len(rep.Failed) == 0 && rep.Unavailable == 0 {
-			if err := s.DB.SetLibraryUpdated(ctx, time.Now()); err != nil {
-				return nil, err
-			}
 		}
 		// Every user sees this job, and the manga are all users' libraries
 		// together: which failed is for the log, not for each user.
@@ -123,6 +113,18 @@ func (h *Handler) UpdateEveryLibrary(ctx context.Context, ids []model.MangaID) (
 	})
 	if err == nil && j.State != jobs.Succeeded {
 		err = errors.New(j.Err)
+	}
+	return rep, err
+}
+
+// updateManga is a library update, scheduled or asked for. When it covered
+// whole libraries and checked every manga, it records the libraries of
+// users, every user when none, as checked.
+func (s *server) updateManga(ctx context.Context, m *sources.Manager, ids []model.MangaID, progress func(int, int),
+	whole bool, users ...model.UserID) (sources.UpdateReport, error) {
+	rep, err := m.UpdateManga(ctx, ids, progress)
+	if err == nil && whole && len(rep.Failed) == 0 && rep.Unavailable == 0 {
+		err = s.DB.SetLibraryUpdated(ctx, time.Now(), users...)
 	}
 	return rep, err
 }
