@@ -86,11 +86,24 @@ func TestZeroPausesUntilSetEvery(t *testing.T) {
 	tk.wait(t)
 
 	l.SetEvery(0)
-	time.Sleep(30 * time.Millisecond) // a run already due may finish
 	for len(tk.ran) > 0 {
 		<-tk.ran
 	}
-	tk.quiet(t, 80*time.Millisecond)
+	// A run the loop had already begun may still finish; one that kept
+	// going would run about five times in this window.
+	runs := 0
+	for end := time.After(100 * time.Millisecond); ; {
+		select {
+		case <-tk.ran:
+			runs++
+			continue
+		case <-end:
+		}
+		break
+	}
+	if runs > 1 {
+		t.Fatalf("%d runs after pausing", runs)
+	}
 }
 
 func TestShorterPeriodTakesEffectWhileWaiting(t *testing.T) {

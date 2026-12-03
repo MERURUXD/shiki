@@ -324,13 +324,11 @@ func TestFlight(t *testing.T) {
 	var calls atomic.Int32
 	release := make(chan struct{})
 	var wg sync.WaitGroup
-	var started atomic.Int32
 	results := make([]int, 5)
 	for i := range results {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			started.Add(1)
 			results[i], _ = g.Do(context.Background(), "k", true, func(context.Context) (int, error) {
 				calls.Add(1)
 				<-release
@@ -338,10 +336,7 @@ func TestFlight(t *testing.T) {
 			})
 		}()
 	}
-	for calls.Load() == 0 || started.Load() < 5 {
-		time.Sleep(time.Millisecond)
-	}
-	time.Sleep(20 * time.Millisecond) // let the last starters reach Do
+	waitWaiting(t, &g, len(results))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := g.Do(ctx, "k", true, func(context.Context) (int, error) { return 0, nil }); !errors.Is(err, context.Canceled) {
