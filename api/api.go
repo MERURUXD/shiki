@@ -145,6 +145,17 @@ type Source struct {
 	// Listed by GET /sources for available sources.
 	HasLatest bool    `json:"hasLatest,omitempty"`
 	Filters   []Field `json:"filters,omitempty"`
+	// Login is the form an admin fills to log the source in to a site
+	// account (POST /sources/{id}/login): text and secret fields. Listed
+	// by GET /sources for available sources that have one.
+	Login []Field `json:"login,omitempty"`
+}
+
+// SourceLogin is the filled login form of a source, by field key. Shiki
+// hands it to the source and stores only what the source gets for it,
+// such as a token, as secret settings: clearing those logs out.
+type SourceLogin struct {
+	Values map[string]string `json:"values"`
 }
 
 // Field is a search filter or a source preference. Values are strings

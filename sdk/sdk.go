@@ -48,6 +48,20 @@ type Source interface {
 	Pages(env *Env, chapterURL string) ([]Page, error)
 }
 
+// LoginSource is a Source with an account an admin logs in to, one for the
+// whole server. Shiki never stores what the admin types into the form:
+// Login trades it with the site for something to keep, such as a token.
+type LoginSource interface {
+	Source
+	// Login gets the values of the SourceInfo.Login form, every key
+	// present, and returns the preferences to store, by key. Shiki stores
+	// only keys of secret preferences; logging out is clearing them, and
+	// an admin may as well set them by hand. A source that cannot use what
+	// it stored, such as an expired token, says so from the call that needs
+	// it, since Shiki has nothing to log in again with.
+	Login(env *Env, form map[string]string) (map[string]string, error)
+}
+
 // SourceInfo describes a source. Key is permanent: user data hangs off it,
 // so a renamed site keeps its key.
 type SourceInfo struct {
@@ -70,6 +84,9 @@ type SourceInfo struct {
 	HasLatest    bool              `json:"hasLatest,omitempty"`
 	Filters      []Field           `json:"filters,omitempty"`
 	Preferences  []Field           `json:"preferences,omitempty"`
+	// Login is the form of a LoginSource: text and secret fields only,
+	// such as a user name and a password.
+	Login []Field `json:"login,omitempty"`
 }
 
 // FieldType is the kind of a filter or preference. Values travel as

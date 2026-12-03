@@ -26,6 +26,7 @@ type SourceInfo struct {
 	HasLatest    bool              `json:"hasLatest,omitempty"`
 	Filters      []Field           `json:"filters,omitempty"`
 	Preferences  []Field           `json:"preferences,omitempty"`
+	Login        []Field           `json:"login,omitempty"`
 }
 
 type FieldType string
@@ -102,6 +103,7 @@ type call struct {
 	Page   int               `json:"page,omitempty"`
 	Search *SearchQuery      `json:"search,omitempty"`
 	URL    string            `json:"url,omitempty"`
+	Form   map[string]string `json:"form,omitempty"`
 }
 
 type reply[T any] struct {

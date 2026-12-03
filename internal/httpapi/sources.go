@@ -38,6 +38,7 @@ func (s *server) sourceRoutes(user, admin route) {
 
 	admin("GET /api/v1/sources/{id}/settings", s.sourceSettings)
 	admin("PATCH /api/v1/sources/{id}/settings", s.setSourceSettings)
+	admin("POST /api/v1/sources/{id}/login", s.sourceLogin)
 
 	admin("GET /api/v1/repos", s.listRepos)
 	admin("POST /api/v1/repos", s.addRepo)
@@ -94,7 +95,7 @@ func (s *server) listSources(w http.ResponseWriter, r *http.Request) error {
 			as.MihonIDs = append(as.MihonIDs, strconv.FormatInt(id, 10))
 		}
 		if info, ok := infos[src.Key]; ok && as.Available {
-			as.HasLatest, as.Filters = info.HasLatest, toAPIFields(info.Filters)
+			as.HasLatest, as.Filters, as.Login = info.HasLatest, toAPIFields(info.Filters), toAPIFields(info.Login)
 		}
 		out = append(out, as)
 	}
@@ -286,6 +287,28 @@ func (s *server) setSourceSettings(w http.ResponseWriter, r *http.Request) error
 		return err
 	}
 	if err := m.SetSettings(r.Context(), model.SourceID(id), patch); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+// sourceLogin runs while the admin waits: the form holds a password, which
+// must not sit in a job or event.
+func (s *server) sourceLogin(w http.ResponseWriter, r *http.Request) error {
+	m, err := s.manager()
+	if err != nil {
+		return err
+	}
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	var req api.SourceLogin
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	if err := m.Login(r.Context(), model.SourceID(id), req.Values); err != nil {
 		return err
 	}
 	w.WriteHeader(http.StatusNoContent)

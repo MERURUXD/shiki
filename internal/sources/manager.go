@@ -901,6 +901,46 @@ func (m *Manager) SetSettings(ctx context.Context, id model.SourceID, patch map[
 	})
 }
 
+// Login logs a source in to its site with the values of its login form and
+// stores the secret preferences the plugin gets for them, such as a token.
+// The form itself is handed to the plugin and forgotten.
+func (m *Manager) Login(ctx context.Context, id model.SourceID, form map[string]string) error {
+	src, p, info, err := m.source(ctx, id)
+	if err != nil {
+		return err
+	}
+	if len(info.Login) == 0 {
+		return fmt.Errorf("%w: %s has no login", model.ErrInvalid, src.Name)
+	}
+	values := make(map[string]string, len(info.Login))
+	for _, f := range info.Login {
+		values[f.Key] = f.Default
+	}
+	for k, v := range form {
+		f, ok := findField(info.Login, k)
+		if !ok {
+			return fmt.Errorf("%w: unknown login field %q", model.ErrInvalid, k)
+		}
+		if !f.ValidValue(v) {
+			return fmt.Errorf("%w: invalid value for login field %q", model.ErrInvalid, k)
+		}
+		values[k] = v
+	}
+	prefs, err := m.cfg.DB.SourceSettings(ctx, src.ID)
+	if err != nil {
+		return err
+	}
+	keep, err := p.Login(ctx, src.Key, prefs, values)
+	if err != nil {
+		return err
+	}
+	patch := make(map[string]*string, len(keep))
+	for k, v := range keep {
+		patch[k] = &v
+	}
+	return m.SetSettings(ctx, id, patch)
+}
+
 // declared returns what the serving plugin's stored manifest says about a
 // source.
 func (m *Manager) declared(ctx context.Context, id model.SourceID) (plugin.SourceInfo, error) {

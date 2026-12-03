@@ -4,6 +4,9 @@
 package main
 
 import (
+	"crypto/md5"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -23,6 +26,11 @@ var (
 	mangaPrefix   = "/m/"
 	chapterPrefix = "/c/"
 	api           = "https://api.fiction.test"
+	// loginKeeps is the preference Login stores the token as; empty keeps
+	// nothing. Tests point it elsewhere to check what Shiki accepts.
+	loginKeeps = "token"
+	// loginBlank, when set, has Login keep an empty token.
+	loginBlank = ""
 )
 
 func init() {
@@ -58,7 +66,37 @@ func (source) Info() sdk.SourceInfo {
 			{Key: "langs", Type: sdk.FieldMulti, Name: "语言", Options: []sdk.Option{{Value: "zh", Name: "中文"}, {Value: "en", Name: "英文"}},
 				Default: sdk.FormatMulti("zh")},
 		},
+		Login: []sdk.Field{{Key: "user", Type: sdk.FieldText, Name: "用户名", Default: "alice"}, {Key: "password", Type: sdk.FieldSecret, Name: "密码"}},
 	}
+}
+
+// Login posts the user name and the password's MD5, the way some sites
+// want it, and keeps the token the site answers with.
+func (s source) Login(env *sdk.Env, form map[string]string) (map[string]string, error) {
+	sum := md5.Sum([]byte(form["password"]))
+	body := url.Values{"user": {form["user"]}, "passwd": {hex.EncodeToString(sum[:])}}.Encode()
+	resp, err := env.Fetch(&sdk.Request{Method: "POST", URL: api + "/login",
+		Header: map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, Body: []byte(body)})
+	if err != nil {
+		return nil, err
+	}
+	var r struct {
+		Token string `json:"token"`
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(resp.Body, &r); err != nil {
+		return nil, err
+	}
+	if r.Token == "" {
+		return nil, fmt.Errorf("login refused: %s", r.Error)
+	}
+	if loginKeeps == "" {
+		return nil, nil
+	}
+	if loginBlank != "" {
+		return map[string]string{loginKeeps: ""}, nil
+	}
+	return map[string]string{loginKeeps: r.Token}, nil
 }
 
 type item struct {

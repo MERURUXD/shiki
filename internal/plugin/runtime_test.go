@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -32,6 +33,10 @@ func fictionSite(t *testing.T, hits *atomic.Int32) http.RoundTripper {
 			http.Error(w, "wrong host "+r.Host, 400)
 			return
 		}
+		if _, err := r.Cookie("session"); err == nil {
+			http.Error(w, "signed in by the login's cookie", http.StatusConflict)
+			return
+		}
 		fmt.Fprintf(w, `{"items":[{"id":"1","title":"甲 (%s/%s)","cover":"https://img.fiction.test/1.jpg"}],"more":%v}`,
 			r.Header.Get("Mirror"), r.URL.Query().Get("page"), r.URL.Query().Get("page") == "1")
 	})
@@ -43,6 +48,10 @@ func fictionSite(t *testing.T, hits *atomic.Int32) http.RoundTripper {
 	})
 	mux.HandleFunc("GET /manga/1/chapters", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"chapters":[{"id":"2","name":"第2话","time":1700000000},{"id":"1","name":"第1话","group":"汉化组"}]}`)
+	})
+	mux.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "session", Value: "fictional-session", Path: "/"})
+		fmt.Fprintf(w, `{"token":"%s-token"}`, r.PostFormValue("user"))
 	})
 	mux.HandleFunc("GET /chapter/1", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"images":["https://img.fiction.test/a.jpg","https://img.fiction.test/b.jpg"]}`)
@@ -83,6 +92,35 @@ func load(t *testing.T, rt *plugin.Runtime, vars map[string]string) *plugin.Plug
 		t.Fatal(err)
 	}
 	return p
+}
+
+// TestPluginLogin checks that a login keeps only secret preferences.
+func TestPluginLogin(t *testing.T) {
+	ctx := context.Background()
+	form := map[string]string{"user": "alice", "password": "fictional"}
+	p := load(t, newRuntime(t, plugin.Config{Transport: fictionSite(t, nil)}), nil)
+	if got, err := p.Login(ctx, "fiction", nil, form); err != nil || !maps.Equal(got, map[string]string{"token": "alice-token"}) {
+		t.Fatalf("login = %v, %v", got, err)
+	}
+	// The site's session cookie stays with the login: the source is signed
+	// in by what the login returned, or not at all.
+	if _, err := p.Popular(ctx, "fiction", nil, 1); err != nil {
+		t.Fatalf("browsing after the login: %v", err)
+	}
+	for _, tc := range []struct {
+		vars map[string]string
+		why  string
+	}{
+		{map[string]string{"loginKeeps": "mirror"}, "not a secret preference"},
+		{map[string]string{"loginKeeps": ""}, "kept nothing"},
+		{map[string]string{"loginBlank": "1"}, "kept nothing"}, // {"token": ""}
+	} {
+		p := load(t, newRuntime(t, plugin.Config{Transport: fictionSite(t, nil)}), tc.vars)
+		var pe *plugin.Error
+		if got, err := p.Login(ctx, "fiction", nil, form); !errors.As(err, &pe) || !strings.Contains(err.Error(), tc.why) || got != nil {
+			t.Errorf("login with %v = %v, %v", tc.vars, got, err)
+		}
+	}
 }
 
 // TestRealPlugin checks the ABI contract against a plugin built from the sdk.

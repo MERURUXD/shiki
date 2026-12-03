@@ -47,6 +47,12 @@ func (c *Client) SetSourceSettings(ctx context.Context, source int64, values map
 	return c.call(ctx, "PATCH", fmt.Sprintf("/api/v1/sources/%d/settings", source), jsonBody(values), nil)
 }
 
+// SourceLogin logs a source in to its site account with its filled login
+// form; see api.Source.Login.
+func (c *Client) SourceLogin(ctx context.Context, source int64, values map[string]string) error {
+	return c.call(ctx, "POST", fmt.Sprintf("/api/v1/sources/%d/login", source), jsonBody(api.SourceLogin{Values: values}), nil)
+}
+
 // Admin: plugin repositories and plugins.
 
 func (c *Client) Repos(ctx context.Context) ([]api.Repo, error) {

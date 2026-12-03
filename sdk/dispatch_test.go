@@ -28,10 +28,23 @@ func (fakeSource) Details(*Env, string) (Manga, error)      { return Manga{}, er
 func (fakeSource) Chapters(*Env, string) ([]Chapter, error) { return nil, nil }
 func (fakeSource) Pages(*Env, string) ([]Page, error)       { return nil, nil }
 
+type loginSource struct{ fakeSource }
+
+func (loginSource) Info() SourceInfo {
+	return SourceInfo{Key: "login", Name: "Login", Lang: "zh", Login: []Field{{Key: "user", Type: FieldText}, {Key: "pass", Type: FieldSecret}}}
+}
+
+func (loginSource) Login(env *Env, form map[string]string) (map[string]string, error) {
+	if form["pass"] == "" {
+		return nil, errors.New("no password")
+	}
+	return map[string]string{"token": form["user"] + "-token"}, nil
+}
+
 func callJSON(t *testing.T, c call) map[string]any {
 	t.Helper()
 	in, _ := json.Marshal(c)
-	out := dispatch(context.Background(), &Plugin{ID: "p", Version: "1.0.0", Sources: []Source{fakeSource{}}}, in, nil, nil)
+	out := dispatch(context.Background(), &Plugin{ID: "p", Version: "1.0.0", Sources: []Source{fakeSource{}, loginSource{}}}, in, nil, nil)
 	var r map[string]any
 	if err := json.Unmarshal(out, &r); err != nil {
 		t.Fatalf("reply %s: %v", out, err)
@@ -47,7 +60,7 @@ func errCode(r map[string]any) string {
 
 func TestDispatch(t *testing.T) {
 	m := callJSON(t, call{Method: "manifest"})["result"].(map[string]any)
-	if m["abi"].(float64) != ABIVersion || m["id"] != "p" || len(m["sources"].([]any)) != 1 {
+	if m["abi"].(float64) != ABIVersion || m["id"] != "p" || len(m["sources"].([]any)) != 2 {
 		t.Fatalf("manifest = %v", m)
 	}
 	r := callJSON(t, call{Method: "popular", Source: "fake", Page: 1})["result"].(map[string]any)
@@ -71,10 +84,38 @@ func TestDispatch(t *testing.T) {
 		{call{Method: "details", Source: "fake"}, "failed"},
 		{call{Method: "popular", Source: "other"}, "failed"},
 		{call{Method: "nope", Source: "fake"}, "unsupported"},
+		{call{Method: "login", Source: "fake", Form: map[string]string{"pass": "x"}}, "unsupported"},
+		{call{Method: "login", Source: "login"}, "failed"},
 	} {
 		if got := errCode(callJSON(t, tc.c)); got != tc.code {
 			t.Errorf("%+v: code %q, want %q", tc.c, got, tc.code)
 		}
+	}
+}
+
+func TestDispatchLogin(t *testing.T) {
+	r := callJSON(t, call{Method: "login", Source: "login", Form: map[string]string{"user": "alice", "pass": "x"}})
+	if got := r["result"].(map[string]any)["token"]; got != "alice-token" {
+		t.Fatalf("login = %v", r)
+	}
+	src := callJSON(t, call{Method: "manifest"})["result"].(map[string]any)["sources"].([]any)[1].(map[string]any)
+	if form, _ := src["login"].([]any); len(form) != 2 {
+		t.Fatalf("manifest login form = %v", src["login"])
+	}
+}
+
+// formOnly declares a login form without implementing LoginSource.
+type formOnly struct{ fakeSource }
+
+func (formOnly) Info() SourceInfo {
+	return SourceInfo{Key: "form", Name: "Form", Lang: "zh", Login: []Field{{Key: "user", Type: FieldText}}}
+}
+
+func TestManifestRefusesFormWithoutLogin(t *testing.T) {
+	in, _ := json.Marshal(call{Method: "manifest"})
+	out := string(dispatch(context.Background(), &Plugin{ID: "p", Version: "1.0.0", Sources: []Source{formOnly{}}}, in, nil, nil))
+	if !strings.Contains(out, `has a login form but no Login method`) {
+		t.Fatal(out)
 	}
 }
 

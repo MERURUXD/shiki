@@ -70,6 +70,31 @@ func TestManifestValidate(t *testing.T) {
 			}
 		},
 		"big icon": func(m *Manifest) { m.Icon = append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, MaxIconSize)...) },
+		"login without a secret to keep": func(m *Manifest) {
+			m.Sources[0].Login = []Field{{Key: "user", Type: FieldText}}
+		},
+		"login select": func(m *Manifest) {
+			m.Sources[0].Preferences = []Field{{Key: "token", Type: FieldSecret}}
+			m.Sources[0].Login = []Field{{Key: "kind", Type: FieldSelect, Options: []Option{{Value: "a"}}}}
+		},
+		"login dup key": func(m *Manifest) {
+			m.Sources[0].Preferences = []Field{{Key: "token", Type: FieldSecret}}
+			m.Sources[0].Login = []Field{{Key: "user", Type: FieldText}, {Key: "user", Type: FieldSecret}}
+		},
+		"secret preference default": func(m *Manifest) {
+			m.Sources[0].Preferences = []Field{{Key: "token", Type: FieldSecret, Default: "t"}}
+		},
+		"login secret default": func(m *Manifest) {
+			m.Sources[0].Preferences = []Field{{Key: "token", Type: FieldSecret}}
+			m.Sources[0].Login = []Field{{Key: "password", Type: FieldSecret, Default: "p"}}
+		},
+		"login text default too long": func(m *Manifest) {
+			m.Sources[0].Preferences = []Field{{Key: "token", Type: FieldSecret}}
+			m.Sources[0].Login = []Field{{Key: "user", Type: FieldText, Default: strings.Repeat("a", 4097)}}
+		},
+		"text preference default too long": func(m *Manifest) {
+			m.Sources[0].Preferences = []Field{{Key: "name", Type: FieldText, Default: strings.Repeat("a", 4097)}}
+		},
 	} {
 		m := good()
 		mut(&m)
@@ -91,7 +116,8 @@ func TestManifestValidate(t *testing.T) {
 			{Type: FieldGroup, Fields: []Field{{Key: "on", Type: FieldToggle}}},
 		}},
 	}
-	m.Sources[0].Preferences = []Field{{Key: "langs", Type: FieldMulti, Options: opts, Default: `["c"]`}}
+	m.Sources[0].Preferences = []Field{{Key: "langs", Type: FieldMulti, Options: opts, Default: `["c"]`}, {Key: "token", Type: FieldSecret}}
+	m.Sources[0].Login = []Field{{Key: "user", Type: FieldText}, {Key: "password", Type: FieldSecret}}
 	if err := m.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +130,7 @@ func TestManifestValidate(t *testing.T) {
 	if !maps.Equal(got, want) {
 		t.Fatalf("with defaults = %v, want %v", got, want)
 	}
-	if p := effectivePrefs(m.Sources[0], map[string]string{"langs": `["x"]`, "gone": "1"}); !maps.Equal(p, map[string]string{"langs": `["c"]`}) {
+	if p := effectivePrefs(m.Sources[0], map[string]string{"langs": `["x"]`, "gone": "1"}); !maps.Equal(p, map[string]string{"langs": `["c"]`, "token": ""}) {
 		t.Fatalf("prefs = %v", p)
 	}
 }

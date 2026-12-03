@@ -397,6 +397,18 @@ type sourceState struct {
 	limit  *limiter
 }
 
+// withOwnCookies returns s with a cookie jar of its own, for a login: what
+// logging in keeps is the secret preferences it returns, so cookies the
+// site sets meanwhile must not sign the source in behind them.
+func (s *sourceState) withOwnCookies() *sourceState {
+	jar, _ := cookiejar.New(nil)
+	c := *s.client
+	c.Jar = jar
+	own := *s
+	own.client = &c
+	return &own
+}
+
 type instance struct {
 	mod              api.Module
 	alloc, free, run api.Function
@@ -725,6 +737,9 @@ func (p *Plugin) do(ctx context.Context, c call, out any) error {
 			return fmt.Errorf("%w: plugin %s has no source %q", ErrUnknownSource, p.man.ID, c.Source)
 		}
 		c.Prefs = effectivePrefs(st.src.info, c.Prefs)
+		if c.Method == "login" {
+			st.src = st.src.withOwnCookies()
+		}
 	}
 	in, err := p.acquire(ctx)
 	if err != nil {

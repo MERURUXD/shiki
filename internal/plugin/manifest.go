@@ -108,6 +108,29 @@ func (m *Manifest) Validate() error {
 		if err := validateFields(s.Preferences, true); err != nil {
 			return fmt.Errorf("source %s preferences: %w", s.Key, err)
 		}
+		if err := validateLogin(*s); err != nil {
+			return fmt.Errorf("source %s login: %w", s.Key, err)
+		}
+	}
+	return nil
+}
+
+// validateLogin checks a login form: text and secret fields, and a secret
+// preference for what logging in stores.
+func validateLogin(s SourceInfo) error {
+	if len(s.Login) == 0 {
+		return nil
+	}
+	if err := validateFields(s.Login, true); err != nil {
+		return err
+	}
+	for _, f := range s.Login {
+		if f.Type != FieldText && f.Type != FieldSecret {
+			return fmt.Errorf("%s: a login form takes text and secret fields only", f.Key)
+		}
+	}
+	if !slices.ContainsFunc(ValueFields(s.Preferences), func(f Field) bool { return f.Type == FieldSecret }) {
+		return errors.New("no secret preference to keep what logging in returns")
 	}
 	return nil
 }
@@ -175,7 +198,17 @@ func validateLevel(fs []Field, prefs bool, seen map[string]bool, depth int) erro
 			if err := validateLevel(f.Fields, prefs, seen, depth+1); err != nil {
 				return err
 			}
-		case FieldText, FieldSecret, FieldHeader, FieldSeparator:
+		case FieldHeader, FieldSeparator:
+		case FieldSecret:
+			// Anyone who has the plugin can read its manifest, and every user
+			// sees a source's fields: a default would be no secret.
+			if f.Default != "" {
+				return fmt.Errorf("%s: a secret has no default", name)
+			}
+		case FieldText:
+			if !f.ValidValue(f.Default) {
+				return fmt.Errorf("%s: invalid default", name)
+			}
 		case FieldSelect, FieldToggle, FieldMulti, FieldTriState, FieldSort:
 			if f.Default == "" {
 				f.Default = f.zero()

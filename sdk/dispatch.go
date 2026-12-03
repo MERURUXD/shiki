@@ -18,6 +18,7 @@ type call struct {
 	Page   int               `json:"page,omitempty"`
 	Search *SearchQuery      `json:"search,omitempty"`
 	URL    string            `json:"url,omitempty"`
+	Form   map[string]string `json:"form,omitempty"` // of login
 }
 
 type reply struct {
@@ -74,7 +75,13 @@ func run(ctx context.Context, p *Plugin, c call, client HTTPClient, logf func(st
 	if c.Method == "manifest" {
 		m := manifest{ABI: ABIVersion, ID: p.ID, Version: p.Version, Sources: []SourceInfo{}, Icon: p.Icon}
 		for _, s := range p.Sources {
-			m.Sources = append(m.Sources, s.Info())
+			info := s.Info()
+			// Go cannot make a source with a form implement Login, so the
+			// manifest refuses one that does not.
+			if _, ok := s.(LoginSource); len(info.Login) > 0 && !ok {
+				return nil, fmt.Errorf("sdk: source %q has a login form but no Login method", info.Key)
+			}
+			m.Sources = append(m.Sources, info)
 		}
 		return m, nil
 	}
@@ -108,6 +115,16 @@ func run(ctx context.Context, p *Plugin, c call, client HTTPClient, logf func(st
 			pg = []Page{}
 		}
 		return pg, err
+	case "login":
+		// A plugin built before login answers unsupported, as for any
+		// method it does not know.
+		if ls, ok := src.(LoginSource); ok {
+			out, err := ls.Login(env, c.Form)
+			if out == nil {
+				out = map[string]string{}
+			}
+			return out, err
+		}
 	}
 	return nil, fmt.Errorf("%w: method %q", ErrUnsupported, c.Method)
 }

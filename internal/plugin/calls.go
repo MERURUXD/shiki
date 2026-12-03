@@ -3,7 +3,9 @@ package plugin
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/url"
+	"slices"
 )
 
 // Source calls. prefs are the source's stored preference values; missing
@@ -68,6 +70,27 @@ func (p *Plugin) Pages(ctx context.Context, source string, prefs map[string]stri
 		}
 		if err := ValidHeaders(pg.Headers); err != nil {
 			return nil, p.invalid("page " + err.Error())
+		}
+	}
+	return out, nil
+}
+
+// Login trades the values of the source's login form for preferences to
+// store. The form is never kept; only the caller decides what of the
+// result is.
+func (p *Plugin) Login(ctx context.Context, source string, prefs, form map[string]string) (map[string]string, error) {
+	var out map[string]string
+	if err := p.do(ctx, call{Method: "login", Source: source, Prefs: prefs, Form: form}, &out); err != nil {
+		return nil, err
+	}
+	if !slices.ContainsFunc(slices.Collect(maps.Values(out)), func(v string) bool { return v != "" }) {
+		return nil, p.invalid("login kept nothing")
+	}
+	prefFields := ValueFields(p.sources[source].info.Preferences)
+	for k, v := range out {
+		i := slices.IndexFunc(prefFields, func(f Field) bool { return f.Key == k })
+		if i < 0 || prefFields[i].Type != FieldSecret || !prefFields[i].ValidValue(v) {
+			return nil, p.invalid(fmt.Sprintf("login result %q is not a secret preference", k))
 		}
 	}
 	return out, nil

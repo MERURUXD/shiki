@@ -1,13 +1,16 @@
 package client_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -50,8 +53,18 @@ func pluginServerOver(t *testing.T, tcp bool) (admin, reader *client.Client, rt 
 // pluginHandler is pluginServerOver that also returns the API.
 func pluginHandler(t *testing.T, tcp bool) (admin, reader *client.Client, rt *plugin.Runtime, h *httpapi.Handler) {
 	t.Helper()
+	admin, reader, rt, h = pluginHandlerLogging(t, tcp, t.TempDir(), nil)
+	return admin, reader, rt, h
+}
+
+// The account the fake site's login takes, and the token it answers with.
+const fictionUser, fictionPassword, fictionToken = "alice", "fictional-pass-1", "fictional.jwt.token"
+
+// pluginHandlerLogging is pluginHandler with its data in dir, logging every
+// component to log when it is not nil.
+func pluginHandlerLogging(t *testing.T, tcp bool, dir string, log *slog.Logger) (admin, reader *client.Client, rt *plugin.Runtime, h *httpapi.Handler) {
+	t.Helper()
 	ctx := context.Background()
-	dir := t.TempDir()
 	db, err := store.Open(ctx, filepath.Join(dir, "shiki.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -73,6 +86,14 @@ func pluginHandler(t *testing.T, tcp bool) (admin, reader *client.Client, rt *pl
 	site.HandleFunc("GET /chapter/{id}", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"images":["https://img.fiction.test/img/1.png"]}`)
 	})
+	site.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
+		sum := md5.Sum([]byte(fictionPassword))
+		if r.PostFormValue("user") != fictionUser || r.PostFormValue("passwd") != hex.EncodeToString(sum[:]) {
+			fmt.Fprint(w, `{"error":"用户名或密码错误"}`)
+			return
+		}
+		fmt.Fprintf(w, `{"token":%q}`, fictionToken)
+	})
 	site.HandleFunc("GET /img/{f}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain") // the bytes decide
 		fmt.Fprint(w, "\x89PNG\r\n\x1a\n"+r.PathValue("f"))
@@ -82,7 +103,7 @@ func pluginHandler(t *testing.T, tcp bool) (admin, reader *client.Client, rt *pl
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(cache) })
-	rt, err = plugin.NewRuntime(ctx, plugin.Config{CacheDir: cache, Transport: plugintest.Site(t, site)})
+	rt, err = plugin.NewRuntime(ctx, plugin.Config{CacheDir: cache, Transport: plugintest.Site(t, site), Log: log})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,16 +113,16 @@ func pluginHandler(t *testing.T, tcp bool) (admin, reader *client.Client, rt *pl
 		t.Fatal(err)
 	}
 	m, err := sources.New(sources.Config{DB: db, Runtime: rt, Dir: filepath.Join(dir, "plugins"), Images: imgs,
-		Downloads: filepath.Join(dir, "downloads")})
+		Downloads: filepath.Join(dir, "downloads"), Log: log})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(m.Close)
-	set, err := settings.Open(ctx, db, nil)
+	set, err := settings.Open(ctx, db, log)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h = httpapi.New(httpapi.Config{DB: db, Settings: set, SetupToken: "tok", Sources: m})
+	h = httpapi.New(httpapi.Config{DB: db, Settings: set, SetupToken: "tok", Sources: m, Log: log})
 	t.Cleanup(h.Close)
 	newClient := func() *client.Client { return client.NewInProcess(h) }
 	if tcp {
@@ -836,3 +857,98 @@ func TestDownloaderOverAPI(t *testing.T) {
 	}
 	waitFor(func() bool { return len(must[[]api.Download](t)(reader.Downloads(ctx))) == 0 })
 }
+
+// TestSourceLogin logs the fiction source in to the fake site. Only the
+// token the site answers with is kept: the password, and its MD5 the site
+// takes in its place, appear nowhere on disk, in the log or in replies,
+// whether the login works or not.
+func TestSourceLogin(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	var logged bytes.Buffer
+	var logMu sync.Mutex
+	log := slog.New(slog.NewTextHandler(writerFunc(func(p []byte) (int, error) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		return logged.Write(p)
+	}), &slog.HandlerOptions{Level: slog.LevelDebug}))
+	admin, reader, _, _ := pluginHandlerLogging(t, true, dir, log)
+	if _, err := admin.UploadPlugin(ctx, plugintest.Fiction(t, nil)); err != nil {
+		t.Fatal(err)
+	}
+	srcs := must[[]api.Source](t)(admin.Sources(ctx))
+	if len(srcs) != 1 || len(srcs[0].Login) != 2 || srcs[0].Login[1].Key != "password" || srcs[0].Login[1].Type != "secret" {
+		t.Fatalf("login form = %+v", srcs)
+	}
+	src := srcs[0].ID
+	wrong := "fictional-wrong-2"
+	secrets := func(pass string) []string {
+		sum := md5.Sum([]byte(pass))
+		return []string{pass, hex.EncodeToString(sum[:])}
+	}
+
+	if err := reader.SourceLogin(ctx, src, map[string]string{"user": fictionUser, "password": fictionPassword}); !client.IsCode(err, api.CodeForbidden) {
+		t.Fatalf("a user logs a source in: %v", err)
+	}
+	if err := admin.SourceLogin(ctx, src, map[string]string{"user": fictionUser, "pin": "1"}); !client.IsCode(err, api.CodeInvalid) {
+		t.Fatalf("unknown field: %v", err)
+	}
+	if err := admin.SourceLogin(ctx, src, map[string]string{"user": fictionUser, "password": strings.Repeat("x", 4097)}); !client.IsCode(err, api.CodeInvalid) {
+		t.Fatalf("overlong password: %v", err)
+	}
+	err := admin.SourceLogin(ctx, src, map[string]string{"user": fictionUser, "password": wrong})
+	if !client.IsCode(err, api.CodeUpstream) || !strings.Contains(err.Error(), "用户名或密码错误") {
+		t.Fatalf("wrong password: %v", err)
+	}
+	for _, v := range secrets(wrong) {
+		if strings.Contains(err.Error(), v) {
+			t.Fatal("the refusal repeats the password")
+		}
+	}
+	if set := must[[]api.Setting](t)(admin.SourceSettings(ctx, src)); set[1].Key != "token" || set[1].Set {
+		t.Fatalf("a refused login stored %+v", set[1])
+	}
+
+	// The form's user name defaults to the account the site takes.
+	if err := admin.SourceLogin(ctx, src, map[string]string{"password": fictionPassword}); err != nil {
+		t.Fatal(err)
+	}
+	if set := must[[]api.Setting](t)(admin.SourceSettings(ctx, src)); !set[1].Set || set[1].Value != "" {
+		t.Fatalf("token after login = %+v", set[1])
+	}
+
+	var disk []byte
+	for _, f := range []string{"shiki.db", "shiki.db-wal"} {
+		b, err := os.ReadFile(filepath.Join(dir, f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		disk = append(disk, b...)
+	}
+	if !bytes.Contains(disk, []byte(fictionToken)) {
+		t.Fatal("the token is not on disk, so the search for the password proves nothing")
+	}
+	logMu.Lock()
+	text := logged.String()
+	logMu.Unlock()
+	for _, v := range append(secrets(fictionPassword), secrets(wrong)...) {
+		if bytes.Contains(disk, []byte(v)) {
+			t.Errorf("%d-byte secret stored on disk", len(v))
+		}
+		if strings.Contains(text, v) {
+			t.Errorf("%d-byte secret in the log", len(v))
+		}
+	}
+
+	// Logging out is clearing the token.
+	if err := admin.SetSourceSettings(ctx, src, map[string]*string{"token": nil}); err != nil {
+		t.Fatal(err)
+	}
+	if set := must[[]api.Setting](t)(admin.SourceSettings(ctx, src)); set[1].Set {
+		t.Fatal("token kept after logging out")
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
