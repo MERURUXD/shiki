@@ -137,12 +137,12 @@ type Service struct {
 	db  *store.DB
 	log *slog.Logger
 
-	// change serializes changes, so they are stored and applied in order;
-	// applying one may take a while (evicting images), and reads do not
-	// wait for it.
-	change   sync.Mutex
-	onServer func(Server)
-	server   atomic.Pointer[Server]
+	// serverUpdates serializes each write through the end of its callback
+	// so an older change cannot apply after a newer one.
+	serverUpdates chan struct{}
+	callbackMu    sync.Mutex
+	onServer      func(Server)
+	server        atomic.Pointer[Server]
 	// userChange serializes changes to personal settings, each a read,
 	// a merge and a write.
 	userChange sync.Mutex
@@ -153,7 +153,7 @@ func Open(ctx context.Context, db *store.DB, log *slog.Logger) (*Service, error)
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	s := &Service{db: db, log: log}
+	s := &Service{db: db, log: log, serverUpdates: make(chan struct{}, 1)}
 	stored, err := db.ServerSettings(ctx)
 	if err != nil {
 		return nil, err
@@ -164,11 +164,13 @@ func Open(ctx context.Context, db *store.DB, log *slog.Logger) (*Service, error)
 }
 
 // OnServerChange sets the function that applies changed server settings.
-// Set it before the settings can change; it must not fail.
+// An update that has selected a callback will still run it after replacement.
+// The callback can read settings or replace itself. It must not fail or call
+// UpdateServer synchronously.
 func (s *Service) OnServerChange(fn func(Server)) {
-	s.change.Lock()
+	s.callbackMu.Lock()
 	s.onServer = fn
-	s.change.Unlock()
+	s.callbackMu.Unlock()
 }
 
 func (s *Service) Server() Server { return *s.server.Load() }
@@ -176,8 +178,8 @@ func (s *Service) Server() Server { return *s.server.Load() }
 // UpdateServer changes the server settings with change, stores and applies
 // them, and returns the result once they are in effect.
 func (s *Service) UpdateServer(ctx context.Context, change func(*Server)) (Server, error) {
-	s.change.Lock()
-	defer s.change.Unlock()
+	s.serverUpdates <- struct{}{}
+	defer func() { <-s.serverUpdates }()
 	cur := s.Server()
 	next := cur
 	change(&next)
@@ -191,8 +193,11 @@ func (s *Service) UpdateServer(ctx context.Context, change func(*Server)) (Serve
 		return cur, err
 	}
 	s.server.Store(&next)
-	if s.onServer != nil {
-		s.onServer(next)
+	s.callbackMu.Lock()
+	apply := s.onServer
+	s.callbackMu.Unlock()
+	if apply != nil {
+		apply(next)
 	}
 	return next, nil
 }

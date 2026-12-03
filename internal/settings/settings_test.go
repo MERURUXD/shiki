@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/store"
@@ -60,6 +62,104 @@ func TestServerSettingsStoreOnlyWhatDiffers(t *testing.T) {
 	if stored, _ := db.ServerSettings(ctx); len(stored) != 0 {
 		t.Fatalf("stored = %v", stored)
 	}
+}
+
+func TestServerSettingsCallbackCanReplaceItself(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, openDB(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replaced := make(chan struct{})
+	var original, replacement []Server
+	s.OnServerChange(func(c Server) {
+		original = append(original, c)
+		if len(original) > 1 {
+			return
+		}
+		// Use a goroutine so a regression can release the callback and
+		// finish the test even if registration is waiting for it to return.
+		go func() {
+			s.OnServerChange(func(c Server) { replacement = append(replacement, c) })
+			close(replaced)
+		}()
+		select {
+		case <-replaced:
+		case <-time.After(2 * time.Second):
+			t.Error("callback replacement blocked until the running callback returned")
+		}
+	})
+
+	first, err := s.UpdateServer(ctx, func(c *Server) { c.BackupKeep = 9 })
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-replaced
+	second, err := s.UpdateServer(ctx, func(c *Server) { c.DownloadsAtOnce = 5 })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.BackupKeep != 9 || second.DownloadsAtOnce != 5 {
+		t.Fatalf("second update = %+v, want both changes", second)
+	}
+	if !slices.Equal(original, []Server{first}) || !slices.Equal(replacement, []Server{second}) {
+		t.Fatalf("original applied %+v, replacement applied %+v", original, replacement)
+	}
+}
+
+func TestServerSettingsUpdatesWaitForCallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		s, err := Open(ctx, openDB(t), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := DefaultServer()
+		first.BackupKeep = 9
+		second := first
+		second.DownloadsAtOnce = 5
+
+		applying := make(chan struct{})
+		release := make(chan struct{})
+		applied := make(chan Server, 2)
+		s.OnServerChange(func(c Server) {
+			if c == first {
+				close(applying)
+				<-release
+			}
+			applied <- c
+		})
+		update := func(want Server, callbacks int, change func(*Server)) {
+			if got, err := s.UpdateServer(ctx, change); err != nil || got != want {
+				t.Errorf("update returned %+v, %v, want %+v", got, err, want)
+			}
+			if len(applied) < callbacks {
+				t.Error("update returned before its callback completed")
+			}
+		}
+		go update(first, 1, func(c *Server) { c.BackupKeep = 9 })
+		synctest.Wait()
+		select {
+		case <-applying:
+		default:
+			t.Error("first callback did not start")
+		}
+		go update(second, 2, func(c *Server) { c.DownloadsAtOnce = 5 })
+		synctest.Wait()
+		if got := s.Server(); got != first || len(applied) != 0 {
+			t.Errorf("during first callback: settings = %+v, completed callbacks = %d", got, len(applied))
+		}
+		close(release)
+		synctest.Wait()
+		close(applied)
+		var got []Server
+		for c := range applied {
+			got = append(got, c)
+		}
+		if !slices.Equal(got, []Server{first, second}) {
+			t.Errorf("applied %+v, want %+v followed by %+v", got, first, second)
+		}
+	})
 }
 
 func TestStoredSettingsThatNoLongerFitAreIgnored(t *testing.T) {
