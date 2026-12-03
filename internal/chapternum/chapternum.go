@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 const number = `([0-9]+)(\.[0-9]+)?(\.?[a-z]+)?`
@@ -31,11 +33,19 @@ var (
 )
 
 // Parse returns the chapter number in name, or -1. The manga title is
-// removed first so digits in it are not mistaken for the number.
+// removed when it is a separate prefix, so digits in a title are not
+// mistaken for the chapter number.
 func Parse(mangaTitle, name string) float64 {
-	n := strings.ToLower(name)
+	n := strings.ToLower(strings.TrimSpace(name))
 	if t := strings.ToLower(strings.TrimSpace(mangaTitle)); t != "" {
-		n = strings.ReplaceAll(n, t, "")
+		if rest, ok := strings.CutPrefix(n, t); ok && rest != "" {
+			first, width := utf8.DecodeRuneInString(rest)
+			next, _ := utf8.DecodeRuneInString(rest[width:])
+			joinsNumbers := strings.ContainsRune(".,-", first) && unicode.IsDigit(next) && t[len(t)-1] >= '0' && t[len(t)-1] <= '9'
+			if !joinsNumbers && (unicode.IsSpace(first) || unicode.IsPunct(first)) {
+				n = rest
+			}
+		}
 	}
 	n = volume.ReplaceAllString(n, " ")
 	if loc := part.FindStringSubmatchIndex(n); loc != nil {

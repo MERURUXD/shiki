@@ -17,6 +17,11 @@ func TestParse(t *testing.T) {
 		{"", "番外", -1},
 		{"", "", -1},
 		{"Tower of 99", "Tower of 99 Chapter 4", 4},
+		{"1", "第12话", 12},
+		{"1", "12", 12},
+		{"1", "1.5", 1.5},
+		{"86", "86", 86},
+		{"86", "86 Chapter 17", 17},
 
 		// Mihon's ChapterRecognitionTest, one name at a time.
 		{"Mokushiroku Alice", "Mokushiroku Alice Vol.1 Ch.4: Misrepresentation", 4},
