@@ -752,26 +752,47 @@ func (m *Manager) Refresh(ctx context.Context, id model.MangaID) (store.SyncResu
 	if !ok {
 		return store.SyncResult{}, ctx.Err()
 	}
-	defer unlock()
+	res, synced, err := m.refresh(ctx, manga)
+	// What follows only reads and queues; the next manga of the source
+	// need not wait for it.
+	unlock()
+	if !synced {
+		return res, err
+	}
+	if err == nil {
+		m.downloadNew(ctx, id, res)
+	}
+	// The details are stored even when the chapter list is refused.
+	after, aerr := m.cfg.DB.Manga(ctx, id)
+	if (err == nil && res.Changed()) || aerr != nil || !reflect.DeepEqual(after.MangaInfo, manga.MangaInfo) {
+		m.mangaChanged([]model.MangaID{id})
+	}
+	return res, err
+}
+
+// refresh is Refresh's turn at the source: fetching and storing. synced
+// reports whether it got as far as storing the chapter list, refused or
+// not.
+func (m *Manager) refresh(ctx context.Context, manga model.Manga) (res store.SyncResult, synced bool, err error) {
 	src, p, _, err := m.source(ctx, manga.SourceID)
 	if err != nil {
-		return store.SyncResult{}, err
+		return res, false, err
 	}
 	prefs, err := m.cfg.DB.SourceSettings(ctx, src.ID)
 	if err != nil {
-		return store.SyncResult{}, err
+		return res, false, err
 	}
 	d, err := p.Details(ctx, src.Key, prefs, manga.URL)
 	if err != nil {
-		return store.SyncResult{}, err
+		return res, false, err
 	}
 	chs, err := p.Chapters(ctx, src.Key, prefs, manga.URL)
 	if err != nil {
-		return store.SyncResult{}, err
+		return res, false, err
 	}
 	info := mangaInfo(d)
-	if err := m.cfg.DB.UpdateMangaDetails(ctx, id, info); err != nil {
-		return store.SyncResult{}, err
+	if err := m.cfg.DB.UpdateMangaDetails(ctx, manga.ID, info); err != nil {
+		return res, false, err
 	}
 	title := info.Title
 	if title == "" {
@@ -787,16 +808,8 @@ func (m *Manager) Refresh(ctx context.Context, id model.MangaID) (store.SyncResu
 		}
 		list[i] = model.ChapterInfo{URL: c.URL, Name: c.Name, Scanlator: c.Scanlator, Number: n, SourceOrder: i, UploadedAt: c.UploadedAt}
 	}
-	res, err := m.cfg.DB.SyncChapters(ctx, id, list)
-	if err == nil {
-		m.downloadNew(ctx, id, res)
-	}
-	// The details are stored even when the chapter list is refused.
-	after, aerr := m.cfg.DB.Manga(ctx, id)
-	if (err == nil && res.Changed()) || aerr != nil || !reflect.DeepEqual(after.MangaInfo, manga.MangaInfo) {
-		m.mangaChanged([]model.MangaID{id})
-	}
-	return res, err
+	res, err = m.cfg.DB.SyncChapters(ctx, manga.ID, list)
+	return res, true, err
 }
 
 // downloadNew queues the new chapters NewChapterDownloads picks. A chapter

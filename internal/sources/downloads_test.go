@@ -530,3 +530,40 @@ func TestDownloadsStopAtCap(t *testing.T) {
 		t.Fatal("still full without a cap")
 	}
 }
+
+// TestQueueingNewChaptersLeavesTheSourceFree: once a refresh has stored
+// what it fetched, queueing the new chapters for download does not hold
+// up the next refresh of the source.
+func TestQueueingNewChaptersLeavesTheSourceFree(t *testing.T) {
+	e := newImageEnv(t, 1, false)
+	entered, release := make(chan struct{}), make(chan struct{})
+	e.cfg.NewChapterDownloads = func(context.Context, model.MangaID, store.SyncResult) ([]model.ChapterID, error) {
+		close(entered)
+		<-release
+		return nil, nil
+	}
+	e.restart(t)
+	e.site.chapters.Store(3)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer close(release)
+	wg.Go(func() {
+		if _, err := e.m.Refresh(e.ctx, e.manga); err != nil {
+			t.Error(err)
+		}
+	})
+	<-entered
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.m.Refresh(e.ctx, e.manga)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the next refresh waited for new chapters to be queued")
+	}
+}
