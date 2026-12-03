@@ -50,6 +50,9 @@ type Config struct {
 	// changes; zero means 3.
 	DownloadsAtOnce     int
 	UpdateSourcesAtOnce int
+	// DownloadRetries are the waits before a failed download tries again,
+	// one per retry; nil means 30 seconds, then 2 minutes.
+	DownloadRetries []time.Duration
 	// NewChapterDownloads picks which of the chapters a refresh found
 	// (res.New) to download; nil downloads none.
 	NewChapterDownloads func(ctx context.Context, manga model.MangaID, res store.SyncResult) ([]model.ChapterID, error)

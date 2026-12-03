@@ -178,11 +178,13 @@ func TestDownloadedPageKeepsTypeWithoutKnownExtension(t *testing.T) {
 // TestFailedDownloadLeavesNoFile: a chapter is all or nothing.
 func TestFailedDownloadLeavesNoFile(t *testing.T) {
 	e := newImageEnv(t, 3, true)
+	e.cfg.DownloadRetries = []time.Duration{time.Millisecond, time.Millisecond}
+	e.restart(t)
 	e.site.alwaysNo.Store(true)
 	e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter})
 	d := e.waitState(t, store.DownloadFailed)
-	if d.Error == "" || strings.Contains(d.Error, "fiction.test") {
-		t.Fatalf("error %q", d.Error)
+	if d.Error == "" || strings.Contains(d.Error, "fiction.test") || d.Tries != 3 {
+		t.Fatalf("failed for good after %d tries: %q", d.Tries, d.Error)
 	}
 	if f := e.files(t); len(f) != 0 {
 		t.Fatalf("left after failure: %v", f)
@@ -195,8 +197,49 @@ func TestFailedDownloadLeavesNoFile(t *testing.T) {
 	if n, _ := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); n != 1 {
 		t.Fatal("failed download not queued again")
 	}
-	if d := e.waitState(t, store.DownloadDone); d.Tries != 2 {
+	// Queued again by hand, it starts over with a fresh set of tries.
+	if d := e.waitState(t, store.DownloadDone); d.Tries != 1 {
 		t.Fatalf("tries = %d", d.Tries)
+	}
+}
+
+// TestFailedDownloadRetries: a failed try goes back to its place in the
+// queue with its error and the time it tries again, and then succeeds on
+// its own.
+func TestFailedDownloadRetries(t *testing.T) {
+	e := newImageEnv(t, 3, true)
+	e.cfg.DownloadRetries = []time.Duration{500 * time.Millisecond, time.Minute}
+	e.restart(t)
+	var r reports
+	e.m.OnDownload(r.add)
+	e.site.alwaysNo.Store(true)
+	e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter})
+	var waiting sources.DownloadProgress
+	waitFor(t, "a retry to be scheduled", func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		for _, p := range r.all {
+			if p.ChapterID == e.chapter && p.State == store.DownloadQueued && !p.RetryAt.IsZero() {
+				waiting = p
+				return true
+			}
+		}
+		return false
+	})
+	if waiting.Error == "" {
+		t.Fatalf("retry report = %+v", waiting)
+	}
+	q, err := e.m.Queue(e.ctx)
+	if err != nil || len(q) != 1 || q[0].State != store.DownloadQueued || q[0].Tries != 1 || q[0].Error == "" || q[0].RetryAt.IsZero() {
+		t.Fatalf("queue while waiting = %+v, %v", q, err)
+	}
+	e.site.alwaysNo.Store(false)
+	if d := e.waitState(t, store.DownloadDone); d.Tries != 2 || d.Error != "" || !d.RetryAt.IsZero() {
+		t.Fatalf("after the retry = %+v", d)
+	}
+	if got := r.states(e.chapter); !slices.Equal(got, []store.DownloadState{
+		store.DownloadDownloading, store.DownloadQueued, store.DownloadDownloading, store.DownloadDone}) {
+		t.Fatalf("reports = %v", got)
 	}
 }
 

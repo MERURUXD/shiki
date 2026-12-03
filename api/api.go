@@ -810,17 +810,21 @@ const (
 // Download is a chapter in the download queue. Downloads are shared by
 // every user, like the chapters.
 type Download struct {
-	ChapterID   int64     `json:"chapterId"`
-	MangaID     int64     `json:"mangaId"`
-	SourceID    int64     `json:"sourceId"`
-	MangaTitle  string    `json:"mangaTitle"`
-	ChapterName string    `json:"chapterName"`
-	State       string    `json:"state"`
-	Done        int       `json:"done"`  // pages so far, while downloading
-	Pages       int       `json:"pages"` // known once the download starts
-	Tries       int       `json:"tries"`
-	Error       string    `json:"error,omitempty"`
-	QueuedAt    time.Time `json:"queuedAt"`
+	ChapterID   int64  `json:"chapterId"`
+	MangaID     int64  `json:"mangaId"`
+	SourceID    int64  `json:"sourceId"`
+	MangaTitle  string `json:"mangaTitle"`
+	ChapterName string `json:"chapterName"`
+	State       string `json:"state"`
+	Done        int    `json:"done"`  // pages so far, while downloading
+	Pages       int    `json:"pages"` // known once the download starts
+	// Tries counts failed tries and the running one. A download that
+	// failed is queued again with its Error and the RetryAt time it may
+	// try again; on its third failed try it fails for good.
+	Tries    int        `json:"tries"`
+	Error    string     `json:"error,omitempty"`
+	RetryAt  *time.Time `json:"retryAt,omitempty"`
+	QueuedAt time.Time  `json:"queuedAt"`
 }
 
 // DownloadRequest names chapters to queue, cancel or delete.
@@ -870,6 +874,8 @@ type DownloadProgress struct {
 	Done      int    `json:"done,omitempty"`
 	Total     int    `json:"total,omitempty"`
 	Error     string `json:"error,omitempty"`
+	// RetryAt is set when a failed download is queued to try again.
+	RetryAt *time.Time `json:"retryAt,omitempty"`
 }
 
 // Event types sent on /api/v1/events.

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
 )
@@ -61,24 +62,48 @@ func TestDownloadLifecycle(t *testing.T) {
 		}
 	}
 
+	// A failed try with a retry time waits in the queue with its error;
+	// starting again clears the wait.
 	f.db.StartDownload(ctx, c1)
-	if ok, _ := f.db.FailDownload(ctx, c1, "HTTP 403"); !ok {
+	again := time.Now().Add(time.Minute).Truncate(time.Millisecond)
+	if ok, _ := f.db.FailDownload(ctx, c1, "HTTP 503", again); !ok {
 		t.Fatal("fail")
 	}
-	if d, _ := f.db.Download(ctx, c1); d.State != DownloadFailed || d.Error != "HTTP 403" || d.Tries != 1 {
+	if d, _ := f.db.Download(ctx, c1); d.State != DownloadQueued || d.Error != "HTTP 503" || d.Tries != 1 || !d.RetryAt.Equal(again) {
+		t.Fatalf("download to retry = %+v", d)
+	}
+	if n, _ := f.db.EnqueueDownloads(ctx, []model.ChapterID{c1}); n != 0 {
+		t.Fatal("queueing a download waiting to retry changed it")
+	}
+	f.db.StartDownload(ctx, c1)
+	if d, _ := f.db.Download(ctx, c1); d.State != DownloadDownloading || d.Tries != 2 || !d.RetryAt.IsZero() {
+		t.Fatalf("retrying download = %+v", d)
+	}
+	if ok, _ := f.db.FailDownload(ctx, c1, "HTTP 403", time.Time{}); !ok {
+		t.Fatal("fail")
+	}
+	if d, _ := f.db.Download(ctx, c1); d.State != DownloadFailed || d.Error != "HTTP 403" || d.Tries != 2 || !d.RetryAt.IsZero() {
 		t.Fatalf("failed download = %+v", d)
 	}
+	// Queued again by hand, it gets a fresh set of tries.
 	if n, _ := f.db.EnqueueDownloads(ctx, []model.ChapterID{c1}); n != 1 {
 		t.Fatal("a failed download was not queued again")
 	}
+	if d, _ := f.db.Download(ctx, c1); d.State != DownloadQueued || d.Tries != 0 || d.Error != "" {
+		t.Fatalf("queued again = %+v", d)
+	}
 
-	// A download running when Shiki stopped goes back to the queue.
+	// A download running when Shiki stopped goes back to the queue, its
+	// try not counted.
 	f.db.StartDownload(ctx, c1)
 	if err := f.db.RequeueInterrupted(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if s := downloadStates(t, f.db); s[c1] != DownloadQueued || s[c0] != DownloadDone {
 		t.Fatalf("after restart: %v", s)
+	}
+	if d, _ := f.db.Download(ctx, c1); d.Tries != 0 {
+		t.Fatalf("an interrupted try counted: %+v", d)
 	}
 
 	// Removing leaves finished downloads unless asked.
@@ -158,7 +183,7 @@ func TestMergeMovesDownloads(t *testing.T) {
 	f.db.StartDownload(ctx, c2)
 	f.db.SyncChapters(ctx, f.manga, []model.ChapterInfo{{URL: "new/1", Name: "第1话", Number: 1}, {URL: "new/2", Name: "第2话", Number: 2}})
 	chs = chaptersByURL(t, f.db, f.manga)
-	if d, err := f.db.Download(ctx, chs["new/2"].ID); err != nil || d.State != DownloadQueued {
+	if d, err := f.db.Download(ctx, chs["new/2"].ID); err != nil || d.State != DownloadQueued || d.Tries != 0 {
 		t.Fatalf("running download after transfer = %+v, %v", d, err)
 	}
 }
@@ -261,5 +286,42 @@ func TestMoveDownload(t *testing.T) {
 	}
 	if ok, _ := f.db.RequeueDownload(ctx, c); ok {
 		t.Fatal("requeued a download that was not running")
+	}
+}
+
+// TestDownloadRetryMigration: downloads from before retries keep their
+// state, tries and error, with nothing waiting to retry.
+func TestDownloadRetryMigration(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	c0, c1 := f.chapters[0], f.chapters[1]
+	f.db.EnqueueDownloads(ctx, []model.ChapterID{c0, c1})
+	f.db.StartDownload(ctx, c1)
+	f.db.FailDownload(ctx, c1, "HTTP 404", time.Time{})
+	var path string
+	if err := f.db.w.QueryRowContext(ctx, `SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&path); err != nil {
+		t.Fatal(err)
+	}
+	// Back to the schema before the migration.
+	for _, q := range []string{`ALTER TABLE download DROP COLUMN retry_at`, `DELETE FROM schema_migrations WHERE version = 21`} {
+		if _, err := f.db.w.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.db.Close()
+
+	db := openAt(t, path)
+	all, err := db.Downloads(ctx)
+	if err != nil || len(all) != 2 {
+		t.Fatalf("downloads after the migration = %+v, %v", all, err)
+	}
+	for _, d := range all {
+		want := DownloadQueued
+		if d.ChapterID == c1 {
+			want = DownloadFailed
+		}
+		if d.State != want || !d.RetryAt.IsZero() || (d.ChapterID == c1) != (d.Tries == 1 && d.Error == "HTTP 404") {
+			t.Fatalf("download after the migration = %+v", d)
+		}
 	}
 }

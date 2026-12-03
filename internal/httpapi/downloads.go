@@ -72,7 +72,8 @@ func (s *server) setDownloader(w http.ResponseWriter, r *http.Request) error {
 
 func (s *server) publishDownload(p sources.DownloadProgress) {
 	s.bus.Broadcast(api.Event{Type: api.EventDownload, Download: &api.DownloadProgress{
-		ChapterID: int64(p.ChapterID), State: string(p.State), Done: p.Done, Total: p.Total, Error: p.Error}})
+		ChapterID: int64(p.ChapterID), State: string(p.State), Done: p.Done, Total: p.Total, Error: p.Error,
+		RetryAt: optTime(p.RetryAt)}})
 }
 
 func (s *server) downloadQueue(w http.ResponseWriter, r *http.Request) error {
@@ -88,7 +89,7 @@ func (s *server) downloadQueue(w http.ResponseWriter, r *http.Request) error {
 	for i, d := range q {
 		out[i] = api.Download{ChapterID: int64(d.ChapterID), MangaID: int64(d.MangaID), SourceID: int64(d.SourceID),
 			MangaTitle: d.MangaTitle, ChapterName: d.ChapterName, State: string(d.State), Done: d.Done, Pages: d.Pages,
-			Tries: d.Tries, Error: d.Error, QueuedAt: d.QueuedAt}
+			Tries: d.Tries, Error: d.Error, RetryAt: optTime(d.RetryAt), QueuedAt: d.QueuedAt}
 	}
 	writeJSON(w, http.StatusOK, out)
 	return nil

@@ -46,11 +46,13 @@ func mergeChapter(ctx context.Context, tx *sql.Tx, from, to int64) error {
 		// A download moves along unless the destination has one, a finished
 		// one winning over one that is not; a dropped download's file is
 		// swept at the next start. A running download is queued again under
-		// its new chapter: the worker still holds the old id and lets go.
+		// its new chapter, as if it had not started: the worker still holds
+		// the old id and lets go.
 		`DELETE FROM download WHERE chapter_id = ?2 AND state != 'done'
 			AND EXISTS (SELECT 1 FROM download WHERE chapter_id = ?1 AND state = 'done')`,
 		`UPDATE OR IGNORE download SET chapter_id = ?2,
-			state = CASE state WHEN 'downloading' THEN 'queued' ELSE state END
+			state = CASE state WHEN 'downloading' THEN 'queued' ELSE state END,
+			tries = CASE state WHEN 'downloading' THEN max(tries - 1, 0) ELSE tries END
 			WHERE chapter_id = ?1`,
 		`DELETE FROM download WHERE chapter_id = ?1`,
 	} {

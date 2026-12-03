@@ -38,28 +38,31 @@ type Download struct {
 	Size        int64
 	Tries       int
 	Error       string
+	// RetryAt is when a queued download that failed may try again.
+	RetryAt     time.Time
 	QueuedAt    time.Time
 	CompletedAt time.Time
 }
 
 const downloadColumns = `d.chapter_id, c.manga_id, m.source_id, m.title, c.name, d.state, d.position, d.file,
-	d.pages, d.size, d.tries, d.error, d.queued_at, d.completed_at`
+	d.pages, d.size, d.tries, d.error, d.retry_at, d.queued_at, d.completed_at`
 
 const downloadFrom = ` FROM download d JOIN chapter c ON c.id = d.chapter_id JOIN manga m ON m.id = c.manga_id`
 
 func scanDownload(row interface{ Scan(...any) error }) (Download, error) {
 	var d Download
 	var queued int64
-	var completed sql.NullInt64
+	var retry, completed sql.NullInt64
 	err := row.Scan(&d.ChapterID, &d.MangaID, &d.SourceID, &d.MangaTitle, &d.ChapterName, &d.State, &d.Position, &d.File,
-		&d.Pages, &d.Size, &d.Tries, &d.Error, &queued, &completed)
-	d.QueuedAt, d.CompletedAt = fromMillis(queued), fromNullMillis(completed)
+		&d.Pages, &d.Size, &d.Tries, &d.Error, &retry, &queued, &completed)
+	d.RetryAt, d.QueuedAt, d.CompletedAt = fromNullMillis(retry), fromMillis(queued), fromNullMillis(completed)
 	return d, err
 }
 
 // EnqueueDownloads queues chapters for download, after everything already
 // queued. Chapters already queued, downloading or done stay as they are;
-// failed ones are queued again. Chapters no longer listed by the source
+// failed ones are queued again with a fresh set of tries. Chapters no
+// longer listed by the source
 // are skipped. It returns how many were queued. An
 // unknown chapter fails the whole batch.
 func (db *DB) EnqueueDownloads(ctx context.Context, ids []model.ChapterID) (int, error) {
@@ -84,7 +87,8 @@ func (db *DB) EnqueueDownloads(ctx context.Context, ids []model.ChapterID) (int,
 			}
 			pos++
 			res, err := tx.ExecContext(ctx, `INSERT INTO download (chapter_id, state, position, queued_at) VALUES (?1, 'queued', ?2, ?3)
-				ON CONFLICT (chapter_id) DO UPDATE SET state = 'queued', position = ?2, queued_at = ?3, error = ''
+				ON CONFLICT (chapter_id) DO UPDATE SET state = 'queued', position = ?2, queued_at = ?3, error = '',
+					tries = 0, retry_at = NULL
 				WHERE state = 'failed'`, id, pos, at)
 			if err != nil {
 				return err
@@ -134,7 +138,8 @@ func (db *DB) Download(ctx context.Context, id model.ChapterID) (Download, error
 }
 
 // setDownload changes a download that is in state from; it reports false
-// when the row is gone or in another state, such as after a cancel.
+// when the row is gone or in another state, such as after a cancel, and
+// when the change was not stored.
 func (db *DB) setDownload(ctx context.Context, id model.ChapterID, from DownloadState, set string, args ...any) (bool, error) {
 	var ok bool
 	err := db.tx(ctx, func(tx *sql.Tx) error {
@@ -147,12 +152,12 @@ func (db *DB) setDownload(ctx context.Context, id model.ChapterID, from Download
 		ok = n > 0
 		return err
 	})
-	return ok, err
+	return ok && err == nil, err
 }
 
 // StartDownload marks a queued download as running.
 func (db *DB) StartDownload(ctx context.Context, id model.ChapterID) (bool, error) {
-	return db.setDownload(ctx, id, DownloadQueued, `state = 'downloading', tries = tries + 1`)
+	return db.setDownload(ctx, id, DownloadQueued, `state = 'downloading', tries = tries + 1, retry_at = NULL`)
 }
 
 // FinishDownload records a running download as done in file.
@@ -161,9 +166,13 @@ func (db *DB) FinishDownload(ctx context.Context, id model.ChapterID, file strin
 		file, pages, size, now())
 }
 
-// FailDownload records why a running download failed.
-func (db *DB) FailDownload(ctx context.Context, id model.ChapterID, msg string) (bool, error) {
-	return db.setDownload(ctx, id, DownloadDownloading, `state = 'failed', error = ?`, msg)
+// FailDownload records why a running download failed. With a retry time
+// it goes back to its place in the queue to try again then; without one
+// it has failed for good.
+func (db *DB) FailDownload(ctx context.Context, id model.ChapterID, msg string, retry time.Time) (bool, error) {
+	at := nullMillis(retry)
+	return db.setDownload(ctx, id, DownloadDownloading,
+		`state = CASE WHEN ?1 IS NULL THEN 'failed' ELSE 'queued' END, retry_at = ?1, error = ?2`, at, msg)
 }
 
 // RemoveDownloads deletes the downloads of chapters, finished ones only
@@ -247,10 +256,11 @@ func (db *DB) DeleteDownloads(ctx context.Context, ids []model.ChapterID) (remov
 }
 
 // RequeueInterrupted puts downloads that were running when Shiki stopped
-// back in the queue, in their old places.
+// back in the queue, in their old places, as if they had not started: a
+// try counts only when it fails.
 func (db *DB) RequeueInterrupted(ctx context.Context) error {
 	return db.tx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `UPDATE download SET state = 'queued' WHERE state = 'downloading'`)
+		_, err := tx.ExecContext(ctx, `UPDATE download SET state = 'queued', tries = max(tries - 1, 0) WHERE state = 'downloading'`)
 		return err
 	})
 }

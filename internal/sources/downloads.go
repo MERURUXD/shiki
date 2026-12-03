@@ -29,6 +29,11 @@ const (
 	retryAfter    = 10 * time.Second
 )
 
+// defaultDownloadRetries are the waits before a failed download tries
+// again, one per retry: a chapter fails for good on its third failed try,
+// as in Suwayomi. Pauses, restarts and cancels use up no try.
+var defaultDownloadRetries = []time.Duration{30 * time.Second, 2 * time.Minute}
+
 // DownloadProgress reports a running download's state; Done and Total
 // count pages. A zero ChapterID says the queue changed as a whole, so a
 // batch of thousands is one report and not thousands.
@@ -38,6 +43,7 @@ type DownloadProgress struct {
 	Done      int
 	Total     int
 	Error     string
+	RetryAt   time.Time // a failed download queued to try again then
 }
 
 // downloads is the download side of the manager.
@@ -295,6 +301,7 @@ func (m *Manager) dispatch() {
 	finished := make(chan model.SourceID)
 	running := 0
 	var retry <-chan time.Time // after a database error
+	var due <-chan time.Time   // when the next failed download may try again
 	for {
 		maxDownloads := int(m.dl.atOnce.Load())
 		if running < maxDownloads && !m.DownloadsPaused() {
@@ -303,9 +310,18 @@ func (m *Manager) dispatch() {
 				m.log.Error("reading the download queue failed", "err", err)
 				retry = time.After(retryAfter)
 			}
+			now := time.Now()
+			var next time.Time
+			due = nil
 			for _, d := range queue {
 				if running >= maxDownloads {
 					break
+				}
+				if d.RetryAt.After(now) {
+					if next.IsZero() || d.RetryAt.Before(next) {
+						next = d.RetryAt
+					}
+					continue
 				}
 				if busy[d.SourceID] {
 					continue
@@ -351,6 +367,9 @@ func (m *Manager) dispatch() {
 					return
 				}
 			}
+			if !next.IsZero() {
+				due = time.After(next.Sub(now))
+			}
 		}
 		select {
 		case <-m.ctx.Done():
@@ -361,6 +380,8 @@ func (m *Manager) dispatch() {
 		case <-m.dl.wake:
 		case <-retry:
 			retry = nil
+		case <-due:
+			due = nil
 		}
 	}
 }
@@ -402,9 +423,26 @@ func (m *Manager) download(ctx context.Context, d store.Download) {
 			m.report(DownloadProgress{ChapterID: id, State: store.DownloadQueued})
 		}
 	default:
-		m.log.Warn("download failed", "chapter", id, "err", err)
-		if ok, ferr := m.cfg.DB.FailDownload(m.ctx, id, err.Error()); ferr == nil && ok {
+		// d was read before this try started.
+		waits := m.cfg.DownloadRetries
+		if waits == nil {
+			waits = defaultDownloadRetries
+		}
+		var again time.Time
+		if failed := d.Tries + 1; failed <= len(waits) {
+			again = time.Now().Add(waits[failed-1])
+		}
+		m.log.Warn("download failed", "chapter", id, "err", err, "retry", !again.IsZero())
+		ok, ferr := m.cfg.DB.FailDownload(m.ctx, id, err.Error(), again)
+		if ferr != nil && m.ctx.Err() == nil {
+			m.log.Error("recording a failed download failed", "chapter", id, "err", ferr)
+		}
+		switch {
+		case !ok:
+		case again.IsZero():
 			m.report(DownloadProgress{ChapterID: id, State: store.DownloadFailed, Error: err.Error()})
+		default:
+			m.report(DownloadProgress{ChapterID: id, State: store.DownloadQueued, Error: err.Error(), RetryAt: again})
 		}
 	}
 }
