@@ -59,6 +59,13 @@ type downloads struct {
 	// for no cap.
 	maxBytes atomic.Int64
 
+	// measure is held while deleting download rows and their files and
+	// while the dispatcher measures the space downloads take, so it never
+	// measures between a row going and its file going or, failing that,
+	// joining unremoved: it would count that file nowhere and start a
+	// download over the cap.
+	measure sync.Mutex
+
 	mu sync.Mutex
 	// paused starts no download; it lasts until resumed or a restart.
 	paused bool
@@ -246,12 +253,7 @@ func (m *Manager) RemoveDownloads(ctx context.Context, ids []model.ChapterID, wi
 	if err := m.downloadsEnabled(); err != nil {
 		return err
 	}
-	gone, err := m.cfg.DB.RemoveDownloads(ctx, ids, withDone)
-	if err != nil {
-		return err
-	}
-	m.cleanDownloads(gone)
-	return nil
+	return m.deleteDownloads(func() ([]store.Download, error) { return m.cfg.DB.RemoveDownloads(ctx, ids, withDone) })
 }
 
 // DeleteDownloads removes downloads, returning the remaining counts from
@@ -260,12 +262,12 @@ func (m *Manager) DeleteDownloads(ctx context.Context, ids []model.ChapterID) ([
 	if err := m.downloadsEnabled(); err != nil {
 		return nil, err
 	}
-	gone, manga, err := m.cfg.DB.DeleteDownloads(ctx, ids)
-	if err != nil {
-		return nil, err
-	}
-	m.cleanDownloads(gone)
-	return manga, nil
+	var manga []store.MangaDownloads
+	err := m.deleteDownloads(func() (gone []store.Download, err error) {
+		gone, manga, err = m.cfg.DB.DeleteDownloads(ctx, ids)
+		return gone, err
+	})
+	return manga, err
 }
 
 // DeleteReadDownloads deletes the downloads of chapters reader has just
@@ -275,11 +277,13 @@ func (m *Manager) DeleteReadDownloads(ctx context.Context, reader model.UserID, 
 	if m.dl.dir == "" {
 		return nil, nil
 	}
-	gone, err := m.cfg.DB.DeleteReadDownloads(ctx, reader, chapters, optIn)
-	if err != nil {
+	var gone []store.Download
+	if err := m.deleteDownloads(func() (_ []store.Download, err error) {
+		gone, err = m.cfg.DB.DeleteReadDownloads(ctx, reader, chapters, optIn)
+		return gone, err
+	}); err != nil {
 		return nil, err
 	}
-	m.cleanDownloads(gone)
 	var manga []model.MangaID
 	for _, d := range gone {
 		if !slices.Contains(manga, d.MangaID) {
@@ -287,6 +291,19 @@ func (m *Manager) DeleteReadDownloads(ctx context.Context, reader model.UserID, 
 		}
 	}
 	return manga, nil
+}
+
+// deleteDownloads runs del, which deletes download rows, and cleans up
+// after the deleted ones, under dl.measure.
+func (m *Manager) deleteDownloads(del func() ([]store.Download, error)) error {
+	m.dl.measure.Lock()
+	defer m.dl.measure.Unlock()
+	gone, err := del()
+	if err != nil {
+		return err
+	}
+	m.cleanDownloads(gone)
+	return nil
 }
 
 func (m *Manager) cleanDownloads(gone []store.Download) {
@@ -415,14 +432,16 @@ func (m *Manager) dispatch() {
 	var remove <-chan time.Time // when to try again to remove deleted files
 	for {
 		remove = nil
+		m.dl.measure.Lock()
 		unremoved := m.removeUnremoved()
-		if unremoved > 0 {
-			remove = time.After(retryAfter)
-		}
 		// Fullness is kept current while paused or busy too, for clients
 		// to show. Running downloads finish though they may pass the cap;
 		// the next waits until space is freed or the cap is raised.
 		full, err := m.overCap(unremoved)
+		m.dl.measure.Unlock()
+		if unremoved > 0 {
+			remove = time.After(retryAfter)
+		}
 		if err != nil {
 			if m.ctx.Err() == nil {
 				m.log.Error("measuring finished downloads failed", "err", err)
