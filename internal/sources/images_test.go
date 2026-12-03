@@ -27,13 +27,16 @@ func png(name string) []byte { return []byte("\x89PNG\r\n\x1a\n" + name) }
 // imageSite fakes a site whose page URLs carry a generation that expires
 // when gen moves on, like signed CDN links.
 type imageSite struct {
-	gen      atomic.Int32
-	lists    atomic.Int32
-	mu       sync.Mutex
-	hits     map[string]int
-	headers  map[string]http.Header
-	pages    int
-	chapters atomic.Int32 // listed as c1, c2, …
+	gen        atomic.Int32
+	lists      atomic.Int32
+	mu         sync.Mutex
+	hits       map[string]int
+	headers    map[string]http.Header
+	pages      int
+	chapters   atomic.Int32 // listed as c1, c2, …
+	detail     atomic.Pointer[string]
+	emptyPages atomic.Bool
+	imageType  atomic.Pointer[string]
 	// slowDetail makes details take a while and records the most
 	// requests for them in flight at once.
 	slowDetail         atomic.Bool
@@ -59,6 +62,10 @@ func (s *imageSite) handler() http.Handler {
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
+		if detail := s.detail.Load(); detail != nil {
+			fmt.Fprint(w, *detail)
+			return
+		}
 		fmt.Fprint(w, `{"id":"1","title":"甲","cover":"https://img.fiction.test/cover.png"}`)
 	})
 	mux.HandleFunc("GET api.fiction.test/manga/1/chapters", func(w http.ResponseWriter, r *http.Request) {
@@ -70,6 +77,10 @@ func (s *imageSite) handler() http.Handler {
 	})
 	mux.HandleFunc("GET api.fiction.test/chapter/{id}", func(w http.ResponseWriter, r *http.Request) {
 		s.lists.Add(1)
+		if s.emptyPages.Load() {
+			fmt.Fprint(w, `{"images":[]}`)
+			return
+		}
 		var urls []string
 		for i := range s.pages {
 			urls = append(urls, fmt.Sprintf(`"https://img.fiction.test/p%d.png?gen=%d"`, i, s.gen.Load()))
@@ -95,6 +106,9 @@ func (s *imageSite) handler() http.Handler {
 			fmt.Fprint(w, "<html><body>blocked</body></html>")
 		case s.alwaysNo.Load(), r.URL.Query().Has("gen") && r.URL.Query().Get("gen") != fmt.Sprint(s.gen.Load()):
 			http.Error(w, "expired", http.StatusForbidden)
+		case s.imageType.Load() != nil:
+			w.Header().Set("Content-Type", *s.imageType.Load())
+			w.Write([]byte{0xff, 0x00, 0x42})
 		default:
 			w.Write(png(f))
 		}
@@ -241,6 +255,18 @@ func TestPageImagesAreCachedAndPrefetched(t *testing.T) {
 	}
 	if _, err := e.m.PageImage(e.ctx, e.chapter, 9); !errors.Is(err, model.ErrNotFound) {
 		t.Fatalf("page past the end: %v", err)
+	}
+}
+
+func TestEmptyPageListIsRetried(t *testing.T) {
+	e := newImageEnv(t, 2, false)
+	e.site.emptyPages.Store(true)
+	if _, err := e.m.PageCount(e.ctx, e.chapter); !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("empty list: %v", err)
+	}
+	e.site.emptyPages.Store(false)
+	if got, err := e.m.PageCount(e.ctx, e.chapter); err != nil || got != 2 || e.site.lists.Load() != 2 {
+		t.Fatalf("page list did not recover: count %d, calls %d, %v", got, e.site.lists.Load(), err)
 	}
 }
 

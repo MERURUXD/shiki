@@ -81,7 +81,7 @@ func (s *server) updateLibrary(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return nil, err
 		}
-		if req.CategoryID == nil { // an update of one category leaves the rest unchecked
+		if req.CategoryID == nil && len(rep.Failed) == 0 && rep.Unavailable == 0 {
 			if err := s.DB.SetLibraryUpdated(ctx, time.Now(), uid); err != nil {
 				return nil, err
 			}
@@ -110,8 +110,10 @@ func (h *Handler) UpdateEveryLibrary(ctx context.Context, ids []model.MangaID) (
 		if rep, err = m.UpdateManga(ctx, ids, progress); err != nil {
 			return nil, err
 		}
-		if err := s.DB.SetLibraryUpdated(ctx, time.Now()); err != nil {
-			return nil, err
+		if len(rep.Failed) == 0 && rep.Unavailable == 0 {
+			if err := s.DB.SetLibraryUpdated(ctx, time.Now()); err != nil {
+				return nil, err
+			}
 		}
 		// Every user sees this job, and the manga are all users' libraries
 		// together: which failed is for the log, not for each user.

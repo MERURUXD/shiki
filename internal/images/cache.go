@@ -1,7 +1,7 @@
 // Package images caches fetched images on disk.
 //
 // The cache lives only in files: each entry is one file named by the hash
-// of its key, starting with a one-line header (content type, ETag, length)
+// of its key, starting with a one-line header (content type, ETag, length, time)
 // before the image bytes. Recency is the file's modification time, touched
 // on use, and the oldest files go first when the cache outgrows its cap. No
 // database is involved, so a hit writes nothing shared and deleting the
@@ -31,7 +31,8 @@ import (
 var ErrMiss = errors.New("not cached")
 
 const (
-	magic          = "shiki-image-1"
+	magic          = "shiki-image-2"
+	legacyMagic    = "shiki-image-1"
 	maxContentType = 4 << 10
 	// Leave room for the magic, ETag, length, and delimiters.
 	maxEntryHeader = maxContentType + 128
@@ -135,8 +136,12 @@ func (c *Cache) Get(key string) (*Image, error) {
 		c.remove(p, f)
 		return nil, ErrMiss
 	}
-	if now := time.Now(); now.Sub(im.ModTime) > touchAfter {
-		_ = os.Chtimes(p, now, now)
+	if now := time.Now(); now.Sub(info.ModTime()) > touchAfter {
+		c.mu.Lock()
+		if current, err := os.Stat(p); err == nil && os.SameFile(current, info) {
+			_ = os.Chtimes(p, now, now)
+		}
+		c.mu.Unlock()
 	}
 	return im, nil
 }
@@ -147,7 +152,17 @@ func readEntry(f *os.File, info fs.FileInfo) (*Image, error) {
 		return nil, fmt.Errorf("bad header: %w", err)
 	}
 	fields := strings.Fields(line)
-	if len(fields) != 4 || fields[0] != magic {
+	var modTime time.Time
+	switch {
+	case len(fields) == 4 && fields[0] == legacyMagic:
+		// Legacy entries used mtime only for recency. Their ETag is stable.
+	case len(fields) == 5 && fields[0] == magic:
+		seconds, err := strconv.ParseInt(fields[4], 10, 64)
+		if err != nil {
+			return nil, errors.New("bad modification time")
+		}
+		modTime = time.Unix(seconds, 0)
+	default:
 		return nil, errors.New("bad header")
 	}
 	n, err := strconv.ParseInt(fields[3], 10, 64)
@@ -155,13 +170,19 @@ func readEntry(f *os.File, info fs.FileInfo) (*Image, error) {
 	if err != nil || head+n != info.Size() {
 		return nil, errors.New("truncated entry")
 	}
-	return &Image{ContentType: boundedContentType(fields[1]), ETag: fields[2], ModTime: info.ModTime(), Size: n,
+	return &Image{ContentType: boundedContentType(fields[1]), ETag: fields[2], ModTime: modTime, Size: n,
 		Body: io.NewSectionReader(f, head, n), closer: f}, nil
 }
 
 // Put stores data under key. On Windows a file being served cannot be
 // replaced; Put then fails and the old entry stays.
 func (c *Cache) Put(key, contentType string, data []byte) error {
+	return c.PutAt(key, contentType, data, time.Now())
+}
+
+// PutAt stores a representation with the same timestamp used to serve its
+// first response. File modification times independently track recency.
+func (c *Cache) PutAt(key, contentType string, data []byte, at time.Time) error {
 	if contentType == "" || strings.ContainsFunc(contentType, unicode.IsSpace) {
 		return fmt.Errorf("invalid content type %q", contentType)
 	}
@@ -169,7 +190,7 @@ func (c *Cache) Put(key, contentType string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
-	header := fmt.Sprintf("%s %s %s %d\n", magic, boundedContentType(contentType), ETag(data), len(data))
+	header := fmt.Sprintf("%s %s %s %d %d\n", magic, boundedContentType(contentType), ETag(data), len(data), at.Unix())
 	tmp, err := os.CreateTemp(filepath.Dir(p), ".tmp-*")
 	if err != nil {
 		return err

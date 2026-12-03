@@ -464,10 +464,7 @@ func (s *server) listPlugins(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *server) writeInstalled(w http.ResponseWriter, r *http.Request, status int, inst sources.Installed) error {
-	rec, err := s.DB.Plugin(r.Context(), inst.Manifest.ID)
-	if err != nil {
-		return err
-	}
+	rec := inst.Record
 	repos := map[int64]store.Repo{}
 	if rec.RepoID != 0 {
 		if rp, err := s.DB.Repo(r.Context(), rec.RepoID); err == nil {

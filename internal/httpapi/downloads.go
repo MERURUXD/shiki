@@ -1,9 +1,7 @@
 package httpapi
 
 import (
-	"maps"
 	"net/http"
-	"slices"
 
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/internal/model"
@@ -162,20 +160,13 @@ func (s *server) deleteDownloads(w http.ResponseWriter, r *http.Request) error {
 		writeJSON(w, http.StatusOK, out)
 		return nil
 	}
-	if err := m.RemoveDownloads(r.Context(), chapters, true); err != nil {
-		return err
-	}
-	byManga, err := s.DB.ChapterManga(r.Context(), chapters)
+	manga, err := m.DeleteDownloads(r.Context(), chapters)
 	if err != nil {
 		return err
 	}
-	sums, err := s.DB.MangaSummaries(r.Context(), currentUser(r).ID, slices.Sorted(maps.Keys(byManga)))
-	if err != nil {
-		return err
-	}
-	for _, sum := range sums {
-		out.Manga = append(out.Manga, api.MangaDownloads{ID: int64(sum.Manga.ID),
-			ChapterIDs: ids(byManga[sum.Manga.ID]), DownloadedCount: sum.DownloadedCount})
+	for _, m := range manga {
+		out.Manga = append(out.Manga, api.MangaDownloads{ID: int64(m.ID),
+			ChapterIDs: ids(m.Chapters), DownloadedCount: m.Downloaded})
 	}
 	writeJSON(w, http.StatusOK, out)
 	return nil

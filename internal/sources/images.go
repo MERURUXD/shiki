@@ -57,6 +57,7 @@ func (e *ImageError) Unwrap() error { return e.Err }
 type fetched struct {
 	contentType string
 	data        []byte
+	at          time.Time
 }
 
 type pageList struct {
@@ -110,7 +111,7 @@ func (m *Manager) fetchImage(ctx context.Context, what, rawURL string, header ma
 	if ct == "" {
 		return fail(0, errors.New("not an image"))
 	}
-	return fetched{ct, data}, nil
+	return fetched{contentType: ct, data: data, at: time.Now()}, nil
 }
 
 // imageType sniffs the bytes, falling back to the declared type for
@@ -146,7 +147,7 @@ func (m *Manager) store(key string, f fetched) {
 	if m.cache == nil {
 		return
 	}
-	if err := m.cache.Put(key, f.contentType, f.data); err != nil {
+	if err := m.cache.PutAt(key, f.contentType, f.data, f.at); err != nil {
 		m.log.Warn("image cache write failed", "err", err)
 	}
 }
@@ -198,7 +199,7 @@ func (m *Manager) PageImage(ctx context.Context, id model.ChapterID, index int) 
 		return nil, err
 	}
 	m.prefetch(c, index)
-	return images.FromBytes(f.contentType, f.data, time.Now()), nil
+	return images.FromBytes(f.contentType, f.data, f.at), nil
 }
 
 // fetchPage downloads one page. ctx is the call's context in m.fetches,
@@ -256,6 +257,9 @@ func (m *Manager) pageList(ctx context.Context, c model.Chapter, fresh, keep boo
 		pages, info, err := m.sourcePages(ctx, c)
 		if err != nil {
 			return pageList{}, err
+		}
+		if len(pages) == 0 {
+			return pageList{}, fmt.Errorf("%w: the source lists no pages for chapter %d", model.ErrUnavailable, c.ID)
 		}
 		for i := range pages {
 			h := maps.Clone(info.ImageHeaders)
@@ -372,5 +376,5 @@ func (m *Manager) Cover(ctx context.Context, id model.MangaID) (*images.Image, e
 	if err != nil {
 		return nil, err
 	}
-	return images.FromBytes(f.contentType, f.data, time.Now()), nil
+	return images.FromBytes(f.contentType, f.data, f.at), nil
 }

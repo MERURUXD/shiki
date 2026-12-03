@@ -328,7 +328,7 @@ type CategoryOrder struct {
 
 // MangaSummary is what a list of manga shows of each one for the caller.
 // Chapter counts and the latest chapter times leave out chapters the source
-// no longer lists; reading times include them.
+// no longer lists. LastReadAt includes them.
 type MangaSummary struct {
 	Manga           Manga      `json:"manga"`
 	InLibrary       bool       `json:"inLibrary"`
@@ -336,7 +336,8 @@ type MangaSummary struct {
 	UnreadCount     int        `json:"unreadCount"`
 	DownloadedCount int        `json:"downloadedCount"`
 	LastReadAt      *time.Time `json:"lastReadAt"`
-	// LastReadChapter is the chapter read most recently, nil if none was.
+	// LastReadChapter is the most recently read chapter still listed by the
+	// source, nil if none of the available chapters has been read.
 	LastReadChapter *ChapterRef `json:"lastReadChapter"`
 	// LatestFetchedAt is when the newest chapter was first seen.
 	LatestFetchedAt *time.Time `json:"latestFetchedAt"`
@@ -363,7 +364,7 @@ type MangaSummariesRequest struct {
 }
 
 // MangaIDs names manga for a batch: library removal (up to MaxBatch) or
-// chapter listing (up to MaxChaptersOf).
+// listing available chapters (up to MaxChaptersOf).
 type MangaIDs struct {
 	IDs []int64 `json:"ids"`
 }
@@ -794,8 +795,6 @@ type DownloadRequest struct {
 	ChapterIDs []int64 `json:"chapterIds"`
 }
 
-// DownloadEnqueued says how many chapters were newly queued; the rest were
-// already queued or downloaded.
 // Downloader is the state of the shared download queue as a whole. Any
 // user may pause it. Paused, running downloads go back to their places in
 // the queue and none starts until it is resumed or the server restarts.
@@ -810,6 +809,8 @@ type DownloadMove struct {
 	To        int   `json:"to"`
 }
 
+// DownloadEnqueued says how many chapters were newly queued. Chapters
+// already queued, downloaded or withdrawn by the source are skipped.
 type DownloadEnqueued struct {
 	Queued int `json:"queued"`
 }

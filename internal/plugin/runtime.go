@@ -525,12 +525,16 @@ func (p *Plugin) do(ctx context.Context, c call, out any) error {
 	}
 	// The deadline covers the call, not compiling or instantiating, which
 	// after idling can take a second and is bounded separately.
-	ctx, cancel := context.WithTimeout(ctx, p.rt.cfg.CallTimeout)
+	caller := ctx
+	ctx, cancel := context.WithTimeout(caller, p.rt.cfg.CallTimeout)
 	defer cancel()
 	in.stderr.reset()
 	raw, err := in.invoke(context.WithValue(ctx, stateKey{}, st), mustJSON(c), maxGuestReply)
 	p.release(in, err == nil)
 	if err != nil {
+		if err := caller.Err(); err != nil {
+			return err
+		}
 		if ctx.Err() != nil {
 			return &Error{Plugin: p.man.ID, Code: "timeout", Message: c.Method + " did not finish in time", Err: ctx.Err()}
 		}

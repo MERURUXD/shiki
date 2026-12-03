@@ -59,11 +59,12 @@ func TestMangaSummaries(t *testing.T) {
 		t.Fatalf("manga outside the library = %+v", o)
 	}
 	s := sums[1]
-	// The dropped chapter counts for reading times, not for counts or dates.
+	// The dropped chapter still sets the activity time. The summary links to
+	// the most recently read chapter that can still be opened from the source.
 	if !s.InLibrary || s.ChapterCount != 2 || s.UnreadCount != 0 || s.DownloadedCount != 1 {
 		t.Fatalf("counts = %+v", s)
 	}
-	if !s.LastReadAt.Equal(day.AddDate(0, 0, 3)) || s.LastReadChapter == nil || s.LastReadChapter.ID != c3 || s.LastReadChapter.Name != "第3话" || s.LastReadChapter.Number != 3 {
+	if !s.LastReadAt.Equal(day.AddDate(0, 0, 3)) || s.LastReadChapter == nil || s.LastReadChapter.ID != c1 || s.LastReadChapter.Name != "第1话" || s.LastReadChapter.Number != 1 {
 		t.Fatalf("last read = %v %+v", s.LastReadAt, s.LastReadChapter)
 	}
 	if !s.LatestUploadedAt.IsZero() || s.LatestFetchedAt.IsZero() {

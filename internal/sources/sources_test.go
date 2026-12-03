@@ -429,6 +429,35 @@ func TestSettingsPatchLeavesUnmentionedRowsUntouched(t *testing.T) {
 	}
 }
 
+func TestRefreshPreservesOmittedMangaDetails(t *testing.T) {
+	e := newImageEnv(t, 1, false)
+	if err := e.db.UpdateMangaDetails(e.ctx, e.manga, model.MangaInfo{Artist: "artist"}); err != nil {
+		t.Fatal(err)
+	}
+	refresh := func(detail string) model.Manga {
+		t.Helper()
+		e.site.detail.Store(&detail)
+		if _, err := e.m.Refresh(e.ctx, e.manga); err != nil {
+			t.Fatal(err)
+		}
+		m, err := e.db.Manga(e.ctx, e.manga)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	refresh(`{"id":"1","title":"甲","author":"author","desc":"description","genres":["test"],"status":1}`)
+	m := refresh(`{"id":"1","title":"updated"}`)
+	if m.Title != "updated" || m.Author != "author" || m.Artist != "artist" || m.Description != "description" ||
+		m.Status != model.StatusOngoing || !slices.Equal(m.Genres, []string{"test"}) {
+		t.Fatalf("refresh with omitted details = %+v", m)
+	}
+	m = refresh(`{"id":"1","title":"updated","genres":[]}`)
+	if len(m.Genres) != 0 || m.Author != "author" {
+		t.Fatalf("refresh with an explicit empty genre list = %+v", m)
+	}
+}
+
 func TestSettingsPatchAfterSourceRename(t *testing.T) {
 	e := newEnv(t)
 	if _, err := e.m.InstallFile(e.ctx, plugintest.Fiction(t, map[string]string{"mihonIDs": "42"})); err != nil {

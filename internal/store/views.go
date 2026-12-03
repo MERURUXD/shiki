@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -32,7 +31,8 @@ func (db *DB) readTx(ctx context.Context, fn func(*sql.Tx) error) error {
 
 // MangaSummary is what a list of manga shows of each one for a user.
 // Chapter counts and the latest chapter times leave out chapters the source
-// no longer lists; reading times include them.
+// no longer lists. The last reading time includes all chapters, while the
+// last read chapter is from the current list.
 type MangaSummary struct {
 	Manga            model.Manga
 	InLibrary        bool
@@ -58,6 +58,10 @@ type LibraryItem struct {
 	MangaSummary
 }
 
+const unreadCount = `(SELECT count(*) FROM chapter c
+	LEFT JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
+	WHERE c.manga_id = m.id AND c.missing_since IS NULL AND coalesce(s.read, 0) = 0)`
+
 // summaryQuery selects mangaColumns, the MangaSummary fields and then cols
 // for manga m of user ?1, joined as from says. The CROSS JOIN keeps SQLite
 // walking one manga's chapters to find the last read one; left to itself it
@@ -66,9 +70,7 @@ func summaryQuery(cols, from string) string {
 	return `SELECT ` + mangaColumns + `,
 		EXISTS (SELECT 1 FROM library_entry le WHERE le.user_id = ?1 AND le.manga_id = m.id),
 		(SELECT count(*) FROM chapter c WHERE c.manga_id = m.id AND c.missing_since IS NULL),
-		(SELECT count(*) FROM chapter c
-			LEFT JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
-			WHERE c.manga_id = m.id AND c.missing_since IS NULL AND coalesce(s.read, 0) = 0),
+		` + unreadCount + `,
 		(SELECT count(*) FROM chapter c JOIN download d ON d.chapter_id = c.id
 			WHERE c.manga_id = m.id AND c.missing_since IS NULL AND d.state = 'done'),
 		(SELECT max(s.last_read_at) FROM chapter c
@@ -80,7 +82,7 @@ func summaryQuery(cols, from string) string {
 		FROM ` + from + `
 		LEFT JOIN chapter lc ON lc.id = (SELECT c.id FROM chapter c
 			CROSS JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
-			WHERE c.manga_id = m.id AND s.last_read_at IS NOT NULL
+			WHERE c.manga_id = m.id AND c.missing_since IS NULL AND s.last_read_at IS NOT NULL
 			ORDER BY s.last_read_at DESC, c.id DESC LIMIT 1)`
 }
 
@@ -222,7 +224,7 @@ func (db *DB) MangaView(ctx context.Context, uid model.UserID, id model.MangaID)
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		if v.Chapters, err = listChapters(ctx, tx, id); err != nil {
+		if v.Chapters, err = listChapters(ctx, tx, id, true); err != nil {
 			return err
 		}
 		if v.States, err = chapterStates(ctx, tx, uid, id); err != nil {
@@ -439,7 +441,7 @@ func (db *DB) ClearHistoryWithActivity(ctx context.Context, uid model.UserID, c 
 	return int(n), n > 0 || activity > 0, err
 }
 
-// ChaptersOf lists the chapters of each manga with the user's state on
+// ChaptersOf lists the available chapters of each manga with the user's state on
 // them, manga in the order given, each manga's chapters in source order.
 // Unknown manga are left out.
 func (db *DB) ChaptersOf(ctx context.Context, uid model.UserID, manga []model.MangaID) ([]model.Chapter, map[model.ChapterID]model.ChapterState, error) {
@@ -454,7 +456,7 @@ func (db *DB) ChaptersOf(ctx context.Context, uid model.UserID, manga []model.Ma
 				continue
 			}
 			seen[id] = true
-			list, err := listChapters(ctx, tx, id)
+			list, err := listChapters(ctx, tx, id, false)
 			if err != nil {
 				return err
 			}
@@ -463,7 +465,11 @@ func (db *DB) ChaptersOf(ctx context.Context, uid model.UserID, manga []model.Ma
 				return err
 			}
 			chs = append(chs, list...)
-			maps.Copy(states, st)
+			for _, ch := range list {
+				if state, ok := st[ch.ID]; ok {
+					states[ch.ID] = state
+				}
+			}
 		}
 		return nil
 	})

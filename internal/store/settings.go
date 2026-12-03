@@ -88,6 +88,30 @@ func (db *DB) Followers(ctx context.Context, manga model.MangaID) ([]model.UserI
 	return db.userIDs(ctx, `SELECT user_id FROM library_entry WHERE manga_id = ? ORDER BY user_id`, manga)
 }
 
+// FollowedManga groups changed manga by the users who follow them.
+func (db *DB) FollowedManga(ctx context.Context, manga []model.MangaID) (map[model.UserID][]model.MangaID, error) {
+	list, err := json.Marshal(manga)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.r.QueryContext(ctx, `SELECT user_id, manga_id FROM library_entry
+		WHERE manga_id IN (SELECT value FROM json_each(?)) ORDER BY manga_id`, string(list))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[model.UserID][]model.MangaID{}
+	for rows.Next() {
+		var u model.UserID
+		var m model.MangaID
+		if err := rows.Scan(&u, &m); err != nil {
+			return nil, err
+		}
+		out[u] = append(out[u], m)
+	}
+	return out, rows.Err()
+}
+
 func (db *DB) userIDs(ctx context.Context, query string, args ...any) ([]model.UserID, error) {
 	rows, err := db.r.QueryContext(ctx, query, args...)
 	if err != nil {

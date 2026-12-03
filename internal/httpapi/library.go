@@ -2,9 +2,7 @@ package httpapi
 
 import (
 	"fmt"
-	"maps"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -204,7 +202,7 @@ func (s *server) changeCategories(w http.ResponseWriter, r *http.Request) error 
 	return nil
 }
 
-// chaptersOf lists the chapters of several manga with the caller's state,
+// chaptersOf lists the available chapters of several manga with the caller's state,
 // for bulk actions (mark read, download unread); manga in the order
 // asked, chapters in source order, without meta. Unknown manga are left
 // out.
@@ -349,22 +347,18 @@ func (s *server) patchChapters(w http.ResponseWriter, r *http.Request) error {
 		p.ReadAt = *req.ReadAt
 	}
 	uid, chapters := currentUser(r).ID, typed[model.ChapterID](req.ChapterIDs)
-	if err := s.DB.PatchChapterStates(r.Context(), uid, chapters, p); err != nil {
+	counts, err := s.DB.PatchChapterStatesAndCount(r.Context(), uid, chapters, p)
+	if err != nil {
 		return err
 	}
-	out := api.ChaptersPatched{Manga: []api.MangaUnread{}}
-	if len(chapters) > 0 {
-		byManga, err := s.chaptersChanged(r.Context(), uid, chapters)
-		if err != nil {
-			return err
-		}
-		sums, err := s.DB.MangaSummaries(r.Context(), uid, slices.Sorted(maps.Keys(byManga)))
-		if err != nil {
-			return err
-		}
-		for _, sum := range sums {
-			out.Manga = append(out.Manga, api.MangaUnread{ID: int64(sum.Manga.ID), UnreadCount: sum.UnreadCount})
-		}
+	out := api.ChaptersPatched{Manga: make([]api.MangaUnread, 0, len(counts))}
+	manga := make([]model.MangaID, 0, len(counts))
+	for _, count := range counts {
+		out.Manga = append(out.Manga, api.MangaUnread{ID: int64(count.ID), UnreadCount: count.Unread})
+		manga = append(manga, count.ID)
+	}
+	if len(manga) > 0 {
+		s.changed(uid, manga, api.EventManga)
 	}
 	writeJSON(w, http.StatusOK, out)
 	return nil

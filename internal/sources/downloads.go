@@ -2,6 +2,7 @@ package sources
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -13,7 +14,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -159,6 +159,25 @@ func (m *Manager) RemoveDownloads(ctx context.Context, ids []model.ChapterID, wi
 	if err != nil {
 		return err
 	}
+	m.cleanDownloads(gone)
+	return nil
+}
+
+// DeleteDownloads removes downloads, returning the remaining counts from
+// the same transaction as the deletion.
+func (m *Manager) DeleteDownloads(ctx context.Context, ids []model.ChapterID) ([]store.MangaDownloads, error) {
+	if err := m.downloadsEnabled(); err != nil {
+		return nil, err
+	}
+	gone, manga, err := m.cfg.DB.DeleteDownloads(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	m.cleanDownloads(gone)
+	return manga, nil
+}
+
+func (m *Manager) cleanDownloads(gone []store.Download) {
 	for _, d := range gone {
 		m.dl.mu.Lock()
 		if cancel, ok := m.dl.running[d.ChapterID]; ok {
@@ -176,7 +195,6 @@ func (m *Manager) RemoveDownloads(ctx context.Context, ids []model.ChapterID, wi
 	if len(gone) > 0 {
 		m.report(DownloadProgress{})
 	}
-	return nil
 }
 
 // PauseDownloads stops running downloads, which go back to their places
@@ -401,9 +419,6 @@ func (m *Manager) writeChapter(ctx context.Context, id model.ChapterID) (file st
 		return "", 0, 0, err
 	}
 	n := len(list.pages)
-	if n == 0 {
-		return "", 0, 0, errors.New("the source lists no pages")
-	}
 	tmp, err := os.CreateTemp(m.dl.dir, ".tmp-*")
 	if err != nil {
 		return "", 0, 0, err
@@ -421,7 +436,10 @@ func (m *Manager) writeChapter(ctx context.Context, id model.ChapterID) (file st
 		if err != nil {
 			return "", 0, 0, err
 		}
-		w, err := zw.CreateHeader(&zip.FileHeader{Name: fmt.Sprintf("%04d%s", i+1, extension(f.contentType)), Method: zip.Store, Modified: time.Now()})
+		w, err := zw.CreateHeader(&zip.FileHeader{
+			Name: fmt.Sprintf("%04d%s", i+1, extension(f.contentType)), Comment: f.contentType,
+			Method: zip.Store, Modified: time.Now(),
+		})
 		if err != nil {
 			return "", 0, 0, err
 		}
@@ -467,15 +485,18 @@ func (m *Manager) downloadPage(ctx context.Context, c model.Chapter, index int) 
 		defer im.Close()
 		data, err := io.ReadAll(im.Body)
 		if err == nil {
-			return fetched{im.ContentType, data}, nil
+			return fetched{contentType: im.ContentType, data: data, at: im.ModTime}, nil
 		}
 	}
 	// Not kept: a pause or cancel stops the fetch unless a reader waits too.
 	return m.fetches.Do(ctx, key, false, func(ctx context.Context) (fetched, error) { return m.fetchPage(ctx, c, index) })
 }
 
-var imageExt = map[string]string{"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
-	"image/gif": ".gif", "image/avif": ".avif", "image/bmp": ".bmp"}
+var imageExt = map[string]string{
+	"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif",
+	"image/avif": ".avif", "image/bmp": ".bmp", "image/jxl": ".jxl", "image/tiff": ".tiff",
+	"image/heic": ".heic", "image/heif": ".heif",
+}
 
 func extension(contentType string) string {
 	if ext, ok := imageExt[contentType]; ok {
@@ -525,19 +546,50 @@ func (m *Manager) downloadedPage(d store.Download, index int) (*images.Image, er
 	if err != nil {
 		return nil, err
 	}
-	// The sniffer misses some formats, such as AVIF; the name keeps the
-	// type the page was fetched with.
-	ct := http.DetectContentType(data)
-	if !strings.HasPrefix(ct, "image/") {
-		ct = ""
+	if len(data) > maxImage {
+		return nil, fmt.Errorf("page %d of chapter %d is too large", index+1, d.ChapterID)
+	}
+	// New archives record the type even for pages without a known extension.
+	// Older archives with known extensions carry the same information in the name.
+	declared := files[index].Comment
+	if declared == "" {
 		for t, ext := range imageExt {
 			if ext == path.Ext(files[index].Name) {
-				ct = t
+				declared = t
+				break
 			}
 		}
+	}
+	ct := imageType(data, declared)
+	if ct == "" && declared == "" && path.Ext(files[index].Name) == ".img" && http.DetectContentType(data) == "application/octet-stream" {
+		ct = legacyArchiveImageType(data)
 	}
 	if ct == "" {
 		return nil, fmt.Errorf("page %d of chapter %d is not an image", index+1, d.ChapterID)
 	}
 	return images.FromBytes(ct, data, d.CompletedAt), nil
+}
+
+// Some older archives used .img without saving the MIME type. Recognize
+// formats with an unambiguous signature when the HTTP sniffer misses them.
+func legacyArchiveImageType(data []byte) string {
+	if len(data) < 12 {
+		return ""
+	}
+	switch {
+	case bytes.HasPrefix(data, []byte("II*\x00")), bytes.HasPrefix(data, []byte("MM\x00*")):
+		return "image/tiff"
+	case bytes.HasPrefix(data, []byte("\xff\x0a")), bytes.HasPrefix(data, []byte("\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a")):
+		return "image/jxl"
+	case string(data[4:8]) == "ftyp":
+		switch string(data[8:12]) {
+		case "avif", "avis":
+			return "image/avif"
+		case "heic", "heix", "hevc", "hevx":
+			return "image/heic"
+		case "mif1", "msf1":
+			return "image/heif"
+		}
+	}
+	return ""
 }

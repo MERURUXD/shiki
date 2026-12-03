@@ -193,7 +193,7 @@ func (m *Manager) RepoIcon(ctx context.Context, repoID int64, pluginID string) (
 	if typ == "" {
 		return nil, &FetchError{URL: u, Err: errors.New("icon is not a PNG, JPEG or WebP")}
 	}
-	m.store(key, fetched{contentType: typ, data: b})
+	m.store(key, fetched{contentType: typ, data: b, at: time.Now()})
 	return images.FromBytes(typ, b, time.Time{}), nil
 }
 
@@ -448,7 +448,7 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 		m.removePluginFile(old.ID, old.SHA256)
 	}
 	m.log.Info("plugin installed", "plugin", man.ID, "version", man.Version, "moved_manga", res.MovedManga)
-	if res.MovedManga > 0 {
+	if res.MovedManga > 0 || res.MergedManga > 0 {
 		m.mangaChanged(nil)
 	}
 	return Installed{Manifest: man, InstallResult: res}, nil

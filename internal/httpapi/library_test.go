@@ -46,6 +46,45 @@ func (e *env) twoUsers() (admin, reader string) {
 
 func ptr[T any](v T) *T { return &v }
 
+func TestWithdrawnChaptersStayInHistoryAndOutOfBulkListing(t *testing.T) {
+	e := newEnv(t, nil)
+	tok := e.setupAdmin().AccessToken
+	manga, chapters := e.seedManga("withdrawn", 2)
+	earlier := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	later := earlier.Add(time.Hour)
+	for i, at := range []time.Time{earlier, later} {
+		e.want(200, "PATCH", "/api/v1/chapters/state", tok, api.PatchChapters{
+			ChapterIDs: chapters[i : i+1], Read: ptr(true), ReadAt: &at,
+		}, nil)
+	}
+	ctx := context.Background()
+	res, err := e.db.SyncChapters(ctx, model.MangaID(manga), []model.ChapterInfo{{
+		URL: "/comic/withdrawn/1", Name: "第1话", Number: -1,
+	}})
+	if err != nil || res.Updated != 0 || res.Missing != 1 {
+		t.Fatalf("chapter sync: %+v, %v", res, err)
+	}
+	var available []api.Chapter
+	e.want(200, "POST", "/api/v1/chapters/of", tok, api.MangaIDs{IDs: []int64{manga}}, &available)
+	if len(available) != 1 || available[0].ID != chapters[0] || available[0].Number != 1 || !available[0].State.Read {
+		t.Fatalf("bulk chapters = %+v", available)
+	}
+	var summaries []api.MangaSummary
+	e.want(200, "POST", "/api/v1/manga/summaries", tok, api.MangaSummariesRequest{IDs: []int64{manga}}, &summaries)
+	sum := summaries[0]
+	if sum.LastReadChapter == nil || sum.LastReadChapter.ID != chapters[0] || sum.LastReadAt == nil || !sum.LastReadAt.Equal(later) {
+		t.Fatalf("summary = %+v", sum)
+	}
+	var detail api.MangaDetail
+	e.want(200, "GET", fmt.Sprintf("/api/v1/manga/%d", manga), tok, nil, &detail)
+	if len(detail.Chapters) != 2 || !detail.Chapters[1].State.Read || !detail.Chapters[1].State.LastReadAt.Equal(later) {
+		t.Fatalf("withdrawn chapter history was lost: %+v", detail.Chapters)
+	}
+	if n, err := e.db.EnqueueDownloads(ctx, typed[model.ChapterID](chapters)); err != nil || n != 1 {
+		t.Fatalf("queued %d downloads, %v", n, err)
+	}
+}
+
 func TestLibraryAndProgress(t *testing.T) {
 	e := newEnv(t, nil)
 	admin, reader := e.twoUsers()

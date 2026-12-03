@@ -208,7 +208,11 @@ func TestEvictionDropsLeastRecentlyUsed(t *testing.T) {
 	if im, err := c.Get("used"); err != nil {
 		t.Fatal(err)
 	} else {
+		since := im.ModTime
 		im.Close()
+		if got, _ := read(t, c, "used"); since.IsZero() || !got.ModTime.Equal(since) || !since.After(old.Add(time.Minute)) {
+			t.Fatalf("eviction touch changed representation timestamp: first %v, next %v", since, got.ModTime)
+		}
 	}
 	if err := c.Put("newest", "image/webp", img); err != nil {
 		t.Fatal(err)

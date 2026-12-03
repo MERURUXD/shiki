@@ -167,14 +167,15 @@ const (
 // URL, Title and ThumbnailURL; Details fills everything it can.
 // WebURL is the title's page on the site for a reader to open in a
 // browser, an absolute http or https URL; leave it empty when URL is not
-// one already.
+// one already. In Details, nil Genres leaves stored genres alone, while
+// an empty non-nil slice clears them.
 type Manga struct {
 	URL          string   `json:"url"`
 	Title        string   `json:"title"`
 	Author       string   `json:"author,omitempty"`
 	Artist       string   `json:"artist,omitempty"`
 	Description  string   `json:"description,omitempty"`
-	Genres       []string `json:"genres,omitempty"`
+	Genres       []string `json:"genres,omitzero"`
 	Status       Status   `json:"status,omitempty"`
 	ThumbnailURL string   `json:"thumbnailUrl,omitempty"`
 	WebURL       string   `json:"webUrl,omitempty"`

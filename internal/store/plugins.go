@@ -89,8 +89,9 @@ type PluginSource struct {
 
 // InstallResult reports what an install or update did to existing data.
 type InstallResult struct {
-	MovedManga  int      // manga taken over from foreign sources
-	MergedManga int      // of those, manga merged into one the source already had
+	Record      PluginRecord
+	MovedManga  int      // manga moved with their original ids
+	MergedManga int      // manga merged into one the source already had
 	Released    []string // source keys the plugin no longer serves
 }
 
@@ -185,7 +186,11 @@ func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []Plu
 				return err
 			}
 		}
-		return dropUnclaimedAliases(ctx, tx, rec.ID, claimed)
+		if err := dropUnclaimedAliases(ctx, tx, rec.ID, claimed); err != nil {
+			return err
+		}
+		res.Record, err = getPlugin(ctx, tx, rec.ID)
+		return err
 	})
 	return res, err
 }

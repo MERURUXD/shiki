@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -22,6 +23,43 @@ type StatePatch struct {
 // PatchChapterStates applies patch to each chapter's state for the user,
 // creating states as needed.
 func (db *DB) PatchChapterStates(ctx context.Context, uid model.UserID, chapters []model.ChapterID, p StatePatch) error {
+	return db.patchChapterStates(ctx, uid, chapters, p, nil)
+}
+
+type MangaUnread struct {
+	ID     model.MangaID
+	Unread int
+}
+
+// PatchChapterStatesAndCount reads the resulting unread counts in the
+// write transaction, so a read failure rolls the patch back.
+func (db *DB) PatchChapterStatesAndCount(ctx context.Context, uid model.UserID, chapters []model.ChapterID, p StatePatch) ([]MangaUnread, error) {
+	var counts []MangaUnread
+	err := db.patchChapterStates(ctx, uid, chapters, p, func(tx *sql.Tx) error {
+		list, err := json.Marshal(chapters)
+		if err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT m.id, `+unreadCount+`
+			FROM manga m WHERE m.id IN (SELECT manga_id FROM chapter WHERE id IN (SELECT value FROM json_each(?2)))
+			ORDER BY m.id`, uid, string(list))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var m MangaUnread
+			if err := rows.Scan(&m.ID, &m.Unread); err != nil {
+				return err
+			}
+			counts = append(counts, m)
+		}
+		return rows.Err()
+	})
+	return counts, err
+}
+
+func (db *DB) patchChapterStates(ctx context.Context, uid model.UserID, chapters []model.ChapterID, p StatePatch, after func(*sql.Tx) error) error {
 	if p.LastPage != nil && *p.LastPage < 0 {
 		return fmt.Errorf("%w: negative page", model.ErrInvalid)
 	}
@@ -60,6 +98,9 @@ func (db *DB) PatchChapterStates(ctx context.Context, uid model.UserID, chapters
 			if err != nil {
 				return err
 			}
+		}
+		if after != nil {
+			return after(tx)
 		}
 		return nil
 	})

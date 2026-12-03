@@ -84,20 +84,28 @@ func (db *DB) AddBrowsedManga(ctx context.Context, src model.SourceID, list []mo
 	return out, nil
 }
 
-// UpdateMangaDetails stores a details fetch: every field is replaced, except
-// that an empty title, thumbnail or web URL keeps the stored one.
+// UpdateMangaDetails merges a details fetch. Empty strings, unknown status,
+// and omitted genres preserve stored values. An empty genre list clears it.
 func (db *DB) UpdateMangaDetails(ctx context.Context, id model.MangaID, m model.MangaInfo) error {
-	genres, err := json.Marshal(nonNil(m.Genres))
-	if err != nil {
-		return err
+	var genres any
+	if m.Genres != nil {
+		encoded, err := json.Marshal(m.Genres)
+		if err != nil {
+			return err
+		}
+		genres = string(encoded)
 	}
 	r, err := db.w.ExecContext(ctx, `UPDATE manga SET
 		title = CASE WHEN ?1 <> '' THEN ?1 ELSE title END,
-		author = ?2, artist = ?3, description = ?4, genres = ?5, status = ?6,
+		author = COALESCE(NULLIF(?2, ''), author),
+		artist = COALESCE(NULLIF(?3, ''), artist),
+		description = COALESCE(NULLIF(?4, ''), description),
+		genres = COALESCE(?5, genres),
+		status = COALESCE(NULLIF(?6, 0), status),
 		thumbnail_url = CASE WHEN ?7 <> '' THEN ?7 ELSE thumbnail_url END,
 		web_url = CASE WHEN ?10 <> '' THEN ?10 ELSE web_url END,
 		initialized = 1, fetched_at = ?8
-		WHERE id = ?9`, m.Title, m.Author, m.Artist, m.Description, string(genres), m.Status, m.ThumbnailURL, now(), id, m.WebURL)
+		WHERE id = ?9`, m.Title, m.Author, m.Artist, m.Description, genres, m.Status, m.ThumbnailURL, now(), id, m.WebURL)
 	if err != nil {
 		return err
 	}
@@ -237,6 +245,9 @@ func (db *DB) SyncChapters(ctx context.Context, manga model.MangaID, chapters []
 				continue
 			}
 			e, ok := existing[c.URL]
+			if ok && c.Number == -1 {
+				c.Number = e.number
+			}
 			var id model.ChapterID
 			uploaded := nullMillis(c.UploadedAt)
 			if !uploaded.Valid {
@@ -421,7 +432,7 @@ func (db *DB) Chapter(ctx context.Context, id model.ChapterID) (model.Chapter, e
 
 // Chapters lists a manga's chapters in source order.
 func (db *DB) Chapters(ctx context.Context, manga model.MangaID) ([]model.Chapter, error) {
-	return listChapters(ctx, db.r, manga)
+	return listChapters(ctx, db.r, manga, true)
 }
 
 // chapterColumns are the columns scanChapter reads, for a query aliasing
@@ -455,8 +466,9 @@ func scanChapter(row interface{ Scan(...any) error }, c *model.Chapter, extra ..
 	return nil
 }
 
-func listChapters(ctx context.Context, q querier, manga model.MangaID) ([]model.Chapter, error) {
-	rows, err := q.QueryContext(ctx, `SELECT `+chapterColumns+` FROM chapter c WHERE c.manga_id = ? ORDER BY c.source_order, c.id`, manga)
+func listChapters(ctx context.Context, q querier, manga model.MangaID, includeMissing bool) ([]model.Chapter, error) {
+	rows, err := q.QueryContext(ctx, `SELECT `+chapterColumns+` FROM chapter c
+		WHERE c.manga_id = ? AND (? OR c.missing_since IS NULL) ORDER BY c.source_order, c.id`, manga, includeMissing)
 	if err != nil {
 		return nil, err
 	}
@@ -489,11 +501,15 @@ func (db *DB) SetChapterPageCount(ctx context.Context, id model.ChapterID, n int
 
 // ChapterManga groups the chapters that exist by the manga they belong to.
 func (db *DB) ChapterManga(ctx context.Context, chapters []model.ChapterID) (map[model.MangaID][]model.ChapterID, error) {
+	return chapterManga(ctx, db.r, chapters)
+}
+
+func chapterManga(ctx context.Context, q querier, chapters []model.ChapterID) (map[model.MangaID][]model.ChapterID, error) {
 	list, err := json.Marshal(chapters)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.r.QueryContext(ctx, `SELECT manga_id, id FROM chapter
+	rows, err := q.QueryContext(ctx, `SELECT manga_id, id FROM chapter
 		WHERE id IN (SELECT value FROM json_each(?)) ORDER BY manga_id, id`, string(list))
 	if err != nil {
 		return nil, err

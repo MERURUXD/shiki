@@ -158,6 +158,23 @@ func TestDownloadedChapterNeedsNoPlugin(t *testing.T) {
 	}
 }
 
+func TestDownloadedPageKeepsTypeWithoutKnownExtension(t *testing.T) {
+	e := newImageEnv(t, 1, false)
+	ct := "image/x-fictional-format"
+	e.site.imageType.Store(&ct)
+	if _, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil {
+		t.Fatal(err)
+	}
+	e.waitState(t, store.DownloadDone)
+	if err := e.m.Uninstall(e.ctx, "fiction"); err != nil {
+		t.Fatal(err)
+	}
+	body, got := readImage(t)(e.m.PageImage(e.ctx, e.chapter, 0))
+	if body != "\xff\x00B" || got != ct {
+		t.Fatalf("downloaded page = %q (%s)", body, got)
+	}
+}
+
 // TestFailedDownloadLeavesNoFile: a chapter is all or nothing.
 func TestFailedDownloadLeavesNoFile(t *testing.T) {
 	e := newImageEnv(t, 3, true)

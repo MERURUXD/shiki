@@ -39,15 +39,13 @@ func (s *server) sharedMangaChanged(manga []model.MangaID) {
 		s.bus.Broadcast(changeEvent(api.EventManga, nil))
 		return
 	}
-	for _, id := range manga {
-		users, err := s.DB.Followers(context.Background(), id)
-		if err != nil {
-			s.log.Warn("could not tell followers about a manga change", "manga", id, "err", err)
-			continue
-		}
-		for _, u := range users {
-			s.changed(u, []model.MangaID{id}, api.EventManga)
-		}
+	byUser, err := s.DB.FollowedManga(context.Background(), manga)
+	if err != nil {
+		s.log.Warn("could not tell followers about manga changes", "err", err)
+		return
+	}
+	for uid, ids := range byUser {
+		s.changed(uid, ids, api.EventManga)
 	}
 }
 

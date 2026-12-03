@@ -227,7 +227,7 @@ func exportManga(ctx context.Context, tx *sql.Tx, uid model.UserID, id model.Man
 		return m, err
 	}
 
-	chapters, err := listChapters(ctx, tx, id)
+	chapters, err := listChapters(ctx, tx, id, true)
 	if err != nil {
 		return m, err
 	}

@@ -3,8 +3,10 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -57,7 +59,8 @@ func scanDownload(row interface{ Scan(...any) error }) (Download, error) {
 
 // EnqueueDownloads queues chapters for download, after everything already
 // queued. Chapters already queued, downloading or done stay as they are;
-// failed ones are queued again. It returns how many were queued. An
+// failed ones are queued again. Chapters no longer listed by the source
+// are skipped. It returns how many were queued. An
 // unknown chapter fails the whole batch.
 func (db *DB) EnqueueDownloads(ctx context.Context, ids []model.ChapterID) (int, error) {
 	n := 0
@@ -68,12 +71,16 @@ func (db *DB) EnqueueDownloads(ctx context.Context, ids []model.ChapterID) (int,
 		}
 		at := now()
 		for _, id := range ids {
-			var exists bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM chapter WHERE id = ?)`, id).Scan(&exists); err != nil {
+			var available bool
+			err := tx.QueryRowContext(ctx, `SELECT missing_since IS NULL FROM chapter WHERE id = ?`, id).Scan(&available)
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("%w: chapter %d", model.ErrNotFound, id)
+			}
+			if err != nil {
 				return err
 			}
-			if !exists {
-				return fmt.Errorf("%w: chapter %d", model.ErrNotFound, id)
+			if !available {
+				continue
 			}
 			pos++
 			res, err := tx.ExecContext(ctx, `INSERT INTO download (chapter_id, state, position, queued_at) VALUES (?1, 'queued', ?2, ?3)
@@ -165,26 +172,78 @@ func (db *DB) FailDownload(ctx context.Context, id model.ChapterID, msg string) 
 func (db *DB) RemoveDownloads(ctx context.Context, ids []model.ChapterID, withDone bool) ([]Download, error) {
 	var out []Download
 	err := db.tx(ctx, func(tx *sql.Tx) error {
-		out = out[:0]
-		for _, id := range ids {
-			d, err := scanDownload(tx.QueryRowContext(ctx, `SELECT `+downloadColumns+downloadFrom+` WHERE d.chapter_id = ?`, id))
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if d.State == DownloadDone && !withDone {
-				continue
-			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM download WHERE chapter_id = ?`, id); err != nil {
-				return err
-			}
-			out = append(out, d)
-		}
-		return nil
+		var err error
+		out, err = removeDownloads(ctx, tx, ids, withDone)
+		return err
 	})
 	return out, err
+}
+
+func removeDownloads(ctx context.Context, tx *sql.Tx, ids []model.ChapterID, withDone bool) ([]Download, error) {
+	var out []Download
+	for _, id := range ids {
+		d, err := scanDownload(tx.QueryRowContext(ctx, `SELECT `+downloadColumns+downloadFrom+` WHERE d.chapter_id = ?`, id))
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if d.State == DownloadDone && !withDone {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM download WHERE chapter_id = ?`, id); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, nil
+}
+
+// MangaDownloads names the requested chapters and counts the manga's
+// remaining downloads of chapters the source still lists.
+type MangaDownloads struct {
+	ID         model.MangaID
+	Chapters   []model.ChapterID
+	Downloaded int
+}
+
+// DeleteDownloads removes downloads and reads the response before committing.
+func (db *DB) DeleteDownloads(ctx context.Context, ids []model.ChapterID) (removed []Download, manga []MangaDownloads, err error) {
+	err = db.tx(ctx, func(tx *sql.Tx) error {
+		removed, err = removeDownloads(ctx, tx, ids, true)
+		if err != nil {
+			return err
+		}
+		byManga, err := chapterManga(ctx, tx, ids)
+		if err != nil {
+			return err
+		}
+		mangaIDs := slices.Sorted(maps.Keys(byManga))
+		list, err := json.Marshal(mangaIDs)
+		if err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT m.id,
+			(SELECT count(*) FROM chapter c JOIN download d ON d.chapter_id = c.id
+			 WHERE c.manga_id = m.id AND c.missing_since IS NULL AND d.state = 'done')
+			FROM manga m WHERE m.id IN (SELECT value FROM json_each(?)) ORDER BY m.id`, string(list))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		manga = manga[:0]
+		for rows.Next() {
+			var m MangaDownloads
+			if err := rows.Scan(&m.ID, &m.Downloaded); err != nil {
+				return err
+			}
+			m.Chapters = byManga[m.ID]
+			manga = append(manga, m)
+		}
+		return rows.Err()
+	})
+	return removed, manga, err
 }
 
 // RequeueInterrupted puts downloads that were running when Shiki stopped

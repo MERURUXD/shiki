@@ -76,7 +76,7 @@ type Manga struct {
 	Author       string   `json:"author,omitempty"`
 	Artist       string   `json:"artist,omitempty"`
 	Description  string   `json:"description,omitempty"`
-	Genres       []string `json:"genres,omitempty"`
+	Genres       []string `json:"genres,omitzero"`
 	Status       int      `json:"status,omitempty"`
 	ThumbnailURL string   `json:"thumbnailUrl,omitempty"`
 	WebURL       string   `json:"webUrl,omitempty"`
