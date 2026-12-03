@@ -40,6 +40,7 @@ func (c *Client) Do(ctx context.Context, req *sdk.Request) (*sdk.Response, error
 	if err != nil {
 		return nil, err
 	}
+	original := *u
 	if c.Rewrite != nil {
 		u = c.Rewrite(u)
 	}
@@ -71,7 +72,20 @@ func (c *Client) Do(ctx context.Context, req *sdk.Request) (*sdk.Response, error
 	for k, v := range resp.Header {
 		h[k] = strings.Join(v, ", ")
 	}
-	return &sdk.Response{Status: resp.StatusCode, Header: h, Body: body, URL: req.URL}, nil
+	final := *hr.URL
+	if resp.Request != nil {
+		final = *resp.Request.URL
+	}
+	if c.Rewrite != nil && final.Scheme == u.Scheme && final.Host == u.Host {
+		// Map the test origin back to the source origin, keeping the final
+		// path and query of a redirect. A direct response keeps the original URL.
+		if final.String() == hr.URL.String() {
+			final = original
+		} else {
+			final.Scheme, final.Host = original.Scheme, original.Host
+		}
+	}
+	return &sdk.Response{Status: resp.StatusCode, Header: h, Body: body, URL: final.String()}, nil
 }
 
 // Env returns an Env for src that sends requests through client, with the
