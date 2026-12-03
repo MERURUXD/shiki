@@ -146,6 +146,31 @@ func TestAniListLoginBindAndUpdate(t *testing.T) {
 	if err != nil || r.Status != 2 || r.FinishedAt.IsZero() {
 		t.Fatalf("finished: %+v, %v", r, err)
 	}
+	// Manual completion fills a missing date, preserves an existing date
+	// when leaving completed, and allows an explicit date to override it.
+	curr, completed := 1, 2
+	zero := time.Time{}
+	r, err = e.svc.Update(e.ctx, e.user, r.ID, tracking.Patch{Status: &curr, FinishedAt: &zero})
+	if err != nil || !r.FinishedAt.IsZero() {
+		t.Fatalf("clear finish date: %+v, %v", r, err)
+	}
+	r, err = e.svc.Update(e.ctx, e.user, r.ID, tracking.Patch{Status: &completed})
+	if err != nil || r.Status != completed || r.LastChapterRead != twenty || r.FinishedAt.IsZero() {
+		t.Fatalf("manual completion: %+v, %v", r, err)
+	}
+	finished := r.FinishedAt
+	r, err = e.svc.Update(e.ctx, e.user, r.ID, tracking.Patch{Status: &curr})
+	if err != nil || !r.FinishedAt.Equal(finished) {
+		t.Fatalf("resume reading: %+v, %v", r, err)
+	}
+	recorded := time.Date(2025, 7, 14, 0, 0, 0, 0, time.UTC)
+	r, err = e.svc.Update(e.ctx, e.user, r.ID, tracking.Patch{Status: &completed, FinishedAt: &recorded})
+	if err != nil || !r.FinishedAt.Equal(recorded) {
+		t.Fatalf("explicit finish date: %+v, %v", r, err)
+	}
+	if got, _ := e.al.Entry(1001); got.Completed != [3]int{2025, 7, 14} {
+		t.Fatalf("remote completion date: %+v", got)
+	}
 
 	// Someone changed the entry on AniList; refreshing takes it over.
 	e.al.PutEntry(trackingtest.AniListEntry{ID: entry.ID, MediaID: 1001, Status: "PAUSED", Progress: 12, Score: 40})

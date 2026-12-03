@@ -464,12 +464,16 @@ func (s *Service) progress(info Info, tr model.Track, chapter float64) model.Tra
 	}
 	tr.LastChapterRead = chapter
 	if tr.TotalChapters > 0 && int(chapter) == tr.TotalChapters {
-		tr.Status = info.Completed
-		if info.ReadingDates && tr.FinishedAt.IsZero() {
-			tr.FinishedAt = Day(s.now())
-		}
+		s.complete(info, &tr)
 	}
 	return tr
+}
+
+func (s *Service) complete(info Info, tr *model.Track) {
+	tr.Status = info.Completed
+	if info.ReadingDates && tr.FinishedAt.IsZero() {
+		tr.FinishedAt = Day(s.now())
+	}
 }
 
 // Day is the calendar day of t on the server's clock, as a track holds
@@ -502,8 +506,11 @@ func (s *Service) Update(ctx context.Context, uid model.UserID, id model.TrackID
 				return fmt.Errorf("%w: no status %d on %s", model.ErrInvalid, *p.Status, info.Name)
 			}
 			tr.Status = *p.Status
-			if tr.Status == info.Completed && tr.TotalChapters > 0 {
-				tr.LastChapterRead = float64(tr.TotalChapters)
+			if tr.Status == info.Completed {
+				s.complete(info, &tr)
+				if tr.TotalChapters > 0 {
+					tr.LastChapterRead = float64(tr.TotalChapters)
+				}
 			}
 		}
 		if p.LastChapterRead != nil {

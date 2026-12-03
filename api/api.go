@@ -973,6 +973,8 @@ type TrackPatch struct {
 	// Score is one of the tracker's Scores.
 	Score *string `json:"score,omitempty"`
 	// StartDate and FinishDate are YYYY-MM-DD, or "" to clear the date.
+	// Completing an entry fills a missing finish date on trackers with dates.
+	// An explicit FinishDate takes precedence, and reopening keeps the date.
 	StartDate  *string `json:"startDate,omitempty"`
 	FinishDate *string `json:"finishDate,omitempty"`
 	Private    *bool   `json:"private,omitempty"`
