@@ -26,21 +26,84 @@ func ForeignSourceKey(mihonID int64) string { return "mihon:" + strconv.FormatIn
 func (db *DB) ResolveMihonSource(ctx context.Context, mihonID int64, name string) (model.SourceID, error) {
 	var id model.SourceID
 	err := db.tx(ctx, func(tx *sql.Tx) error {
-		err := tx.QueryRowContext(ctx, `SELECT source_id FROM source_alias WHERE mihon_id = ?`, mihonID).Scan(&id)
-		if !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		if name == "" {
-			name = "Mihon " + strconv.FormatInt(mihonID, 10)
-		}
-		if err := tx.QueryRowContext(ctx, `INSERT INTO source (key, kind, name) VALUES (?, 'foreign', ?)
-			ON CONFLICT (key) DO UPDATE SET key = key RETURNING id`, ForeignSourceKey(mihonID), name).Scan(&id); err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO source_alias (mihon_id, source_id) VALUES (?, ?)`, mihonID, id)
+		var err error
+		id, err = resolveMihonSource(ctx, tx, mihonID, name)
 		return err
 	})
 	return id, err
+}
+
+func resolveMihonSource(ctx context.Context, tx *sql.Tx, mihonID int64, name string) (model.SourceID, error) {
+	var id model.SourceID
+	err := tx.QueryRowContext(ctx, `SELECT source_id FROM source_alias WHERE mihon_id = ?`, mihonID).Scan(&id)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return id, err
+	}
+	if name == "" {
+		name = "Mihon " + strconv.FormatInt(mihonID, 10)
+	}
+	if err := tx.QueryRowContext(ctx, `INSERT INTO source (key, kind, name) VALUES (?, 'foreign', ?)
+		ON CONFLICT (key) DO UPDATE SET key = key RETURNING id`, ForeignSourceKey(mihonID), name).Scan(&id); err != nil {
+		return id, err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO source_alias (mihon_id, source_id) VALUES (?, ?)`, mihonID, id)
+	return id, err
+}
+
+// MihonManga names a manga the way Mihon-family servers do: by the Mihon id
+// its source answers to and its URL on that source.
+type MihonManga struct {
+	Source       int64
+	SourceName   string // names the foreign source made for an unknown id
+	URL          string
+	Title        string
+	ThumbnailURL string
+}
+
+// ResolveMihonManga returns the manga each ref names, in order, adding what
+// Shiki lacks as an import would: an unknown Mihon id gets a foreign source,
+// and a known manga only has an empty title or thumbnail filled.
+func (db *DB) ResolveMihonManga(ctx context.Context, refs []MihonManga) ([]model.MangaID, error) {
+	for _, r := range refs {
+		if r.URL == "" {
+			return nil, fmt.Errorf("%w: manga URL is required", model.ErrInvalid)
+		}
+	}
+	ids := make([]model.MangaID, len(refs))
+	if len(refs) == 0 {
+		return ids, nil
+	}
+	stamp := now()
+	err := db.tx(ctx, func(tx *sql.Tx) error {
+		st, err := tx.PrepareContext(ctx, `INSERT INTO manga (id, source_id, url, title, thumbnail_url, created_at)
+			VALUES (`+nextMangaID+`, ?, ?, ?, ?, ?)
+			ON CONFLICT (source_id, url) DO UPDATE SET
+				title = iif(title = '', excluded.title, title),
+				thumbnail_url = iif(thumbnail_url = '', excluded.thumbnail_url, thumbnail_url)
+			RETURNING id`)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		sources := map[int64]model.SourceID{}
+		for i, r := range refs {
+			src, ok := sources[r.Source]
+			if !ok {
+				if src, err = resolveMihonSource(ctx, tx, r.Source, r.SourceName); err != nil {
+					return err
+				}
+				sources[r.Source] = src
+			}
+			if err := st.QueryRowContext(ctx, src, r.URL, r.Title, r.ThumbnailURL, stamp).Scan(&ids[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return ids, nil
 }
 
 // MihonSourceServed reports whether an installed plugin serves the source

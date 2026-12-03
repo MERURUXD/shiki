@@ -363,6 +363,31 @@ type MangaSummariesRequest struct {
 	IDs []int64 `json:"ids"`
 }
 
+// MihonManga names a manga the way Mihon-family servers and backups do: by
+// the Mihon id its source answers to and its URL on that source.
+type MihonManga struct {
+	Source int64 `json:"source,string"`
+	// SourceName names the source Shiki records for a Mihon id it does not
+	// know yet; such a source keeps its manga readable but cannot refresh.
+	SourceName   string `json:"sourceName,omitempty"`
+	URL          string `json:"url"`
+	Title        string `json:"title,omitempty"`
+	ThumbnailURL string `json:"thumbnailUrl,omitempty"`
+}
+
+// ResolveMangaRequest asks for the Shiki ids of up to MaxBatch manga known
+// on another server, adding the ones Shiki lacks. A known manga keeps its
+// details; Title and ThumbnailURL only fill empty ones. Nothing is added
+// to the caller's library.
+type ResolveMangaRequest struct {
+	Manga []MihonManga `json:"manga"`
+}
+
+// ResolvedManga lists the ids in request order.
+type ResolvedManga struct {
+	IDs []int64 `json:"ids"`
+}
+
 // MangaIDs names manga for a batch: library removal (up to MaxBatch) or
 // listing available chapters (up to MaxChaptersOf).
 type MangaIDs struct {

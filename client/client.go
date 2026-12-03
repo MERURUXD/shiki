@@ -412,6 +412,13 @@ func (c *Client) MangaSummaries(ctx context.Context, ids ...int64) ([]api.MangaS
 	return v, c.call(ctx, "POST", "/api/v1/manga/summaries", jsonBody(api.MangaSummariesRequest{IDs: ids}), &v)
 }
 
+// ResolveManga returns the Shiki ids of manga named as on a Mihon-family
+// server, in order, adding the ones Shiki lacks. At most api.MaxBatch.
+func (c *Client) ResolveManga(ctx context.Context, manga ...api.MihonManga) ([]int64, error) {
+	var v api.ResolvedManga
+	return v.IDs, c.call(ctx, "POST", "/api/v1/manga/resolve", jsonBody(api.ResolveMangaRequest{Manga: manga}), &v)
+}
+
 // PatchChapters changes chapter states and returns the unread count of
 // each manga they belong to, after the change.
 func (c *Client) PatchChapters(ctx context.Context, p api.PatchChapters) ([]api.MangaUnread, error) {

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/backup"
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/store"
 )
@@ -34,6 +35,7 @@ func (s *server) libraryRoutes(user route) {
 
 	user("GET /api/v1/manga/{id}", s.manga)
 	user("POST /api/v1/manga/summaries", s.mangaSummaries)
+	user("POST /api/v1/manga/resolve", s.resolveManga)
 	user("PATCH /api/v1/chapters/state", s.patchChapters)
 	user("POST /api/v1/chapters/of", s.chaptersOf)
 	user("GET /api/v1/history", s.history)
@@ -83,6 +85,36 @@ func (s *server) mangaSummaries(w http.ResponseWriter, r *http.Request) error {
 	out := make([]api.MangaSummary, len(sums))
 	for i, sum := range sums {
 		out[i] = toAPISummary(sum)
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+// resolveManga maps manga named as on a Mihon-family server to Shiki ids,
+// so a client can carry over data keyed by the other server's ids.
+func (s *server) resolveManga(w http.ResponseWriter, r *http.Request) error {
+	var req api.ResolveMangaRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	if len(req.Manga) > maxBatch {
+		return badRequest("manga must list at most %d manga", maxBatch)
+	}
+	refs := make([]store.MihonManga, len(req.Manga))
+	for i, m := range req.Manga {
+		if m.URL == "" {
+			return badRequest("manga %d has no url", i)
+		}
+		refs[i] = store.MihonManga{Source: m.Source, SourceName: backup.SourceName(m.SourceName),
+			URL: m.URL, Title: m.Title, ThumbnailURL: m.ThumbnailURL}
+	}
+	ids, err := s.DB.ResolveMihonManga(r.Context(), refs)
+	if err != nil {
+		return err
+	}
+	out := api.ResolvedManga{IDs: make([]int64, len(ids))}
+	for i, id := range ids {
+		out.IDs[i] = int64(id)
 	}
 	writeJSON(w, http.StatusOK, out)
 	return nil

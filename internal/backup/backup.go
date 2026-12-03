@@ -212,18 +212,19 @@ func nestedResidue(b *mihon.Backup, names map[int64]string) ([]store.MihonSource
 func sourceNames(b *mihon.Backup) map[int64]string {
 	names := map[int64]string{}
 	for _, s := range b.Sources {
-		names[s.SourceID] = sourceName(s.Name)
+		names[s.SourceID] = SourceName(s.Name)
 	}
 	return names
 }
 
-// maxSourceName caps, in characters, a source name taken from a backup.
-// The name labels a foreign source that every user sees.
+// maxSourceName caps, in characters, a source name taken from a backup or
+// another Mihon-family server. It labels a foreign source every user sees.
 const maxSourceName = 100
 
-// sourceName cleans a source name from a backup: control characters and
-// invalid bytes go, and the rest is cut to maxSourceName characters.
-func sourceName(name string) string {
+// SourceName cleans a source name from a backup or another Mihon-family
+// server: control characters and invalid bytes go, and the rest is cut to
+// maxSourceName characters.
+func SourceName(name string) string {
 	var b strings.Builder
 	n := 0
 	for _, r := range strings.TrimSpace(name) {
