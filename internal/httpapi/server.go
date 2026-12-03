@@ -133,6 +133,10 @@ func New(cfg Config) *Handler {
 			s.bus.Publish(j.Owner, ev)
 		}
 	}
+	s.Settings.OnUserChange(func(uid model.UserID) { s.changed(uid, nil, api.EventSettings) })
+	if s.Tracking != nil {
+		s.Tracking.OnLoginChange(func(uid model.UserID) { s.changed(uid, nil, api.EventTrackers) })
+	}
 	if s.Sources != nil {
 		s.Sources.OnDownload(s.publishDownload)
 		s.Sources.OnMangaChange(s.sharedMangaChanged)

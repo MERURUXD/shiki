@@ -891,6 +891,11 @@ const (
 	EventManga = "manga"
 	// EventMeta: the caller's meta changed.
 	EventMeta = "meta"
+	// EventSettings: the caller's own settings (/me/settings) changed.
+	EventSettings = "settings"
+	// EventTrackers: the caller logged in to or out of a tracker, or a
+	// tracker refused the caller's token (/trackers).
+	EventTrackers = "trackers"
 )
 
 // Changed names what a change event is about.

@@ -59,6 +59,22 @@ func testTracking(t *testing.T, tcp bool) {
 	if _, err := reader.Login(ctx, "reader", "reader-pass"); err != nil {
 		t.Fatal(err)
 	}
+	evCtx, stopEvents := context.WithCancel(ctx)
+	defer stopEvents()
+	readerEvents := must[<-chan api.Event](t)(reader.Events(evCtx))
+	// trackersChanged waits for the reader to be told to reload trackers.
+	trackersChanged := func(step string) {
+		t.Helper()
+		for {
+			ev := nextChange(t, readerEvents)
+			if ev.Type == api.EventTrackers {
+				if len(ev.Changed.MangaIDs) != 0 {
+					t.Fatalf("%s: %+v", step, ev.Changed)
+				}
+				return
+			}
+		}
+	}
 	src, _ := db.UpsertSource(ctx, model.Source{Key: "fake", Kind: model.SourcePlugin, Name: "Fake", Lang: "zh"})
 	ms, _ := db.AddBrowsedManga(ctx, src, []model.MangaInfo{{URL: "/m", Title: "Fictional Moon"}})
 	manga := int64(ms[0].ID)
@@ -95,6 +111,7 @@ func testTracking(t *testing.T, tcp bool) {
 		t.Fatalf("missing trackers before login = %+v", got)
 	}
 	tr := must[api.Tracker](t)(reader.LoginTracker(ctx, 2, api.TrackerLogin{Token: "al-token"}))
+	trackersChanged("login")
 	if got := missingTrackers(); len(got) != 1 || got[0].ID != 5 {
 		t.Fatalf("missing trackers after AniList login = %+v", got)
 	}
@@ -163,8 +180,10 @@ func testTracking(t *testing.T, tcp bool) {
 	if trackers := must[[]api.Tracker](t)(reader.Trackers(ctx)); !trackers[0].TokenExpired {
 		t.Fatalf("trackers = %+v", trackers)
 	}
+	trackersChanged("token refused")
 	al.SetToken("al-token")
 	must[api.Tracker](t)(reader.LoginTracker(ctx, 2, api.TrackerLogin{Token: "al-token"}))
+	trackersChanged("login again")
 
 	if err := reader.UnbindTrack(ctx, bound.ID, true); err != nil {
 		t.Fatal(err)
@@ -175,6 +194,7 @@ func testTracking(t *testing.T, tcp bool) {
 	if err := reader.LogoutTracker(ctx, 2); err != nil {
 		t.Fatal(err)
 	}
+	trackersChanged("logout")
 	if trackers := must[[]api.Tracker](t)(reader.Trackers(ctx)); trackers[0].LoggedIn {
 		t.Fatalf("after logout = %+v", trackers[0])
 	}

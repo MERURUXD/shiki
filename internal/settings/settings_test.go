@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -326,5 +327,45 @@ func TestLibraryUpdateIntervalHasAFloor(t *testing.T) {
 		if err := c.Validate(); (err == nil) != ok {
 			t.Errorf("%d hours: %v", hours, err)
 		}
+	}
+}
+
+// TestUserChangesAreReportedInOrder: each change that stored something is
+// reported once, in the order the changes applied, even when two devices
+// write at the same time; a write that changes nothing is not reported.
+func TestUserChangesAreReportedInOrder(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	s, _ := Open(ctx, db, nil)
+	alice, _ := db.CreateUser(ctx, "alice", model.RoleUser, "")
+	var reported []bool // AutoDownload as stored when each report ran
+	s.OnUserChange(func(uid model.UserID) {
+		u, err := s.User(ctx, uid)
+		if err != nil {
+			t.Error(err)
+		}
+		reported = append(reported, u.AutoDownload)
+	})
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Go(func() {
+			if _, err := s.UpdateUser(ctx, alice.ID, func(u *User) { u.AutoDownload = i%2 == 0 }); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	final, _ := s.User(ctx, alice.ID)
+	if len(reported) == 0 || reported[len(reported)-1] != final.AutoDownload {
+		t.Fatalf("reports %v, final %v", reported, final.AutoDownload)
+	}
+	for i := 1; i < len(reported); i++ {
+		if reported[i] == reported[i-1] {
+			t.Fatalf("a report without a change: %v", reported)
+		}
+	}
+	n := len(reported)
+	if _, err := s.UpdateUser(ctx, alice.ID, func(u *User) { u.AutoDownload = final.AutoDownload }); err != nil || len(reported) != n {
+		t.Fatalf("an unchanged write was reported: %v, %v", reported, err)
 	}
 }

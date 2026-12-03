@@ -144,8 +144,9 @@ type Service struct {
 	onServer      func(Server)
 	server        atomic.Pointer[Server]
 	// userChange serializes changes to personal settings, each a read,
-	// a merge and a write.
+	// a merge and a write, and the onUser calls that report them.
 	userChange sync.Mutex
+	onUser     func(model.UserID)
 }
 
 // Open loads the server settings.
@@ -171,6 +172,15 @@ func (s *Service) OnServerChange(fn func(Server)) {
 	s.callbackMu.Lock()
 	s.onServer = fn
 	s.callbackMu.Unlock()
+}
+
+// OnUserChange sets what to call after a user's settings changed. It runs
+// while further changes wait, so calls come in the order of the changes,
+// and must not change settings itself.
+func (s *Service) OnUserChange(fn func(model.UserID)) {
+	s.userChange.Lock()
+	s.onUser = fn
+	s.userChange.Unlock()
 }
 
 func (s *Service) Server() Server { return *s.server.Load() }
@@ -230,6 +240,9 @@ func (s *Service) UpdateUser(ctx context.Context, uid model.UserID, change func(
 	}
 	if err := s.db.ReplaceUserSettings(ctx, uid, encode(DefaultUser(), next)); err != nil {
 		return cur, err
+	}
+	if s.onUser != nil {
+		s.onUser(uid)
 	}
 	return next, nil
 }

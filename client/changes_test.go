@@ -87,6 +87,15 @@ func TestChangeEvents(t *testing.T) {
 			return reader.SetMeta(ctx, api.MetaEntry{MetaKey: api.MetaKey{Scope: "global", Key: "k"}, Value: "v"})
 		}, api.EventMeta, nil},
 		{"delete meta", func() error { return reader.DeleteMeta(ctx, api.MetaKey{Scope: "global", Key: "k"}) }, api.EventMeta, nil},
+		{"change own settings", func() error {
+			_, err := reader.UpdateSettings(ctx, api.UserSettingsPatch{AutoDownload: ptr(true)})
+			return err
+		}, api.EventSettings, nil},
+		// The same value again changes nothing.
+		{"settings unchanged", func() error {
+			_, err := reader.UpdateSettings(ctx, api.UserSettingsPatch{AutoDownload: ptr(true)})
+			return err
+		}, "", nil},
 		{"delete category", func() error { return reader.DeleteCategory(ctx, cat.ID) }, api.EventLibrary, nil},
 		{"remove from library", func() error { return reader.RemoveFromLibrary(ctx, manga) }, api.EventLibrary, []int64{manga}},
 		{"add again", func() error { return reader.AddToLibrary(ctx, manga) }, api.EventLibrary, []int64{manga}},

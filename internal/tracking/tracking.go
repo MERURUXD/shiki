@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -117,6 +118,27 @@ type Service struct {
 
 	mu     sync.Mutex
 	renews map[renewKey]*sync.Mutex
+
+	loginChanged atomic.Pointer[func(model.UserID)]
+}
+
+// OnLoginChange sets what to call after a user's logins changed: a login,
+// a logout, or a tracker refusing a token.
+func (s *Service) OnLoginChange(fn func(model.UserID)) { s.loginChanged.Store(&fn) }
+
+func (s *Service) notifyLogin(uid model.UserID) {
+	if fn := s.loginChanged.Load(); fn != nil && *fn != nil {
+		(*fn)(uid)
+	}
+}
+
+// markExpired flags the login holding token as refused by the tracker.
+func (s *Service) markExpired(ctx context.Context, uid model.UserID, id model.TrackerID, token string) error {
+	changed, err := s.db.MarkTrackerLoginExpired(ctx, uid, id, token)
+	if changed {
+		s.notifyLogin(uid)
+	}
+	return err
 }
 
 type renewKey struct {
@@ -213,6 +235,7 @@ func (s *Service) Login(ctx context.Context, uid model.UserID, id model.TrackerI
 	if err := s.db.SaveTrackerLogin(ctx, uid, l); err != nil {
 		return State{}, err
 	}
+	s.notifyLogin(uid)
 	return s.state(t, &l), nil
 }
 
@@ -221,7 +244,11 @@ func (s *Service) Logout(ctx context.Context, uid model.UserID, id model.Tracker
 	if _, err := s.tracker(id); err != nil {
 		return err
 	}
-	return s.db.DeleteTrackerLogin(ctx, uid, id)
+	if err := s.db.DeleteTrackerLogin(ctx, uid, id); err != nil {
+		return err
+	}
+	s.notifyLogin(uid)
+	return nil
 }
 
 // session returns the user's login to t, renewed first if it is about to
@@ -258,7 +285,7 @@ func (s *Service) renew(ctx context.Context, uid model.UserID, t Tracker, stale 
 	fresh, ok, err := t.Renew(ctx, l)
 	switch {
 	case errors.Is(err, ErrExpired) || err == nil && !ok:
-		if err := s.db.MarkTrackerLoginExpired(ctx, uid, id, l.AccessToken); err != nil {
+		if err := s.markExpired(ctx, uid, id, l.AccessToken); err != nil {
 			return l, err
 		}
 		return l, fmt.Errorf("%s: %w", t.Info().Name, ErrExpired)
@@ -315,7 +342,7 @@ func (s *Service) call(ctx context.Context, uid model.UserID, t Tracker, fn func
 		err = fn(Session{Token: l.AccessToken, RemoteUser: l.RemoteUser}, l)
 	}
 	if errors.Is(err, ErrExpired) {
-		if merr := s.db.MarkTrackerLoginExpired(ctx, uid, t.Info().ID, l.AccessToken); merr != nil {
+		if merr := s.markExpired(ctx, uid, t.Info().ID, l.AccessToken); merr != nil {
 			s.log.Warn("tracking: marking a login expired failed", "tracker", t.Info().Name, "err", merr)
 		}
 	}

@@ -75,10 +75,15 @@ func (db *DB) RenewTrackerLogin(ctx context.Context, uid model.UserID, tracker m
 
 // MarkTrackerLoginExpired flags the login as refused by the tracker, unless
 // it has been replaced since accessToken was read.
-func (db *DB) MarkTrackerLoginExpired(ctx context.Context, uid model.UserID, tracker model.TrackerID, accessToken string) error {
-	_, err := db.w.ExecContext(ctx, `UPDATE tracker_login SET expired = 1
-		WHERE user_id = ? AND tracker = ? AND access_token = ?`, uid, tracker, accessToken)
-	return err
+// It reports whether the login was usable until now.
+func (db *DB) MarkTrackerLoginExpired(ctx context.Context, uid model.UserID, tracker model.TrackerID, accessToken string) (bool, error) {
+	res, err := db.w.ExecContext(ctx, `UPDATE tracker_login SET expired = 1
+		WHERE user_id = ? AND tracker = ? AND access_token = ? AND NOT expired`, uid, tracker, accessToken)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 // DeleteTrackerLogin logs the user out of tracker. Track records stay.
