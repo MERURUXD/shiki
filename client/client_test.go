@@ -322,6 +322,15 @@ func TestSettings(t *testing.T) {
 		if got := must[api.ServerSettings](t)(c.ServerSettings(ctx)); got != set {
 			t.Fatalf("a refused change applied: %+v", got)
 		}
+		set = must[api.ServerSettings](t)(c.UpdateServerSettings(ctx, api.ServerSettingsPatch{Proxy: ptr("socks5://127.0.0.1:7890")}))
+		if set.Proxy != "socks5://127.0.0.1:7890" || set.DownloadsAtOnce != 5 {
+			t.Fatalf("proxy = %+v", set)
+		}
+		for _, bad := range []string{"http://someone:secret@127.0.0.1:8080", "ftp://127.0.0.1:21", "http://127.0.0.1", "http://127.0.0.1:8080/path"} {
+			if _, err := c.UpdateServerSettings(ctx, api.ServerSettingsPatch{Proxy: ptr(bad)}); !client.IsCode(err, api.CodeInvalid) {
+				t.Fatalf("proxy %q: %v", bad, err)
+			}
+		}
 
 		mine := must[api.UserSettings](t)(c.Settings(ctx))
 		if !mine.UpdateSkipUnread || mine.UpdateDefaultCategory != "unset" || mine.AutoDownload || !mine.AutoDownloadSkipUnread ||

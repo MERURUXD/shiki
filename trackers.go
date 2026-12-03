@@ -1,6 +1,10 @@
 package shiki
 
-import "github.com/MERURUXD/shiki/internal/tracking"
+import (
+	"net/http"
+
+	"github.com/MERURUXD/shiki/internal/tracking"
+)
 
 // Shiki's apps on the trackers. A client app cannot keep a secret, so the
 // Bangumi one sits here in the open, as Suwayomi's does; it only names the
@@ -17,14 +21,14 @@ const (
 
 // trackers are the real trackers. Tests build their own against local
 // stand-ins (package trackingtest), so nothing here is reached from tests.
-func trackers() []tracking.Tracker {
+func trackers(hc *http.Client) []tracking.Tracker {
 	// Bangumi asks API users for a User-Agent of developer ID, app name and,
 	// for distributed apps, version; the homepage joins once the repository
 	// is public.
 	ua := "MERURUXD/shiki/" + Version
 	al := tracking.AniListEndpoints()
-	al.ClientID, al.UA = aniListClientID, ua
+	al.ClientID, al.UA, al.HTTP = aniListClientID, ua, hc
 	bgm := tracking.BangumiEndpoints()
-	bgm.ClientID, bgm.Secret, bgm.RedirectURL, bgm.UA = bangumiClientID, bangumiSecret, bangumiRedirect, ua
+	bgm.ClientID, bgm.Secret, bgm.RedirectURL, bgm.UA, bgm.HTTP = bangumiClientID, bangumiSecret, bangumiRedirect, ua, hc
 	return []tracking.Tracker{tracking.NewAniList(al), tracking.NewBangumi(bgm)}
 }

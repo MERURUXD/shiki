@@ -3,6 +3,8 @@ package shiki
 import (
 	"bufio"
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -410,7 +412,7 @@ func TestFailedScheduledUpdateIsRetriedSoon(t *testing.T) {
 // TestRealTrackersHaveApps: both trackers log in through Shiki's apps,
 // with the redirects registered there. Nothing is sent anywhere.
 func TestRealTrackersHaveApps(t *testing.T) {
-	for _, tr := range trackers() {
+	for _, tr := range trackers(nil) {
 		u, err := url.Parse(tr.AuthURL())
 		if err != nil || u.Scheme != "https" || u.Query().Get("client_id") == "" {
 			t.Errorf("%s: auth URL %q", tr.Info().Name, tr.AuthURL())
@@ -438,5 +440,36 @@ func TestInstanceIDNamesTheDataDir(t *testing.T) {
 	}
 	if other := read(t.TempDir()); other == first {
 		t.Fatal("two data dirs share an instance id")
+	}
+}
+
+// TestProxySetting: a proxy set at runtime carries the server's own
+// requests from then on. The fake proxy answers everything itself, and the
+// repository is on a name that cannot resolve.
+func TestProxySetting(t *testing.T) {
+	asked := make(chan string, 10)
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked <- r.Method + " " + r.Host
+		http.NotFound(w, r)
+	}))
+	defer fake.Close()
+	s := open(t, Options{DataDir: t.TempDir(), Embedded: true})
+	defer s.Close()
+	c := client.NewInProcess(s.Handler())
+	ctx := context.Background()
+	if _, err := c.UpdateServerSettings(ctx, api.ServerSettingsPatch{Proxy: &fake.URL}); err != nil {
+		t.Fatal(err)
+	}
+	key := "ed25519:" + base64.StdEncoding.EncodeToString(make([]byte, ed25519.PublicKeySize))
+	if _, err := c.AddRepo(ctx, "http://repo.invalid/index.json", key); err == nil {
+		t.Fatal("a repository behind a proxy that answers 404 was added")
+	}
+	select {
+	case host := <-asked:
+		if host != "CONNECT repo.invalid:80" {
+			t.Fatalf("the proxy was asked for %q", host)
+		}
+	default:
+		t.Fatal("the repository index was not fetched through the proxy")
 	}
 }

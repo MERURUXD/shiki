@@ -17,12 +17,14 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/internal/datadir"
 	"github.com/MERURUXD/shiki/internal/fsutil"
 	"github.com/MERURUXD/shiki/internal/httpapi"
 	"github.com/MERURUXD/shiki/internal/images"
+	"github.com/MERURUXD/shiki/internal/netproxy"
 	"github.com/MERURUXD/shiki/internal/plugin"
 	"github.com/MERURUXD/shiki/internal/schedule"
 	"github.com/MERURUXD/shiki/internal/settings"
@@ -65,6 +67,8 @@ type Server struct {
 	backups  *snapshot.Manager
 	updates  *schedule.Loop
 	api      *httpapi.Handler
+	// outbound carries the server's own requests: repositories, trackers.
+	outbound *netproxy.Switching
 
 	// Requests in flight through Handler, for Shutdown; see enter.
 	gate     sync.Mutex
@@ -107,7 +111,10 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		return fail(err)
 	}
 	set := s.settings.Server()
-	s.plugins, err = plugin.NewRuntime(ctx, plugin.Config{CacheDir: filepath.Join(opts.DataDir, "cache", "wazero"), Log: log})
+	proxy := &netproxy.Proxy{}
+	proxy.Set(set.ProxyURL())
+	s.outbound = proxy.Transport()
+	s.plugins, err = plugin.NewRuntime(ctx, plugin.Config{CacheDir: filepath.Join(opts.DataDir, "cache", "wazero"), Log: log, Proxy: proxy})
 	if err != nil {
 		return fail(err)
 	}
@@ -116,7 +123,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		return fail(err)
 	}
 	pluginDir := filepath.Join(opts.DataDir, "plugins")
-	s.sources, err = sources.New(sources.Config{DB: db, Runtime: s.plugins, Dir: pluginDir, Images: cache,
+	s.sources, err = sources.New(sources.Config{DB: db, Runtime: s.plugins, Dir: pluginDir, Images: cache, HTTP: &http.Client{Transport: s.outbound, Timeout: 2 * time.Minute},
 		Downloads: filepath.Join(opts.DataDir, "downloads"), DownloadsAtOnce: set.DownloadsAtOnce,
 		UpdateSourcesAtOnce: set.UpdateSourcesAtOnce, NewChapterDownloads: s.settings.NewChapterDownloads, Log: log})
 	if err != nil {
@@ -132,7 +139,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		return fail(err)
 	}
 	cfg := httpapi.Config{DB: db, InstanceID: instance, Settings: s.settings, Version: Version, Log: log, Sources: s.sources, Backups: s.backups,
-		Tracking: tracking.New(db, log, trackers()...)}
+		Tracking: tracking.New(db, log, trackers(&http.Client{Transport: s.outbound, Timeout: 30 * time.Second})...)}
 	if opts.Embedded {
 		u, err := db.EnsureLocalUser(ctx)
 		if err != nil {
@@ -154,6 +161,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	// The scheduled update runs as a job of the API, so it starts after it.
 	s.updates = schedule.Start(set.LibraryUpdateInterval(), s.lastScheduledUpdate, s.scheduledUpdate)
 	s.settings.OnServerChange(func(set settings.Server) {
+		proxy.Set(set.ProxyURL())
 		cache.SetMax(set.ImageCacheBytes())
 		s.sources.SetLimits(set.DownloadsAtOnce, set.UpdateSourcesAtOnce)
 		s.backups.SetSchedule(set.BackupInterval(), set.BackupKeep)
@@ -253,6 +261,9 @@ func (s *Server) Close() error {
 	}
 	if s.sources != nil {
 		s.sources.Close()
+	}
+	if s.outbound != nil {
+		s.outbound.CloseIdleConnections()
 	}
 	var err error
 	if s.plugins != nil {

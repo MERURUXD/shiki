@@ -2,13 +2,18 @@ package plugin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/MERURUXD/shiki/internal/netproxy"
 )
 
 // Plugins come from third-party repositories, so their requests must not
@@ -81,13 +86,20 @@ func guardDial(network, address string, _ syscall.RawConn) error {
 	return nil
 }
 
-// guardedTransport is the transport of plugin requests. It ignores proxy
-// environment variables: a proxy would hide the destination from the check.
-func guardedTransport() *http.Transport {
-	d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second, Control: guardDial}
-	return &http.Transport{
-		Proxy:                 nil,
-		DialContext:           d.DialContext,
+// newGuardedTransport carries plugin requests. It ignores proxy
+// environment variables and follows the configured proxy instead. Through
+// the proxy, which may well sit on this machine or its network, the
+// destination is resolved and checked here and the proxy is handed the
+// checked address, so it cannot be steered elsewhere by answering the name
+// differently. Plain HTTP is tunnelled too: forwarding it the ordinary way
+// would hand the proxy the name (net/http writes the absolute URI from the
+// Host header), which it would resolve on its own.
+func newGuardedTransport(proxy *netproxy.Proxy) *netproxy.Switching {
+	return netproxy.NewSwitching(proxy, pluginTransport)
+}
+
+func pluginTransport(u *url.URL) *http.Transport {
+	t := &http.Transport{
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          64,
 		MaxIdleConnsPerHost:   4,
@@ -95,6 +107,69 @@ func guardedTransport() *http.Transport {
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 	}
+	if u == nil {
+		guarded := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second, Control: guardDial}
+		t.DialContext = guarded.DialContext
+		return t
+	}
+	plain := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	t.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
+		// net/http dials with a context detached from the request, and a
+		// plugin's name may resolve to many addresses: the whole attempt
+		// gets one budget, as Dialer.Timeout gives a direct dial.
+		ctx, cancel := context.WithTimeout(ctx, netproxy.DialTimeout)
+		defer cancel()
+		targets, err := publicTargets(ctx, addr)
+		if err != nil {
+			return nil, err
+		}
+		var errs []error
+		for _, target := range targets {
+			conn, err := netproxy.DialThrough(ctx, plain, u, target.String())
+			if err == nil {
+				return conn, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			errs = append(errs, err)
+		}
+		return nil, errors.Join(errs...)
+	}
+	return t
+}
+
+// lookupNetIP resolves names for proxied plugin requests; tests replace it.
+var lookupNetIP = net.DefaultResolver.LookupNetIP
+
+// publicTargets resolves host:port and refuses it unless every address is
+// one plugins may reach.
+func publicTargets(ctx context.Context, addr string) ([]netip.AddrPort, error) {
+	host, portText, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	port, err := strconv.ParseUint(portText, 10, 16)
+	if err != nil {
+		return nil, fmt.Errorf("plugin: bad port in %s", addr)
+	}
+	addrs := []netip.Addr{}
+	if a, err := netip.ParseAddr(host); err == nil {
+		addrs = append(addrs, a)
+	} else if addrs, err = lookupNetIP(ctx, "ip", host); err != nil {
+		return nil, err
+	}
+	out := make([]netip.AddrPort, 0, len(addrs))
+	for _, a := range addrs {
+		if !PublicAddr(a) {
+			return nil, fmt.Errorf("plugin: refusing to reach %s: non-public address %s", host, a)
+		}
+		out = append(out, netip.AddrPortFrom(a.Unmap(), uint16(port)))
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("plugin: %s has no address", host)
+	}
+	return out, nil
 }
 
 // limiter spaces requests at least interval apart.

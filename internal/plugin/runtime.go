@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/MERURUXD/shiki/internal/netproxy"
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
 	"github.com/tetratelabs/wazero/experimental"
@@ -51,6 +52,8 @@ type Config struct {
 	// transport, which refuses non-public addresses. Only tests set it, to
 	// reach local fakes; nothing user-configurable may.
 	Transport http.RoundTripper
+	// Proxy is what the guarded transport sends requests through.
+	Proxy *netproxy.Proxy
 }
 
 const (
@@ -144,7 +147,7 @@ func NewRuntime(ctx context.Context, cfg Config) (*Runtime, error) {
 	r := &Runtime{cfg: cfg, log: cfg.Log, transport: cfg.Transport, plugins: map[*Plugin]struct{}{},
 		compileSlots: make(chan struct{}, maxCompiles), stop: make(chan struct{}), done: make(chan struct{})}
 	if r.transport == nil {
-		r.transport = guardedTransport()
+		r.transport = newGuardedTransport(cfg.Proxy)
 	}
 	rc := wazero.NewRuntimeConfig().
 		WithCloseOnContextDone(true).
@@ -207,7 +210,7 @@ func (r *Runtime) free(ctx context.Context) error {
 	}
 	// The runtime's own transport would keep idle site connections open
 	// until they time out; one the host passed in is the host's.
-	if t, ok := r.transport.(*http.Transport); ok && r.cfg.Transport == nil {
+	if t, ok := r.transport.(interface{ CloseIdleConnections() }); ok && r.cfg.Transport == nil {
 		t.CloseIdleConnections()
 	}
 	return err

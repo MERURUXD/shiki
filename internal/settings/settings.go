@@ -13,12 +13,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/netproxy"
 	"github.com/MERURUXD/shiki/internal/store"
 )
 
@@ -40,6 +42,9 @@ type Server struct {
 	DownloadsAtOnce int `json:"downloadsAtOnce"`
 	// ImageCacheMiB caps the image cache.
 	ImageCacheMiB int `json:"imageCacheMiB"`
+	// Proxy carries every outbound request; empty goes direct. See
+	// netproxy.Parse for the form.
+	Proxy string `json:"proxy"`
 }
 
 func DefaultServer() Server {
@@ -65,7 +70,8 @@ func (s Server) Validate() error {
 	case s.ImageCacheMiB < 64 || s.ImageCacheMiB > 1<<20:
 		return invalid("imageCacheMiB must be 64 to 1048576")
 	}
-	return nil
+	_, err := netproxy.Parse(s.Proxy)
+	return err
 }
 
 func (s Server) BackupInterval() time.Duration {
@@ -77,6 +83,12 @@ func (s Server) LibraryUpdateInterval() time.Duration {
 }
 
 func (s Server) ImageCacheBytes() int64 { return int64(s.ImageCacheMiB) << 20 }
+
+// ProxyURL is Proxy parsed; nil for none. Only valid settings take effect.
+func (s Server) ProxyURL() *url.URL {
+	u, _ := netproxy.Parse(s.Proxy)
+	return u
+}
 
 // User is one user's personal settings.
 type User struct {

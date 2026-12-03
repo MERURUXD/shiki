@@ -658,16 +658,29 @@ type ServerSettings struct {
 	DownloadsAtOnce int `json:"downloadsAtOnce"`
 	// ImageCacheMiB caps the image cache, at least 64 (default 1024).
 	ImageCacheMiB int `json:"imageCacheMiB"`
+	// Proxy carries every request the server makes: plugin requests,
+	// images, plugin repositories and trackers. It is scheme://host:port
+	// with scheme http, https, socks5 or socks5h, without credentials; ""
+	// (the default) goes direct. It applies from the next request. Every
+	// request is tunnelled (HTTP CONNECT or SOCKS5), plain HTTP included,
+	// so an HTTP proxy must allow CONNECT to port 80 as well as to 443.
+	// Plugin requests and images still may not reach this machine or
+	// private networks: their names are resolved by the server and the
+	// proxy is handed the checked address. The server's own requests hand
+	// the proxy the name, except through socks5, which resolves names on
+	// the server.
+	Proxy string `json:"proxy"`
 }
 
 // ServerSettingsPatch changes the given server settings, all or none.
 type ServerSettingsPatch struct {
-	BackupIntervalHours        *int `json:"backupIntervalHours,omitempty"`
-	BackupKeep                 *int `json:"backupKeep,omitempty"`
-	LibraryUpdateIntervalHours *int `json:"libraryUpdateIntervalHours,omitempty"`
-	UpdateSourcesAtOnce        *int `json:"updateSourcesAtOnce,omitempty"`
-	DownloadsAtOnce            *int `json:"downloadsAtOnce,omitempty"`
-	ImageCacheMiB              *int `json:"imageCacheMiB,omitempty"`
+	BackupIntervalHours        *int    `json:"backupIntervalHours,omitempty"`
+	BackupKeep                 *int    `json:"backupKeep,omitempty"`
+	LibraryUpdateIntervalHours *int    `json:"libraryUpdateIntervalHours,omitempty"`
+	UpdateSourcesAtOnce        *int    `json:"updateSourcesAtOnce,omitempty"`
+	DownloadsAtOnce            *int    `json:"downloadsAtOnce,omitempty"`
+	ImageCacheMiB              *int    `json:"imageCacheMiB,omitempty"`
+	Proxy                      *string `json:"proxy,omitempty"`
 }
 
 // UserSettings are the caller's own settings that the server acts on.

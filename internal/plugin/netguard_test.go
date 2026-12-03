@@ -1,0 +1,155 @@
+package plugin
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/MERURUXD/shiki/internal/netproxy"
+	"github.com/MERURUXD/shiki/internal/netproxy/proxytest"
+)
+
+// fakeProxy is a local HTTP CONNECT or SOCKS5 proxy that, instead of
+// connecting anywhere, answers the tunnelled request itself. It records
+// the address each tunnel asked for and the Host of the request inside.
+// TestGuardThroughProxy: a proxy on this machine is reachable, and only
+// for public destinations, which it is handed as the checked address: a
+// name cannot be answered one way for the check and another for the
+// proxy. Without the proxy the dial guard still refuses the same local
+// address. Nothing leaves the machine: names resolve through a stub and the
+// fake proxy answers itself.
+func TestGuardThroughProxy(t *testing.T) {
+	old := lookupNetIP
+	lookupNetIP = func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		switch host {
+		case "manga.test":
+			return []netip.Addr{netip.MustParseAddr("8.8.8.8")}, nil
+		case "rebind.test":
+			return []netip.Addr{netip.MustParseAddr("8.8.4.4"), netip.MustParseAddr("10.0.0.1")}, nil
+		case "localhost":
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		}
+		return nil, fmt.Errorf("no such host %s", host)
+	}
+	defer func() { lookupNetIP = old }()
+
+	for _, scheme := range []string{"http", "socks5", "socks5h"} {
+		t.Run(scheme, func(t *testing.T) {
+			fake := proxytest.Start(t, scheme != "http")
+			proxy := &netproxy.Proxy{}
+			tr := newGuardedTransport(proxy)
+			defer tr.CloseIdleConnections()
+			c := &http.Client{Transport: tr}
+			get := func(u string) (string, error) {
+				resp, err := c.Get(u)
+				if err != nil {
+					return "", err
+				}
+				defer resp.Body.Close()
+				b, err := io.ReadAll(resp.Body)
+				return string(b), err
+			}
+			local := "http://" + fake.Addr() + "/x"
+
+			if _, err := get(local); err == nil || !strings.Contains(err.Error(), "non-public") {
+				t.Fatalf("direct to a local server: %v", err)
+			}
+			proxy.Set(&url.URL{Scheme: scheme, Host: fake.Addr()})
+			want := map[string]string{
+				"http://manga.test/page":   "tunnel 8.8.8.8:80 manga.test",
+				"http://8.8.8.8:8080/page": "tunnel 8.8.8.8:8080 8.8.8.8:8080",
+			}
+			for u, w := range want {
+				if body, err := get(u); err != nil || body != "via proxy" {
+					t.Fatalf("%s through the proxy: %q, %v", u, body, err)
+				}
+				if got := fake.Seen(); len(got) == 0 || got[len(got)-1] != w {
+					t.Fatalf("%s: the proxy saw %q, want %q last", u, got, w)
+				}
+			}
+			for _, u := range []string{local, "http://localhost/x", "http://rebind.test/x", "http://[::ffff:10.0.0.1]/x", "http://192.168.1.1/x"} {
+				if _, err := get(u); err == nil || !strings.Contains(err.Error(), "non-public") {
+					t.Errorf("%s through the proxy: %v", u, err)
+				}
+			}
+			if got := fake.Seen(); len(got) != 2 {
+				t.Fatalf("the proxy was asked for %q", got)
+			}
+
+			// Another proxy takes over at once, though the first one's
+			// connection to manga.test is still open.
+			other := proxytest.Start(t, scheme != "http")
+			proxy.Set(&url.URL{Scheme: scheme, Host: other.Addr()})
+			if _, err := get("http://manga.test/page"); err != nil {
+				t.Fatal(err)
+			}
+			if len(other.Seen()) != 1 || len(fake.Seen()) != 2 {
+				t.Fatalf("after switching: old proxy %q, new proxy %q", fake.Seen(), other.Seen())
+			}
+
+			proxy.Set(nil)
+			if _, err := get(local); err == nil || !strings.Contains(err.Error(), "non-public") {
+				t.Fatalf("direct again after the proxy was removed: %v", err)
+			}
+		})
+	}
+}
+
+// TestProxyDialBudget: a proxy that accepts and then stalls cannot hold a
+// dial for one handshake timeout per address when the plugin's name
+// resolves to many: the whole dial shares one budget.
+func TestProxyDialBudget(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var held []net.Conn
+	var mu sync.Mutex
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			held = append(held, c)
+			mu.Unlock()
+		}
+	}()
+	defer func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range held {
+			c.Close()
+		}
+	}()
+
+	oldLookup, oldHandshake, oldBudget := lookupNetIP, netproxy.HandshakeTimeout, netproxy.DialTimeout
+	defer func() {
+		lookupNetIP, netproxy.HandshakeTimeout, netproxy.DialTimeout = oldLookup, oldHandshake, oldBudget
+	}()
+	var many []netip.Addr
+	for i := 1; i <= 100; i++ {
+		many = append(many, netip.AddrFrom4([4]byte{8, 8, 9, byte(i)}))
+	}
+	lookupNetIP = func(context.Context, string, string) ([]netip.Addr, error) { return many, nil }
+	netproxy.HandshakeTimeout = 100 * time.Millisecond
+	netproxy.DialTimeout = 300 * time.Millisecond
+
+	tr := pluginTransport(&url.URL{Scheme: "http", Host: ln.Addr().String()})
+	defer tr.CloseIdleConnections()
+	start := time.Now()
+	_, err = tr.DialContext(context.Background(), "tcp", "many.test:80")
+	if took := time.Since(start); err == nil || took > 3*time.Second {
+		t.Fatalf("dial through a stalled proxy: %v after %v", err, took)
+	}
+}
