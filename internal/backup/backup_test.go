@@ -290,6 +290,18 @@ func TestImportCapsSourceNames(t *testing.T) {
 	}
 }
 
+func TestImportDropsUnknownStatuses(t *testing.T) {
+	for _, status := range []int32{-1, 7, 1 << 30} {
+		e := newEnv(t)
+		b := fictionalBackup()
+		b.Manga[0].Status = status
+		e.mustImport(t, e.alice, b)
+		if got := e.mustExport(t, e.alice).Manga[0].Status; got != 0 {
+			t.Fatalf("status %d stored as %d", status, got)
+		}
+	}
+}
+
 func TestImportTwiceChangesNothing(t *testing.T) {
 	e := newEnv(t)
 	e.mustImport(t, e.alice, fictionalBackup())

@@ -280,6 +280,11 @@ func toImport(m mihon.Manga, byOrder map[int64]string, catIDs map[string]model.C
 		Meta:      m.Meta,
 		Residue:   residue,
 	}
+	// A status Mihon does not know shows as unknown there too; a refresh
+	// brings the source's own.
+	if !in.Info.Status.Valid() {
+		in.Info.Status = model.StatusUnknown
+	}
 	for _, order := range m.Categories {
 		id, ok := catIDs[byOrder[order]]
 		if !ok {

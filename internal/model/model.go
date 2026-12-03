@@ -103,6 +103,9 @@ const (
 	StatusOnHiatus
 )
 
+// Valid reports whether s is one of Mihon's statuses.
+func (s MangaStatus) Valid() bool { return StatusUnknown <= s && s <= StatusOnHiatus }
+
 // MangaInfo is the source-provided part of a manga.
 type MangaInfo struct {
 	URL          string
