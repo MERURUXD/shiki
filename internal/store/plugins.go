@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -113,7 +114,9 @@ func (rec PluginRecord) CheckManifestSize() error {
 // another installed plugin serves. Manga of foreign sources whose Mihon id
 // the plugin claims move to its source, keeping their ids; so do the manga
 // and settings of a source the update renames. A source the update drops
-// is released, and a Mihon id it no longer declares is given up.
+// is released, and a Mihon id it no longer declares is given up. When a
+// dropped source's ids go to several sources, the one claiming its smallest
+// id takes its manga.
 func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []PluginSource) (InstallResult, error) {
 	if err := rec.CheckManifestSize(); err != nil {
 		return InstallResult{}, err
@@ -158,19 +161,22 @@ func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []Plu
 			res.Released = append(res.Released, key)
 		}
 		slices.Sort(res.Released)
+		ids := map[string]int64{}
 		for _, s := range sources {
-			id, err := claimSource(ctx, tx, rec.ID, s)
+			if ids[s.Key], err = claimSource(ctx, tx, rec.ID, s); err != nil {
+				return err
+			}
+		}
+		// In the order of the ids, not of the manifest: when a dropped
+		// source's ids go to several sources, the first to claim one takes
+		// its manga, and that must not depend on how the plugin lists them.
+		for _, mihon := range slices.Sorted(maps.Keys(claimed)) {
+			moved, merged, err := claimMihonID(ctx, tx, rec.ID, keep, ids[claimed[mihon]], mihon)
 			if err != nil {
 				return err
 			}
-			for _, mihon := range s.MihonIDs {
-				moved, merged, err := claimMihonID(ctx, tx, rec.ID, keep, id, mihon)
-				if err != nil {
-					return err
-				}
-				res.MovedManga += moved
-				res.MergedManga += merged
-			}
+			res.MovedManga += moved
+			res.MergedManga += merged
 		}
 		// What is left of the dropped sources is released only now: one
 		// merged into a renamed source is gone, and its id may since have

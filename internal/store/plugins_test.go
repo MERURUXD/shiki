@@ -270,6 +270,37 @@ func TestInstallSplitsSource(t *testing.T) {
 	}
 }
 
+// TestInstallSplitsDroppedSourceInAnyOrder: a dropped source whose Mihon
+// ids go to several new sources has its manga taken by the one claiming
+// its smallest id, whatever order the manifest lists them in.
+func TestInstallSplitsDroppedSourceInAnyOrder(t *testing.T) {
+	ctx := context.Background()
+	low := PluginSource{Key: "low", Name: "低", MihonIDs: []int64{42}}
+	high := PluginSource{Key: "high", Name: "高", MihonIDs: []int64{43}}
+	for _, order := range [][]PluginSource{{low, high}, {high, low}} {
+		f := newFixture(t)
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.0.0"},
+			[]PluginSource{{Key: "site", Name: "站点", MihonIDs: []int64{42, 43}}}); err != nil {
+			t.Fatal(err)
+		}
+		site, _ := f.db.ResolveMihonSource(ctx, 42, "")
+		ms, _ := f.db.AddBrowsedManga(ctx, site, []model.MangaInfo{{URL: "/comic/a", Title: "A"}})
+		res, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.1.0"}, order)
+		if err != nil || res.MovedManga != 1 || !slices.Equal(res.Released, []string{"site"}) {
+			t.Fatalf("%s first: update = %+v, %v", order[0].Key, res, err)
+		}
+		if src, _ := f.db.Source(ctx, mustManga(t, f.db, ms[0].ID).SourceID); src.Key != "low" {
+			t.Fatalf("%s first: manga went to %q", order[0].Key, src.Key)
+		}
+		for _, s := range order {
+			id, _ := f.db.ResolveMihonSource(ctx, s.MihonIDs[0], "")
+			if src, _ := f.db.Source(ctx, id); src.Key != s.Key {
+				t.Fatalf("%s first: %d answers to %q", order[0].Key, s.MihonIDs[0], src.Key)
+			}
+		}
+	}
+}
+
 // TestInstallReusedSourceIDStaysServed: a source merged away frees its id,
 // which a source added in the same update may take; that one must still be
 // served.
