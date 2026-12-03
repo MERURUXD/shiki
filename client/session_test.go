@@ -145,12 +145,14 @@ func TestConcurrentRefresh(t *testing.T) {
 }
 
 // TestProactiveRefresh checks that a token close to expiry is replaced
-// before it is used.
+// before it is used. The token is still good on the server, so only a
+// refresh ahead of expiry can replace it.
 func TestProactiveRefresh(t *testing.T) {
-	_, c := apiServer(t, time.Second)
+	_, c := apiServer(t, time.Hour)
 	var sessions atomic.Int32
 	c.OnSession = func(api.Session) { sessions.Add(1) }
-	time.Sleep(600 * time.Millisecond) // past half of the 1 s lifetime
+	ahead := time.Hour - 29*time.Second // inside the 30 s margin
+	client.SetClock(c, func() time.Time { return time.Now().Add(ahead) })
 	if _, err := c.Me(context.Background()); err != nil {
 		t.Fatal(err)
 	}

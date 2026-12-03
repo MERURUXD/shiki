@@ -36,6 +36,8 @@ type Client struct {
 	mu        sync.Mutex
 	session   api.Session
 	refreshAt time.Time // zero: refresh before the next call
+
+	now func() time.Time // time.Now unless a test moves the clock
 }
 
 // New returns a client for the server at baseURL, e.g. "http://127.0.0.1:4580".
@@ -59,7 +61,7 @@ func (c *Client) SetSession(s api.Session) {
 	defer c.mu.Unlock()
 	c.session, c.refreshAt = s, time.Time{}
 	if s.AccessToken != "" && s.ExpiresIn > 0 {
-		c.refreshAt = refreshTime(s)
+		c.refreshAt = c.refreshTime(s)
 	}
 }
 
@@ -67,9 +69,16 @@ func (c *Client) SetSession(s api.Session) {
 // lifetimes use half their length instead.
 const refreshMargin = 30 * time.Second
 
-func refreshTime(s api.Session) time.Time {
+func (c *Client) refreshTime(s api.Session) time.Time {
 	ttl := time.Duration(s.ExpiresIn) * time.Second
-	return time.Now().Add(ttl - min(refreshMargin, ttl/2))
+	return c.clock().Add(ttl - min(refreshMargin, ttl/2))
+}
+
+func (c *Client) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
 }
 
 // Error is a failed call: the HTTP status and the server's error body.
@@ -91,7 +100,7 @@ func IsCode(err error, code string) bool {
 // due and a refresh token is known.
 func (c *Client) token(ctx context.Context) (string, error) {
 	c.mu.Lock()
-	s, due := c.session, !time.Now().Before(c.refreshAt)
+	s, due := c.session, !c.clock().Before(c.refreshAt)
 	c.mu.Unlock()
 	if s.RefreshToken != "" && (s.AccessToken == "" || due) {
 		if err := c.refresh(ctx, s.RefreshToken); err != nil {
@@ -145,7 +154,7 @@ func (c *Client) refresh(ctx context.Context, used string) error {
 }
 
 func (c *Client) setSessionLocked(s api.Session) {
-	c.session, c.refreshAt = s, refreshTime(s)
+	c.session, c.refreshAt = s, c.refreshTime(s)
 }
 
 func (c *Client) sessionChanged(s api.Session) {
