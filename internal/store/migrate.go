@@ -175,7 +175,16 @@ func copyChapterData(ctx context.Context, tx *sql.Tx, uid model.UserID, from, to
 				updated_at = max(updated_at, excluded.updated_at)`,
 		`INSERT OR IGNORE INTO user_meta (user_id, scope, target_id, key, value)
 			SELECT user_id, scope, ?3, key, value FROM user_meta WHERE user_id = ?1 AND scope = 'chapter' AND target_id = ?2`,
-		`UPDATE OR IGNORE read_event SET chapter_id = ?3 WHERE user_id = ?1 AND chapter_id = ?2`,
+		// As in mergeChapter: colliding events are one reading, not two.
+		`INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms, imported)
+			SELECT user_id, ?3, read_at, duration_ms, 1 FROM read_event WHERE user_id = ?1 AND chapter_id = ?2 AND imported = 1
+			ON CONFLICT (user_id, chapter_id) WHERE imported = 1 DO UPDATE SET
+				read_at = max(read_at, excluded.read_at), duration_ms = max(duration_ms, excluded.duration_ms)`,
+		`INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms)
+			SELECT user_id, ?3, read_at, duration_ms FROM read_event WHERE user_id = ?1 AND chapter_id = ?2 AND imported = 0
+			ON CONFLICT (user_id, chapter_id, read_at) WHERE imported = 0 DO UPDATE SET
+				duration_ms = max(duration_ms, excluded.duration_ms)`,
+		`DELETE FROM read_event WHERE user_id = ?1 AND chapter_id = ?2`,
 	} {
 		if _, err := tx.ExecContext(ctx, q, uid, from, to); err != nil {
 			return err

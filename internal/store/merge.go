@@ -39,7 +39,12 @@ func mergeChapter(ctx context.Context, tx *sql.Tx, from, to int64) error {
 			SELECT user_id, ?2, read_at, duration_ms, 1 FROM read_event WHERE chapter_id = ?1 AND imported = 1
 			ON CONFLICT (user_id, chapter_id) WHERE imported = 1 DO UPDATE SET
 				read_at = max(read_at, excluded.read_at), duration_ms = max(duration_ms, excluded.duration_ms)`,
-		`UPDATE OR IGNORE read_event SET chapter_id = ?2 WHERE chapter_id = ?1 AND imported = 0`,
+		// A session is identified by its start; one reported on both
+		// chapters is the same reading, so it keeps its longer duration.
+		`INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms)
+			SELECT user_id, ?2, read_at, duration_ms FROM read_event WHERE chapter_id = ?1 AND imported = 0
+			ON CONFLICT (user_id, chapter_id, read_at) WHERE imported = 0 DO UPDATE SET
+				duration_ms = max(duration_ms, excluded.duration_ms)`,
 		`DELETE FROM read_event WHERE chapter_id = ?1`,
 		`UPDATE OR IGNORE user_meta SET target_id = ?2 WHERE scope = 'chapter' AND target_id = ?1`,
 		`DELETE FROM user_meta WHERE scope = 'chapter' AND target_id = ?1`,
