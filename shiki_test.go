@@ -473,3 +473,77 @@ func TestProxySetting(t *testing.T) {
 		t.Fatal("the repository index was not fetched through the proxy")
 	}
 }
+
+// TestInterruptedRestoreIsNotAFirstStart: a restore that stopped after
+// moving the old data directory aside leaves no data directory. The
+// server must point at the old data instead of creating an empty one.
+func TestInterruptedRestoreIsNotAFirstStart(t *testing.T) {
+	ctx := context.Background()
+	for _, staged := range []bool{false, true} {
+		root := t.TempDir()
+		dir := filepath.Join(root, "data")
+		s := open(t, Options{DataDir: dir})
+		b, err := s.backups.Create(ctx)
+		if err != nil {
+			s.Close()
+			t.Fatal(err)
+		}
+		archive := filepath.Join(root, "backup.zip")
+		if err := os.Rename(filepath.Join(dir, "backups", b.Name), archive); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		aside := dir + ".before-restore-20260101-000000"
+		if err := os.Rename(dir, aside); err != nil {
+			t.Fatal(err)
+		}
+		if staged {
+			if err := os.Mkdir(filepath.Join(root, ".data.restore-123"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		for _, embedded := range []bool{false, true} {
+			s, err := New(ctx, Options{DataDir: dir, Embedded: embedded})
+			if err == nil {
+				s.Close()
+				t.Fatal("started over an interrupted restore")
+			}
+			var ie *snapshot.InterruptedRestoreError
+			if !errors.As(err, &ie) || ie.Aside != aside || (ie.Staged != "") != staged || !strings.Contains(err.Error(), aside) {
+				t.Fatalf("error = %v", err)
+			}
+		}
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("data directory created: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(aside, "shiki.db")); err != nil {
+			t.Fatalf("previous data touched: %v", err)
+		}
+
+		// Running the restore again finishes it.
+		if _, err := snapshot.Restore(ctx, archive, dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := open(t, Options{DataDir: dir}).Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestEmptyDataDirectoryBesideOldRestoreStarts: an existing data
+// directory, even empty, is the admin's choice and starts as usual.
+func TestEmptyDataDirectoryBesideOldRestoreStarts(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "data")
+	for _, d := range []string{dir, dir + ".before-restore-20260101-000000"} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := open(t, Options{DataDir: dir}).Close(); err != nil {
+		t.Fatal(err)
+	}
+}

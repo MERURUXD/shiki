@@ -270,7 +270,7 @@ func Restore(ctx context.Context, archive, dataDir string) (aside string, err er
 	defer lock.Close()
 	dataDir = lock.Path()
 	parent := filepath.Dir(dataDir)
-	tmp, err := os.MkdirTemp(parent, "."+filepath.Base(dataDir)+".restore-*")
+	tmp, err := os.MkdirTemp(parent, "."+filepath.Base(dataDir)+stagedInfix+"*")
 	if err != nil {
 		return "", err
 	}
@@ -288,10 +288,17 @@ func Restore(ctx context.Context, archive, dataDir string) (aside string, err er
 	return restoreDirectory(tmp, dataDir, os.Rename)
 }
 
+// Names beside the data directory: the previous one moved aside, and
+// the archive unpacked before it takes its place.
+const (
+	asideInfix  = ".before-restore-"
+	stagedInfix = ".restore-"
+)
+
 func restoreDirectory(tmp, dataDir string, rename func(string, string) error) (string, error) {
 	var aside string
 	if _, err := os.Stat(dataDir); err == nil {
-		aside = fmt.Sprintf("%s.before-restore-%s", dataDir, time.Now().Format("20060102-150405"))
+		aside = dataDir + asideInfix + time.Now().Format("20060102-150405")
 		if err := rename(dataDir, aside); err != nil {
 			return "", fmt.Errorf("snapshot: moving the old data directory aside (is the server still running?): %w", err)
 		}
@@ -308,6 +315,59 @@ func restoreDirectory(tmp, dataDir string, rename func(string, string) error) (s
 		return "", err
 	}
 	return aside, nil
+}
+
+// InterruptedRestoreError means the data directory is missing while a
+// restore's copy of the previous one lies beside it: a restore stopped
+// between moving the old directory aside and putting the restored one in
+// its place, or failed to put the old one back.
+type InterruptedRestoreError struct {
+	DataDir string
+	Aside   string // the previous data directory
+	Staged  string // the unpacked archive, if it is still there
+}
+
+func (e *InterruptedRestoreError) Error() string {
+	// Paths stay unescaped so that Windows ones can be copied as shown.
+	msg := fmt.Sprintf(`snapshot: data directory "%s" is missing and "%s" holds the data from before a restore; `+
+		"move it back to keep that data, or run the restore again", e.DataDir, e.Aside)
+	if e.Staged != "" {
+		msg += fmt.Sprintf(` (the unpacked archive is in "%s")`, e.Staged)
+	}
+	return msg + "; to start with no data, create the empty directory"
+}
+
+// CheckInterrupted returns an *InterruptedRestoreError when dataDir is
+// missing and a directory moved aside by Restore is next to it, so that a
+// server does not mistake an interrupted restore for its first start and
+// create an empty one. Call it holding the data directory lock.
+func CheckInterrupted(dataDir string) error {
+	if _, err := os.Lstat(dataDir); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	parent, base := filepath.Dir(dataDir), filepath.Base(dataDir)
+	entries, err := os.ReadDir(parent)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	e := &InterruptedRestoreError{DataDir: dataDir}
+	// Entries come sorted and the suffix is a timestamp: the last is newest.
+	for _, d := range entries {
+		switch name := d.Name(); {
+		case !d.IsDir():
+		case strings.HasPrefix(name, base+asideInfix):
+			e.Aside = filepath.Join(parent, name)
+		case strings.HasPrefix(name, "."+base+stagedInfix):
+			e.Staged = filepath.Join(parent, name)
+		}
+	}
+	if e.Aside == "" {
+		return nil
+	}
+	return e
 }
 
 // unpack extracts archive into dir after checking its manifest, its file

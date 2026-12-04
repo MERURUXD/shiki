@@ -41,7 +41,8 @@ var Version = "dev"
 // schedules, is a server setting an admin changes through the API.
 type Options struct {
 	// DataDir holds the database, image cache and downloads. It is created
-	// if missing. The parent directory must allow Shiki to open the lock
+	// if missing, unless an offline restore stopped after moving it aside:
+	// New then fails with a *snapshot.InterruptedRestoreError. The parent directory must allow Shiki to open the lock
 	// file .<name>.shiki.lock, which stays in place during offline restore.
 	// If the parent is read-only, provision the lock file with read/write
 	// access for Shiki. Use the same canonical path across processes.
@@ -98,6 +99,9 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	s := &Server{dataLock: lock, log: log}
 	fail := func(err error) (*Server, error) {
 		return nil, errors.Join(err, s.Close())
+	}
+	if err := snapshot.CheckInterrupted(opts.DataDir); err != nil {
+		return fail(err)
 	}
 	if err := os.MkdirAll(opts.DataDir, 0o700); err != nil {
 		return fail(err)
