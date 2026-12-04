@@ -18,9 +18,41 @@ func (s *server) downloadRoutes(user, admin route) {
 	user("POST /api/v1/downloads", s.enqueueDownloads)
 	user("POST /api/v1/downloads/cancel", s.cancelDownloads)
 	admin("POST /api/v1/downloads/delete", s.deleteDownloads)
+	admin("POST /api/v1/downloads/verify", s.verifyDownloads)
 	user("POST /api/v1/downloads/move", s.moveDownload)
 	user("GET /api/v1/downloader", s.downloaderState)
 	user("PUT /api/v1/downloader", s.setDownloader)
+}
+
+const jobDownloadsVerify = "downloads.verify"
+
+// verifyDownloads checks every finished download as a job; see
+// api.DownloadsVerified.
+func (s *server) verifyDownloads(w http.ResponseWriter, r *http.Request) error {
+	m, err := s.manager()
+	if err != nil {
+		return err
+	}
+	var req struct{}
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	j, err := s.jobs.Start(currentUser(r).ID, jobDownloadsVerify, func(ctx context.Context, progress func(int, int)) (any, error) {
+		rep, err := m.VerifyDownloads(ctx, progress)
+		if err != nil {
+			return nil, err
+		}
+		out := api.DownloadsVerified{Checked: rep.Checked, Requeued: rep.Requeued, Kept: make([]int64, len(rep.Kept)), Unreadable: rep.Unreadable}
+		for i, id := range rep.Kept {
+			out.Kept[i] = int64(id)
+		}
+		return out, nil
+	})
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusAccepted, s.toAPIJob(j))
+	return nil
 }
 
 func (s *server) moveDownload(w http.ResponseWriter, r *http.Request) error {

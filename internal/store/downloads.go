@@ -255,6 +255,28 @@ func (db *DB) DeleteDownloads(ctx context.Context, ids []model.ChapterID) (remov
 	return removed, manga, err
 }
 
+// RequeueDamagedDownload puts a finished download whose file is damaged
+// at the end of the queue to download again, if it is still done in that
+// file and the source still lists the chapter. It reports whether it did;
+// the old file is the caller's to remove.
+func (db *DB) RequeueDamagedDownload(ctx context.Context, id model.ChapterID, file string) (bool, error) {
+	var ok bool
+	err := db.tx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE download SET state = 'queued',
+				position = (SELECT coalesce(max(position), 0) + 1 FROM download), file = '', pages = 0, size = 0,
+				tries = 0, error = '', retry_at = NULL, queued_at = ?3, completed_at = NULL
+			WHERE chapter_id = ?1 AND state = 'done' AND file = ?2
+				AND EXISTS (SELECT 1 FROM chapter WHERE id = ?1 AND missing_since IS NULL)`, id, file, now())
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		ok = n > 0
+		return err
+	})
+	return ok && err == nil, err
+}
+
 // RequeueInterrupted puts downloads that were running when Shiki stopped
 // back in the queue, in their old places, as if they had not started: a
 // try counts only when it fails.

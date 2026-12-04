@@ -1,0 +1,147 @@
+package sources
+
+import (
+	"archive/zip"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+
+	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/store"
+)
+
+// VerifyReport is the outcome of VerifyDownloads.
+type VerifyReport struct {
+	Checked  int
+	Requeued int // damaged, queued to download again
+	// Kept lists damaged downloads left as they are: the source no longer
+	// lists the chapter, so the file is all there is.
+	Kept []model.ChapterID
+	// Unreadable counts files that could not be read for another reason,
+	// such as being in use, and are left alone.
+	Unreadable int
+}
+
+// errDamaged marks a download whose file is missing or whose archive is
+// broken: not a zip, a bad checksum, or other pages than recorded.
+var errDamaged = errors.New("damaged download")
+
+// VerifyDownloads reads every finished download through and queues the
+// damaged ones to download again, removing their files. A read failure
+// that does not show the file is damaged leaves it alone, since a file
+// that is only in use is still good.
+func (m *Manager) VerifyDownloads(ctx context.Context, progress func(done, total int)) (VerifyReport, error) {
+	var rep VerifyReport
+	if err := m.downloadsEnabled(); err != nil {
+		return rep, err
+	}
+	list, err := m.cfg.DB.Downloads(ctx, store.DownloadDone)
+	if err != nil {
+		return rep, err
+	}
+	for i, d := range list {
+		if err := ctx.Err(); err != nil {
+			return rep, err
+		}
+		progress(i, len(list))
+		rep.Checked++
+		err := m.checkArchive(d)
+		switch {
+		case err == nil:
+		case errors.Is(err, errDamaged):
+			m.log.Warn("damaged download", "chapter", d.ChapterID, "err", err)
+			ok, err := m.requeueDamaged(ctx, d)
+			if err != nil {
+				return rep, err
+			}
+			if ok {
+				rep.Requeued++
+			} else {
+				rep.Kept = append(rep.Kept, d.ChapterID)
+			}
+		default:
+			m.log.Warn("cannot read download to check it", "chapter", d.ChapterID, "err", err)
+			rep.Unreadable++
+		}
+	}
+	progress(len(list), len(list))
+	if rep.Requeued > 0 {
+		m.report(DownloadProgress{})
+		m.wakeDownloads()
+	}
+	return rep, nil
+}
+
+func (m *Manager) requeueDamaged(ctx context.Context, d store.Download) (bool, error) {
+	m.dl.measure.Lock()
+	defer m.dl.measure.Unlock()
+	ok, err := m.cfg.DB.RequeueDamagedDownload(ctx, d.ChapterID, d.File)
+	if ok {
+		m.removeFile(d)
+	}
+	return ok, err
+}
+
+// checkArchive reads every page of a download, which checks each page's
+// CRC. It wraps errDamaged when the file is shown to be broken.
+func (m *Manager) checkArchive(d store.Download) error {
+	f, err := os.Open(filepath.Join(m.dl.dir, d.File))
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: file is gone", errDamaged)
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	// Any failure of the archive is the content's fault, whatever form
+	// the zip and flate readers give it (a bad format, checksum, deflate
+	// stream, or an entry past the end), unless reading the file itself
+	// failed: then the file may be fine, only out of reach for now.
+	file := &readErrors{r: f}
+	damaged := func(err error) error {
+		if file.err != nil {
+			return file.err
+		}
+		return fmt.Errorf("%w: %w", errDamaged, err)
+	}
+	zr, err := zip.NewReader(file, info.Size())
+	if err != nil {
+		return damaged(err)
+	}
+	if len(zr.File) != d.Pages {
+		return fmt.Errorf("%w: %d pages, %d recorded", errDamaged, len(zr.File), d.Pages)
+	}
+	for _, e := range zr.File {
+		rc, err := e.Open()
+		if err == nil {
+			_, err = io.Copy(io.Discard, rc)
+			rc.Close()
+		}
+		if err != nil {
+			return damaged(err)
+		}
+	}
+	return nil
+}
+
+// readErrors keeps the first error reading the file gave, other than
+// reaching its end, which only a damaged archive asks to read past.
+type readErrors struct {
+	r   io.ReaderAt
+	err error
+}
+
+func (r *readErrors) ReadAt(p []byte, off int64) (int, error) {
+	n, err := r.r.ReadAt(p, off)
+	if err != nil && err != io.EOF && r.err == nil {
+		r.err = err
+	}
+	return n, err
+}

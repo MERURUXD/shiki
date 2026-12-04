@@ -402,6 +402,9 @@ func TestSettings(t *testing.T) {
 		if _, err := r.UpdateServerSettings(ctx, api.ServerSettingsPatch{DownloadsAtOnce: ptr(1)}); !client.IsCode(err, api.CodeForbidden) {
 			t.Fatalf("user changes server settings: %v", err)
 		}
+		if _, err := r.VerifyDownloads(ctx); !client.IsCode(err, api.CodeForbidden) {
+			t.Fatalf("user verifies downloads: %v", err)
+		}
 		if theirs := must[api.UserSettings](t)(r.Settings(ctx)); !theirs.UpdateSkipUnread || theirs.UpdateDefaultCategory != "unset" {
 			t.Fatalf("another user's settings leaked: %+v", theirs)
 		}

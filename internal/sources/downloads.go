@@ -306,6 +306,21 @@ func (m *Manager) deleteDownloads(del func() ([]store.Download, error)) error {
 	return nil
 }
 
+// removeFile deletes the file of a download whose row no longer claims it.
+func (m *Manager) removeFile(d store.Download) {
+	if d.File == "" {
+		return
+	}
+	// Windows keeps a file that is being read; the dispatcher tries again,
+	// and so does the next start.
+	if err := os.Remove(filepath.Join(m.dl.dir, d.File)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		m.log.Warn("removing a download file failed; trying again later", "chapter", d.ChapterID, "err", err)
+		m.dl.mu.Lock()
+		m.dl.unremoved[d.File] = d.Size
+		m.dl.mu.Unlock()
+	}
+}
+
 func (m *Manager) cleanDownloads(gone []store.Download) {
 	for _, d := range gone {
 		m.dl.mu.Lock()
@@ -313,16 +328,7 @@ func (m *Manager) cleanDownloads(gone []store.Download) {
 			cancel()
 		}
 		m.dl.mu.Unlock()
-		if d.File != "" {
-			// Windows keeps a file that is being read; the dispatcher
-			// tries again, and so does the next start.
-			if err := os.Remove(filepath.Join(m.dl.dir, d.File)); err != nil && !errors.Is(err, os.ErrNotExist) {
-				m.log.Warn("removing a download file failed; trying again later", "chapter", d.ChapterID, "err", err)
-				m.dl.mu.Lock()
-				m.dl.unremoved[d.File] = d.Size
-				m.dl.mu.Unlock()
-			}
-		}
+		m.removeFile(d)
 	}
 	if len(gone) > 0 {
 		m.report(DownloadProgress{})

@@ -25,6 +25,13 @@ func (c *Client) CancelDownloads(ctx context.Context, chapters ...int64) error {
 	return c.call(ctx, "POST", "/api/v1/downloads/cancel", jsonBody(api.DownloadRequest{ChapterIDs: chapters}), nil)
 }
 
+// VerifyDownloads needs an admin. It starts a "downloads.verify" job
+// whose result is an api.DownloadsVerified.
+func (c *Client) VerifyDownloads(ctx context.Context) (api.Job, error) {
+	var v api.Job
+	return v, c.call(ctx, "POST", "/api/v1/downloads/verify", jsonBody(struct{}{}), &v)
+}
+
 // MoveDownload moves a chapter to index to of the queue Downloads lists.
 func (c *Client) MoveDownload(ctx context.Context, chapter int64, to int) error {
 	return c.call(ctx, "POST", "/api/v1/downloads/move", jsonBody(api.DownloadMove{ChapterID: chapter, To: to}), nil)

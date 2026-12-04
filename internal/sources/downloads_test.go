@@ -2,7 +2,9 @@ package sources_test
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -223,6 +225,109 @@ func TestDamagedDownloadReadsFromSource(t *testing.T) {
 		if _, err := e.m.PageImage(e.ctx, e.chapter, 3); !errors.Is(err, model.ErrNotFound) {
 			t.Fatalf("%s: page past the end: %v", name, err)
 		}
+	}
+}
+
+// TestVerifyRequeuesDamagedDownloads: checking the downloads leaves good
+// ones alone, downloads a damaged one again in a new file, and keeps a
+// damaged one whose chapter the source no longer lists.
+func TestVerifyRequeuesDamagedDownloads(t *testing.T) {
+	flipFirstPage := func(data []byte) {
+		for i := 60; i < 70; i++ { // inside the first page's data
+			data[i] ^= 0xff
+		}
+	}
+	damageWith := func(t *testing.T, e *imageEnv, corrupt func([]byte)) store.Download {
+		t.Helper()
+		if _, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil {
+			t.Fatal(err)
+		}
+		d := e.waitState(t, store.DownloadDone)
+		file := filepath.Join(e.cfg.Downloads, d.File)
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		corrupt(data)
+		if err := os.WriteFile(file, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	damage := func(t *testing.T, e *imageEnv) store.Download {
+		t.Helper()
+		return damageWith(t, e, flipFirstPage)
+	}
+	verify := func(t *testing.T, e *imageEnv) sources.VerifyReport {
+		t.Helper()
+		rep, err := e.m.VerifyDownloads(e.ctx, func(int, int) {})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rep
+	}
+
+	e := newImageEnv(t, 3, false)
+	if _, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil {
+		t.Fatal(err)
+	}
+	good := e.waitState(t, store.DownloadDone)
+	if rep := verify(t, e); rep.Checked != 1 || rep.Requeued != 0 || len(rep.Kept) != 0 || rep.Unreadable != 0 {
+		t.Fatalf("good download: %+v", rep)
+	}
+	if d := e.download(t); d.File != good.File || d.State != store.DownloadDone {
+		t.Fatalf("good download changed: %+v", d)
+	}
+
+	e = newImageEnv(t, 3, false)
+	old := damage(t, e)
+	if rep := verify(t, e); rep.Requeued != 1 {
+		t.Fatalf("damaged download: %+v", rep)
+	}
+	d := e.waitState(t, store.DownloadDone)
+	if d.File == old.File || d.Pages != 3 {
+		t.Fatalf("downloaded again = %+v", d)
+	}
+	waitFor(t, "only the new file", func() bool { return slices.Equal(e.files(t), []string{d.File}) })
+	if rep := verify(t, e); rep.Requeued != 0 {
+		t.Fatalf("download again is damaged: %+v", rep)
+	}
+
+	// The central directory sends the first page past the end of the
+	// file: the archive opens, but its entry reads io.EOF.
+	e = newImageEnv(t, 3, false)
+	damageWith(t, e, func(data []byte) {
+		dir := bytes.Index(data, []byte("PK"))
+		binary.LittleEndian.PutUint32(data[dir+42:], uint32(len(data)+1000))
+	})
+	if rep := verify(t, e); rep.Requeued != 1 || rep.Unreadable != 0 {
+		t.Fatalf("entry past the end: %+v", rep)
+	}
+
+	// A stored page marked as deflated: it opens, but reads a corrupt
+	// deflate stream.
+	e = newImageEnv(t, 3, false)
+	damageWith(t, e, func(data []byte) {
+		dir := bytes.Index(data, []byte("PK"))
+		binary.LittleEndian.PutUint16(data[dir+10:], zip.Deflate)
+	})
+	if rep := verify(t, e); rep.Requeued != 1 || rep.Unreadable != 0 {
+		t.Fatalf("deflate stream: %+v", rep)
+	}
+
+	e = newImageEnv(t, 3, false)
+	old = damage(t, e)
+	if _, err := e.db.SyncChapters(e.ctx, e.manga, []model.ChapterInfo{{URL: "elsewhere", Name: "第9话", Number: 9}}); err != nil {
+		t.Fatal(err)
+	}
+	if rep := verify(t, e); rep.Requeued != 0 || !slices.Equal(rep.Kept, []model.ChapterID{e.chapter}) {
+		t.Fatalf("damaged download of a missing chapter: %+v", rep)
+	}
+	if d := e.download(t); d.File != old.File || d.State != store.DownloadDone {
+		t.Fatalf("kept download changed: %+v", d)
+	}
+	if f := e.files(t); !slices.Equal(f, []string{old.File}) {
+		t.Fatalf("files = %v", f)
 	}
 }
 

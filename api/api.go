@@ -918,6 +918,20 @@ type DownloadsDeleted struct {
 	Manga []MangaDownloads `json:"manga"`
 }
 
+// DownloadsVerified is the result of a "downloads.verify" job, which an
+// admin starts with POST /downloads/verify. It reads every finished
+// download through: damaged ones (a missing file, a broken archive, other
+// pages than recorded) are queued to download again and their files
+// removed; those whose chapter the source no longer lists are kept as
+// they are and listed. Files that cannot be read for another reason, such
+// as being in use, are left alone and counted.
+type DownloadsVerified struct {
+	Checked    int     `json:"checked"`
+	Requeued   int     `json:"requeued"`
+	Kept       []int64 `json:"kept"`
+	Unreadable int     `json:"unreadable"`
+}
+
 type MangaDownloads struct {
 	ID         int64   `json:"id"`
 	ChapterIDs []int64 `json:"chapterIds"` // the deleted chapters of this manga
