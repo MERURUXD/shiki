@@ -512,7 +512,10 @@ func TestInterruptedRestoreIsNotAFirstStart(t *testing.T) {
 				t.Fatal("started over an interrupted restore")
 			}
 			var ie *snapshot.InterruptedRestoreError
-			if !errors.As(err, &ie) || ie.Aside != aside || (ie.Staged != "") != staged || !strings.Contains(err.Error(), aside) {
+			// New names the canonical path, which on Windows can differ
+			// from the temporary directory's short (8.3) form.
+			if !errors.As(err, &ie) || !sameFile(t, ie.Aside, aside) || (ie.Staged != "") != staged ||
+				!strings.Contains(err.Error(), ie.Aside) {
 				t.Fatalf("error = %v", err)
 			}
 		}
@@ -531,6 +534,19 @@ func TestInterruptedRestoreIsNotAFirstStart(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func sameFile(t *testing.T, a, b string) bool {
+	t.Helper()
+	ai, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	bi, err := os.Stat(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return os.SameFile(ai, bi)
 }
 
 // TestEmptyDataDirectoryBesideOldRestoreStarts: an existing data
