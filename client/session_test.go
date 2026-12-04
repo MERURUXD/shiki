@@ -144,6 +144,71 @@ func TestConcurrentRefresh(t *testing.T) {
 	}
 }
 
+// TestRefreshWaitIsCancellable: a caller waiting on a refresh returns
+// when its own context ends, whether it started the refresh or joined
+// one, and the refresh still lands once for the caller that stayed.
+func TestRefreshWaitIsCancellable(t *testing.T) {
+	for _, initiatorLeaves := range []bool{false, true} {
+		h, c := apiServer(t, time.Hour)
+		s, err := c.Login(context.Background(), "admin", "admin-pass-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		entered, release := make(chan struct{}), make(chan struct{})
+		var refreshes atomic.Int32
+		slow := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v1/auth/refresh" {
+				if refreshes.Add(1) == 1 {
+					close(entered)
+				}
+				<-release
+			}
+			h.ServeHTTP(w, r)
+		})
+		r := client.NewInProcess(slow)
+		var sessions atomic.Int32
+		r.OnSession = func(api.Session) { sessions.Add(1) }
+		r.SetSession(api.Session{RefreshToken: s.RefreshToken})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		leaving, staying := ctx, context.Background()
+		if !initiatorLeaves {
+			leaving, staying = staying, leaving
+		}
+		first, second := make(chan error, 1), make(chan error, 1)
+		go func() {
+			_, err := r.Me(leaving)
+			first <- err
+		}()
+		<-entered
+		go func() {
+			_, err := r.Me(staying)
+			second <- err
+		}()
+		left, stayed := first, second
+		if !initiatorLeaves {
+			left, stayed = second, first
+		}
+		cancel()
+		select {
+		case err := <-left:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("initiator leaves=%v: cancelled caller got %v", initiatorLeaves, err)
+			}
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatalf("initiator leaves=%v: cancelled caller kept waiting for the refresh", initiatorLeaves)
+		}
+		close(release)
+		if err := <-stayed; err != nil {
+			t.Fatalf("initiator leaves=%v: %v", initiatorLeaves, err)
+		}
+		if n, m := refreshes.Load(), sessions.Load(); n != 1 || m != 1 {
+			t.Fatalf("initiator leaves=%v: %d refresh requests, %d sessions; want 1 each", initiatorLeaves, n, m)
+		}
+	}
+}
+
 // TestProactiveRefresh checks that a token close to expiry is replaced
 // before it is used. The token is still good on the server, so only a
 // refresh ahead of expiry can replace it.

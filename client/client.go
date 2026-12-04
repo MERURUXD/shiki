@@ -33,9 +33,10 @@ type Client struct {
 	// the host can store the refresh token. Set it before first use.
 	OnSession func(api.Session)
 
-	mu        sync.Mutex
-	session   api.Session
-	refreshAt time.Time // zero: refresh before the next call
+	mu         sync.Mutex
+	session    api.Session
+	refreshAt  time.Time    // zero: refresh before the next call
+	refreshing *refreshCall // the refresh in flight, if any
 
 	now func() time.Time // time.Now unless a test moves the clock
 }
@@ -131,26 +132,63 @@ func (c *Client) retryToken(ctx context.Context, used string) (tok string, ok bo
 	return c.session.AccessToken, true
 }
 
-// refresh rotates the session unless another goroutine already did. The
-// lock is held across the request so concurrent callers wait for one
-// refresh: a second one with the same token would void the first one's
-// reply, and keeping that reply would log the user out.
+// refreshTimeout bounds a refresh, which runs apart from its callers.
+const refreshTimeout = time.Minute
+
+// refreshCall is one refresh request that concurrent callers share.
+type refreshCall struct {
+	used string
+	done chan struct{}
+	err  error
+}
+
+// refresh rotates the session unless another goroutine already did.
+// Callers with the same token wait for one shared request: a second one
+// would void the first one's reply, and keeping that reply would log the
+// user out. The request does not take a caller's context, so a caller
+// that gives up does not abort the rotation the others wait for, nor
+// lose a reply the server has already acted on.
 func (c *Client) refresh(ctx context.Context, used string) error {
 	c.mu.Lock()
 	if c.session.RefreshToken != used {
 		c.mu.Unlock()
 		return nil
 	}
+	call := c.refreshing
+	if call == nil || call.used != used {
+		call = &refreshCall{used: used, done: make(chan struct{})}
+		c.refreshing = call
+		go c.runRefresh(context.WithoutCancel(ctx), call)
+	}
+	c.mu.Unlock()
+	select {
+	case <-call.done:
+		return call.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *Client) runRefresh(ctx context.Context, call *refreshCall) {
+	ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
+	defer cancel()
 	var s api.Session
-	err := c.send(ctx, "POST", "/api/v1/auth/refresh", "", jsonBody(api.RefreshRequest{RefreshToken: used}), &s)
-	if err == nil {
+	err := c.send(ctx, "POST", "/api/v1/auth/refresh", "", jsonBody(api.RefreshRequest{RefreshToken: call.used}), &s)
+	c.mu.Lock()
+	if c.refreshing == call {
+		c.refreshing = nil
+	}
+	// A session set meanwhile, by SetSession or a login, wins.
+	apply := err == nil && c.session.RefreshToken == call.used
+	if apply {
 		c.setSessionLocked(s)
 	}
 	c.mu.Unlock()
-	if err == nil {
+	if apply {
 		c.sessionChanged(s)
 	}
-	return err
+	call.err = err
+	close(call.done)
 }
 
 func (c *Client) setSessionLocked(s api.Session) {
