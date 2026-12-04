@@ -66,10 +66,6 @@ func TestSchemaConventions(t *testing.T) {
 		"schema_migrations", "server_setting", "source", "source_alias", "source_setting",
 		"task_run", "user_id_floor", "users",
 	}
-	// Shipped without STRICT. Its one column only ever holds max(id) of an
-	// INTEGER PRIMARY KEY, so rebuilding it in a migration would buy nothing.
-	notStrict := []string{"user_id_floor"}
-
 	tables := map[string]bool{} // name -> strict
 	rows, err := db.r.Query(`SELECT name, strict FROM pragma_table_list WHERE schema = 'main' AND type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\'`)
 	if err != nil {
@@ -90,7 +86,7 @@ func TestSchemaConventions(t *testing.T) {
 
 	hasUser := map[string]bool{}
 	for name, strict := range tables {
-		if !strict && !slices.Contains(notStrict, name) {
+		if !strict {
 			t.Errorf("table %s is not STRICT", name)
 		}
 		var n int

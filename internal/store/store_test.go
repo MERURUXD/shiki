@@ -435,3 +435,30 @@ func TestSnapshotLetsWritesGoOn(t *testing.T) {
 		t.Fatalf("copied users %q, %v", names, err)
 	}
 }
+
+// TestUpgradeKeepsUserIDFloor: rebuilding user_id_floor as STRICT keeps
+// the highest deleted id and the trigger that raises it.
+func TestUpgradeKeepsUserIDFloor(t *testing.T) {
+	ctx := context.Background()
+	db := upgradeFrom(t, 22,
+		`INSERT INTO users (id, name, role, created_at) VALUES (1, 'alice', 'user', 0), (7, 'bob', 'user', 0), (3, 'carol', 'user', 0)`,
+		`DELETE FROM users WHERE id = 7`,
+	)
+	u, err := db.CreateUser(ctx, "dave", model.RoleUser, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.ID != 8 {
+		t.Fatalf("new user after upgrade = %d, want 8", u.ID)
+	}
+	if err := db.DeleteUser(ctx, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	if u, err = db.CreateUser(ctx, "erin", model.RoleUser, ""); err != nil || u.ID != 9 {
+		t.Fatalf("user after deleting the newest = %d, %v; want 9", u.ID, err)
+	}
+	var strict bool
+	if err := db.r.QueryRowContext(ctx, `SELECT strict FROM pragma_table_list WHERE name = 'user_id_floor'`).Scan(&strict); err != nil || !strict {
+		t.Fatalf("user_id_floor strict = %v, %v", strict, err)
+	}
+}
