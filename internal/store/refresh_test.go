@@ -428,3 +428,40 @@ func TestMovedReadingKeepsLongerSession(t *testing.T) {
 		}
 	}
 }
+
+// TestSyncWritesOnlyChangedChapters: a refresh that finds the list as it
+// was writes nothing, and one that changes a chapter writes that one.
+func TestSyncWritesOnlyChangedChapters(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	list := []model.ChapterInfo{
+		{URL: "fiction/2", Name: "第2话", Number: 2, SourceOrder: 0},
+		{URL: "fiction/1", Name: "第1话", Number: 1, SourceOrder: 1},
+	}
+	changes := func() int64 {
+		t.Helper()
+		var n int64
+		if err := f.db.w.QueryRowContext(ctx, `SELECT total_changes()`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	before := changes()
+	if res, err := f.db.SyncChapters(ctx, f.manga, list); err != nil || res.Changed() {
+		t.Fatalf("same list = %+v, %v", res, err)
+	}
+	if n := changes() - before; n != 0 {
+		t.Fatalf("same list wrote %d rows", n)
+	}
+	list[0].Name = "第2话 改"
+	before = changes()
+	if res, err := f.db.SyncChapters(ctx, f.manga, list); err != nil || res.Updated != 1 {
+		t.Fatalf("renamed = %+v, %v", res, err)
+	}
+	if n := changes() - before; n != 1 {
+		t.Fatalf("one rename wrote %d rows", n)
+	}
+	if c := chaptersByURL(t, f.db, f.manga)["fiction/2"]; c.Name != "第2话 改" {
+		t.Fatalf("rename lost: %+v", c)
+	}
+}

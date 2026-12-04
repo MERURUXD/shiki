@@ -248,22 +248,27 @@ func (db *DB) SyncChapters(ctx context.Context, manga model.MangaID, chapters []
 			if ok && c.Number == -1 {
 				c.Number = e.number
 			}
-			var id model.ChapterID
 			uploaded := nullMillis(c.UploadedAt)
 			if !uploaded.Valid {
 				uploaded = e.uploaded
 			}
-			err := st.QueryRowContext(ctx, manga, c.URL, c.Name, c.Scanlator, c.Number, c.SourceOrder,
-				uploaded, t).Scan(&id)
-			if isForeignKeyViolation(err) {
-				return fmt.Errorf("%w: manga %d", model.ErrNotFound, manga)
-			}
-			if err != nil {
-				return err
+			sameIdentity := e.number == c.Number && e.scanlator == c.Scanlator && e.name == c.Name
+			unchanged := ok && !e.missing && sameIdentity && e.order == c.SourceOrder && e.uploaded == uploaded
+			// A refresh usually changes nothing; rewriting every row of a
+			// long series would only bloat the WAL.
+			id := model.ChapterID(e.id)
+			if !unchanged {
+				err := st.QueryRowContext(ctx, manga, c.URL, c.Name, c.Scanlator, c.Number, c.SourceOrder,
+					uploaded, t).Scan(&id)
+				if isForeignKeyViolation(err) {
+					return fmt.Errorf("%w: manga %d", model.ErrNotFound, manga)
+				}
+				if err != nil {
+					return err
+				}
 			}
 			seen[c.URL] = id
 			res.IDs = append(res.IDs, id)
-			sameIdentity := e.number == c.Number && e.scanlator == c.Scanlator && e.name == c.Name
 			listed = append(listed, syncListing{
 				syncChapter: syncChapter{
 					id: int64(id), number: c.Number, scanlator: c.Scanlator, name: c.Name, order: c.SourceOrder, uploaded: uploaded,
@@ -274,7 +279,7 @@ func (db *DB) SyncChapters(ctx context.Context, manga model.MangaID, chapters []
 			switch {
 			case !ok:
 				res.Added++
-			case e.missing || !sameIdentity || e.order != c.SourceOrder || e.uploaded != uploaded:
+			case !unchanged:
 				res.Updated++
 			}
 		}
