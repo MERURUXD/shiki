@@ -148,6 +148,11 @@ func TestParseList(t *testing.T) {
 		// Chapter prefixes with the separators the parser reads.
 		{"", []ch{{"Chapter: 12 Part 3", 12.3}, {"Chapter: 12 Part 2", 12.2}, {"Chapter: 12 Part 1", 12.1}}},
 		{"", []ch{{"Ch,12,3", 12.3}, {"Ch,12,2", 12.2}, {"Ch,12,1", 12.1}}},
+		// A shared part or decimal is part of the number when the names
+		// read apart already.
+		{"", []ch{{"Chapter 14 Part 1", 14.1}, {"Chapter 13 Part 1", 13.1}, {"Chapter 12 Part 1", 12.1}}},
+		{"", []ch{{"Chapter 14-1", 14.1}, {"Chapter 13-1", 13.1}, {"Chapter 12-1", 12.1}}},
+		{"", []ch{{"Chapter 14,1", 14.1}, {"Chapter 13,1", 13.1}, {"Chapter 12,1", 12.1}}},
 		// A literal # is text, not a number's place.
 		{"", []ch{{"1#2", 1}, {"##3", 3}, {"##4", 4}}},
 	} {

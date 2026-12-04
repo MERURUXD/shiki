@@ -150,8 +150,9 @@ func removeRanges(n string, ranges [][]int) string {
 
 // sharedNumbers finds, per name, the numbers that are the same in every
 // name of a group of at least three names that differ only in their
-// numbers, such as the 2 in "Group 2 Chapter 385". Fewer names could share
-// a number by chance, and something must be left to tell them apart. A
+// numbers, such as the 2 in "Group 2 Chapter 385", when reading them one
+// by one mistakes it for the chapter number. Fewer names could share a
+// number by chance, and something must be left to tell them apart. A
 // number after a chapter prefix stays: parts of one chapter share it.
 // Chapters numbered by the source are left out.
 func sharedNumbers(names []string, known func(int) bool) [][][]int {
@@ -179,6 +180,12 @@ func sharedNumbers(names []string, known func(int) bool) [][][]int {
 	for _, key := range keys {
 		group := groups[key]
 		if len(group) < 3 {
+			continue
+		}
+		// Names that read as different numbers one by one are read right
+		// already; a shared number in them is part of the chapter number,
+		// such as the 1 of "Chapter 14 Part 1" or "Chapter 14-1".
+		if readApart(names, group) {
 			continue
 		}
 		first := group[0]
@@ -210,6 +217,20 @@ func sharedNumbers(names []string, known func(int) bool) [][][]int {
 		}
 	}
 	return out
+}
+
+// readApart reports whether the names of group, read one by one, all have
+// a number and no two the same.
+func readApart(names []string, group []int) bool {
+	seen := map[float64]bool{}
+	for _, i := range group {
+		n := parseName(names[i])
+		if n == nil || seen[n.value()] {
+			return false
+		}
+		seen[n.value()] = true
+	}
+	return true
 }
 
 // fill numbers runs of chapters without a number after the chapters
