@@ -272,6 +272,31 @@ func TestPageImagesAreCachedAndPrefetched(t *testing.T) {
 	}
 }
 
+// TestPageCachedMeanwhileIsNotFetchedAgain: a reader that misses the
+// cache while another call for the page is finishing takes the page that
+// call stored instead of fetching it a second time.
+func TestPageCachedMeanwhileIsNotFetchedAgain(t *testing.T) {
+	e := newImageEnv(t, 2, true)
+	last := 1 // nothing to prefetch after it
+	var other atomic.Bool
+	sources.SetAfterCacheMiss(e.m, func() {
+		if other.Swap(true) {
+			return
+		}
+		// Another reader fetches, stores and finishes the page.
+		if body, _ := readImage(t)(e.m.PageImage(e.ctx, e.chapter, last)); body != string(png("p1.png")) {
+			t.Errorf("other reader got %q", body)
+		}
+	})
+	body, _ := readImage(t)(e.m.PageImage(e.ctx, e.chapter, last))
+	if body != string(png("p1.png")) {
+		t.Fatalf("page = %q", body)
+	}
+	if n := e.site.hit("p1.png"); n != 1 {
+		t.Fatalf("page fetched %d times, want 1", n)
+	}
+}
+
 func TestEmptyPageListIsRetried(t *testing.T) {
 	e := newImageEnv(t, 2, false)
 	e.site.emptyPages.Store(true)

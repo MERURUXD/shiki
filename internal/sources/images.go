@@ -61,6 +61,7 @@ type fetched struct {
 	contentType string
 	data        []byte
 	at          time.Time
+	cached      bool // nothing fetched: the cache already holds it
 }
 
 type settingsSnap struct {
@@ -259,17 +260,33 @@ func (m *Manager) sourcePage(ctx context.Context, id model.ChapterID, index int)
 		return nil, err
 	}
 	key := m.chapterPageKey(ctx, c, index)
-	if im := m.cached(key); im != nil {
-		m.prefetch(c, index)
-		return im, nil
+	for recheck := true; ; recheck = false {
+		if im := m.cached(key); im != nil {
+			m.prefetch(c, index)
+			return im, nil
+		}
+		if m.afterCacheMiss != nil {
+			m.afterCacheMiss()
+		}
+		// Kept: a reader who left still gets the page from the cache next
+		// time. A call for this page, a prefetch say, may have stored it
+		// and ended since the lookup above; the page is then read from the
+		// cache rather than fetched again. Only once, so a cache entry
+		// that cannot be read does not keep the page from the site.
+		f, err := m.fetches.Do(ctx, key, true, func(ctx context.Context) (fetched, error) {
+			if recheck && m.cache != nil && m.cache.Has(key) {
+				return fetched{cached: true}, nil
+			}
+			return m.fetchPage(ctx, c, index)
+		})
+		if err != nil {
+			return nil, err
+		}
+		if !f.cached {
+			m.prefetch(c, index)
+			return images.FromBytes(f.contentType, f.data, f.at), nil
+		}
 	}
-	// Kept: a reader who left still gets the page from the cache next time.
-	f, err := m.fetches.Do(ctx, key, true, func(ctx context.Context) (fetched, error) { return m.fetchPage(ctx, c, index) })
-	if err != nil {
-		return nil, err
-	}
-	m.prefetch(c, index)
-	return images.FromBytes(f.contentType, f.data, f.at), nil
 }
 
 // fetchPage downloads one page. ctx is the call's context in m.fetches,
@@ -439,7 +456,13 @@ func (m *Manager) prefetch(c model.Chapter, index int) {
 		}
 		started := m.background(func() {
 			defer func() { <-m.prefetchSlots }()
-			if _, err := m.fetches.Do(m.ctx, key, true, func(ctx context.Context) (fetched, error) { return m.fetchPage(ctx, c, j) }); err != nil && m.ctx.Err() == nil {
+			_, err := m.fetches.Do(m.ctx, key, true, func(ctx context.Context) (fetched, error) {
+				if m.cache.Has(key) { // stored by a reader's call that ended since
+					return fetched{cached: true}, nil
+				}
+				return m.fetchPage(ctx, c, j)
+			})
+			if err != nil && m.ctx.Err() == nil {
 				m.log.Debug("prefetch failed", "chapter", c.ID, "page", j, "err", err)
 			}
 		})

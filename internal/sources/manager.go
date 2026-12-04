@@ -94,6 +94,9 @@ type Manager struct {
 	prefHash      map[model.SourceID]string
 	prefGen       map[model.SourceID]uint64
 	prefetchSlots chan struct{}
+	// afterCacheMiss, for tests, runs between a reader's cache lookup and
+	// its fetch.
+	afterCacheMiss func()
 
 	dl            downloads
 	updateSources atomic.Int64
