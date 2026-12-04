@@ -10,22 +10,17 @@ permissions:
   contents: read
 
 jobs:
+  # Pull request titles and bodies are checked in pr-metadata.yml, which also
+  # runs when they are edited.
   commit-messages:
     name: Commit messages
-    if: github.ref_type != 'tag'
+    if: github.event_name == 'push' && github.ref_type != 'tag' && github.event.before != '0000000000000000000000000000000000000000'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-      - name: Check the pull request title and body
-        if: github.event_name == 'pull_request'
-        env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-        run: node .github/scripts/check-commit-messages.cjs --pr
       - name: Check the pushed commits
-        if: github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
         env:
           RANGE: ${{ github.event.before }}..${{ github.sha }}
         run: node .github/scripts/check-commit-messages.cjs "$RANGE"
