@@ -42,7 +42,7 @@ var Version = "dev"
 type Options struct {
 	// DataDir holds the database, image cache and downloads. It is created
 	// if missing, unless an offline restore stopped after moving it aside:
-	// New then fails with a *snapshot.InterruptedRestoreError. The parent directory must allow Shiki to open the lock
+	// New then fails, naming where the previous data went. The parent directory must allow Shiki to open the lock
 	// file .<name>.shiki.lock, which stays in place during offline restore.
 	// If the parent is read-only, provision the lock file with read/write
 	// access for Shiki. Use the same canonical path across processes.

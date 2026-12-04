@@ -240,7 +240,6 @@ func (m *Manager) PageImage(ctx context.Context, id model.ChapterID, index int) 
 	if err != nil {
 		return nil, err
 	}
-	var damaged error
 	if ok {
 		im, err := m.downloadedPage(d, index)
 		if err == nil || errors.Is(err, model.ErrNotFound) {
@@ -248,14 +247,10 @@ func (m *Manager) PageImage(ctx context.Context, id model.ChapterID, index int) 
 		}
 		// A file that cannot be read is left alone: it may be damaged or
 		// only locked for now, and the source can still serve the page.
+		// Its error, which names the file, goes to the log only.
 		m.log.Warn("cannot read downloaded chapter; reading from the source", "chapter", id, "page", index, "err", err)
-		damaged = err
 	}
-	im, err := m.sourcePage(ctx, id, index)
-	if err != nil && damaged != nil {
-		return nil, fmt.Errorf("reading downloaded chapter: %v; from the source: %w", damaged, err)
-	}
-	return im, err
+	return m.sourcePage(ctx, id, index)
 }
 
 func (m *Manager) sourcePage(ctx context.Context, id model.ChapterID, index int) (*images.Image, error) {
