@@ -25,7 +25,8 @@ const localOnly = new RegExp(
 function check(label, message, { requireSubject = true } = {}) {
   const problems = []
   const first = message.split('\n', 1)[0].trim()
-  if (requireSubject && !subject.test(first)) {
+  // Git writes merge and revert subjects itself.
+  if (requireSubject && !subject.test(first) && !/^(Merge |Revert ")/.test(first)) {
     problems.push(`subject "${first}" is not "type(scope): description"`)
   }
   const m = message.match(localOnly)

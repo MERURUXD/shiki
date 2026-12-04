@@ -187,8 +187,10 @@ func TestFileWritesAreAtomic(t *testing.T) {
 				t.Errorf("%s: os.%s writes in place; use fsutil.WriteFileAtomic or os.CreateTemp and os.Rename",
 					fset.Position(call.Pos()), sel.Sel.Name)
 			case "OpenFile":
-				if len(call.Args) > 1 && mentions(call.Args[1], "O_CREATE") && !mentions(call.Args[1], "O_EXCL") {
-					t.Errorf("%s: os.OpenFile with O_CREATE but not O_EXCL can overwrite a file in place",
+				writes := slices.ContainsFunc([]string{"O_WRONLY", "O_RDWR", "O_CREATE", "O_TRUNC", "O_APPEND"},
+					func(flag string) bool { return mentions(call.Args[1], flag) })
+				if len(call.Args) > 1 && writes && !mentions(call.Args[1], "O_EXCL") {
+					t.Errorf("%s: os.OpenFile for writing without O_EXCL changes a file in place",
 						fset.Position(call.Pos()))
 				}
 			}
