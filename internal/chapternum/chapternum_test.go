@@ -163,6 +163,9 @@ func TestParseList(t *testing.T) {
 		{"", []ch{{"Chapter 14 Part 1", 14.1}, {"Chapter 13 Part 1", 13.1}, {"Chapter 12 Part 1", 12.1}}},
 		{"", []ch{{"Chapter 14-1", 14.1}, {"Chapter 13-1", 13.1}, {"Chapter 12-1", 12.1}}},
 		{"", []ch{{"Chapter 14,1", 14.1}, {"Chapter 13,1", 13.1}, {"Chapter 12,1", 12.1}}},
+		// A chapter from two releases is one name, not two.
+		{"", []ch{{"Chapter 14 Part 1", 14.1}, {"Chapter 14 Part 1", 14.1}, {"Chapter 13 Part 1", 13.1}, {"Chapter 12 Part 1", 12.1}}},
+		{"", []ch{{"Group 2 Chapter 386", 2}, {"Group 2 Chapter 386", 2}, {"Group 2 Chapter 385", 2}}},
 		// A literal # is text, not a number's place.
 		{"", []ch{{"1#2", 1}, {"##3", 3}, {"##4", 4}}},
 	} {

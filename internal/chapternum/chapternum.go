@@ -182,13 +182,21 @@ func sharedNumbers(names []string, known func(int) bool) [][][]int {
 	out := make([][][]int, len(names))
 	for _, key := range keys {
 		group := groups[key]
-		if len(group) < 3 {
+		// The same name twice is one chapter from two releases, so it
+		// neither adds to the group nor stops its names reading apart.
+		var distinct []string
+		for _, i := range group {
+			if !slices.Contains(distinct, names[i]) {
+				distinct = append(distinct, names[i])
+			}
+		}
+		if len(distinct) < 3 {
 			continue
 		}
 		// Names that read as different numbers one by one are read right
 		// already; a shared number in them is part of the chapter number,
 		// such as the 1 of "Chapter 14 Part 1" or "Chapter 14-1".
-		if readApart(names, group) {
+		if readApart(distinct) {
 			continue
 		}
 		first := group[0]
@@ -222,12 +230,12 @@ func sharedNumbers(names []string, known func(int) bool) [][][]int {
 	return out
 }
 
-// readApart reports whether the names of group, read one by one, all have
-// a number and no two the same.
-func readApart(names []string, group []int) bool {
+// readApart reports whether names, read one by one, all have a number and
+// no two the same.
+func readApart(names []string) bool {
 	seen := map[float64]bool{}
-	for _, i := range group {
-		n := parseName(names[i])
+	for _, name := range names {
+		n := parseName(name)
 		if n == nil || seen[n.value()] {
 			return false
 		}
