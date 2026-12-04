@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"slices"
 	"testing"
@@ -337,5 +338,93 @@ func TestSyncReportsNews(t *testing.T) {
 	res, err = f.db.SyncChapters(ctx, ms[0].ID, []model.ChapterInfo{{URL: "other/1", Number: 1}})
 	if err != nil || !res.First || res.Added != 1 || res.New != nil || res.LatestBefore != -1 {
 		t.Fatalf("first list = %+v, %v", res, err)
+	}
+}
+
+// TestLateReadDoesNotRewindHistory: a device uploading an older read of a
+// chapter after a newer one keeps the newer time, so history still
+// resumes the chapter read last; a later reread still moves it.
+func TestLateReadDoesNotRewindHistory(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	at := func(h int) time.Time { return time.Date(2026, 3, 1, h, 0, 0, 0, time.UTC) }
+	c1, c2 := f.chapters[0], f.chapters[1]
+	read := func(c model.ChapterID, when time.Time) {
+		t.Helper()
+		if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{c}, StatePatch{Read: ptr(true), ReadAt: when}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	progress := func(c model.ChapterID, page int, when time.Time) {
+		t.Helper()
+		if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{c}, StatePatch{LastPage: &page, ReadAt: when}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	progress(c2, 4, at(1))
+	read(c1, at(2))
+	progress(c2, 30, at(3))
+	progress(c2, 4, at(1)) // the first device's read, arriving late
+	st, _ := f.db.ChapterStates(ctx, f.alice, f.manga)
+	if s := st[c2]; !s.LastReadAt.Equal(at(3)) || s.LastPage != 30 {
+		t.Fatalf("late read rewound chapter 2 to %+v", s)
+	}
+	progress(c1, 9, at(4))
+	if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{c1}, StatePatch{Read: ptr(false), LastPage: ptr(0)}); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = f.db.ChapterStates(ctx, f.alice, f.manga)
+	if s := st[c1]; s.Read || s.LastPage != 0 || !s.LastReadAt.Equal(at(4)) {
+		t.Fatalf("reread then marked unread: %+v", s)
+	}
+}
+
+// TestMovedReadingKeepsLongerSession: one reading session reported on
+// both chapters of a merge or migration counts once, with the longer
+// duration, whichever side had it.
+func TestMovedReadingKeepsLongerSession(t *testing.T) {
+	ctx := context.Background()
+	start := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	moves := map[string]func(db *DB, tx *sql.Tx, uid model.UserID, from, to model.ChapterID) error{
+		"merge": func(_ *DB, tx *sql.Tx, _ model.UserID, from, to model.ChapterID) error {
+			return mergeChapter(ctx, tx, int64(from), int64(to))
+		},
+		"migrate": func(_ *DB, tx *sql.Tx, uid model.UserID, from, to model.ChapterID) error {
+			return copyChapterData(ctx, tx, uid, int64(from), int64(to))
+		},
+	}
+	for name, move := range moves {
+		for _, longerOnFrom := range []bool{true, false} {
+			f := newFixture(t)
+			from, to := f.chapters[0], f.chapters[1]
+			long, short := from, to
+			if !longerOnFrom {
+				long, short = to, from
+			}
+			if _, err := f.db.RecordReading(ctx, f.alice, []ReadSession{
+				{Chapter: long, StartedAt: start, Duration: 9 * time.Minute},
+				{Chapter: short, StartedAt: start, Duration: 2 * time.Minute},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for _, ch := range []model.ChapterID{from, to} {
+				if _, err := f.db.w.ExecContext(ctx, `INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms, imported) VALUES (?, ?, 1, ?, 1)`,
+					f.alice, ch, map[bool]int{true: 600000, false: 60000}[(ch == long)]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := f.db.tx(ctx, func(tx *sql.Tx) error { return move(f.db, tx, f.alice, from, to) }); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			var n, reported, imported int64
+			if err := f.db.r.QueryRowContext(ctx, `SELECT count(*),
+				coalesce(sum(CASE WHEN imported = 0 THEN duration_ms END), 0), coalesce(sum(CASE WHEN imported = 1 THEN duration_ms END), 0)
+				FROM read_event WHERE user_id = ?`, f.alice).Scan(&n, &reported, &imported); err != nil {
+				t.Fatal(err)
+			}
+			if n != 2 || reported != (9*time.Minute).Milliseconds() || imported != 600000 {
+				t.Fatalf("%s, longer on from=%v: %d events, reported %d ms, imported %d ms", name, longerOnFrom, n, reported, imported)
+			}
+		}
 	}
 }
