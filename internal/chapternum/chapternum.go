@@ -74,7 +74,7 @@ func ParseList(mangaTitle string, names []string, given []float64) []float64 {
 	}
 	shared := sharedNumbers(unmarked, known)
 	nums := make([]*num, len(names))
-	volumes := make([]*float64, len(names))
+	volumes := make([]string, len(names))
 	for i, n := range cleaned {
 		if known(i) {
 			nums[i] = &num{base: given[i]}
@@ -131,16 +131,19 @@ func parseName(n string) *num {
 	return nil
 }
 
-func volumeOf(n string) *float64 {
-	m := volume.FindString(n)
-	if m == "" {
-		return nil
+// volumeOf returns the volume and season markers of n as one key, "" for
+// none. All of them count: "Season 1 Vol.2" and "Season 1 Vol.1" are
+// apart. Numbers are compared by value, so "Season 001" is season 1.
+func volumeOf(n string) string {
+	var key []string
+	for _, m := range volume.FindAllString(n, -1) {
+		v, err := strconv.ParseFloat(anyNumber.FindString(m), 64)
+		if err != nil {
+			return ""
+		}
+		key = append(key, strconv.FormatFloat(v, 'f', -1, 64))
 	}
-	v, err := strconv.ParseFloat(anyNumber.FindString(m), 64)
-	if err != nil {
-		return nil
-	}
-	return &v
+	return strings.Join(key, "/")
 }
 
 // removeRanges blanks out ranges of n, which do not overlap.
@@ -253,22 +256,22 @@ func readApart(names []string) bool {
 //     100.5): newer chapters without a number may be announcements
 //   - before the oldest chapter, only a prologue, which gets 0, and volume
 //     0 when the chapter after it has a volume
-func fill(names []string, nums []*num, volumes []*float64) {
+func fill(names []string, nums []*num, volumes []string) {
 	numbered := func(i int) *num {
 		if i < 0 || i >= len(nums) || nums[i] == nil || nums[i].base < 0 {
 			return nil
 		}
 		return nums[i]
 	}
-	volumeAt := func(i int) *float64 {
+	volumeAt := func(i int) string {
 		if i < 0 || i >= len(volumes) {
-			return nil
+			return ""
 		}
 		return volumes[i]
 	}
-	withinVolume := func(first, last int, v *float64) bool {
+	withinVolume := func(first, last int, v string) bool {
 		for i := first; i <= last; i++ {
-			if volumes[i] != nil && !sameVolume(volumes[i], v) {
+			if volumes[i] != "" && volumes[i] != v {
 				return false
 			}
 		}
@@ -282,43 +285,62 @@ func fill(names []string, nums []*num, volumes []*float64) {
 		for last+1 < len(nums) && nums[last+1] == nil {
 			last++
 		}
-		count := last - first + 1
+		// The same name twice in a run is one chapter from two releases:
+		// it takes one number, not two.
+		var distinct []string
+		slot := make([]int, last-first+1)
+		for i := first; i <= last; i++ {
+			k := slices.Index(distinct, names[i])
+			if k < 0 {
+				k = len(distinct)
+				distinct = append(distinct, names[i])
+			}
+			slot[i-first] = k
+		}
+		count := len(distinct)
+		set := func(values []float64) { // newest first, one per distinct name
+			for i := first; i <= last; i++ {
+				nums[i] = &num{base: values[slot[i-first]]}
+			}
+		}
 		newer, older := numbered(first-1), numbered(last+1)
 		olderVolume := volumeAt(last + 1)
 		bonuses := 0
-		for i := first; i <= last; i++ {
-			if bonus.MatchString(names[i]) {
+		for _, n := range distinct {
+			if bonus.MatchString(n) {
 				bonuses++
 			}
 		}
 		switch {
 		case newer != nil && older != nil:
 			// Out of order chapters tell nothing about the ones between.
-			if newer.value() <= older.value() || !sameVolume(volumes[first-1], olderVolume) || !withinVolume(first, last, olderVolume) {
+			if newer.value() <= older.value() || volumes[first-1] != olderVolume || !withinVolume(first, last, olderVolume) {
 				break
 			}
 			whole := newer.letter == 0 && older.letter == 0 && isWhole(newer.base) && isWhole(older.base)
 			// Bonus chapters are not missing chapters even when they fit.
 			if bonuses == 0 && whole && newer.base-older.base-1 == float64(count) {
-				for i := first; i <= last; i++ {
-					nums[i] = &num{base: older.base + float64(last+1-i)}
+				values := make([]float64, count)
+				for k := range values {
+					values[k] = older.base + float64(count-k)
 				}
+				set(values)
 				break
 			}
 			// Never past the next whole number, which may be a chapter to come.
 			// Bounds count sub-chapter letters: 10i is 10.9.
-			fillBetween(nums, first, last, older.value(), min(newer.value(), math.Floor(older.value())+1))
+			set(between(count, older.value(), min(newer.value(), math.Floor(older.value())+1)))
 		case older != nil:
 			if bonuses == count && withinVolume(first, last, olderVolume) {
-				fillBetween(nums, first, last, older.value(), math.Floor(older.value())+1)
+				set(between(count, older.value(), math.Floor(older.value())+1))
 			}
 		case newer != nil && newer.base > 0:
 			// When the first chapter is already 0, that is the prologue.
 			for i := first; i <= last; i++ {
 				if prologue.MatchString(names[i]) {
 					nums[i] = &num{base: 0}
-					if volumes[i] == nil && volumes[first-1] != nil {
-						volumes[i] = new(0.0)
+					if volumes[i] == "" && volumes[first-1] != "" {
+						volumes[i] = "0"
 					}
 				}
 			}
@@ -327,15 +349,12 @@ func fill(names []string, nums []*num, volumes []*float64) {
 	}
 }
 
-func sameVolume(a, b *float64) bool { return (a == nil) == (b == nil) && (a == nil || *a == *b) }
-
 func isWhole(v float64) bool { return v == math.Trunc(v) }
 
-// fillBetween numbers nums[first..last] between lower and upper, the
-// least recent lowest: .5, .6 and so on after the whole number (10, ?, ?,
-// 11 gives 10.5, 10.6), or evenly spread when those do not fit.
-func fillBetween(nums []*num, first, last int, lower, upper float64) {
-	count := last - first + 1
+// between returns count numbers between lower and upper, newest first and
+// the least recent lowest: .5, .6 and so on after the whole number (10,
+// ?, ?, 11 gives 10.6, 10.5), or evenly spread when those do not fit.
+func between(count int, lower, upper float64) []float64 {
 	var tenths []float64
 	for d := 5; d <= 9; d++ {
 		// Rounded: tenths are not exact doubles.
@@ -344,10 +363,9 @@ func fillBetween(nums []*num, first, last int, lower, upper float64) {
 		}
 	}
 	if len(tenths) >= count {
-		for k := range count {
-			nums[last-k] = &num{base: tenths[k]}
-		}
-		return
+		values := tenths[:count]
+		slices.Reverse(values)
+		return values
 	}
 	step := (upper - lower) / float64(count+1)
 	values := make([]float64, count)
@@ -367,9 +385,7 @@ func fillBetween(nums []*num, first, last int, lower, upper float64) {
 		}
 		prev = rounded[k]
 	}
-	for k, v := range rounded {
-		nums[first+k] = &num{base: v}
-	}
+	return rounded
 }
 
 // num is a recognized chapter number with the letter of a sub-chapter,

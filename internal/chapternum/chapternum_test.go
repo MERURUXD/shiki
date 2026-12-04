@@ -143,6 +143,9 @@ func TestParseList(t *testing.T) {
 		{"", []ch{{"Vol.2 Extra", 10.5}, {"Vol.2 Ch.10", 10}}},
 		{"", []ch{{"Vol.3 Extra", -1}, {"Vol.2 Ch.10", 10}}},
 		{"", []ch{{"第2卷 番外", -1}, {"第1卷 第10话", 10}}},
+		// Every marker counts, not only the first.
+		{"", []ch{{"Season 1 Vol.2 Chapter 3", 3}, {"Rain", -1}, {"Season 1 Vol.1 Chapter 1", 1}}},
+		{"", []ch{{"Season 001 Ch.3", 3}, {"Rain", 2}, {"Season 1 Ch.1", 1}}},
 		// A spaced short tag is no volume, as in Mihon: the s of "Mob's 100"
 		// would be one too. So these seasons do not keep Rain unnumbered.
 		{"", []ch{{"S 2 Chapter 3", 3}, {"Rain", 2}, {"S 1 Chapter 1", 1}}},
@@ -166,6 +169,9 @@ func TestParseList(t *testing.T) {
 		// A chapter from two releases is one name, not two.
 		{"", []ch{{"Chapter 14 Part 1", 14.1}, {"Chapter 14 Part 1", 14.1}, {"Chapter 13 Part 1", 13.1}, {"Chapter 12 Part 1", 12.1}}},
 		{"", []ch{{"Group 2 Chapter 386", 2}, {"Group 2 Chapter 386", 2}, {"Group 2 Chapter 385", 2}}},
+		{"", []ch{{"Chapter 4", 4}, {"Rain", 3}, {"Rain", 3}, {"Chapter 2", 2}}},
+		{"", []ch{{"Chapter 11", 11}, {"Rain", 10.6}, {"Snow", 10.5}, {"Snow", 10.5}, {"Chapter 10", 10}}},
+		{"", []ch{{"Afterword", 100.5}, {"Afterword", 100.5}, {"Chapter 100", 100}}},
 		// A literal # is text, not a number's place.
 		{"", []ch{{"1#2", 1}, {"##3", 3}, {"##4", 4}}},
 	} {
