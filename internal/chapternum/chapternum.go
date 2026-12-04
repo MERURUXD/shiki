@@ -19,8 +19,11 @@ import (
 const number = `([0-9]+)(\.[0-9]+)?(\.?[a-z]+)?`
 
 var (
-	basic  = regexp.MustCompile(`ch\. *` + number)
-	plain  = regexp.MustCompile(number)
+	basic = regexp.MustCompile(`ch\. *` + number)
+	plain = regexp.MustCompile(number)
+	// A volume or season. As in Mihon, the short forms only count right
+	// before the number: a spaced "s 2" is too often the end of a word, as
+	// in "Mob's 100", so it bounds no filling.
 	volume = regexp.MustCompile(`\b(?:(?:vol(?:ume)?|season)[^a-z0-9]? *|[vs]\.?)[0-9]+(?:\.[0-9]+)?\b` +
 		`|第? *[0-9]+(?:\.[0-9]+)? *[卷季]`)
 	part = regexp.MustCompile(`\bpart\.? *([0-9]+|i{1,3}|iv|vi{0,3}|ix|x)\b`)

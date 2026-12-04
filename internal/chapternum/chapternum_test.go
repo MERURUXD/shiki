@@ -143,6 +143,10 @@ func TestParseList(t *testing.T) {
 		{"", []ch{{"Vol.2 Extra", 10.5}, {"Vol.2 Ch.10", 10}}},
 		{"", []ch{{"Vol.3 Extra", -1}, {"Vol.2 Ch.10", 10}}},
 		{"", []ch{{"第2卷 番外", -1}, {"第1卷 第10话", 10}}},
+		// A spaced short tag is no volume, as in Mihon: the s of "Mob's 100"
+		// would be one too. So these seasons do not keep Rain unnumbered.
+		{"", []ch{{"S 2 Chapter 3", 3}, {"Rain", 2}, {"S 1 Chapter 1", 1}}},
+		{"", []ch{{"Mob's 100", 100}, {"Mob's 99", 99}, {"Mob's 98", 98}}},
 		// Out of order chapters tell nothing.
 		{"", []ch{{"Chapter 2", 2}, {"Rain", -1}, {"Chapter 5", 5}}},
 		// Sub-chapter letters count in the bounds: 10i is 10.9.
