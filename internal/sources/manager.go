@@ -803,15 +803,18 @@ func (m *Manager) refresh(ctx context.Context, manga model.Manga) (res store.Syn
 	if title == "" {
 		title = manga.Title
 	}
+	names, given := make([]string, len(chs)), make([]float64, len(chs))
+	for i, c := range chs {
+		names[i], given[i] = c.Name, -1
+		if c.Number != nil && *c.Number >= 0 {
+			given[i] = *c.Number
+		}
+	}
+	// Sources list newest first, as ParseList wants.
+	numbers := chapternum.ParseList(title, names, given)
 	list := make([]model.ChapterInfo, len(chs))
 	for i, c := range chs {
-		n := -1.0
-		if c.Number != nil && *c.Number >= 0 {
-			n = *c.Number
-		} else {
-			n = chapternum.Parse(title, c.Name)
-		}
-		list[i] = model.ChapterInfo{URL: c.URL, Name: c.Name, Scanlator: c.Scanlator, Number: n, SourceOrder: i, UploadedAt: c.UploadedAt}
+		list[i] = model.ChapterInfo{URL: c.URL, Name: c.Name, Scanlator: c.Scanlator, Number: numbers[i], SourceOrder: i, UploadedAt: c.UploadedAt}
 	}
 	res, err = m.cfg.DB.SyncChapters(ctx, manga.ID, list)
 	return res, true, err
