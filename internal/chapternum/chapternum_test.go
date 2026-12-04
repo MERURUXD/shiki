@@ -1,6 +1,10 @@
 package chapternum
 
-import "testing"
+import (
+	"fmt"
+	"slices"
+	"testing"
+)
 
 func TestParse(t *testing.T) {
 	for _, tc := range []struct {
@@ -32,6 +36,8 @@ func TestParse(t *testing.T) {
 		{"Mokushiroku Alice", "Mokushiroku Alice Vol.1 Ch.4.extra: Misrepresentation", 4.99},
 		{"Mokushiroku Alice", "Mokushiroku Alice Vol.3", -1},
 		{"Mokushiroku Alice", "Vol.3 12", 12},
+		{"", "Chapter 12.0 Part 3", 12}, // a written decimal keeps its letter out
+		{"", "Chapter 1.5 Part II", 1.5},
 		{"Bleach", "Bleach 567 Down With Snowwhite", 567},
 		{"Bleach", "Bleach 567.4 Down With Snowwhite", 567.4},
 		{"Bleach", "Bleach 567.b Down With Snowwhite", 567.2},
@@ -187,5 +193,37 @@ func TestParseListFillsStrictlyBetween(t *testing.T) {
 	got := ParseList("", []string{"Chapter 11", "Extra", "Bonus", "Chapter 10.999"}, nil)
 	if !(got[0] > got[1] && got[1] > got[2] && got[2] > got[3]) || got[0] != 11 || got[3] != 10.999 {
 		t.Fatalf("got %v", got)
+	}
+}
+
+// TestParseListKeepsNamesThatReadApart: the whole list only fills in what
+// single names leave open. Names that each read as a different number
+// read the same in a list, whatever they share.
+func TestParseListKeepsNamesThatReadApart(t *testing.T) {
+	prefixes := []string{"", "Chapter ", "Ch.", "Ch. ", "ch", "Vol.2 Ch.", "第", "Episode ", "#", "Vol.1 ", "Group 2 Chapter ", "第3卷 第"}
+	forms := []string{"%d", "%d.0", "%d.5", "%da", "%d.extra", "%d-1", "%d,5", "0%d"}
+	suffixes := []string{"", "话", " Part 3", " Part II", ": Title 5", " v2", " (2)", " - Part 1"}
+	for _, p := range prefixes {
+		for _, f := range forms {
+			for _, s := range suffixes {
+				var names []string
+				for _, n := range []int{14, 13, 12} {
+					names = append(names, p+fmt.Sprintf(f, n)+s)
+				}
+				var single []float64
+				seen := map[float64]bool{}
+				for _, n := range names {
+					v := Parse("Title", n)
+					single = append(single, v)
+					seen[v] = true
+				}
+				if len(seen) != len(names) || seen[-1] {
+					continue // not read apart: the list may change them
+				}
+				if got := ParseList("Title", names, nil); !slices.Equal(got, single) {
+					t.Errorf("%q: list %v, one by one %v", names, got, single)
+				}
+			}
+		}
 	}
 }

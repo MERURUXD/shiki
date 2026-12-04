@@ -367,12 +367,15 @@ func fillBetween(nums []*num, first, last int, lower, upper float64) {
 type num struct {
 	base   float64
 	letter byte
+	// written says the number was written with a decimal or a suffix
+	// ("12.0", "12.extra"): its letter then does not count, as in Mihon.
+	written bool
 }
 
 // value is the number as a float. A letter counts in tenths, "19a" being
-// 19.1, but only on a whole number and only up to "i".
+// 19.1, but only on a number written whole and only up to "i".
 func (n *num) value() float64 {
-	if n.letter < 'a' || n.letter > 'i' || !isWhole(n.base) {
+	if n.letter < 'a' || n.letter > 'i' || n.written || !isWhole(n.base) {
 		return n.base
 	}
 	v, err := strconv.ParseFloat(strconv.FormatFloat(n.base, 'f', -1, 64)+"."+string('1'+n.letter-'a'), 64)
@@ -442,5 +445,5 @@ func (r *recognized) num() *num {
 	if err != nil {
 		return nil
 	}
-	return &num{base: v, letter: r.letter}
+	return &num{base: v, letter: r.letter, written: r.decimal != "" || r.suffix != ""}
 }
