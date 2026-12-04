@@ -16,6 +16,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/MERURUXD/shiki/internal/fsutil"
 )
 
 const output = "THIRD_PARTY_LICENSES.txt"
@@ -46,7 +48,7 @@ func main() {
 		}
 		return
 	}
-	if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+	if err := fsutil.WriteFileAtomic(path, []byte(text), 0o644); err != nil {
 		fail(err)
 	}
 }

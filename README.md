@@ -27,10 +27,12 @@ Shiki validates the archive before replacing the directory and moves any previou
 ## Verify a checkout
 
 ```sh
-go vet ./...
-go test ./...
-(cd sdk && go vet ./... && go test ./...)
+go run ./internal/tools/check
 ```
+
+It runs what CI runs for the server module and the `sdk` module: `gofmt`, `go vet` (for `sdk` also on the `wasip1` target) and the tests. Pass `-race` after concurrency changes; the race detector needs cgo and a C compiler.
+
+The tests also hold repository rules: committed migrations are pinned by hash in `internal/store/testdata/migrations.sum` and never edited, every table is `STRICT` and keeps shared catalog data apart from per-user data, files are replaced atomically, and `cmd/shiki`, `api`, `client` and `sdk` keep to their allowed imports.
 
 Plugin integration tests use the installed Go toolchain to build fixture modules for WASI. The server module's `go.mod` declares the required toolchain version.
 

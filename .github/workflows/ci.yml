@@ -10,6 +10,21 @@ permissions:
   contents: read
 
 jobs:
+  # Pull request titles and bodies are checked in pr-metadata.yml, which also
+  # runs when they are edited.
+  commit-messages:
+    name: Commit messages
+    if: github.event_name == 'push' && github.ref_type != 'tag' && github.event.before != '0000000000000000000000000000000000000000'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Check the pushed commits
+        env:
+          RANGE: ${{ github.event.before }}..${{ github.sha }}
+        run: node .github/scripts/check-commit-messages.cjs "$RANGE"
+
   test-and-build:
     name: Test and build (${{ matrix.platform }})
     strategy:
@@ -34,25 +49,8 @@ jobs:
           cache-dependency-path: |
             go.sum
             sdk/go.mod
-      - name: Check Go formatting
-        shell: bash
-        run: |
-          unformatted=$(gofmt -l .)
-          if [[ -n "$unformatted" ]]; then
-            printf '%s\n' "$unformatted"
-            exit 1
-          fi
-      - name: Check server module
-        shell: bash
-        run: |
-          go vet ./...
-          go test -count=1 ./...
-      - name: Check SDK module
-        shell: bash
-        working-directory: sdk
-        run: |
-          go vet ./...
-          go test -count=1 ./...
+      - name: Check both modules
+        run: go run ./internal/tools/check -count=1
       - name: Build and verify the versioned binary
         shell: bash
         env:
