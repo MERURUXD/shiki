@@ -91,6 +91,8 @@ type Manager struct {
 	listMu        sync.Mutex
 	listSeq       atomic.Uint64
 	lists         map[model.ChapterID]pageList
+	prefHash      map[model.SourceID]string
+	prefGen       map[model.SourceID]uint64
 	prefetchSlots chan struct{}
 
 	dl            downloads
@@ -133,7 +135,7 @@ func New(cfg Config) (*Manager, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{cfg: cfg, log: cfg.Log, loaded: map[string]*plugin.Plugin{},
 		ctx: ctx, cancel: cancel, cache: cfg.Images, images: cfg.Runtime.ImageClient(),
-		lists: map[model.ChapterID]pageList{}, prefetchSlots: make(chan struct{}, 4), updating: map[model.SourceID]chan struct{}{},
+		lists: map[model.ChapterID]pageList{}, prefHash: map[model.SourceID]string{}, prefGen: map[model.SourceID]uint64{}, prefetchSlots: make(chan struct{}, 4), updating: map[model.SourceID]chan struct{}{},
 		dl: downloads{dir: cfg.Downloads, wake: make(chan struct{}, 1), unremoved: map[string]int64{},
 			running: map[model.ChapterID]context.CancelFunc{}, progress: map[model.ChapterID][2]int{}}}
 	m.fetches.Go, m.listFlight.Go = m.background, m.background
@@ -831,21 +833,21 @@ func (m *Manager) downloadNew(ctx context.Context, manga model.MangaID, res stor
 
 // Pages asks the source for a chapter's pages. They are not stored: image
 // URLs of many sites expire.
-func (m *Manager) sourcePages(ctx context.Context, c model.Chapter) ([]plugin.Page, plugin.SourceInfo, error) {
+func (m *Manager) sourcePages(ctx context.Context, c model.Chapter) ([]plugin.Page, plugin.SourceInfo, model.SourceID, error) {
 	manga, err := m.cfg.DB.Manga(ctx, c.MangaID)
 	if err != nil {
-		return nil, plugin.SourceInfo{}, err
+		return nil, plugin.SourceInfo{}, 0, err
 	}
 	src, p, info, err := m.source(ctx, manga.SourceID)
 	if err != nil {
-		return nil, plugin.SourceInfo{}, err
+		return nil, plugin.SourceInfo{}, 0, err
 	}
 	prefs, err := m.cfg.DB.SourceSettings(ctx, src.ID)
 	if err != nil {
-		return nil, plugin.SourceInfo{}, err
+		return nil, plugin.SourceInfo{}, 0, err
 	}
 	pages, err := p.Pages(ctx, src.Key, prefs, c.URL)
-	return pages, info, err
+	return pages, info, src.ID, err
 }
 
 // Setting is one preference of a source as an admin sees it. Secret values
@@ -883,7 +885,7 @@ func (m *Manager) Settings(ctx context.Context, id model.SourceID) ([]Setting, e
 // SetSettings changes preference values: a nil value resets a key to its
 // default. Keys not mentioned keep their values.
 func (m *Manager) SetSettings(ctx context.Context, id model.SourceID, patch map[string]*string) error {
-	return m.cfg.DB.PatchSourceSettings(ctx, id, patch, func(src model.Source, rec store.PluginRecord) error {
+	err := m.cfg.DB.PatchSourceSettings(ctx, id, patch, func(src model.Source, rec store.PluginRecord) error {
 		info, err := declaredSource(src, rec)
 		if err != nil {
 			return err
@@ -899,6 +901,22 @@ func (m *Manager) SetSettings(ctx context.Context, id model.SourceID, patch map[
 		}
 		return nil
 	})
+	if err == nil {
+		m.invalidatePageLists(id)
+	}
+	return err
+}
+
+func (m *Manager) invalidatePageLists(sourceID model.SourceID) {
+	m.listMu.Lock()
+	for k, l := range m.lists {
+		if l.snap.sourceID == sourceID {
+			delete(m.lists, k)
+		}
+	}
+	delete(m.prefHash, sourceID)
+	m.prefGen[sourceID]++
+	m.listMu.Unlock()
 }
 
 // Login logs a source in to its site with the values of its login form and

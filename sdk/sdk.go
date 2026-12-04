@@ -211,10 +211,20 @@ type Chapter struct {
 // Num returns a pointer for Chapter.Number.
 func Num(n float64) *float64 { return &n }
 
-// Page is one image of a chapter. Headers are sent when Shiki fetches it.
+// Page is one page of a chapter: either an image URL (with optional Headers
+// sent when Shiki fetches it) or a TextPage that Shiki renders into an image.
+// Set exactly one of URL and Text.
 type Page struct {
-	URL     string            `json:"url"`
+	URL     string            `json:"url,omitempty"`
 	Headers map[string]string `json:"headers,omitempty"`
+	Text    *TextPage         `json:"text,omitempty"`
+}
+
+// TextPage is a page of text, such as chapter comments, which Shiki renders
+// into an image.
+type TextPage struct {
+	Title string   `json:"title,omitempty"`
+	Lines []string `json:"lines"`
 }
 
 // ErrUnsupported reports a listing the source does not offer.

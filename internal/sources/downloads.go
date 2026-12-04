@@ -666,7 +666,7 @@ func (m *Manager) writeChapter(ctx context.Context, id model.ChapterID) (file st
 // fetches it without filling the cache: a long queue would otherwise evict
 // what readers are using.
 func (m *Manager) downloadPage(ctx context.Context, c model.Chapter, index int) (fetched, error) {
-	key := pageKey(c, index)
+	key := m.chapterPageKey(ctx, c, index)
 	if im := m.cached(key); im != nil {
 		defer im.Close()
 		data, err := io.ReadAll(im.Body)

@@ -2,6 +2,8 @@ package sources
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +11,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -60,7 +63,14 @@ type fetched struct {
 	at          time.Time
 }
 
+type settingsSnap struct {
+	sourceID model.SourceID
+	gen      uint64
+	hash     string
+}
+
 type pageList struct {
+	snap  settingsSnap  // source settings generation and fingerprint when fetched
 	url   string        // the chapter URL the list is for
 	pages []plugin.Page // headers already merged with the source's
 	at    time.Time
@@ -152,10 +162,56 @@ func (m *Manager) store(key string, f fetched) {
 	}
 }
 
-// pageKey names a cached page by chapter id and URL: SQLite may hand the
-// id of a deleted chapter to a new one, which must not see the old pages.
-func pageKey(c model.Chapter, index int) string {
-	return fmt.Sprintf("page/%d/%s/%d", c.ID, c.URL, index)
+// pageKey names a cached page by chapter id, URL, source settings fingerprint
+// and index: SQLite may hand the id of a deleted chapter to a new one, and
+// changing source settings (such as toggling comment pages) must not serve
+// stale cached images.
+func pageKey(c model.Chapter, prefHash string, index int) string {
+	return fmt.Sprintf("page/%d/%s/%s/%d", c.ID, c.URL, prefHash, index)
+}
+
+func (m *Manager) settingsSnap(ctx context.Context, sourceID model.SourceID) settingsSnap {
+	for {
+		m.listMu.Lock()
+		gen := m.prefGen[sourceID]
+		h, ok := m.prefHash[sourceID]
+		m.listMu.Unlock()
+		if ok {
+			return settingsSnap{sourceID: sourceID, gen: gen, hash: h}
+		}
+		prefs, err := m.cfg.DB.SourceSettings(ctx, sourceID)
+		if err != nil {
+			return settingsSnap{sourceID: sourceID, gen: gen, hash: "0"}
+		}
+		if len(prefs) == 0 {
+			h = "0"
+		} else {
+			keys := slices.Sorted(maps.Keys(prefs))
+			sum := sha256.New()
+			for _, k := range keys {
+				sum.Write([]byte(k))
+				sum.Write([]byte{0})
+				sum.Write([]byte(prefs[k]))
+				sum.Write([]byte{0})
+			}
+			h = hex.EncodeToString(sum.Sum(nil)[:8])
+		}
+		m.listMu.Lock()
+		if m.prefGen[sourceID] == gen {
+			m.prefHash[sourceID] = h
+			m.listMu.Unlock()
+			return settingsSnap{sourceID: sourceID, gen: gen, hash: h}
+		}
+		m.listMu.Unlock()
+	}
+}
+
+func (m *Manager) chapterPageKey(ctx context.Context, c model.Chapter, index int) string {
+	mg, err := m.cfg.DB.Manga(ctx, c.MangaID)
+	if err != nil {
+		return pageKey(c, "0", index)
+	}
+	return pageKey(c, m.settingsSnap(ctx, mg.SourceID).hash, index)
 }
 
 // PageCount returns how many pages a chapter has, from its download or
@@ -188,7 +244,7 @@ func (m *Manager) PageImage(ctx context.Context, id model.ChapterID, index int) 
 	if err != nil {
 		return nil, err
 	}
-	key := pageKey(c, index)
+	key := m.chapterPageKey(ctx, c, index)
 	if im := m.cached(key); im != nil {
 		m.prefetch(c, index)
 		return im, nil
@@ -219,11 +275,26 @@ func (m *Manager) fetchPage(ctx context.Context, c model.Chapter, index int) (fe
 		if index >= len(list.pages) {
 			return fetched{}, fmt.Errorf("%w: chapter %d has %d pages", model.ErrNotFound, c.ID, len(list.pages))
 		}
+		// Bind the cache key to the settings snapshot that produced list,
+		// so a concurrent SetSettings cannot store one generation's page
+		// under another generation's fingerprint.
+		storeKey := pageKey(c, list.snap.hash, index)
 		pg := list.pages[index]
+		if pg.Text != nil {
+			data, err := images.RenderTextPage(pg.Text.Title, pg.Text.Lines)
+			if err != nil {
+				return fetched{}, err
+			}
+			f := fetched{contentType: "image/png", data: data, at: time.Now()}
+			if images.Kept(ctx) && m.settingsCurrent(list.snap.sourceID, list.snap.gen) {
+				m.store(storeKey, f)
+			}
+			return f, nil
+		}
 		f, err := m.fetchImage(ctx, what, pg.URL, pg.Headers)
 		if err == nil {
-			if images.Kept(ctx) {
-				m.store(pageKey(c, index), f)
+			if images.Kept(ctx) && m.settingsCurrent(list.snap.sourceID, list.snap.gen) {
+				m.store(storeKey, f)
 			}
 			return f, nil
 		}
@@ -238,23 +309,33 @@ func (m *Manager) fetchPage(ctx context.Context, c model.Chapter, index int) (fe
 	}
 }
 
+func (m *Manager) settingsCurrent(sourceID model.SourceID, gen uint64) bool {
+	m.listMu.Lock()
+	defer m.listMu.Unlock()
+	return m.prefGen[sourceID] == gen
+}
+
 // pageList returns the chapter's pages, reusing a recent list unless
 // fresh is set, and records the page count. The fetch is shared (see
 // images.Flight for keep), so one caller giving up does not fail the
 // others.
 func (m *Manager) pageList(ctx context.Context, c model.Chapter, fresh, keep bool) (pageList, error) {
-	if !fresh {
-		m.listMu.Lock()
-		l, ok := m.lists[c.ID]
-		m.listMu.Unlock()
-		if ok && l.url == c.URL && time.Since(l.at) < pageListTTL {
-			return l, nil
-		}
+	mg, err := m.cfg.DB.Manga(ctx, c.MangaID)
+	if err != nil {
+		return pageList{}, err
 	}
-	return m.listFlight.Do(ctx, fmt.Sprintf("%d/%s", c.ID, c.URL), keep, func(ctx context.Context) (pageList, error) {
+	snap := m.settingsSnap(ctx, mg.SourceID)
+	m.listMu.Lock()
+	l, ok := m.lists[c.ID]
+	m.listMu.Unlock()
+	if !fresh && ok && l.url == c.URL && l.snap == snap && time.Since(l.at) < pageListTTL {
+		return l, nil
+	}
+	flightKey := fmt.Sprintf("%d/%s/%d", c.ID, c.URL, snap.gen)
+	return m.listFlight.Do(ctx, flightKey, keep, func(ctx context.Context) (pageList, error) {
 		ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 		defer cancel()
-		pages, info, err := m.sourcePages(ctx, c)
+		pages, info, sourceID, err := m.sourcePages(ctx, c)
 		if err != nil {
 			return pageList{}, err
 		}
@@ -262,6 +343,9 @@ func (m *Manager) pageList(ctx context.Context, c model.Chapter, fresh, keep boo
 			return pageList{}, fmt.Errorf("%w: the source lists no pages for chapter %d", model.ErrUnavailable, c.ID)
 		}
 		for i := range pages {
+			if pages[i].Text != nil {
+				continue
+			}
 			h := maps.Clone(info.ImageHeaders)
 			if h == nil {
 				h = map[string]string{}
@@ -269,23 +353,32 @@ func (m *Manager) pageList(ctx context.Context, c model.Chapter, fresh, keep boo
 			maps.Copy(h, pages[i].Headers)
 			pages[i].Headers = h
 		}
-		l := pageList{url: c.URL, pages: pages, at: time.Now(), seq: m.listSeq.Add(1)}
+		listSnap := snap
+		if sourceID != snap.sourceID {
+			listSnap = m.settingsSnap(ctx, sourceID)
+		}
+		l := pageList{snap: listSnap, url: c.URL, pages: pages, at: time.Now(), seq: m.listSeq.Add(1)}
 		m.listMu.Lock()
-		var oldest model.ChapterID
-		for k, old := range m.lists {
-			if time.Since(old.at) >= pageListTTL {
-				delete(m.lists, k)
-			} else if oldest == 0 || old.at.Before(m.lists[oldest].at) {
-				oldest = k
+		stale := m.prefGen[listSnap.sourceID] != listSnap.gen
+		if !stale {
+			var oldest model.ChapterID
+			for k, old := range m.lists {
+				if time.Since(old.at) >= pageListTTL {
+					delete(m.lists, k)
+				} else if oldest == 0 || old.at.Before(m.lists[oldest].at) {
+					oldest = k
+				}
 			}
+			if _, ok := m.lists[c.ID]; !ok && len(m.lists) >= maxPageLists {
+				delete(m.lists, oldest)
+			}
+			m.lists[c.ID] = l
 		}
-		if _, ok := m.lists[c.ID]; !ok && len(m.lists) >= maxPageLists {
-			delete(m.lists, oldest)
-		}
-		m.lists[c.ID] = l
 		m.listMu.Unlock()
-		if err := m.cfg.DB.SetChapterPageCount(ctx, c.ID, len(pages)); err != nil {
-			m.log.Warn("recording page count failed", "chapter", c.ID, "err", err)
+		if !stale {
+			if err := m.cfg.DB.SetChapterPageCount(ctx, c.ID, len(pages)); err != nil {
+				m.log.Warn("recording page count failed", "chapter", c.ID, "err", err)
+			}
 		}
 		return l, nil
 	})
@@ -319,8 +412,9 @@ func (m *Manager) prefetch(c model.Chapter, index int) {
 	if !ok || l.url != c.URL {
 		return
 	}
+	prefHash := l.snap.hash
 	for j := index + 1; j <= index+prefetchAhead && j < len(l.pages); j++ {
-		key := pageKey(c, j)
+		key := pageKey(c, prefHash, j)
 		if m.cache.Has(key) {
 			continue
 		}

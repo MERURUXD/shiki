@@ -1,9 +1,11 @@
 package sources_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	stdpng "image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -27,16 +29,20 @@ func png(name string) []byte { return []byte("\x89PNG\r\n\x1a\n" + name) }
 // imageSite fakes a site whose page URLs carry a generation that expires
 // when gen moves on, like signed CDN links.
 type imageSite struct {
-	gen        atomic.Int32
-	lists      atomic.Int32
-	mu         sync.Mutex
-	hits       map[string]int
-	headers    map[string]http.Header
-	pages      int
-	chapters   atomic.Int32 // listed as c1, c2, …
-	detail     atomic.Pointer[string]
-	emptyPages atomic.Bool
-	imageType  atomic.Pointer[string]
+	gen         atomic.Int32
+	lists       atomic.Int32
+	mu          sync.Mutex
+	hits        map[string]int
+	headers     map[string]http.Header
+	pages       int
+	chapters    atomic.Int32 // listed as c1, c2, …
+	detail      atomic.Pointer[string]
+	emptyPages  atomic.Bool
+	comments    atomic.Bool
+	gateChapter atomic.Bool
+	chapEntered chan struct{}
+	chapRelease chan struct{}
+	imageType   atomic.Pointer[string]
 	// slowDetail makes details take a while and records the most
 	// requests for them in flight at once.
 	slowDetail         atomic.Bool
@@ -77,6 +83,10 @@ func (s *imageSite) handler() http.Handler {
 	})
 	mux.HandleFunc("GET api.fiction.test/chapter/{id}", func(w http.ResponseWriter, r *http.Request) {
 		s.lists.Add(1)
+		if s.gateChapter.CompareAndSwap(true, false) {
+			close(s.chapEntered)
+			<-s.chapRelease
+		}
 		if s.emptyPages.Load() {
 			fmt.Fprint(w, `{"images":[]}`)
 			return
@@ -84,6 +94,10 @@ func (s *imageSite) handler() http.Handler {
 		var urls []string
 		for i := range s.pages {
 			urls = append(urls, fmt.Sprintf(`"https://img.fiction.test/p%d.png?gen=%d"`, i, s.gen.Load()))
+		}
+		if s.comments.Load() {
+			fmt.Fprintf(w, `{"images":[%s],"comments":["第一条吐槽","第二条吐槽"]}`, strings.Join(urls, ","))
+			return
 		}
 		fmt.Fprintf(w, `{"images":[%s]}`, strings.Join(urls, ","))
 	})
@@ -367,5 +381,90 @@ func TestImageDialGuard(t *testing.T) {
 	}
 	if _, err := m.Cover(ctx, ms[0].ID); err == nil || reached.Load() {
 		t.Fatalf("loopback cover fetched: %v, reached %v", err, reached.Load())
+	}
+}
+
+func TestTextPageRenderedAndSettingsInvalidatePageList(t *testing.T) {
+	e := newImageEnv(t, 1, true)
+	e.site.comments.Store(true)
+
+	// Page 0 is the normal image; page 1 is the rendered comment text page.
+	im, err := e.m.PageImage(e.ctx, e.chapter, 1)
+	if err != nil {
+		t.Fatalf("PageImage(text page): %v", err)
+	}
+	defer im.Close()
+	if im.ContentType != "image/png" {
+		t.Fatalf("content type = %q, want image/png", im.ContentType)
+	}
+	raw, err := io.ReadAll(im.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stdpng.Decode(bytes.NewReader(raw)); err != nil {
+		t.Fatalf("rendered text page is not valid PNG: %v", err)
+	}
+
+	// Changing a source preference invalidates the cached page list so the
+	// next page count / fetch reflects the updated preference immediately.
+	e.site.comments.Store(false)
+	all, err := e.db.Sources(e.ctx)
+	if err != nil || len(all) == 0 {
+		t.Fatalf("sources = %v, %v", all, err)
+	}
+	v := "b"
+	if err := e.m.SetSettings(e.ctx, all[0].ID, map[string]*string{"mirror": &v}); err != nil {
+		t.Fatalf("SetSettings: %v", err)
+	}
+	n, err := e.m.PageCount(e.ctx, e.chapter)
+	if err != nil {
+		t.Fatalf("PageCount: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("page count after SetSettings = %d, want 1", n)
+	}
+	// The previously cached comment page must not be served after SetSettings.
+	if _, err := e.m.PageImage(e.ctx, e.chapter, 1); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("PageImage(removed comment page) = %v, want ErrNotFound", err)
+	}
+}
+
+func TestInFlightPageListFencedBySetSettings(t *testing.T) {
+	e := newImageEnv(t, 1, true)
+	e.site.comments.Store(true)
+	e.site.chapEntered = make(chan struct{})
+	e.site.chapRelease = make(chan struct{})
+	e.site.gateChapter.Store(true)
+
+	// Start a PageCount under the old settings and pause it mid-flight.
+	oldDone := make(chan int, 1)
+	go func() {
+		n, _ := e.m.PageCount(e.ctx, e.chapter)
+		oldDone <- n
+	}()
+	<-e.site.chapEntered
+
+	// Change source settings while the old fetch is in flight.
+	e.site.comments.Store(false)
+	all, err := e.db.Sources(e.ctx)
+	if err != nil || len(all) == 0 {
+		t.Fatalf("sources = %v, %v", all, err)
+	}
+	v := "b"
+	if err := e.m.SetSettings(e.ctx, all[0].ID, map[string]*string{"mirror": &v}); err != nil {
+		t.Fatalf("SetSettings: %v", err)
+	}
+
+	// Release the stale in-flight request and wait for it to finish.
+	close(e.site.chapRelease)
+	<-oldDone
+
+	// A new call must not see the stale list published by the obsolete flight.
+	n, err := e.m.PageCount(e.ctx, e.chapter)
+	if err != nil {
+		t.Fatalf("PageCount after concurrent SetSettings: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("page count = %d, want 1 (stale in-flight list leaked)", n)
 	}
 }

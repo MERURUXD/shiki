@@ -92,8 +92,14 @@ type Chapter struct {
 }
 
 type Page struct {
-	URL     string            `json:"url"`
+	URL     string            `json:"url,omitempty"`
 	Headers map[string]string `json:"headers,omitempty"`
+	Text    *TextPage         `json:"text,omitempty"`
+}
+
+type TextPage struct {
+	Title string   `json:"title,omitempty"`
+	Lines []string `json:"lines"`
 }
 
 type call struct {

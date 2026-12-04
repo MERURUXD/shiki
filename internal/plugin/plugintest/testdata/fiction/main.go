@@ -237,7 +237,8 @@ func (s source) Pages(env *sdk.Env, chapterURL string) ([]sdk.Page, error) {
 		return nil, err
 	}
 	var r struct {
-		Images []string `json:"images"`
+		Images   []string `json:"images"`
+		Comments []string `json:"comments"`
 	}
 	if err := env.GetJSON(api+"/chapter/"+id, s.header(env), &r); err != nil {
 		return nil, err
@@ -245,6 +246,9 @@ func (s source) Pages(env *sdk.Env, chapterURL string) ([]sdk.Page, error) {
 	var out []sdk.Page
 	for _, u := range r.Images {
 		out = append(out, sdk.Page{URL: u, Headers: map[string]string{"Referer": api + "/"}})
+	}
+	if len(r.Comments) > 0 {
+		out = append(out, sdk.Page{Text: &sdk.TextPage{Title: "章末吐槽：", Lines: r.Comments}})
 	}
 	return out, nil
 }

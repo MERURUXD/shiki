@@ -59,12 +59,26 @@ func (p *Plugin) Chapters(ctx context.Context, source string, prefs map[string]s
 	return out, nil
 }
 
+const (
+	maxTextPageLines = 500
+	maxTextPageBytes = 256 << 10
+)
+
 func (p *Plugin) Pages(ctx context.Context, source string, prefs map[string]string, chapterURL string) ([]Page, error) {
 	var out []Page
 	if err := p.do(ctx, call{Method: "pages", Source: source, Prefs: prefs, URL: chapterURL}, &out); err != nil {
 		return nil, err
 	}
 	for _, pg := range out {
+		if pg.Text != nil {
+			if pg.URL != "" || len(pg.Headers) > 0 {
+				return nil, p.invalid("text page must not carry URL or headers")
+			}
+			if err := p.checkTextPage(pg.Text); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if u, err := url.Parse(pg.URL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			bad := redactURL(pg.URL) // whole, so a path without a leading slash is redacted too
 			return nil, p.invalid(fmt.Sprintf("page URL %q", bad))
@@ -74,6 +88,30 @@ func (p *Plugin) Pages(ctx context.Context, source string, prefs map[string]stri
 		}
 	}
 	return out, nil
+}
+
+func (p *Plugin) checkTextPage(tp *TextPage) error {
+	if len(tp.Lines) > maxTextPageLines {
+		return p.invalid(fmt.Sprintf("text page has %d lines, limit %d", len(tp.Lines), maxTextPageLines))
+	}
+	total := len(tp.Title)
+	if total > maxTextPageBytes {
+		return p.invalid("text page too large")
+	}
+	hasContent := tp.Title != ""
+	for _, line := range tp.Lines {
+		total += len(line)
+		if line != "" {
+			hasContent = true
+		}
+		if total > maxTextPageBytes {
+			return p.invalid("text page too large")
+		}
+	}
+	if !hasContent {
+		return p.invalid("empty text page")
+	}
+	return nil
 }
 
 // Login trades the values of the source's login form for preferences to
