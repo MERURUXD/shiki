@@ -90,3 +90,77 @@ func TestParse(t *testing.T) {
 		}
 	}
 }
+
+// TestParseList follows Mihon's list cases in ChapterRecognitionTest;
+// each list is named from the most to the least recent.
+func TestParseList(t *testing.T) {
+	type ch struct {
+		name string
+		want float64
+	}
+	for _, tc := range []struct {
+		title string
+		list  []ch
+	}{
+		// Numbers every similar name shares are ignored.
+		{"", []ch{{"Group 2 Chapter 387", 387}, {"Group 2 Chapter 386", 386}, {"Group 2 Chapter 385", 385}}},
+		{"", []ch{{"Group 2 Chapter 386", 2}, {"Group 2 Chapter 385", 2}}}, // too few to tell: read one by one
+		// Shared numbers after a chapter prefix are kept.
+		{"", []ch{{"Chapter 5 Part 3", 5.3}, {"Chapter 5 Part 2", 5.2}, {"Chapter 5 Part 1", 5.1}}},
+		{"", []ch{{"第5话 (3)", 5}, {"第5话 (2)", 5}, {"第5话 (1)", 5}}},
+		{"", []ch{{"汉化组2 第12话", 12}, {"汉化组2 第11话", 11}, {"汉化组2 第10话", 10}}},
+		// Chapters without a number fill the missing whole numbers.
+		{"", []ch{{"Chapter 4", 4}, {"The Return", 3}, {"Chapter 2", 2}}},
+		{"", []ch{{"Chapter 5", 5}, {"Rain", 4}, {"Snow", 3}, {"Chapter 2", 2}}},
+		// Or go between the chapters around them.
+		{"", []ch{{"Chapter 11", 11}, {"Bonus: Beach Episode", 10.5}, {"Chapter 10", 10}}},
+		{"", []ch{{"Chapter 13", 13}, {"Intermission", 10.5}, {"Chapter 10", 10}}},
+		{"", []ch{{"Chapter 11", 11}, {"Rain", 10.6}, {"Snow", 10.5}, {"Chapter 10", 10}}},
+		{"", []ch{{"Chapter 4", 4}, {"Side Story", 2.5}, {"Chapter 2", 2}}},
+		{"", []ch{{"Chapter 3", 3}, {"Extra", 2.6}, {"Chapter 2.5", 2.5}}},
+		{"", []ch{{"Chapter 3", 3}, {"Extra", 2.95}, {"Chapter 2.9", 2.9}}},
+		{"", []ch{{"第4话", 4}, {"番外 海边", 3.5}, {"第3话", 3}}},
+		// At the ends.
+		{"", []ch{{"Afterword", 100.5}, {"Chapter 100", 100}}},
+		{"", []ch{{"后记", 100.5}, {"第100话", 100}}},
+		{"", []ch{{"Hiatus Announcement", -1}, {"Chapter 100", 100}}},
+		{"", []ch{{"Chapter 1", 1}, {"Prologue", 0}}},
+		{"", []ch{{"第1话", 1}, {"序章", 0}}},
+		{"", []ch{{"Chapter 1", 1}, {"Character Profiles", -1}}},
+		{"", []ch{{"Vol.1 Ch.1", 1}, {"Prologue", 0}}},
+		// Only within a volume.
+		{"", []ch{{"Vol.1 Ch.3", 3}, {"Rain", 2}, {"Vol.1 Ch.1", 1}}},
+		{"", []ch{{"Vol.2 Ch.3", 3}, {"Rain", -1}, {"Vol.1 Ch.1", 1}}},
+		{"", []ch{{"Vol.2 Ch.3", 3}, {"Vol.2 Rain", -1}, {"Ch.1", 1}}},
+		{"", []ch{{"Vol.2 Ch.3", 3}, {"Vol.1 Rain", -1}, {"Vol.2 Ch.1", 1}}},
+		{"", []ch{{"Extra", 10.5}, {"Vol.2 Ch.10", 10}}},
+		{"", []ch{{"Vol.2 Extra", 10.5}, {"Vol.2 Ch.10", 10}}},
+		{"", []ch{{"Vol.3 Extra", -1}, {"Vol.2 Ch.10", 10}}},
+		{"", []ch{{"第2卷 番外", -1}, {"第1卷 第10话", 10}}},
+		// Out of order chapters tell nothing.
+		{"", []ch{{"Chapter 2", 2}, {"Rain", -1}, {"Chapter 5", 5}}},
+	} {
+		names := make([]string, len(tc.list))
+		for i, c := range tc.list {
+			names[i] = c.name
+		}
+		got := ParseList(tc.title, names, nil)
+		for i, c := range tc.list {
+			if got[i] != c.want {
+				t.Errorf("%q: %q = %v, want %v (all %v)", names, c.name, got[i], c.want, got)
+			}
+		}
+	}
+}
+
+func TestParseListKeepsGivenNumbers(t *testing.T) {
+	got := ParseList("", []string{"Vol.1 Chapter 3", "Chapter 2"}, []float64{7, -1})
+	if got[0] != 7 || got[1] != 2 {
+		t.Fatalf("got %v", got)
+	}
+	// A given number takes part in filling the chapters around it.
+	got = ParseList("", []string{"新年特别", "Rain", "第3话"}, []float64{5, -1, -1})
+	if got[1] != 4 {
+		t.Fatalf("got %v", got)
+	}
+}

@@ -1,11 +1,13 @@
-// Package chapternum recognises a chapter number in a chapter name the way
-// Mihon's ChapterRecognition reads a single name, so chapters from sources
-// that give no number get the numbers Mihon users know. It also drops
-// Chinese volume and season markers (第3卷, 第2季), which Mihon reads as the
-// chapter number.
+// Package chapternum recognises chapter numbers in chapter names the way
+// Mihon's ChapterRecognition reads a name and then the whole list, so
+// chapters from sources that give no number get the numbers Mihon users
+// know. It also drops Chinese volume and season markers (第3卷, 第2季),
+// which Mihon reads as the chapter number, and knows a few Chinese words
+// for bonus chapters and prologues.
 package chapternum
 
 import (
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
@@ -30,12 +32,61 @@ var (
 	// "1 extra" should parse like "1extra".
 	unwantedSpace = regexp.MustCompile(`\s+(extra|special|omake)`)
 	romans        = []string{"i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"}
+
+	anyNumber = regexp.MustCompile(`[0-9]+(?:\.[0-9]+)?`)
+	// A number after this is the chapter number even when every similar
+	// name shares it. Mihon's, and 第 for Chinese names.
+	chapterPrefix = regexp.MustCompile(`(?:\b(?:ch|chap|chapter|ep|episode)\.? *|#|第 *)$`)
+	// Mihon's words for bonus chapters and prologues, and Chinese ones.
+	// \b does not separate Chinese characters, so those go without.
+	bonus    = regexp.MustCompile(`\b(?:extra|bonus|omake|special|side ?story|afterword|interlude)|番外|特[别別]篇|后记|後記|附[录錄]|彩蛋|小[剧劇]场|小[剧劇]場`)
+	prologue = regexp.MustCompile(`\b(?:prologue|one.?shot|pilot)\b|序章|序幕|楔子|序[话話]`)
 )
 
 // Parse returns the chapter number in name, or -1. The manga title is
 // removed when it is a separate prefix, so digits in a title are not
 // mistaken for the chapter number.
 func Parse(mangaTitle, name string) float64 {
+	return ParseList(mangaTitle, []string{name}, nil)[0]
+}
+
+// ParseList numbers a manga's chapters, named from the most to the least
+// recent, the way Mihon reads a whole list: each name as Parse does, but
+// numbers that every similar name shares are not the chapter number, and
+// chapters without a number are numbered after the chapters around them
+// (see fill). given, if not nil, holds the numbers the source gave, -1
+// where it gave none; those are kept. It returns -1 for a chapter it
+// cannot number.
+func ParseList(mangaTitle string, names []string, given []float64) []float64 {
+	known := func(i int) bool { return given != nil && given[i] >= 0 }
+	cleaned := make([]string, len(names))
+	for i, name := range names {
+		cleaned[i] = clean(mangaTitle, name)
+	}
+	shared := sharedNumbers(cleaned, known)
+	nums := make([]*num, len(names))
+	volumes := make([]*float64, len(names))
+	for i, n := range cleaned {
+		if known(i) {
+			nums[i] = &num{base: given[i]}
+		} else {
+			nums[i] = parseName(removeRanges(n, shared[i]))
+		}
+		// Only from the name: newer chapters may not be in a volume yet.
+		volumes[i] = volumeOf(n)
+	}
+	fill(cleaned, nums, volumes)
+	out := make([]float64, len(names))
+	for i, n := range nums {
+		out[i] = -1
+		if n != nil {
+			out[i] = n.value()
+		}
+	}
+	return out
+}
+
+func clean(mangaTitle, name string) string {
 	n := strings.ToLower(strings.TrimSpace(name))
 	if t := strings.ToLower(strings.TrimSpace(mangaTitle)); t != "" {
 		if rest, ok := strings.CutPrefix(n, t); ok && rest != "" {
@@ -47,6 +98,11 @@ func Parse(mangaTitle, name string) float64 {
 			}
 		}
 	}
+	return n
+}
+
+// parseName reads the chapter number of one cleaned name.
+func parseName(n string) *num {
 	n = volume.ReplaceAllString(n, " ")
 	if loc := part.FindStringSubmatchIndex(n); loc != nil {
 		// "Chapter 12 Part 3" is 12c; a name with nothing but the part is
@@ -56,14 +112,223 @@ func Parse(mangaTitle, name string) float64 {
 			if m.letter == 0 && p >= 1 && p <= 26 {
 				m.letter = byte('a' + p - 1)
 			}
-			return m.value()
+			return m.num()
 		}
-		return float64(p)
+		return &num{base: float64(p)}
 	}
 	if m := parseNumber(n); m != nil {
-		return m.value()
+		return m.num()
 	}
-	return -1
+	return nil
+}
+
+func volumeOf(n string) *float64 {
+	m := volume.FindString(n)
+	if m == "" {
+		return nil
+	}
+	v, err := strconv.ParseFloat(anyNumber.FindString(m), 64)
+	if err != nil {
+		return nil
+	}
+	return &v
+}
+
+// removeRanges blanks out ranges of n, which do not overlap.
+func removeRanges(n string, ranges [][]int) string {
+	for i := len(ranges) - 1; i >= 0; i-- {
+		n = n[:ranges[i][0]] + " " + n[ranges[i][1]:]
+	}
+	return n
+}
+
+// sharedNumbers finds, per name, the numbers that are the same in every
+// name of a group of at least three names that differ only in their
+// numbers, such as the 2 in "Group 2 Chapter 385". Fewer names could share
+// a number by chance, and something must be left to tell them apart. A
+// number after a chapter prefix stays: parts of one chapter share it.
+// Chapters numbered by the source are left out.
+func sharedNumbers(names []string, known func(int) bool) [][][]int {
+	matches := make([][][]int, len(names))
+	groups := map[string][]int{}
+	var keys []string
+	for i, n := range names {
+		matches[i] = anyNumber.FindAllStringIndex(n, -1)
+		if known(i) {
+			continue
+		}
+		key := anyNumber.ReplaceAllString(n, "#")
+		if _, ok := groups[key]; !ok {
+			keys = append(keys, key)
+		}
+		groups[key] = append(groups[key], i)
+	}
+	out := make([][][]int, len(names))
+	for _, key := range keys {
+		group := groups[key]
+		if len(group) < 3 {
+			continue
+		}
+		first := group[0]
+		at := func(i, slot int) string { return names[i][matches[i][slot][0]:matches[i][slot][1]] }
+		var removable []int
+		differ := false
+		for slot := range matches[first] {
+			same := true
+			for _, i := range group[1:] {
+				if at(i, slot) != at(first, slot) {
+					same = false
+					break
+				}
+			}
+			switch {
+			case !same:
+				differ = true
+			case !chapterPrefix.MatchString(names[first][:matches[first][slot][0]]):
+				removable = append(removable, slot)
+			}
+		}
+		if !differ {
+			continue
+		}
+		for _, i := range group {
+			for _, slot := range removable {
+				out[i] = append(out[i], matches[i][slot])
+			}
+		}
+	}
+	return out
+}
+
+// fill numbers runs of chapters without a number after the chapters
+// around them, only within a volume since chapter numbers may start over
+// in the next one:
+//   - between two chapters, the missing whole numbers when they fit (2, ?,
+//     4 gives 3), or else numbers after the older one (10, ?, 11 gives 10.5)
+//   - after the newest chapter, only bonus chapters (100, Afterword gives
+//     100.5): newer chapters without a number may be announcements
+//   - before the oldest chapter, only a prologue, which gets 0, and volume
+//     0 when the chapter after it has a volume
+func fill(names []string, nums []*num, volumes []*float64) {
+	numbered := func(i int) *num {
+		if i < 0 || i >= len(nums) || nums[i] == nil || nums[i].base < 0 {
+			return nil
+		}
+		return nums[i]
+	}
+	volumeAt := func(i int) *float64 {
+		if i < 0 || i >= len(volumes) {
+			return nil
+		}
+		return volumes[i]
+	}
+	withinVolume := func(first, last int, v *float64) bool {
+		for i := first; i <= last; i++ {
+			if volumes[i] != nil && !sameVolume(volumes[i], v) {
+				return false
+			}
+		}
+		return true
+	}
+	for first := 0; first < len(nums); first++ {
+		if nums[first] != nil {
+			continue
+		}
+		last := first
+		for last+1 < len(nums) && nums[last+1] == nil {
+			last++
+		}
+		count := last - first + 1
+		newer, older := numbered(first-1), numbered(last+1)
+		olderVolume := volumeAt(last + 1)
+		bonuses := 0
+		for i := first; i <= last; i++ {
+			if bonus.MatchString(names[i]) {
+				bonuses++
+			}
+		}
+		switch {
+		case newer != nil && older != nil:
+			// Out of order chapters tell nothing about the ones between.
+			if newer.base <= older.base || !sameVolume(volumes[first-1], olderVolume) || !withinVolume(first, last, olderVolume) {
+				break
+			}
+			whole := newer.letter == 0 && older.letter == 0 && isWhole(newer.base) && isWhole(older.base)
+			// Bonus chapters are not missing chapters even when they fit.
+			if bonuses == 0 && whole && newer.base-older.base-1 == float64(count) {
+				for i := first; i <= last; i++ {
+					nums[i] = &num{base: older.base + float64(last+1-i)}
+				}
+				break
+			}
+			// Never past the next whole number, which may be a chapter to come.
+			fillBetween(nums, first, last, older.base, min(newer.base, math.Floor(older.base)+1))
+		case older != nil:
+			if bonuses == count && withinVolume(first, last, olderVolume) {
+				fillBetween(nums, first, last, older.base, math.Floor(older.base)+1)
+			}
+		case newer != nil && newer.base > 0:
+			// When the first chapter is already 0, that is the prologue.
+			for i := first; i <= last; i++ {
+				if prologue.MatchString(names[i]) {
+					nums[i] = &num{base: 0}
+					if volumes[i] == nil && volumes[first-1] != nil {
+						volumes[i] = new(0.0)
+					}
+				}
+			}
+		}
+		first = last
+	}
+}
+
+func sameVolume(a, b *float64) bool { return (a == nil) == (b == nil) && (a == nil || *a == *b) }
+
+func isWhole(v float64) bool { return v == math.Trunc(v) }
+
+// fillBetween numbers nums[first..last] between lower and upper, the
+// least recent lowest: .5, .6 and so on after the whole number (10, ?, ?,
+// 11 gives 10.5, 10.6), or evenly spread when those do not fit.
+func fillBetween(nums []*num, first, last int, lower, upper float64) {
+	count := last - first + 1
+	var tenths []float64
+	for d := 5; d <= 9; d++ {
+		// Rounded: tenths are not exact doubles.
+		if t := math.Round((math.Floor(lower)+float64(d)/10)*10) / 10; t > lower && t < upper {
+			tenths = append(tenths, t)
+		}
+	}
+	if len(tenths) >= count {
+		for k := range count {
+			nums[last-k] = &num{base: tenths[k]}
+		}
+		return
+	}
+	step := (upper - lower) / float64(count+1)
+	for i := first; i <= last; i++ {
+		nums[i] = &num{base: math.Round((lower+step*float64(last+1-i))*1000) / 1000}
+	}
+}
+
+// num is a recognized chapter number with the letter of a sub-chapter,
+// kept apart so that chapters can be compared and numbered after each
+// other.
+type num struct {
+	base   float64
+	letter byte
+}
+
+// value is the number as a float. A letter counts in tenths, "19a" being
+// 19.1, but only on a whole number and only up to "i".
+func (n *num) value() float64 {
+	if n.letter < 'a' || n.letter > 'i' || !isWhole(n.base) {
+		return n.base
+	}
+	v, err := strconv.ParseFloat(strconv.FormatFloat(n.base, 'f', -1, 64)+"."+string('1'+n.letter-'a'), 64)
+	if err != nil {
+		return n.base
+	}
+	return v
 }
 
 func partNumber(s string) int {
@@ -121,16 +386,10 @@ func toRecognized(m []string) *recognized {
 	return r
 }
 
-// value is the number as a float. A letter counts in tenths, "19a" being
-// 19.1, but only on a whole number and only up to "i".
-func (r *recognized) value() float64 {
-	s := r.whole + r.decimal + r.suffix
-	if r.decimal == "" && r.suffix == "" && r.letter >= 'a' && r.letter <= 'i' {
-		s += "." + string('1'+r.letter-'a')
-	}
-	v, err := strconv.ParseFloat(s, 64)
+func (r *recognized) num() *num {
+	v, err := strconv.ParseFloat(r.whole+r.decimal+r.suffix, 64)
 	if err != nil {
-		return -1
+		return nil
 	}
-	return v
+	return &num{base: v, letter: r.letter}
 }
