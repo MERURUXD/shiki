@@ -118,6 +118,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	if err != nil {
 		return fail(err)
 	}
+	s.plugins.AllowFakeIP(set.PluginFakeIP)
 	cache, err := images.Open(filepath.Join(opts.DataDir, "cache", "images"), set.ImageCacheBytes())
 	if err != nil {
 		return fail(err)
@@ -162,6 +163,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	s.updates = schedule.Start(set.LibraryUpdateInterval(), s.lastScheduledUpdate, s.scheduledUpdate)
 	s.settings.OnServerChange(func(set settings.Server) {
 		proxy.Set(set.ProxyURL())
+		s.plugins.AllowFakeIP(set.PluginFakeIP)
 		cache.SetMax(set.ImageCacheBytes())
 		s.sources.SetLimits(set.DownloadsAtOnce, set.UpdateSourcesAtOnce)
 		s.sources.SetDownloadsMax(set.DownloadsMaxBytes())

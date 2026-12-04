@@ -45,7 +45,8 @@ func TestGuardThroughProxy(t *testing.T) {
 		t.Run(scheme, func(t *testing.T) {
 			fake := proxytest.Start(t, scheme != "http")
 			proxy := &netproxy.Proxy{}
-			tr := newGuardedTransport(proxy)
+			var g netGuard
+			tr := g.newTransport(proxy)
 			defer tr.CloseIdleConnections()
 			c := &http.Client{Transport: tr}
 			get := func(u string) (string, error) {
@@ -145,11 +146,44 @@ func TestProxyDialBudget(t *testing.T) {
 	netproxy.HandshakeTimeout = 100 * time.Millisecond
 	netproxy.DialTimeout = 300 * time.Millisecond
 
-	tr := pluginTransport(&url.URL{Scheme: "http", Host: ln.Addr().String()})
+	var g netGuard
+	tr := g.transport(&url.URL{Scheme: "http", Host: ln.Addr().String()})
 	defer tr.CloseIdleConnections()
 	start := time.Now()
 	_, err = tr.DialContext(context.Background(), "tcp", "many.test:80")
 	if took := time.Since(start); err == nil || took > 3*time.Second {
 		t.Fatalf("dial through a stalled proxy: %v after %v", err, took)
 	}
+}
+
+// TestFakeIP: the range fake-IP proxies answer names with is refused until
+// the admin lets it through, and letting it through opens nothing else.
+func TestFakeIP(t *testing.T) {
+	old := lookupNetIP
+	lookupNetIP = func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("198.18.3.149")}, nil
+	}
+	defer func() { lookupNetIP = old }()
+
+	var g netGuard
+	check := func(on bool) {
+		t.Helper()
+		_, err := g.targets(context.Background(), "manga.test:443")
+		if dialErr := g.dial("tcp4", "198.19.255.1:443", nil); (err == nil) != on || (dialErr == nil) != on {
+			t.Fatalf("fake IP with the switch %v: through a proxy %v, direct %v", on, err, dialErr)
+		}
+		for _, a := range []string{"10.0.0.1:443", "127.0.0.1:443", "192.168.1.1:443", "[::1]:443"} {
+			if err := g.dial("tcp", a, nil); err == nil || !strings.Contains(err.Error(), "non-public") {
+				t.Errorf("%s with the switch %v: %v", a, on, err)
+			}
+		}
+		if !g.allowed(netip.MustParseAddr("8.8.8.8")) {
+			t.Errorf("a public address refused with the switch %v", on)
+		}
+	}
+	check(false)
+	g.fakeIP.Store(true)
+	check(true)
+	g.fakeIP.Store(false)
+	check(false)
 }

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -75,12 +76,30 @@ func PublicAddr(a netip.Addr) bool {
 	return true
 }
 
-func guardDial(network, address string, _ syscall.RawConn) error {
+// fakeIPRange is where fake-IP proxies (Clash and the like, in TUN or
+// fake-ip DNS mode) answer every name, mapping the address back to the name
+// when it is dialed. On such a machine nothing else resolves, so plugins
+// work there only if this range is let through.
+var fakeIPRange = netip.MustParsePrefix("198.18.0.0/15")
+
+// netGuard decides what plugin requests may reach.
+type netGuard struct {
+	// fakeIP lets fakeIPRange through. The proxy behind it then resolves
+	// the name itself, so a public name answered with a private address
+	// is no longer refused: the admin opts in.
+	fakeIP atomic.Bool
+}
+
+func (g *netGuard) allowed(a netip.Addr) bool {
+	return PublicAddr(a) || g.fakeIP.Load() && fakeIPRange.Contains(a.Unmap())
+}
+
+func (g *netGuard) dial(network, address string, _ syscall.RawConn) error {
 	ap, err := netip.ParseAddrPort(address)
 	if err != nil {
 		return fmt.Errorf("plugin: refusing to dial %s: %w", address, err)
 	}
-	if !PublicAddr(ap.Addr()) {
+	if !g.allowed(ap.Addr()) {
 		return fmt.Errorf("plugin: refusing to dial non-public address %s", ap.Addr())
 	}
 	return nil
@@ -94,11 +113,11 @@ func guardDial(network, address string, _ syscall.RawConn) error {
 // differently. Plain HTTP is tunnelled too: forwarding it the ordinary way
 // would hand the proxy the name (net/http writes the absolute URI from the
 // Host header), which it would resolve on its own.
-func newGuardedTransport(proxy *netproxy.Proxy) *netproxy.Switching {
-	return netproxy.NewSwitching(proxy, pluginTransport)
+func (g *netGuard) newTransport(proxy *netproxy.Proxy) *netproxy.Switching {
+	return netproxy.NewSwitching(proxy, g.transport)
 }
 
-func pluginTransport(u *url.URL) *http.Transport {
+func (g *netGuard) transport(u *url.URL) *http.Transport {
 	t := &http.Transport{
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          64,
@@ -108,7 +127,7 @@ func pluginTransport(u *url.URL) *http.Transport {
 		ResponseHeaderTimeout: 30 * time.Second,
 	}
 	if u == nil {
-		guarded := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second, Control: guardDial}
+		guarded := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second, Control: g.dial}
 		t.DialContext = guarded.DialContext
 		return t
 	}
@@ -119,7 +138,7 @@ func pluginTransport(u *url.URL) *http.Transport {
 		// gets one budget, as Dialer.Timeout gives a direct dial.
 		ctx, cancel := context.WithTimeout(ctx, netproxy.DialTimeout)
 		defer cancel()
-		targets, err := publicTargets(ctx, addr)
+		targets, err := g.targets(ctx, addr)
 		if err != nil {
 			return nil, err
 		}
@@ -142,9 +161,9 @@ func pluginTransport(u *url.URL) *http.Transport {
 // lookupNetIP resolves names for proxied plugin requests; tests replace it.
 var lookupNetIP = net.DefaultResolver.LookupNetIP
 
-// publicTargets resolves host:port and refuses it unless every address is
-// one plugins may reach.
-func publicTargets(ctx context.Context, addr string) ([]netip.AddrPort, error) {
+// targets resolves host:port and refuses it unless every address is one
+// plugins may reach.
+func (g *netGuard) targets(ctx context.Context, addr string) ([]netip.AddrPort, error) {
 	host, portText, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
@@ -161,7 +180,7 @@ func publicTargets(ctx context.Context, addr string) ([]netip.AddrPort, error) {
 	}
 	out := make([]netip.AddrPort, 0, len(addrs))
 	for _, a := range addrs {
-		if !PublicAddr(a) {
+		if !g.allowed(a) {
 			return nil, fmt.Errorf("plugin: refusing to reach %s: non-public address %s", host, a)
 		}
 		out = append(out, netip.AddrPortFrom(a.Unmap(), uint16(port)))

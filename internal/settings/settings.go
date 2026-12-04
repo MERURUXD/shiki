@@ -48,6 +48,9 @@ type Server struct {
 	// Proxy carries every outbound request; empty goes direct. See
 	// netproxy.Parse for the form.
 	Proxy string `json:"proxy"`
+	// PluginFakeIP lets plugin requests reach 198.18.0.0/15, where fake-IP
+	// proxies answer names; off, a machine behind one reaches no site.
+	PluginFakeIP bool `json:"pluginFakeIP"`
 }
 
 func DefaultServer() Server {

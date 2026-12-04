@@ -110,6 +110,7 @@ type Runtime struct {
 	rt        wazero.Runtime
 	cache     wazero.CompilationCache
 	transport http.RoundTripper
+	guard     netGuard
 
 	mu      sync.Mutex
 	plugins map[*Plugin]struct{}
@@ -148,7 +149,7 @@ func NewRuntime(ctx context.Context, cfg Config) (*Runtime, error) {
 	r := &Runtime{cfg: cfg, log: cfg.Log, transport: cfg.Transport, plugins: map[*Plugin]struct{}{},
 		compileSlots: make(chan struct{}, maxCompiles), stop: make(chan struct{}), done: make(chan struct{})}
 	if r.transport == nil {
-		r.transport = newGuardedTransport(cfg.Proxy)
+		r.transport = r.guard.newTransport(cfg.Proxy)
 	}
 	rc := wazero.NewRuntimeConfig().
 		WithCloseOnContextDone(true).
@@ -781,6 +782,10 @@ func (p *Plugin) do(ctx context.Context, c call, out any) error {
 	}
 	return nil
 }
+
+// AllowFakeIP lets plugin requests reach the address range fake-IP proxies
+// answer names with, from the next connection on.
+func (r *Runtime) AllowFakeIP(on bool) { r.guard.fakeIP.Store(on) }
 
 // ErrUnknownSource is returned for a source key the plugin does not have.
 var ErrUnknownSource = errors.New("plugin: unknown source")

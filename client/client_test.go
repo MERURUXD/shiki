@@ -342,6 +342,12 @@ func TestSettings(t *testing.T) {
 				t.Fatalf("downloads cap %d: %v", bad, err)
 			}
 		}
+		if def.PluginFakeIP {
+			t.Fatalf("fake IP allowed by default: %+v", def)
+		}
+		if set = must[api.ServerSettings](t)(c.UpdateServerSettings(ctx, api.ServerSettingsPatch{PluginFakeIP: ptr(true)})); !set.PluginFakeIP || set.DownloadsMaxMiB != 2048 {
+			t.Fatalf("fake IP on = %+v", set)
+		}
 
 		mine := must[api.UserSettings](t)(c.Settings(ctx))
 		if !mine.UpdateSkipUnread || mine.UpdateDefaultCategory != "unset" || mine.AutoDownload || !mine.AutoDownloadSkipUnread ||

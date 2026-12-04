@@ -688,6 +688,13 @@ type ServerSettings struct {
 	// the proxy the name, except through socks5, which resolves names on
 	// the server.
 	Proxy string `json:"proxy"`
+	// PluginFakeIP lets plugin requests and images reach 198.18.0.0/15,
+	// the range fake-IP proxies (Clash and the like, in TUN or fake-ip DNS
+	// mode) answer every name with; without it nothing resolves to a
+	// public address on such a machine and every source fails. The proxy
+	// then resolves the name itself, so a site whose name leads to this
+	// machine or a private network is no longer refused. Default false.
+	PluginFakeIP bool `json:"pluginFakeIP"`
 }
 
 // ServerSettingsPatch changes the given server settings, all or none.
@@ -700,6 +707,7 @@ type ServerSettingsPatch struct {
 	ImageCacheMiB              *int    `json:"imageCacheMiB,omitempty"`
 	DownloadsMaxMiB            *int    `json:"downloadsMaxMiB,omitempty"`
 	Proxy                      *string `json:"proxy,omitempty"`
+	PluginFakeIP               *bool   `json:"pluginFakeIP,omitempty"`
 }
 
 // UserSettings are the caller's own settings that the server acts on.

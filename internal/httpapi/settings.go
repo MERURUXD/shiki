@@ -34,6 +34,7 @@ func (s *server) patchServerSettings(w http.ResponseWriter, r *http.Request) err
 		set(&c.ImageCacheMiB, p.ImageCacheMiB)
 		set(&c.DownloadsMaxMiB, p.DownloadsMaxMiB)
 		set(&c.Proxy, p.Proxy)
+		set(&c.PluginFakeIP, p.PluginFakeIP)
 	})
 	if err != nil {
 		return err
@@ -93,6 +94,7 @@ func toAPIServerSettings(c settings.Server) api.ServerSettings {
 		ImageCacheMiB:              c.ImageCacheMiB,
 		DownloadsMaxMiB:            c.DownloadsMaxMiB,
 		Proxy:                      c.Proxy,
+		PluginFakeIP:               c.PluginFakeIP,
 	}
 }
 
