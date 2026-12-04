@@ -146,6 +146,9 @@ func TestParseList(t *testing.T) {
 		// Every marker counts, not only the first.
 		{"", []ch{{"Season 1 Vol.2 Chapter 3", 3}, {"Rain", -1}, {"Season 1 Vol.1 Chapter 1", 1}}},
 		{"", []ch{{"Season 001 Ch.3", 3}, {"Rain", 2}, {"Season 1 Ch.1", 1}}},
+		{"", []ch{{"Season 2 Vol.1 Chapter 3", 3}, {"Rain", -1}, {"Vol.2 Season 1 Chapter 1", 1}}},
+		{"", []ch{{"Vol.1 Season 2 Chapter 3", 3}, {"Rain", 2}, {"Season 2 Vol.1 Chapter 1", 1}}},
+		{"", []ch{{"第2季 第3话", 3}, {"Rain", -1}, {"第2卷 第1话", 1}}},
 		// A spaced short tag is no volume, as in Mihon: the s of "Mob's 100"
 		// would be one too. So these seasons do not keep Rain unnumbered.
 		{"", []ch{{"S 2 Chapter 3", 3}, {"Rain", 2}, {"S 1 Chapter 1", 1}}},

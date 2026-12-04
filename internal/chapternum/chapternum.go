@@ -132,8 +132,9 @@ func parseName(n string) *num {
 }
 
 // volumeOf returns the volume and season markers of n as one key, "" for
-// none. All of them count: "Season 1 Vol.2" and "Season 1 Vol.1" are
-// apart. Numbers are compared by value, so "Season 001" is season 1.
+// none. All of them count, each by its kind and value whatever their
+// order: "Season 1 Vol.2" and "Season 1 Vol.1" are apart, "Vol.2 Season
+// 1" and "Season 1 Vol.2" are not, and "Season 001" is season 1.
 func volumeOf(n string) string {
 	var key []string
 	for _, m := range volume.FindAllString(n, -1) {
@@ -141,8 +142,13 @@ func volumeOf(n string) string {
 		if err != nil {
 			return ""
 		}
-		key = append(key, strconv.FormatFloat(v, 'f', -1, 64))
+		kind := "v"
+		if strings.HasPrefix(m, "s") || strings.Contains(m, "季") {
+			kind = "s"
+		}
+		key = append(key, kind+strconv.FormatFloat(v, 'f', -1, 64))
 	}
+	slices.Sort(key)
 	return strings.Join(key, "/")
 }
 
