@@ -139,6 +139,17 @@ func TestParseList(t *testing.T) {
 		{"", []ch{{"第2卷 番外", -1}, {"第1卷 第10话", 10}}},
 		// Out of order chapters tell nothing.
 		{"", []ch{{"Chapter 2", 2}, {"Rain", -1}, {"Chapter 5", 5}}},
+		// Sub-chapter letters count in the bounds: 10i is 10.9.
+		{"", []ch{{"Chapter 11", 11}, {"Extra", 10.95}, {"Chapter 10i", 10.9}}},
+		{"", []ch{{"Extra", 10.7}, {"Chapter 10 Part VI", 10.6}}},
+		{"", []ch{{"Chapter 10b", 10.2}, {"Extra", 10.15}, {"Chapter 10a", 10.1}}},
+		// A shared volume goes as a whole, not as its number alone.
+		{"", []ch{{"Vol.2 12", 12}, {"Vol.2 11", 11}, {"Vol.2 10", 10}}},
+		// Chapter prefixes with the separators the parser reads.
+		{"", []ch{{"Chapter: 12 Part 3", 12.3}, {"Chapter: 12 Part 2", 12.2}, {"Chapter: 12 Part 1", 12.1}}},
+		{"", []ch{{"Ch,12,3", 12.3}, {"Ch,12,2", 12.2}, {"Ch,12,1", 12.1}}},
+		// A literal # is text, not a number's place.
+		{"", []ch{{"1#2", 1}, {"##3", 3}, {"##4", 4}}},
 	} {
 		names := make([]string, len(tc.list))
 		for i, c := range tc.list {
@@ -161,6 +172,15 @@ func TestParseListKeepsGivenNumbers(t *testing.T) {
 	// A given number takes part in filling the chapters around it.
 	got = ParseList("", []string{"新年特别", "Rain", "第3话"}, []float64{5, -1, -1})
 	if got[1] != 4 {
+		t.Fatalf("got %v", got)
+	}
+}
+
+// TestParseListFillsStrictlyBetween: close neighbours do not round the
+// filled chapters onto them or onto each other.
+func TestParseListFillsStrictlyBetween(t *testing.T) {
+	got := ParseList("", []string{"Chapter 11", "Extra", "Bonus", "Chapter 10.999"}, nil)
+	if !(got[0] > got[1] && got[1] > got[2] && got[2] > got[3]) || got[0] != 11 || got[3] != 10.999 {
 		t.Fatalf("got %v", got)
 	}
 }

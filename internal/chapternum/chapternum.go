@@ -36,7 +36,7 @@ var (
 	anyNumber = regexp.MustCompile(`[0-9]+(?:\.[0-9]+)?`)
 	// A number after this is the chapter number even when every similar
 	// name shares it. Mihon's, and 第 for Chinese names.
-	chapterPrefix = regexp.MustCompile(`(?:\b(?:ch|chap|chapter|ep|episode)\.? *|#|第 *)$`)
+	chapterPrefix = regexp.MustCompile(`(?:\b(?:ch|chap|chapter|ep|episode)[.:,]? *|#|第 *)$`)
 	// Mihon's words for bonus chapters and prologues, and Chinese ones.
 	// \b does not separate Chinese characters, so those go without.
 	bonus    = regexp.MustCompile(`\b(?:extra|bonus|omake|special|side ?story|afterword|interlude)|番外|特[别別]篇|后记|後記|附[录錄]|彩蛋|小[剧劇]场|小[剧劇]場`)
@@ -63,14 +63,20 @@ func ParseList(mangaTitle string, names []string, given []float64) []float64 {
 	for i, name := range names {
 		cleaned[i] = clean(mangaTitle, name)
 	}
-	shared := sharedNumbers(cleaned, known)
+	// Volume markers go first, whole: a shared volume number taken out
+	// alone would leave "vol." to swallow the chapter number after it.
+	unmarked := make([]string, len(names))
+	for i, n := range cleaned {
+		unmarked[i] = volume.ReplaceAllString(n, " ")
+	}
+	shared := sharedNumbers(unmarked, known)
 	nums := make([]*num, len(names))
 	volumes := make([]*float64, len(names))
 	for i, n := range cleaned {
 		if known(i) {
 			nums[i] = &num{base: given[i]}
 		} else {
-			nums[i] = parseName(removeRanges(n, shared[i]))
+			nums[i] = parseName(removeRanges(unmarked[i], shared[i]))
 		}
 		// Only from the name: newer chapters may not be in a volume yet.
 		volumes[i] = volumeOf(n)
@@ -157,7 +163,13 @@ func sharedNumbers(names []string, known func(int) bool) [][][]int {
 		if known(i) {
 			continue
 		}
-		key := anyNumber.ReplaceAllString(n, "#")
+		// The text between the numbers, quoted so that a "#" or any other
+		// text in a name cannot pass for a number's place.
+		parts := anyNumber.Split(n, -1)
+		for k, p := range parts {
+			parts[k] = strconv.Quote(p)
+		}
+		key := strings.Join(parts, "#")
 		if _, ok := groups[key]; !ok {
 			keys = append(keys, key)
 		}
@@ -250,7 +262,7 @@ func fill(names []string, nums []*num, volumes []*float64) {
 		switch {
 		case newer != nil && older != nil:
 			// Out of order chapters tell nothing about the ones between.
-			if newer.base <= older.base || !sameVolume(volumes[first-1], olderVolume) || !withinVolume(first, last, olderVolume) {
+			if newer.value() <= older.value() || !sameVolume(volumes[first-1], olderVolume) || !withinVolume(first, last, olderVolume) {
 				break
 			}
 			whole := newer.letter == 0 && older.letter == 0 && isWhole(newer.base) && isWhole(older.base)
@@ -262,10 +274,11 @@ func fill(names []string, nums []*num, volumes []*float64) {
 				break
 			}
 			// Never past the next whole number, which may be a chapter to come.
-			fillBetween(nums, first, last, older.base, min(newer.base, math.Floor(older.base)+1))
+			// Bounds count sub-chapter letters: 10i is 10.9.
+			fillBetween(nums, first, last, older.value(), min(newer.value(), math.Floor(older.value())+1))
 		case older != nil:
 			if bonuses == count && withinVolume(first, last, olderVolume) {
-				fillBetween(nums, first, last, older.base, math.Floor(older.base)+1)
+				fillBetween(nums, first, last, older.value(), math.Floor(older.value())+1)
 			}
 		case newer != nil && newer.base > 0:
 			// When the first chapter is already 0, that is the prologue.
@@ -305,8 +318,25 @@ func fillBetween(nums []*num, first, last int, lower, upper float64) {
 		return
 	}
 	step := (upper - lower) / float64(count+1)
-	for i := first; i <= last; i++ {
-		nums[i] = &num{base: math.Round((lower+step*float64(last+1-i))*1000) / 1000}
+	values := make([]float64, count)
+	for k := range values {
+		values[k] = lower + step*float64(count-k) // newest first
+	}
+	// Three decimals read well, but close bounds such as 10.999 and 11
+	// would round onto a bound or onto each other; then full precision
+	// keeps each chapter strictly between its neighbours.
+	rounded := make([]float64, count)
+	prev := upper
+	for k, v := range values {
+		rounded[k] = math.Round(v*1000) / 1000
+		if !(rounded[k] > lower && rounded[k] < prev) {
+			rounded = values
+			break
+		}
+		prev = rounded[k]
+	}
+	for k, v := range rounded {
+		nums[first+k] = &num{base: v}
 	}
 }
 
