@@ -229,17 +229,36 @@ func (m *Manager) PageCount(ctx context.Context, id model.ChapterID) (int, error
 }
 
 // PageImage returns page index of a chapter: from its download, which
-// needs neither plugin nor network, or else from the cache or the source,
-// warming the cache with the pages after it.
+// needs neither plugin nor network, or else (also when the download cannot
+// be read) from the cache or the source, warming the cache with the pages
+// after it.
 func (m *Manager) PageImage(ctx context.Context, id model.ChapterID, index int) (*images.Image, error) {
 	if index < 0 {
 		return nil, fmt.Errorf("%w: no page %d", model.ErrNotFound, index)
 	}
-	if d, ok, err := m.downloadOf(ctx, id); err != nil {
+	d, ok, err := m.downloadOf(ctx, id)
+	if err != nil {
 		return nil, err
-	} else if ok {
-		return m.downloadedPage(d, index)
 	}
+	var damaged error
+	if ok {
+		im, err := m.downloadedPage(d, index)
+		if err == nil || errors.Is(err, model.ErrNotFound) {
+			return im, err
+		}
+		// A file that cannot be read is left alone: it may be damaged or
+		// only locked for now, and the source can still serve the page.
+		m.log.Warn("cannot read downloaded chapter; reading from the source", "chapter", id, "page", index, "err", err)
+		damaged = err
+	}
+	im, err := m.sourcePage(ctx, id, index)
+	if err != nil && damaged != nil {
+		return nil, fmt.Errorf("reading downloaded chapter: %v; from the source: %w", damaged, err)
+	}
+	return im, err
+}
+
+func (m *Manager) sourcePage(ctx context.Context, id model.ChapterID, index int) (*images.Image, error) {
 	c, err := m.cfg.DB.Chapter(ctx, id)
 	if err != nil {
 		return nil, err

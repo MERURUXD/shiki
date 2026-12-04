@@ -176,6 +176,56 @@ func TestDownloadedPageKeepsTypeWithoutKnownExtension(t *testing.T) {
 	}
 }
 
+// TestDamagedDownloadReadsFromSource: a download whose file cannot be
+// read serves its pages from the source, and the file and its download
+// are left as they are.
+func TestDamagedDownloadReadsFromSource(t *testing.T) {
+	damages := map[string]func([]byte) []byte{
+		"garbage":   func([]byte) []byte { return []byte("not a zip archive") },
+		"truncated": func(b []byte) []byte { return b[:len(b)/2] },
+		"bad entry": func(b []byte) []byte {
+			b = slices.Clone(b)
+			for i := 60; i < 70; i++ { // inside the first page's data
+				b[i] ^= 0xff
+			}
+			return b
+		},
+	}
+	for name, damage := range damages {
+		e := newImageEnv(t, 3, true)
+		if _, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil {
+			t.Fatal(err)
+		}
+		d := e.waitState(t, store.DownloadDone)
+		file := filepath.Join(e.cfg.Downloads, d.File)
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		damaged := damage(data)
+		if err := os.WriteFile(file, damaged, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		before := e.site.hit("p0.png")
+		body, ct := readImage(t)(e.m.PageImage(e.ctx, e.chapter, 0))
+		if body != string(png("p0.png")) || ct != "image/png" {
+			t.Fatalf("%s: page 0 = %q %s", name, body, ct)
+		}
+		if e.site.hit("p0.png") == before {
+			t.Fatalf("%s: page not fetched from the source", name)
+		}
+		if got, err := os.ReadFile(file); err != nil || string(got) != string(damaged) {
+			t.Fatalf("%s: the damaged file changed: %v", name, err)
+		}
+		if e.download(t).State != store.DownloadDone {
+			t.Fatalf("%s: download state changed", name)
+		}
+		if _, err := e.m.PageImage(e.ctx, e.chapter, 3); !errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("%s: page past the end: %v", name, err)
+		}
+	}
+}
+
 // TestFailedDownloadLeavesNoFile: a chapter is all or nothing.
 func TestFailedDownloadLeavesNoFile(t *testing.T) {
 	e := newImageEnv(t, 3, true)
