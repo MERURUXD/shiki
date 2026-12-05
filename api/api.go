@@ -56,11 +56,20 @@ const (
 
 // ServerInfo is served without authentication so a client can decide how
 // to connect.
+// Level counts the additions to this API that a client has to know a
+// server has before relying on them. ServerInfo.APILevel reports the
+// server's; servers from before levels report 0.
+//
+//	1: MangaSummary.FirstUnreadChapter
+const Level = 1
+
 type ServerInfo struct {
-	Name          string `json:"name"`
-	Version       string `json:"version"`
-	AuthRequired  bool   `json:"authRequired"`
-	SetupRequired bool   `json:"setupRequired"` // no account exists yet
+	Name    string `json:"name"`
+	Version string `json:"version"`
+	// APILevel is the server's Level.
+	APILevel      int  `json:"apiLevel"`
+	AuthRequired  bool `json:"authRequired"`
+	SetupRequired bool `json:"setupRequired"` // no account exists yet
 	// InstanceID names this server's data and stays the same across restarts
 	// and address changes; a full server backup restores it. Clients key what
 	// they keep locally about this server by it.
@@ -350,6 +359,10 @@ type MangaSummary struct {
 	// LastReadChapter is the most recently read chapter still listed by the
 	// source, nil if none of the available chapters has been read.
 	LastReadChapter *ChapterRef `json:"lastReadChapter"`
+	// FirstUnreadChapter is where reading goes on: the first chapter in
+	// reading order (the last in source order) still listed by the source
+	// and not read, nil when there is none.
+	FirstUnreadChapter *UnreadChapter `json:"firstUnreadChapter"`
 	// LatestFetchedAt is when the newest chapter was first seen.
 	LatestFetchedAt *time.Time `json:"latestFetchedAt"`
 	// LatestUploadedAt is the newest chapter date the source gave.
@@ -361,6 +374,13 @@ type ChapterRef struct {
 	ID     int64   `json:"id"`
 	Name   string  `json:"name"`
 	Number float64 `json:"number"` // -1 when unknown
+}
+
+// UnreadChapter is a chapter not read yet, with what resuming it takes.
+type UnreadChapter struct {
+	ChapterRef
+	PageCount int          `json:"pageCount"` // 0 until its pages were loaded
+	State     ChapterState `json:"state"`
 }
 
 type LibraryEntry struct {

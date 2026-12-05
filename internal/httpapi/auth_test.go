@@ -151,7 +151,7 @@ func TestSetup(t *testing.T) {
 	e := newEnv(t, nil)
 	var info api.ServerInfo
 	e.want(200, "GET", "/api/v1/info", "", nil, &info)
-	if !info.AuthRequired || !info.SetupRequired {
+	if !info.AuthRequired || !info.SetupRequired || info.APILevel != api.Level {
 		t.Fatalf("fresh server info = %+v", info)
 	}
 

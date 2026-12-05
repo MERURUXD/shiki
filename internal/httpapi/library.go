@@ -135,6 +135,10 @@ func toAPISummary(sum store.MangaSummary) api.MangaSummary {
 	if c := sum.LastReadChapter; c != nil {
 		out.LastReadChapter = &api.ChapterRef{ID: int64(c.ID), Name: c.Name, Number: c.Number}
 	}
+	if c := sum.FirstUnreadChapter; c != nil {
+		out.FirstUnreadChapter = &api.UnreadChapter{ChapterRef: api.ChapterRef{ID: int64(c.ID), Name: c.Name, Number: c.Number},
+			PageCount: c.PageCount, State: api.ChapterState{Bookmarked: c.Bookmarked, LastPage: c.LastPage, LastReadAt: optTime(c.LastReadAt)}}
+	}
 	return out
 }
 

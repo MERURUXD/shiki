@@ -127,6 +127,11 @@ func TestLibraryAndProgress(t *testing.T) {
 	if c := ea.LastReadChapter; !ea.InLibrary || c == nil || c.ID != ach[0] || c.Name != "第1话" || c.Number != 1 || ea.LatestFetchedAt == nil || ea.DownloadedCount != 0 {
 		t.Fatalf("alpha summary fields = %+v", ea.MangaSummary)
 	}
+	// The fixture numbers chapters in source order, so the unread chapter
+	// last in it is where reading goes on.
+	if u := ea.FirstUnreadChapter; u == nil || u.ID != ach[2] || u.Name != "第3话" || !u.State.Bookmarked || u.State.Read || u.State.LastReadAt != nil {
+		t.Fatalf("alpha first unread = %+v", u)
+	}
 
 	// Summaries come in the order asked, unknown ids left out, for any manga.
 	var sums []api.MangaSummary

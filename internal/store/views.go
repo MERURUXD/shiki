@@ -34,15 +34,18 @@ func (db *DB) readTx(ctx context.Context, fn func(*sql.Tx) error) error {
 // no longer lists. The last reading time includes all chapters, while the
 // last read chapter is from the current list.
 type MangaSummary struct {
-	Manga            model.Manga
-	InLibrary        bool
-	ChapterCount     int
-	UnreadCount      int
-	DownloadedCount  int
-	LastReadAt       time.Time // zero if never read
-	LastReadChapter  *ChapterRef
-	LatestFetchedAt  time.Time // zero without chapters
-	LatestUploadedAt time.Time // zero unless the source dates a chapter
+	Manga           model.Manga
+	InLibrary       bool
+	ChapterCount    int
+	UnreadCount     int
+	DownloadedCount int
+	LastReadAt      time.Time // zero if never read
+	LastReadChapter *ChapterRef
+	// FirstUnreadChapter is the unread chapter last in source order, nil
+	// when every available chapter is read.
+	FirstUnreadChapter *UnreadChapter
+	LatestFetchedAt    time.Time // zero without chapters
+	LatestUploadedAt   time.Time // zero unless the source dates a chapter
 }
 
 // ChapterRef names a chapter without its contents.
@@ -50,6 +53,16 @@ type ChapterRef struct {
 	ID     model.ChapterID
 	Name   string
 	Number float64
+}
+
+// UnreadChapter is a chapter the user has not read, with the state that
+// resuming it needs.
+type UnreadChapter struct {
+	ChapterRef
+	PageCount  int
+	Bookmarked bool
+	LastPage   int
+	LastReadAt time.Time // zero if never opened
 }
 
 // LibraryItem is a library entry with what a library view shows of it.
@@ -65,7 +78,8 @@ const unreadCount = `(SELECT count(*) FROM chapter c
 // summaryQuery selects mangaColumns, the MangaSummary fields and then cols
 // for manga m of user ?1, joined as from says. The CROSS JOIN keeps SQLite
 // walking one manga's chapters to find the last read one; left to itself it
-// walks the user's whole reading history by time for every manga.
+// walks the user's whole reading history by time for every manga. The first
+// unread chapter follows listChapters' order backwards.
 func summaryQuery(cols, from string) string {
 	return `SELECT ` + mangaColumns + `,
 		EXISTS (SELECT 1 FROM library_entry le WHERE le.user_id = ?1 AND le.manga_id = m.id),
@@ -77,27 +91,41 @@ func summaryQuery(cols, from string) string {
 			JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
 			WHERE c.manga_id = m.id),
 		lc.id, lc.name, lc.number,
+		fu.id, fu.name, fu.number, coalesce(fu.page_count, 0), coalesce(fs.bookmarked, 0), coalesce(fs.last_page, 0), fs.last_read_at,
 		(SELECT max(c.fetched_at) FROM chapter c WHERE c.manga_id = m.id AND c.missing_since IS NULL),
 		(SELECT max(c.uploaded_at) FROM chapter c WHERE c.manga_id = m.id AND c.missing_since IS NULL)` + cols + `
 		FROM ` + from + `
 		LEFT JOIN chapter lc ON lc.id = (SELECT c.id FROM chapter c
 			CROSS JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
 			WHERE c.manga_id = m.id AND c.missing_since IS NULL AND s.last_read_at IS NOT NULL
-			ORDER BY s.last_read_at DESC, c.id DESC LIMIT 1)`
+			ORDER BY s.last_read_at DESC, c.id DESC LIMIT 1)
+		LEFT JOIN chapter fu ON fu.id = (SELECT c.id FROM chapter c
+			LEFT JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
+			WHERE c.manga_id = m.id AND c.missing_since IS NULL AND coalesce(s.read, 0) = 0
+			ORDER BY c.source_order DESC, c.id DESC LIMIT 1)
+		LEFT JOIN chapter_state fs ON fs.user_id = ?1 AND fs.chapter_id = fu.id`
 }
 
 func scanSummary(row interface{ Scan(...any) error }, sum *MangaSummary, extra ...any) error {
-	var lastRead, fetched, uploaded, lastID sql.NullInt64
-	var lastName sql.NullString
-	var lastNumber sql.NullFloat64
+	var lastRead, fetched, uploaded, lastID, firstID, firstReadAt sql.NullInt64
+	var lastName, firstName sql.NullString
+	var lastNumber, firstNumber sql.NullFloat64
+	var first UnreadChapter
 	dest := append([]any{&sum.InLibrary, &sum.ChapterCount, &sum.UnreadCount, &sum.DownloadedCount, &lastRead,
-		&lastID, &lastName, &lastNumber, &fetched, &uploaded}, extra...)
+		&lastID, &lastName, &lastNumber,
+		&firstID, &firstName, &firstNumber, &first.PageCount, &first.Bookmarked, &first.LastPage, &firstReadAt,
+		&fetched, &uploaded}, extra...)
 	if err := scanManga(row, &sum.Manga, dest...); err != nil {
 		return err
 	}
 	sum.LastReadAt, sum.LatestFetchedAt, sum.LatestUploadedAt = fromNullMillis(lastRead), fromNullMillis(fetched), fromNullMillis(uploaded)
 	if lastID.Valid {
 		sum.LastReadChapter = &ChapterRef{ID: model.ChapterID(lastID.Int64), Name: lastName.String, Number: lastNumber.Float64}
+	}
+	if firstID.Valid {
+		first.ChapterRef = ChapterRef{ID: model.ChapterID(firstID.Int64), Name: firstName.String, Number: firstNumber.Float64}
+		first.LastReadAt = fromNullMillis(firstReadAt)
+		sum.FirstUnreadChapter = &first
 	}
 	return nil
 }
