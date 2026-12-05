@@ -126,7 +126,7 @@ func TestServerDoesNotShareDataDirectory(t *testing.T) {
 	if second != nil {
 		second.Close()
 	}
-	if !errors.Is(err, datadir.ErrInUse) {
+	if !errors.Is(err, ErrDataDirInUse) {
 		t.Errorf("second startup = %v, want data directory in use", err)
 	}
 	if _, err := os.Stat(staged); err != nil {
@@ -511,7 +511,7 @@ func TestInterruptedRestoreIsNotAFirstStart(t *testing.T) {
 				s.Close()
 				t.Fatal("started over an interrupted restore")
 			}
-			var ie *snapshot.InterruptedRestoreError
+			var ie *InterruptedRestoreError
 			// New names the canonical path, which on Windows can differ
 			// from the temporary directory's short (8.3) form.
 			if !errors.As(err, &ie) || !sameFile(t, ie.Aside, aside) || (ie.Staged != "") != staged ||

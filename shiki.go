@@ -37,6 +37,26 @@ import (
 // Version is set at build time with -ldflags "-X github.com/MERURUXD/shiki.Version=…".
 var Version = "dev"
 
+// Errors New returns when the data directory cannot be used, for a host
+// to tell its user what to do; match them with errors.Is and errors.As.
+// Other failures, such as permissions or a full disk, come as they are.
+var (
+	// ErrDataDirInUse means another server, in this process or another one,
+	// has the data directory open.
+	ErrDataDirInUse = datadir.ErrInUse
+	// ErrDataTooNew means a newer Shiki wrote the database. This build
+	// leaves it alone rather than run on data it does not understand.
+	ErrDataTooNew = store.ErrSchemaTooNew
+	// ErrNotShikiData means the database file belongs to another program.
+	// It is left untouched.
+	ErrNotShikiData = store.ErrNotShiki
+)
+
+// InterruptedRestoreError means the data directory is missing after a
+// restore stopped halfway. Aside holds the data from before the restore;
+// the error message says how to recover.
+type InterruptedRestoreError = snapshot.InterruptedRestoreError
+
 // Options configures a Server. Everything else, such as backup and update
 // schedules, is a server setting an admin changes through the API.
 type Options struct {
