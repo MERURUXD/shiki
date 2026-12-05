@@ -60,9 +60,17 @@ type Report struct {
 	OrphanHistory   int // unmatched history in successfully imported manga
 	UnknownCategory int // unmatched category references in successfully imported manga
 	// MetaAccounts lists the Suwayomi accounts Sukimi's per-account chapter
-	// meta was kept for, when there were several and none was made the
-	// user's own. With one account, its keys are copied bare.
+	// meta was kept for, when there were several and Options named none.
+	// With one account, or the named one, its keys are copied bare.
 	MetaAccounts []int64
+}
+
+// Options adjusts an import.
+type Options struct {
+	// MetaAccount names the Suwayomi account the backup was taken as: only
+	// its per-account chapter meta is copied bare. Nil leaves it to the
+	// backup, which decides only when it holds a single account.
+	MetaAccount *int64
 }
 
 type Failure struct {
@@ -75,7 +83,7 @@ type Failure struct {
 // own transaction; one that fails is reported and the rest continue.
 // Importing the same backup again changes nothing. progress, if not nil, is
 // called after each manga.
-func Import(ctx context.Context, db *store.DB, uid model.UserID, b *mihon.Backup, progress func(done, total int)) (Report, error) {
+func Import(ctx context.Context, db *store.DB, uid model.UserID, b *mihon.Backup, opts Options, progress func(done, total int)) (Report, error) {
 	var rep Report
 	names := sourceNames(b)
 	sourceResidue, err := nestedResidue(b, names)
@@ -139,11 +147,12 @@ func Import(ctx context.Context, db *store.DB, uid model.UserID, b *mihon.Backup
 	}
 
 	account := int64(-1)
-	switch accounts := metaAccounts(b); len(accounts) {
-	case 0:
-	case 1:
+	switch accounts := metaAccounts(b); {
+	case opts.MetaAccount != nil:
+		account = *opts.MetaAccount
+	case len(accounts) == 1:
 		account = accounts[0]
-	default:
+	case len(accounts) > 1:
 		rep.MetaAccounts = accounts
 	}
 

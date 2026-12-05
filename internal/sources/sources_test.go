@@ -513,7 +513,7 @@ func TestImportThenInstallKeepsReadingData(t *testing.T) {
 	}
 	m.History = []mihon.History{{URL: "/old/1/2", LastRead: 1_700_000_100_000, ReadDuration: 60_000}}
 	b.Manga = append(b.Manga, m)
-	if _, err := backup.Import(e.ctx, e.db, e.alice, b, nil); err != nil {
+	if _, err := backup.Import(e.ctx, e.db, e.alice, b, backup.Options{}, nil); err != nil {
 		t.Fatal(err)
 	}
 

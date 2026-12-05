@@ -130,6 +130,14 @@ func (s *server) missingTrackers(ctx context.Context, uid model.UserID, b *mihon
 // importBackup decodes the upload before answering, so a bad file fails the
 // request itself; the merge then runs as a job, which keeps the backup slot.
 func (s *server) importBackup(w http.ResponseWriter, r *http.Request) error {
+	var opts backup.Options
+	if v := r.URL.Query().Get(api.ImportMetaAccountParam); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 0 {
+			return badRequest("%s must be an account number from 0", api.ImportMetaAccountParam)
+		}
+		opts.MetaAccount = &n
+	}
 	b, release, err := s.readBackup(w, r)
 	if err != nil {
 		return err
@@ -137,7 +145,7 @@ func (s *server) importBackup(w http.ResponseWriter, r *http.Request) error {
 	uid := currentUser(r).ID
 	j, err := s.jobs.Start(uid, jobBackupImport, func(ctx context.Context, progress func(int, int)) (any, error) {
 		defer release()
-		rep, err := backup.Import(ctx, s.DB, uid, b, progress)
+		rep, err := backup.Import(ctx, s.DB, uid, b, opts, progress)
 		// Even a failed import may have merged some manga.
 		s.changed(uid, nil, api.EventLibrary, api.EventManga, api.EventMeta)
 		if err != nil {

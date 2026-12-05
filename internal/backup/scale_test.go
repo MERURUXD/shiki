@@ -59,7 +59,7 @@ func BenchmarkLibraryScale(b *testing.B) {
 				lib.Manga = append(lib.Manga, m)
 			}
 			start := time.Now()
-			if _, err := Import(ctx, db, u.ID, lib, nil); err != nil {
+			if _, err := Import(ctx, db, u.ID, lib, Options{}, nil); err != nil {
 				b.Fatal(err)
 			}
 			fmt.Fprintf(os.Stderr, "import of %d manga: %v\n", n, time.Since(start))

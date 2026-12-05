@@ -561,6 +561,16 @@ func (c *Client) ImportBackup(ctx context.Context, backup []byte) (api.Job, erro
 	return v, c.call(ctx, "POST", "/api/v1/backup/import", backupBody(backup), &v)
 }
 
+// ImportBackupAs imports a backup taken from Suwayomi as account, so that
+// only that account's per-account Sukimi meta becomes the user's own (see
+// api.ImportMetaAccountParam). It needs API level 2: older servers ignore
+// the account.
+func (c *Client) ImportBackupAs(ctx context.Context, backup []byte, account int64) (api.Job, error) {
+	var v api.Job
+	path := "/api/v1/backup/import?" + url.Values{api.ImportMetaAccountParam: {strconv.FormatInt(account, 10)}}.Encode()
+	return v, c.call(ctx, "POST", path, backupBody(backup), &v)
+}
+
 // ExportBackup writes a Mihon-compatible backup to w and returns how many
 // manga it had to leave out.
 func (c *Client) ExportBackup(ctx context.Context, w io.Writer) (skipped int, err error) {

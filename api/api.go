@@ -61,7 +61,8 @@ const (
 // server's; servers from before levels report 0.
 //
 //	1: MangaSummary.FirstUnreadChapter
-const Level = 1
+//	2: ImportMetaAccountParam
+const Level = 2
 
 type ServerInfo struct {
 	Name    string `json:"name"`
@@ -834,6 +835,14 @@ type ImportFailure struct {
 	Error string `json:"error"`
 }
 
+// ImportMetaAccountParam is the query parameter of POST /backup/import
+// naming the Suwayomi account a backup was taken as, a number from 0.
+// Only that account's per-account Sukimi chapter meta becomes the user's
+// own, and ImportResult.MetaAccounts stays empty. Without it, the backup
+// decides: a single account is taken as the user's. Servers below level 2
+// ignore it.
+const ImportMetaAccountParam = "metaAccount"
+
 type ImportResult struct {
 	Manga           int             `json:"manga"`
 	Chapters        int             `json:"chapters"`
@@ -842,9 +851,9 @@ type ImportResult struct {
 	UnknownCategory int             `json:"unknownCategory"`
 	// MetaAccounts lists the Suwayomi account numbers found on Sukimi's
 	// per-account chapter meta (sukimi.pageBookmarks.<account>) when there
-	// were several: those keys were kept as they are. With a single
-	// account, each such key also gets a bare copy, which is what Sukimi
-	// reads on Shiki.
+	// were several and the import did not name one: those keys were kept
+	// as they are. With a single or named account, each of its keys also
+	// gets a bare copy, which is what Sukimi reads on Shiki.
 	MetaAccounts []int64 `json:"metaAccounts,omitempty"`
 }
 

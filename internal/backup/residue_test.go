@@ -271,7 +271,7 @@ func TestMihonMalformedCategoryResidueRollsBack(t *testing.T) {
 		{Name: "Added"},
 		{Name: "Reading", Order: 1, Flags: 64, Unknown: protowire.AppendVarint(slices.Clone(truncated), 1), Meta: map[string]string{"shared": "new"}},
 	}})
-	if _, err := Import(e.ctx, e.db, e.alice, in, nil); err == nil {
+	if _, err := Import(e.ctx, e.db, e.alice, in, Options{}, nil); err == nil {
 		t.Error("import accepted malformed stored category fields")
 	}
 	if after := e.mustExport(t, e.alice).Categories; !reflect.DeepEqual(after, before) {
@@ -309,7 +309,7 @@ func TestMihonCategoryResidueBudget(t *testing.T) {
 				{Name: "Added earlier"},
 				{Name: name, Order: 1, Unknown: third},
 			}}
-			if _, err := Import(e.ctx, e.db, e.alice, in, nil); !errors.Is(err, mihon.ErrTooLarge) {
+			if _, err := Import(e.ctx, e.db, e.alice, in, Options{}, nil); !errors.Is(err, mihon.ErrTooLarge) {
 				t.Fatalf("import error = %v, want size limit", err)
 			}
 			if after := e.mustExport(t, e.alice).Categories; !reflect.DeepEqual(after, before) {
@@ -350,7 +350,7 @@ func TestMihonCategoryResidueMergeScratchBudget(t *testing.T) {
 	incoming := slices.Clone(dense)
 	incoming[0] ^= 1 << 3 // Change the first field number and keep the same wire type.
 	in := &mihon.Backup{Categories: []mihon.Category{{Name: "Reading", Unknown: incoming}}}
-	if _, err := Import(e.ctx, e.db, e.alice, in, nil); !errors.Is(err, mihon.ErrTooLarge) {
+	if _, err := Import(e.ctx, e.db, e.alice, in, Options{}, nil); !errors.Is(err, mihon.ErrTooLarge) {
 		t.Fatalf("merge error = %v, want size limit for the field index", err)
 	}
 	out := e.mustExport(t, e.alice)

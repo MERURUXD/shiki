@@ -59,7 +59,7 @@ func TestImportCountsOnlyCommittedManga(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rep, err := Import(ctx, db, user.ID, input, nil)
+	rep, err := Import(ctx, db, user.ID, input, Options{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

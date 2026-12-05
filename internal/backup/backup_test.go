@@ -100,7 +100,7 @@ func newEnv(t *testing.T) env {
 
 func (e env) mustImport(t *testing.T, uid model.UserID, b *mihon.Backup) Report {
 	t.Helper()
-	rep, err := Import(e.ctx, e.db, uid, b, nil)
+	rep, err := Import(e.ctx, e.db, uid, b, Options{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func TestImportContinuesAfterSourceResolutionFails(t *testing.T) {
 		{Source: 43, URL: "/third", Title: "Third", Favorite: true},
 	}}
 	var progress []int
-	rep, err := Import(e.ctx, e.db, e.alice, b, func(done, _ int) { progress = append(progress, done) })
+	rep, err := Import(e.ctx, e.db, e.alice, b, Options{}, func(done, _ int) { progress = append(progress, done) })
 	if err != nil || rep.Manga != 1 || len(rep.Failed) != 2 || !slices.Equal(progress, []int{1, 2, 3}) {
 		t.Fatalf("import report = %+v, progress = %v, %v", rep, progress, err)
 	}
@@ -418,7 +418,7 @@ func BenchmarkImport(b *testing.B) {
 		}
 		u, _ := db.CreateUser(ctx, "alice", model.RoleUser, "")
 		b.StartTimer()
-		if _, err := Import(ctx, db, u.ID, big, nil); err != nil {
+		if _, err := Import(ctx, db, u.ID, big, Options{}, nil); err != nil {
 			b.Fatal(err)
 		}
 		b.StopTimer()

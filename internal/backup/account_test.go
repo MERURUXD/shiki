@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/MERURUXD/shiki/internal/backup/mihon"
+	"github.com/MERURUXD/shiki/internal/model"
 )
 
 // TestImportMakesSukimiAccountMetaOwn: Sukimi's page bookmarks from a
@@ -61,5 +62,32 @@ func TestImportMakesSukimiAccountMetaOwn(t *testing.T) {
 	got = chapterMeta(e.mustExport(t, e.bob))
 	if !slices.EqualFunc(got, want, func(a, b map[string]string) bool { return maps.Equal(a, b) }) {
 		t.Fatalf("several accounts: chapter meta = %v, want %v", got, want)
+	}
+
+	// A named account decides instead of the backup: among several accounts
+	// only its keys become the user's own, and a single account that is
+	// not the named one stays someone else's.
+	importAs := func(name string, b *mihon.Backup, account int64) []map[string]string {
+		t.Helper()
+		u, err := e.db.CreateUser(e.ctx, name, model.RoleUser, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rep, err := Import(e.ctx, e.db, u.ID, b, Options{MetaAccount: &account}, nil)
+		if err != nil || len(rep.Failed) > 0 || rep.MetaAccounts != nil {
+			t.Fatalf("import as %d = %+v, %v", account, rep, err)
+		}
+		return chapterMeta(e.mustExport(t, u.ID))
+	}
+	got = importAs("carol", shared, 7)
+	want = []map[string]string{{"sukimi.pageBookmarks.0": "[2]"}, {"sukimi.pageBookmarks.7": "[5]", "sukimi.pageBookmarks": "[5]"}, nil}
+	if !slices.EqualFunc(got, want, func(a, b map[string]string) bool { return maps.Equal(a, b) }) {
+		t.Fatalf("named among several: chapter meta = %v, want %v", got, want)
+	}
+	got = importAs("dave", backupWith(map[string]string{"sukimi.pageBookmarks.3": "[1]"}), 5)
+	// The manga is shared, so its chapters from the imports above come along.
+	want = []map[string]string{{"sukimi.pageBookmarks.3": "[1]"}, nil, nil}
+	if !slices.EqualFunc(got, want, func(a, b map[string]string) bool { return maps.Equal(a, b) }) {
+		t.Fatalf("single account not the named one: chapter meta = %v, want %v", got, want)
 	}
 }

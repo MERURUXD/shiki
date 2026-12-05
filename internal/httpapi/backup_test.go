@@ -203,6 +203,11 @@ func TestBackupRejectsBadUploads(t *testing.T) {
 			t.Fatalf("%s garbage: %d", path, resp.StatusCode)
 		}
 	}
+	for _, v := range []string{"-1", "x", "1.5"} {
+		if resp := e.post("/api/v1/backup/import?"+api.ImportMetaAccountParam+"="+v, tok, fictionalBackup()); resp.StatusCode != 400 {
+			t.Fatalf("account %q: %d", v, resp.StatusCode)
+		}
+	}
 
 	old := maxBackupUpload
 	maxBackupUpload = 64
