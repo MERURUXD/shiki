@@ -37,6 +37,7 @@ func (s *server) backupRoutes(user route) {
 	user("POST /api/v1/backup/validate", s.validateBackup)
 	user("POST /api/v1/backup/import", s.importBackup)
 	user("GET /api/v1/backup/export", s.exportBackup)
+	user("GET /api/v1/backup/export/preview", s.previewExport)
 	user("GET /api/v1/jobs", s.listJobs)
 	user("GET /api/v1/jobs/{id}", s.getJob)
 }
@@ -221,6 +222,22 @@ func (s *server) exportBackup(w http.ResponseWriter, r *http.Request) error {
 func removeExport(file *os.File) {
 	file.Close()
 	os.Remove(file.Name())
+}
+
+// previewExport estimates what an export would leave out, without taking a
+// backup turn or building the archive. The count is advisory; the export
+// file's X-Shiki-Skipped header counts what it actually skipped.
+func (s *server) previewExport(w http.ResponseWriter, r *http.Request) error {
+	skipped, titles, err := s.DB.MihonExportPreview(r.Context(), currentUser(r).ID)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, api.BackupExportPreview{
+		Skipped:       skipped,
+		SkippedTitles: titles,
+		Truncated:     skipped > len(titles),
+	})
+	return nil
 }
 
 func (s *server) encodeExport(ctx context.Context, uid model.UserID) (_ *os.File, _ int64, _ int, err error) {

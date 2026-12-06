@@ -62,7 +62,8 @@ const (
 //
 //	1: MangaSummary.FirstUnreadChapter
 //	2: ImportMetaAccountParam
-const Level = 2
+//	3: BackupExportPreview, GET /backup/export/preview
+const Level = 3
 
 type ServerInfo struct {
 	Name    string `json:"name"`
@@ -842,6 +843,18 @@ type ImportFailure struct {
 // decides: a single account is taken as the user's. Servers below level 2
 // ignore it.
 const ImportMetaAccountParam = "metaAccount"
+
+// BackupExportPreview is the answer of GET /backup/export/preview: what a
+// Mihon-compatible export would leave out before it runs. Skipped counts
+// manga whose source has no Mihon id; SkippedTitles lists up to 100 of
+// their titles in manga id order, and Truncated says more are skipped than
+// listed. The count is advisory: the file's X-Shiki-Skipped header is the
+// actual number after export.
+type BackupExportPreview struct {
+	Skipped       int      `json:"skipped"`
+	SkippedTitles []string `json:"skippedTitles"`
+	Truncated     bool     `json:"truncated"`
+}
 
 type ImportResult struct {
 	Manga           int             `json:"manga"`

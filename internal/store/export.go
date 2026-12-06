@@ -144,6 +144,36 @@ const exportedMangaQuery = `SELECT manga_id FROM library_entry WHERE user_id = ?
 		UNION SELECT m.id FROM user_meta u JOIN manga m ON m.id = u.target_id WHERE u.user_id = ?1 AND u.scope = 'manga'
 		UNION SELECT c.manga_id FROM user_meta u JOIN chapter c ON c.id = u.target_id WHERE u.user_id = ?1 AND u.scope = 'chapter'`
 
+const exportPreviewLimit = 100
+
+// exportPreviewQuery counts the candidate manga the export would skip and
+// lists the first ones by manga id. A source maps to Mihon when it has any
+// alias, so a Mihon id of zero still counts as mapped.
+const exportPreviewQuery = `WITH manga_ids(id) AS (` + exportedMangaQuery + `)
+	SELECT count(*) OVER (), m.title FROM manga m JOIN manga_ids x ON x.id = m.id
+	WHERE NOT EXISTS (SELECT 1 FROM source_alias WHERE source_id = m.source_id)
+	ORDER BY m.id LIMIT ?2`
+
+// MihonExportPreview estimates a Mihon-compatible export before it runs:
+// how many of the user's manga it would leave out for lack of a Mihon
+// source, and up to exportPreviewLimit of their titles in manga id order.
+func (db *DB) MihonExportPreview(ctx context.Context, uid model.UserID) (skipped int, titles []string, err error) {
+	rows, err := db.r.QueryContext(ctx, exportPreviewQuery, uid, exportPreviewLimit)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer rows.Close()
+	titles = make([]string, 0, exportPreviewLimit)
+	for rows.Next() {
+		var title string
+		if err := rows.Scan(&skipped, &title); err != nil {
+			return 0, titles, err
+		}
+		titles = append(titles, title)
+	}
+	return skipped, titles, rows.Err()
+}
+
 // Each row pays for the Go objects, slice growth, maps and protobuf framing.
 // Strings and blobs are counted in bytes with room for decoding and encoding
 // copies. Count records even when they are eventually skipped by the encoder,
