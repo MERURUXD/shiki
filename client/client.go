@@ -587,6 +587,16 @@ func (c *Client) ExportBackup(ctx context.Context, w io.Writer) (skipped int, er
 	return skipped, err
 }
 
+// PreviewBackupExport reports what ExportBackup would leave out before the
+// export runs: the count and up to 100 titles of manga whose source has no
+// Mihon id, with api.BackupExportPreview.Truncated set when more are
+// skipped than listed. It needs API level 3; the count is advisory, and
+// ExportBackup's skipped return is the actual number.
+func (c *Client) PreviewBackupExport(ctx context.Context) (api.BackupExportPreview, error) {
+	var v api.BackupExportPreview
+	return v, c.get(ctx, "/api/v1/backup/export/preview", &v)
+}
+
 // stream sends an authenticated GET and returns the open response.
 func (c *Client) stream(ctx context.Context, path string) (*http.Response, error) {
 	return c.streamWith(ctx, path, nil)
