@@ -211,20 +211,70 @@ func (m *Manager) startDownloads() error {
 	if err != nil {
 		return err
 	}
-	for _, e := range entries {
-		if !e.IsDir() && !keep[e.Name()] {
-			if err := os.Remove(filepath.Join(m.dl.dir, e.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
-				m.log.Warn("removing a leftover download file failed; trying again later", "file", e.Name(), "err", err)
-				if info, err := e.Info(); err == nil {
-					m.dl.mu.Lock()
-					m.dl.unremoved[e.Name()] = info.Size()
-					m.dl.mu.Unlock()
-				}
-			}
-		}
+	// The orphan ledger counts finished downloads a merge dropped. Under
+	// this exclusive start, before the dispatcher, its files are the ones
+	// to sweep; removal kept for a retry stays counted by the ledger instead of
+	// also joining the in-memory unremoved map.
+	if err := m.sweepDownloadLeftovers(ctx, entries, keep, os.Remove); err != nil {
+		return err
 	}
 	m.background(m.dispatch)
 	return nil
+}
+
+func (m *Manager) sweepDownloadLeftovers(ctx context.Context, entries []os.DirEntry, keep map[string]bool, remove func(string) error) error {
+	orphans, err := m.cfg.DB.DownloadOrphans(ctx)
+	if err != nil {
+		return err
+	}
+	present := map[string]bool{}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		present[name] = true
+		_, orphan := orphans[name]
+		switch {
+		case keep[name]:
+			// A done row claims it now; only the ledger row is stale.
+			if orphan {
+				if err := m.cfg.DB.ClearDownloadOrphan(ctx, name); err != nil {
+					return err
+				}
+			}
+		case orphan:
+			if err := remove(filepath.Join(m.dl.dir, name)); err == nil || errors.Is(err, os.ErrNotExist) {
+				if err := m.cfg.DB.ClearDownloadOrphan(ctx, name); err != nil {
+					return err
+				}
+			} else {
+				m.log.Warn("removing a merged download file failed; will retry on the next start", "file", name, "err", err)
+			}
+		default:
+			m.removeLeftover(e, remove)
+		}
+	}
+	// A ledger file that is not in the directory is gone.
+	for name := range orphans {
+		if !present[name] {
+			if err := m.cfg.DB.ClearDownloadOrphan(ctx, name); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (m *Manager) removeLeftover(e os.DirEntry, remove func(string) error) {
+	if err := remove(filepath.Join(m.dl.dir, e.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+		m.log.Warn("removing a leftover download file failed; trying again later", "file", e.Name(), "err", err)
+		if info, err := e.Info(); err == nil {
+			m.dl.mu.Lock()
+			m.dl.unremoved[e.Name()] = info.Size()
+			m.dl.mu.Unlock()
+		}
+	}
 }
 
 func (m *Manager) wakeDownloads() {

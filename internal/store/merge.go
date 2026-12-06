@@ -48,6 +48,16 @@ func mergeChapter(ctx context.Context, tx *sql.Tx, from, to int64) error {
 		`DELETE FROM read_event WHERE chapter_id = ?1`,
 		`UPDATE OR IGNORE user_meta SET target_id = ?2 WHERE scope = 'chapter' AND target_id = ?1`,
 		`DELETE FROM user_meta WHERE scope = 'chapter' AND target_id = ?1`,
+		// A finished download the destination's own finished one drops still
+		// takes space until its file goes: the orphan ledger counts it, so
+		// DownloadedBytes stays right without a restart. A file another
+		// download row claims is already counted there and is left alone.
+		`INSERT INTO download_orphan (file, size)
+			SELECT f.file, f.size FROM download f
+			JOIN download t ON t.chapter_id = ?2 AND t.state = 'done'
+			WHERE f.chapter_id = ?1 AND f.state = 'done' AND f.file <> '' AND f.file <> t.file
+				AND NOT EXISTS (SELECT 1 FROM download o WHERE o.chapter_id <> ?1 AND o.file = f.file)
+			ON CONFLICT (file) DO NOTHING`,
 		// A download moves along unless the destination has one, a finished
 		// one winning over one that is not; a dropped download's file is
 		// swept at the next start. A running download is queued again under
