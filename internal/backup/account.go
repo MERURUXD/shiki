@@ -27,9 +27,10 @@ func accountOf(key string) (int64, bool) {
 	return 0, false
 }
 
-// metaAccounts lists, in order, the account numbers that per-account
-// chapter keys in b carry.
-func metaAccounts(b *mihon.Backup) []int64 {
+// MetaAccounts lists, in ascending order, the Suwayomi account numbers
+// that per-account chapter keys in b carry. An empty result means the
+// backup has no numbered Sukimi bookmarks: no account is implied.
+func MetaAccounts(b *mihon.Backup) []int64 {
 	seen := map[int64]bool{}
 	for _, m := range b.Manga {
 		for _, c := range m.Chapters {

@@ -66,8 +66,8 @@ func TestImportMakesSukimiAccountMetaOwn(t *testing.T) {
 
 	// A named account decides instead of the backup: among several accounts
 	// only its keys become the user's own, and a single account that is
-	// not the named one stays someone else's.
-	importAs := func(name string, b *mihon.Backup, account int64) []map[string]string {
+	// not the named one stays someone else's, which the report warns about.
+	importAs := func(t *testing.T, name string, b *mihon.Backup, account int64) (Report, []map[string]string) {
 		t.Helper()
 		u, err := e.db.CreateUser(e.ctx, name, model.RoleUser, "")
 		if err != nil {
@@ -77,17 +77,56 @@ func TestImportMakesSukimiAccountMetaOwn(t *testing.T) {
 		if err != nil || len(rep.Failed) > 0 || rep.MetaAccounts != nil {
 			t.Fatalf("import as %d = %+v, %v", account, rep, err)
 		}
-		return chapterMeta(e.mustExport(t, u.ID))
+		return rep, chapterMeta(e.mustExport(t, u.ID))
 	}
-	got = importAs("carol", shared, 7)
+	rep, got := importAs(t, "carol", shared, 7)
+	if rep.MetaAccountWarning != "" {
+		t.Fatalf("named account present warned: %q", rep.MetaAccountWarning)
+	}
 	want = []map[string]string{{"sukimi.pageBookmarks.0": "[2]"}, {"sukimi.pageBookmarks.7": "[5]", "sukimi.pageBookmarks": "[5]"}, nil}
 	if !slices.EqualFunc(got, want, func(a, b map[string]string) bool { return maps.Equal(a, b) }) {
 		t.Fatalf("named among several: chapter meta = %v, want %v", got, want)
 	}
-	got = importAs("dave", backupWith(map[string]string{"sukimi.pageBookmarks.3": "[1]"}), 5)
+	// The backup numbers bookmarks for account 3 only; naming 5 matches
+	// nothing, so the import succeeds with an explicit warning and no key
+	// becomes the user's own.
+	rep, got = importAs(t, "dave", backupWith(map[string]string{"sukimi.pageBookmarks.3": "[1]"}), 5)
+	if rep.MetaAccountWarning == "" {
+		t.Fatal("named account absent from numbered keys did not warn")
+	}
 	// The manga is shared, so its chapters from the imports above come along.
 	want = []map[string]string{{"sukimi.pageBookmarks.3": "[1]"}, nil, nil}
 	if !slices.EqualFunc(got, want, func(a, b map[string]string) bool { return maps.Equal(a, b) }) {
 		t.Fatalf("single account not the named one: chapter meta = %v, want %v", got, want)
+	}
+	// A backup with no numbered keys implies no account: naming one is not
+	// a mismatch and must not read as a failed login.
+	rep, got = importAs(t, "erin", backupWith(map[string]string{"reader.mode": "rtl"}), 5)
+	if rep.MetaAccountWarning != "" {
+		t.Fatalf("no numbered keys warned: %q", rep.MetaAccountWarning)
+	}
+	want = []map[string]string{{"reader.mode": "rtl"}, nil, nil}
+	if !slices.EqualFunc(got, want, func(a, b map[string]string) bool { return maps.Equal(a, b) }) {
+		t.Fatalf("no numbered keys: chapter meta = %v, want %v", got, want)
+	}
+}
+
+// TestMetaAccountsListsNumberedIDs: validate can offer the IDs up front,
+// and a backup with none lists none.
+func TestMetaAccountsListsNumberedIDs(t *testing.T) {
+	if got := MetaAccounts(fictionalBackup()); !slices.Equal(got, []int64{1}) {
+		t.Fatalf("accounts = %v", got)
+	}
+	b := &mihon.Backup{
+		Manga: []mihon.Manga{{Chapters: []mihon.Chapter{
+			{Meta: map[string]string{"sukimi.pageBookmarks.0": "[]", "sukimi.pageBookmarks.7": "[]"}},
+			{Meta: map[string]string{"sukimi.pageBookmarks.03": "[]", "sukimi.pageBookmarks.x": "[]"}},
+		}}},
+	}
+	if got := MetaAccounts(b); !slices.Equal(got, []int64{0, 7}) {
+		t.Fatalf("accounts = %v", got)
+	}
+	if got := MetaAccounts(&mihon.Backup{}); got != nil {
+		t.Fatalf("empty backup accounts = %v", got)
 	}
 }

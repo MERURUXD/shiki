@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -189,6 +190,113 @@ func TestBackupImportAndExport(t *testing.T) {
 	}
 	if !read["/comic/fake/1"] || read["/comic/fake/2"] {
 		t.Fatalf("exported read flags = %v", read)
+	}
+}
+
+func TestBackupValidateReportsMetaAccounts(t *testing.T) {
+	e := newEnv(t, nil)
+	tok := e.setupAdmin().AccessToken
+	backupWith := func(metas ...map[string]string) []byte {
+		m := mihon.Manga{Source: 42, URL: "/comic/甲", Title: "甲", Favorite: true}
+		for i, meta := range metas {
+			url := "/comic/甲/" + strconv.Itoa(i)
+			m.Chapters = append(m.Chapters, mihon.Chapter{URL: url, Name: url, Meta: meta})
+		}
+		var buf bytes.Buffer
+		if err := mihon.Encode(&buf, &mihon.Backup{Manga: []mihon.Manga{m}}); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	var v api.BackupValidation
+	resp := e.post("/api/v1/backup/validate", tok, backupWith(
+		map[string]string{"sukimi.pageBookmarks.0": "[2]"},
+		map[string]string{"sukimi.pageBookmarks.7": "[5]"},
+	))
+	if resp.StatusCode != 200 {
+		t.Fatalf("validate: %d", resp.StatusCode)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(v.MetaAccounts, []int64{0, 7}) {
+		t.Fatalf("metaAccounts = %v", v.MetaAccounts)
+	}
+
+	// No numbered bookmarks: no account is offered, and nothing suggests a
+	// bad login.
+	resp = e.post("/api/v1/backup/validate", tok, backupWith(map[string]string{"reader.mode": "rtl"}))
+	if resp.StatusCode != 200 {
+		t.Fatalf("validate without accounts: %d", resp.StatusCode)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
+		t.Fatal(err)
+	}
+	if v.MetaAccounts == nil || len(v.MetaAccounts) != 0 {
+		t.Fatalf("metaAccounts = %v, want an empty list", v.MetaAccounts)
+	}
+
+	events := e.sse(tok)
+	wait := func(id string) api.Job {
+		t.Helper()
+		timeout := time.After(10 * time.Second)
+		for {
+			select {
+			case ev, ok := <-events:
+				if !ok {
+					t.Fatal("event stream ended")
+				}
+				if ev.Job != nil && ev.Job.ID == id && ev.Job.State != api.JobRunning {
+					return *ev.Job
+				}
+			case <-timeout:
+				t.Fatal("no job completion event for", id)
+			}
+		}
+	}
+
+	// Naming one of the offered accounts still imports, without a warning.
+	resp = e.post("/api/v1/backup/import?"+api.ImportMetaAccountParam+"=7", tok, backupWith(
+		map[string]string{"sukimi.pageBookmarks.0": "[2]"},
+		map[string]string{"sukimi.pageBookmarks.7": "[5]"},
+	))
+	if resp.StatusCode != 202 {
+		t.Fatalf("import as 7: %d", resp.StatusCode)
+	}
+	j := decode[api.Job](t, resp.Body)
+	final := wait(j.ID)
+	if final.State != api.JobSucceeded {
+		t.Fatalf("job = %+v", final)
+	}
+	var res api.ImportResult
+	if err := json.Unmarshal(final.Result, &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.MetaAccountWarning != "" || res.Manga != 1 {
+		t.Fatalf("result = %s", final.Result)
+	}
+
+	// Naming an account the numbered keys do not have still succeeds, with
+	// an explicit warning rather than a rejection.
+	resp = e.post("/api/v1/backup/import?"+api.ImportMetaAccountParam+"=9", tok, backupWith(
+		map[string]string{"sukimi.pageBookmarks.0": "[2]"},
+		map[string]string{"sukimi.pageBookmarks.7": "[5]"},
+	))
+	if resp.StatusCode != 202 {
+		t.Fatalf("import as 9: %d", resp.StatusCode)
+	}
+	j = decode[api.Job](t, resp.Body)
+	final = wait(j.ID)
+	if final.State != api.JobSucceeded || final.Error != "" {
+		t.Fatalf("job = %+v", final)
+	}
+	res = api.ImportResult{}
+	if err := json.Unmarshal(final.Result, &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.MetaAccountWarning == "" || res.Manga != 1 || len(res.Failed) != 0 {
+		t.Fatalf("result = %s", final.Result)
 	}
 }
 

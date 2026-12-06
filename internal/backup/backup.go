@@ -60,9 +60,15 @@ type Report struct {
 	OrphanHistory   int // unmatched history in successfully imported manga
 	UnknownCategory int // unmatched category references in successfully imported manga
 	// MetaAccounts lists the Suwayomi accounts Sukimi's per-account chapter
-	// meta was kept for, when there were several and Options named none.
-	// With one account, or the named one, its keys are copied bare.
+	// meta spans, when there were several and Options named none. With one
+	// account, or the named one, its keys are copied bare.
 	MetaAccounts []int64
+	// MetaAccountWarning says Options.MetaAccount named an account the
+	// backup has numbered bookmarks for other accounts but not for it. The
+	// import still succeeded; the numbered keys stayed as they are and
+	// none were copied bare. Empty when the backup has no numbered keys
+	// at all: its account may simply have no bookmarks.
+	MetaAccountWarning string
 }
 
 // Options adjusts an import.
@@ -147,7 +153,12 @@ func Import(ctx context.Context, db *store.DB, uid model.UserID, b *mihon.Backup
 	}
 
 	account := int64(-1)
-	switch accounts := metaAccounts(b); {
+	accounts := MetaAccounts(b)
+	switch {
+	case opts.MetaAccount != nil && len(accounts) > 0 && !slices.Contains(accounts, *opts.MetaAccount):
+		// The backup numbers bookmarks for other accounts: say so, but keep
+		// the import and never copy keys of an account that is not named.
+		rep.MetaAccountWarning = fmt.Sprintf("backup has no numbered bookmarks for account %d; the other accounts' bookmarks were left unchanged", *opts.MetaAccount)
 	case opts.MetaAccount != nil:
 		account = *opts.MetaAccount
 	case len(accounts) == 1:
