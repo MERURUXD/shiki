@@ -337,11 +337,42 @@ func (db *DB) MoveDownload(ctx context.Context, id model.ChapterID, to int) erro
 	})
 }
 
-// DownloadedBytes is the size of all finished downloads.
+// DownloadedBytes is the size of all finished downloads and of finished
+// ones an ordinary merge dropped whose files are still there.
 func (db *DB) DownloadedBytes(ctx context.Context) (int64, error) {
 	var n int64
-	err := db.r.QueryRowContext(ctx, `SELECT coalesce(sum(size), 0) FROM download WHERE state = 'done'`).Scan(&n)
+	err := db.r.QueryRowContext(ctx, `SELECT
+		(SELECT coalesce(sum(size), 0) FROM download WHERE state = 'done')
+		+ (SELECT coalesce(sum(size), 0) FROM download_orphan)`).Scan(&n)
 	return n, err
+}
+
+// DownloadOrphans lists the files of dropped finished downloads, with their
+// sizes, whose rows a merge left behind. A startup sweep clears each once
+// the file is gone or found again, so they count until then.
+func (db *DB) DownloadOrphans(ctx context.Context) (map[string]int64, error) {
+	rows, err := db.r.QueryContext(ctx, `SELECT file, size FROM download_orphan`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var file string
+		var size int64
+		if err := rows.Scan(&file, &size); err != nil {
+			return nil, err
+		}
+		out[file] = size
+	}
+	return out, rows.Err()
+}
+
+// ClearDownloadOrphan drops a ledger row, whether the file was confirmed
+// removed, is not there, or is claimed again by a done download.
+func (db *DB) ClearDownloadOrphan(ctx context.Context, file string) error {
+	_, err := db.w.ExecContext(ctx, `DELETE FROM download_orphan WHERE file = ?`, file)
+	return err
 }
 
 // DeleteReadDownloads deletes the downloads of chapters that reader has

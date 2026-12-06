@@ -62,7 +62,7 @@ func TestSchemaConventions(t *testing.T) {
 	db := openTest(t)
 	// Tables without an owner. Everything else belongs to a user.
 	shared := []string{
-		"catalog_id_floor", "chapter", "download", "instance", "manga", "plugin", "plugin_repo",
+		"catalog_id_floor", "chapter", "download", "download_orphan", "instance", "manga", "plugin", "plugin_repo",
 		"schema_migrations", "server_setting", "source", "source_alias", "source_setting",
 		"task_run", "user_id_floor", "users",
 	}

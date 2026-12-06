@@ -213,6 +213,121 @@ func TestMergeWithDownloadsOnBoth(t *testing.T) {
 	}
 }
 
+// TestMergeCountsDroppedDownloadUntilSwept: when both sides are done, the
+// destination keeps its file and the dropped one's size is counted through
+// the orphan ledger, once, until its file goes. Same file names are counted
+// once, and an unrelated download claiming a name is left alone.
+func TestMergeCountsDroppedDownloadUntilSwept(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	from, to := f.chapters[0], f.chapters[1]
+	f.db.EnqueueDownloads(ctx, []model.ChapterID{from, to})
+	f.db.StartDownload(ctx, from)
+	f.db.FinishDownload(ctx, from, "from.cbz", 2, 20)
+	f.db.StartDownload(ctx, to)
+	f.db.FinishDownload(ctx, to, "to.cbz", 2, 40)
+
+	used := func() int64 {
+		t.Helper()
+		n, err := f.db.DownloadedBytes(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	merge := func(a, b model.ChapterID) {
+		t.Helper()
+		if err := f.db.tx(ctx, func(tx *sql.Tx) error { return mergeChapter(ctx, tx, int64(a), int64(b)) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := used(); got != 60 {
+		t.Fatalf("before merge = %d, want 60", got)
+	}
+	rollback := errors.New("reconciliation cancelled")
+	if err := f.db.tx(ctx, func(tx *sql.Tx) error {
+		if err := mergeChapter(ctx, tx, int64(from), int64(to)); err != nil {
+			return err
+		}
+		return rollback
+	}); !errors.Is(err, rollback) {
+		t.Fatalf("rollback = %v", err)
+	}
+	if rows, err := f.db.DownloadOrphans(ctx); err != nil || len(rows) != 0 || used() != 60 {
+		t.Fatalf("rolled-back merge orphan rows = %v, error = %v", rows, err)
+	}
+	merge(from, to)
+	if got := used(); got != 60 {
+		t.Fatalf("after merge = %d, want the survivor plus the dropped file (60)", got)
+	}
+	if rows, err := f.db.DownloadOrphans(ctx); err != nil || len(rows) != 1 || rows["from.cbz"] != 20 {
+		t.Fatalf("orphan rows = %v, error = %v", rows, err)
+	}
+	if d, err := f.db.Download(ctx, to); err != nil || d.File != "to.cbz" || d.State != DownloadDone {
+		t.Fatalf("survivor = %+v, %v", d, err)
+	}
+	// Clearing the ledger row when the file is gone takes the size with it.
+	if err := f.db.ClearDownloadOrphan(ctx, "from.cbz"); err != nil {
+		t.Fatal(err)
+	}
+	if got := used(); got != 40 {
+		t.Fatalf("after sweep = %d, want the survivor alone (40)", got)
+	}
+
+	// Two different files both counted once each; the survivor's row and
+	// size stay as they were.
+	if orphans, err := f.db.DownloadOrphans(ctx); err != nil || len(orphans) != 0 {
+		t.Fatalf("after sweeping = %v, %v", orphans, err)
+	}
+
+	// The same name on both sides is one file: the survivor's row counts it
+	// and the ledger adds nothing.
+	f2 := newFixture(t)
+	a, b := f2.chapters[0], f2.chapters[1]
+	for _, c := range []struct {
+		id   model.ChapterID
+		file string
+		size int64
+	}{{a, "same.cbz", 20}, {b, "same.cbz", 20}} {
+		f2.db.EnqueueDownloads(ctx, []model.ChapterID{c.id})
+		f2.db.StartDownload(ctx, c.id)
+		f2.db.FinishDownload(ctx, c.id, c.file, 2, c.size)
+	}
+	if err := f2.db.tx(ctx, func(tx *sql.Tx) error { return mergeChapter(ctx, tx, int64(a), int64(b)) }); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := f2.db.DownloadedBytes(ctx); n != 20 {
+		t.Fatalf("same file on both sides = %d, want 20", n)
+	}
+
+	// A file another done download claims is not counted again.
+	f3 := newFixture(t)
+	if _, err := f3.db.SyncChapters(ctx, f3.manga, []model.ChapterInfo{
+		{URL: "fiction/1", Name: "第1话", Number: 1, SourceOrder: 1},
+		{URL: "fiction/2", Name: "第2话", Number: 2, SourceOrder: 0},
+		{URL: "fiction/3", Name: "第3话", Number: 3, SourceOrder: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chs, _ := f3.db.Chapters(ctx, f3.manga)
+	a, b, other := chs[0].ID, chs[1].ID, chs[2].ID
+	for _, c := range []struct {
+		id   model.ChapterID
+		file string
+		size int64
+	}{{a, "claimed.cbz", 20}, {b, "keep.cbz", 40}, {other, "claimed.cbz", 5}} {
+		f3.db.EnqueueDownloads(ctx, []model.ChapterID{c.id})
+		f3.db.StartDownload(ctx, c.id)
+		f3.db.FinishDownload(ctx, c.id, c.file, 2, c.size)
+	}
+	if err := f3.db.tx(ctx, func(tx *sql.Tx) error { return mergeChapter(ctx, tx, int64(a), int64(b)) }); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := f3.db.DownloadedBytes(ctx); n != 45 {
+		t.Fatalf("a file another row claims = %d, want 40 + 5", n)
+	}
+}
+
 func TestMoveDownload(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)
@@ -305,7 +420,7 @@ func TestDownloadRetryMigration(t *testing.T) {
 	// Back to the schema before the migration, undoing the later ones too:
 	// migrations run from the highest version applied.
 	for _, q := range []string{`DROP INDEX chapter_state_chapter`, `DROP INDEX read_event_by_chapter`, `DROP INDEX user_meta_target`,
-		`ALTER TABLE download DROP COLUMN retry_at`, `DELETE FROM schema_migrations WHERE version >= 21`} {
+		`DROP TABLE download_orphan`, `ALTER TABLE download DROP COLUMN retry_at`, `DELETE FROM schema_migrations WHERE version >= 21`} {
 		if _, err := f.db.w.ExecContext(ctx, q); err != nil {
 			t.Fatal(err)
 		}
