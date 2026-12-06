@@ -95,7 +95,10 @@ func (s *server) validateBackup(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	out := api.BackupValidation{MissingSources: make([]api.MissingSource, len(missing)), MissingTrackers: []api.MissingTracker{}}
+	out := api.BackupValidation{MissingSources: make([]api.MissingSource, len(missing)), MissingTrackers: []api.MissingTracker{}, MetaAccounts: []int64{}}
+	if ids := backup.MetaAccounts(b); ids != nil {
+		out.MetaAccounts = ids
+	}
 	for i, m := range missing {
 		out.MissingSources[i] = api.MissingSource{MihonID: m.MihonID, Name: m.Name, MangaCount: m.MangaCount}
 	}
@@ -164,7 +167,7 @@ func (s *server) importBackup(w http.ResponseWriter, r *http.Request) error {
 
 func toAPIImportResult(rep backup.Report) api.ImportResult {
 	out := api.ImportResult{Manga: rep.Manga, Chapters: rep.Chapters, OrphanHistory: rep.OrphanHistory, MetaAccounts: rep.MetaAccounts,
-		UnknownCategory: rep.UnknownCategory, Failed: make([]api.ImportFailure, len(rep.Failed))}
+		UnknownCategory: rep.UnknownCategory, Failed: make([]api.ImportFailure, len(rep.Failed)), MetaAccountWarning: rep.MetaAccountWarning}
 	for i, f := range rep.Failed {
 		out.Failed[i] = api.ImportFailure{Title: f.Title, URL: f.URL, Error: f.Err}
 	}

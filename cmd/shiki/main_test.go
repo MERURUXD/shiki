@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -21,6 +24,36 @@ func TestWaitForShutdownRestoresSignalHandling(t *testing.T) {
 	}
 	if !stopped {
 		t.Fatal("signal notification was still active when graceful shutdown started")
+	}
+}
+
+func TestShutdownError(t *testing.T) {
+	deadline := fmt.Errorf("grace period: %w", context.DeadlineExceeded)
+	closeFailure := errors.New("close failed")
+	serveFailure := errors.New("listen failed")
+	tests := []struct {
+		name        string
+		shutdownErr error
+		closeErr    error
+		drained     bool
+		want        error
+	}{
+		{"timely", nil, nil, true, nil},
+		{"timely after needless close", nil, closeFailure, true, closeFailure},
+		{"expected timeout", deadline, nil, true, nil},
+		{"handlers did not drain", deadline, nil, false, context.DeadlineExceeded},
+		{"expected timeout with failed forced close", deadline, closeFailure, true, closeFailure},
+		{"already closed", http.ErrServerClosed, nil, true, nil},
+		{"transport shutdown error", serveFailure, nil, true, serveFailure},
+		{"transport shutdown error with failed forced close", serveFailure, closeFailure, true, serveFailure},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := shutdownError(tt.shutdownErr, tt.closeErr, tt.drained)
+			if !errors.Is(got, tt.want) || (got == nil) != (tt.want == nil) {
+				t.Fatalf("shutdownError(%v, %v) = %v, want %v", tt.shutdownErr, tt.closeErr, got, tt.want)
+			}
+		})
 	}
 }
 

@@ -104,27 +104,46 @@ func serve() error {
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err = hs.Shutdown(shutdownCtx)
-	if err != nil {
+	shutdownErr := hs.Shutdown(shutdownCtx)
+	var closeErr error
+	if shutdownErr != nil {
+		if errors.Is(shutdownErr, context.DeadlineExceeded) {
+			slog.Warn("graceful shutdown timed out; forcing connections closed")
+		}
 		// Requests still running get their connections closed, which ends
 		// their contexts, and a little longer to return before the
 		// database closes under them.
-		hs.Close()
+		closeErr = hs.Close()
 	}
 	drained := make(chan struct{})
 	go func() {
 		serving.Lock()
 		close(drained)
 	}()
+	handlersDrained := false
 	select {
 	case <-drained:
+		handlersDrained = true
 	case <-time.After(5 * time.Second):
 		slog.Warn("closing with requests still running")
 	}
-	if err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
+	return shutdownError(shutdownErr, closeErr, handlersDrained)
+}
+
+// shutdownError treats a grace timeout as a normal forced stop only when
+// transport close succeeded and the handlers returned before closing the store.
+func shutdownError(shutdownErr, closeErr error, handlersDrained bool) error {
+	if errors.Is(shutdownErr, http.ErrServerClosed) ||
+		(errors.Is(shutdownErr, context.DeadlineExceeded) && handlersDrained) {
+		return closeErr
 	}
-	return nil
+	if shutdownErr == nil {
+		return closeErr
+	}
+	if closeErr == nil {
+		return shutdownErr
+	}
+	return errors.Join(shutdownErr, closeErr)
 }
 
 func waitForShutdown(ctx context.Context, stop context.CancelFunc, errc <-chan error) error {

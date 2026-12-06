@@ -63,7 +63,8 @@ const (
 //	1: MangaSummary.FirstUnreadChapter
 //	2: ImportMetaAccountParam
 //	3: BackupExportPreview, GET /backup/export/preview
-const Level = 3
+//	4: BackupValidation.MetaAccounts, ImportResult.MetaAccountWarning
+const Level = 4
 
 type ServerInfo struct {
 	Name    string `json:"name"`
@@ -823,6 +824,12 @@ type BackupValidation struct {
 	// still import; they sync once the caller logs in. Trackers Shiki does
 	// not support are not listed: their entries are kept as they are.
 	MissingTrackers []MissingTracker `json:"missingTrackers"`
+	// MetaAccounts lists, in ascending order, the Suwayomi account numbers
+	// the backup's numbered Sukimi chapter bookmarks carry, so a client can
+	// offer them for ImportMetaAccountParam. It is empty when the backup
+	// has no numbered bookmarks: that says nothing about the login, since
+	// an account may simply have none. It needs API level 4.
+	MetaAccounts []int64 `json:"metaAccounts"`
 }
 
 type MissingTracker struct {
@@ -868,6 +875,13 @@ type ImportResult struct {
 	// as they are. With a single or named account, each of its keys also
 	// gets a bare copy, which is what Sukimi reads on Shiki.
 	MetaAccounts []int64 `json:"metaAccounts,omitempty"`
+	// MetaAccountWarning is set when the import named a Suwayomi account
+	// that the backup has numbered bookmarks for other accounts but not
+	// for it. The import succeeded and no one else's bookmarks were made
+	// the user's own; the numbered keys stayed as they are. It is empty
+	// when the backup has no numbered bookmarks at all, since the named
+	// account may simply have none. It needs API level 4.
+	MetaAccountWarning string `json:"metaAccountWarning,omitempty"`
 }
 
 // Job states.
@@ -1011,12 +1025,16 @@ const (
 	EventLibrary = "library"
 	// EventManga: manga details or chapter lists changed, or the caller's
 	// chapter states, history or tracks on them. A refresh of shared manga
-	// reaches only users with the manga in their library.
+	// reaches users with the manga in their library. If the server cannot
+	// determine them, it sends a generic reload without manga IDs.
 	EventManga = "manga"
 	// EventMeta: the caller's meta changed.
 	EventMeta = "meta"
 	// EventSettings: the caller's own settings (/me/settings) changed.
 	EventSettings = "settings"
+	// EventSources asks clients to reload their sources after a shared
+	// plugin or source change. It carries no source or account details.
+	EventSources = "sources"
 	// EventTrackers: the caller logged in to or out of a tracker, or a
 	// tracker refused the caller's token (/trackers).
 	EventTrackers = "trackers"

@@ -289,6 +289,7 @@ func (s *server) setSourceSettings(w http.ResponseWriter, r *http.Request) error
 	if err := m.SetSettings(r.Context(), model.SourceID(id), patch); err != nil {
 		return err
 	}
+	s.bus.Broadcast(changeEvent(api.EventSources, nil))
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -311,6 +312,7 @@ func (s *server) sourceLogin(w http.ResponseWriter, r *http.Request) error {
 	if err := m.Login(r.Context(), model.SourceID(id), req.Values); err != nil {
 		return err
 	}
+	s.bus.Broadcast(changeEvent(api.EventSources, nil))
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -494,6 +496,7 @@ func (s *server) writeInstalled(w http.ResponseWriter, r *http.Request, status i
 			repos[rp.ID] = rp
 		}
 	}
+	s.bus.Broadcast(changeEvent(api.EventSources, nil))
 	writeJSON(w, status, api.InstallResult{Plugin: s.toAPIPlugin(rec, repos), MovedManga: inst.MovedManga,
 		MergedManga: inst.MergedManga, Released: inst.Released})
 	return nil
@@ -552,6 +555,7 @@ func (s *server) uninstallPlugin(w http.ResponseWriter, r *http.Request) error {
 	if err := m.Uninstall(r.Context(), r.PathValue("id")); err != nil {
 		return err
 	}
+	s.bus.Broadcast(changeEvent(api.EventSources, nil))
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
