@@ -438,7 +438,11 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 	}
 	var srcs []store.PluginSource
 	for _, s := range man.Sources {
-		srcs = append(srcs, store.PluginSource{Key: s.Key, Name: s.Name, Lang: s.Lang, NSFW: s.NSFW, MihonIDs: s.MihonIDs})
+		src := store.PluginSource{Key: s.Key, Name: s.Name, Lang: s.Lang, NSFW: s.NSFW, MihonIDs: s.MihonIDs}
+		for _, a := range s.MihonImportAliases {
+			src.MihonImportAliases = append(src.MihonImportAliases, store.MihonImportAlias{ID: a.ID, ChapterURLRule: a.ChapterURLRule})
+		}
+		srcs = append(srcs, src)
 	}
 	res, err := m.cfg.DB.InstallPlugin(ctx, rec, srcs)
 	if err != nil {
@@ -779,7 +783,7 @@ func (m *Manager) Refresh(ctx context.Context, id model.MangaID) (store.SyncResu
 // reports whether it got as far as storing the chapter list, refused or
 // not.
 func (m *Manager) refresh(ctx context.Context, manga model.Manga) (res store.SyncResult, synced bool, err error) {
-	src, p, _, err := m.source(ctx, manga.SourceID)
+	src, p, sourceInfo, err := m.source(ctx, manga.SourceID)
 	if err != nil {
 		return res, false, err
 	}
@@ -816,7 +820,11 @@ func (m *Manager) refresh(ctx context.Context, manga model.Manga) (res store.Syn
 	for i, c := range chs {
 		list[i] = model.ChapterInfo{URL: c.URL, Name: c.Name, Scanlator: c.Scanlator, Number: numbers[i], SourceOrder: i, UploadedAt: c.UploadedAt}
 	}
-	res, err = m.cfg.DB.SyncChapters(ctx, manga.ID, list)
+	if len(sourceInfo.MihonImportAliases) > 0 {
+		res, err = m.cfg.DB.SyncChaptersByURL(ctx, manga.ID, list)
+	} else {
+		res, err = m.cfg.DB.SyncChapters(ctx, manga.ID, list)
+	}
 	return res, true, err
 }
 

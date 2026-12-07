@@ -151,7 +151,7 @@ const exportPreviewLimit = 100
 // alias, so a Mihon id of zero still counts as mapped.
 const exportPreviewQuery = `WITH manga_ids(id) AS (` + exportedMangaQuery + `)
 	SELECT count(*) OVER (), m.title FROM manga m JOIN manga_ids x ON x.id = m.id
-	WHERE NOT EXISTS (SELECT 1 FROM source_alias WHERE source_id = m.source_id)
+	WHERE NOT EXISTS (SELECT 1 FROM source_alias WHERE source_id = m.source_id AND chapter_url_rule = '')
 	ORDER BY m.id LIMIT ?2`
 
 // MihonExportPreview estimates a Mihon-compatible export before it runs:
@@ -220,7 +220,7 @@ func exportManga(ctx context.Context, tx *sql.Tx, uid model.UserID, id model.Man
 		return m, err
 	}
 	var mihon sql.NullInt64
-	if err := tx.QueryRowContext(ctx, `SELECT s.name, (SELECT min(mihon_id) FROM source_alias WHERE source_id = s.id)
+	if err := tx.QueryRowContext(ctx, `SELECT s.name, (SELECT min(mihon_id) FROM source_alias WHERE source_id = s.id AND chapter_url_rule = '')
 		FROM source s WHERE s.id = ?`, m.SourceID).Scan(&m.SourceName, &mihon); err != nil {
 		return m, err
 	}

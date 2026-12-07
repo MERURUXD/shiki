@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/MERURUXD/shiki/internal/backup/mihon"
+	"github.com/MERURUXD/shiki/internal/chapteralias"
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/store"
 )
@@ -167,7 +168,11 @@ func Import(ctx context.Context, db *store.DB, uid model.UserID, b *mihon.Backup
 		rep.MetaAccounts = accounts
 	}
 
-	sources := map[int64]model.SourceID{}
+	type backupSource struct {
+		id          model.SourceID
+		chapterRule string
+	}
+	sources := map[int64]backupSource{}
 	for i, m := range b.Manga {
 		if err := ctx.Err(); err != nil {
 			return rep, err
@@ -175,7 +180,7 @@ func Import(ctx context.Context, db *store.DB, uid model.UserID, b *mihon.Backup
 		src, ok := sources[m.Source]
 		var importErr error
 		if !ok {
-			src, importErr = db.ResolveMihonSource(ctx, m.Source, names[m.Source])
+			src.id, src.chapterRule, importErr = db.ResolveMihonBackupSource(ctx, m.Source, names[m.Source])
 			if importErr == nil {
 				sources[m.Source] = src
 			} else {
@@ -185,9 +190,9 @@ func Import(ctx context.Context, db *store.DB, uid model.UserID, b *mihon.Backup
 		var in store.ImportManga
 		var orphans, unknownCats int
 		if importErr == nil {
-			in, orphans, unknownCats, importErr = toImport(m, byOrder, catIDs, account)
+			in, orphans, unknownCats, importErr = toImport(m, byOrder, catIDs, account, src.chapterRule)
 			if importErr == nil {
-				_, importErr = db.ImportManga(ctx, uid, src, in)
+				_, importErr = db.ImportManga(ctx, uid, src.id, in)
 			}
 		}
 		if importErr != nil {
@@ -284,7 +289,7 @@ func globalMeta(kv map[string]string) map[model.MetaKey]string {
 
 // toImport converts one manga. account, if not negative, is the Suwayomi
 // account whose per-account chapter meta becomes the user's own.
-func toImport(m mihon.Manga, byOrder map[int64]string, catIDs map[string]model.CategoryID, account int64) (in store.ImportManga, orphanHistory, unknownCats int, err error) {
+func toImport(m mihon.Manga, byOrder map[int64]string, catIDs map[string]model.CategoryID, account int64, chapterRule string) (in store.ImportManga, orphanHistory, unknownCats int, err error) {
 	tracks, residue, err := splitTracks(m.Unknown)
 	if err != nil {
 		return in, 0, 0, err
@@ -314,21 +319,43 @@ func toImport(m mihon.Manga, byOrder map[int64]string, catIDs map[string]model.C
 		in.Categories = append(in.Categories, id)
 	}
 
-	history := map[string]mihon.History{}
+	chapterURL := func(u string) string { return chapteralias.Canonical(chapterRule, m.URL, u) }
+	rawHistory := map[string]mihon.History{}
+	var historyOrder []string
+
 	for _, h := range m.History {
-		cur := history[h.URL]
+		cur, exists := rawHistory[h.URL]
+		if chapterRule != "" && !exists {
+			historyOrder = append(historyOrder, h.URL)
+		}
 		cur.LastRead = max(cur.LastRead, h.LastRead)
 		const maxDuration = math.MaxInt64 / int64(time.Millisecond)
 		cur.ReadDuration += min(max(0, h.ReadDuration), maxDuration-cur.ReadDuration)
 		cur.Unknown = append(cur.Unknown, h.Unknown...)
-		history[h.URL] = cur
+		rawHistory[h.URL] = cur
+	}
+	history := rawHistory
+	if chapterRule != "" {
+		history = make(map[string]mihon.History, len(rawHistory))
+		for _, raw := range historyOrder {
+			h := rawHistory[raw]
+			u := chapterURL(raw)
+			cur := history[u]
+			cur.LastRead = max(cur.LastRead, h.LastRead)
+			// Identical content described by both URL spellings is not two
+			// separate reading totals.
+			cur.ReadDuration = max(cur.ReadDuration, h.ReadDuration)
+			cur.Unknown = append(cur.Unknown, h.Unknown...)
+			history[u] = cur
+		}
 	}
 	for _, c := range m.Chapters {
-		h := history[c.URL]
-		delete(history, c.URL)
+		u := chapterURL(c.URL)
+		h := history[u]
+		delete(history, u)
 		in.Chapters = append(in.Chapters, store.ImportChapter{
 			Info: model.ChapterInfo{
-				URL: c.URL, Name: c.Name, Scanlator: c.Scanlator, Number: float64(c.ChapterNumber),
+				URL: u, Name: c.Name, Scanlator: c.Scanlator, Number: float64(c.ChapterNumber),
 				SourceOrder: int(c.SourceOrder), UploadedAt: millis(c.DateUpload),
 			},
 			FetchedAt:      millis(c.DateFetch),
@@ -344,7 +371,7 @@ func toImport(m mihon.Manga, byOrder map[int64]string, catIDs map[string]model.C
 	}
 	orphans := map[string][]mihon.History{}
 	for _, h := range m.History {
-		if _, unmatched := history[h.URL]; unmatched && len(h.Unknown) > 0 {
+		if _, unmatched := history[chapterURL(h.URL)]; unmatched && len(h.Unknown) > 0 {
 			orphans[h.URL] = append(orphans[h.URL], h)
 		}
 	}
