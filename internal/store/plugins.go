@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/MERURUXD/shiki/internal/chapteralias"
 	"github.com/MERURUXD/shiki/internal/model"
 )
 
@@ -81,11 +82,17 @@ type PluginRecord struct {
 
 // PluginSource is a source as an installing plugin declares it.
 type PluginSource struct {
-	Key      string
-	Name     string
-	Lang     string
-	NSFW     bool
-	MihonIDs []int64
+	Key                string
+	Name               string
+	Lang               string
+	NSFW               bool
+	MihonIDs           []int64
+	MihonImportAliases []MihonImportAlias
+}
+
+type MihonImportAlias struct {
+	ID             int64
+	ChapterURLRule string
 }
 
 // InstallResult reports what an install or update did to existing data.
@@ -143,6 +150,7 @@ func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []Plu
 		}
 		// claimed maps each Mihon id the plugin declares to its source key.
 		claimed, keep := map[int64]string{}, map[string]bool{}
+		rules := map[int64]string{}
 		for _, s := range sources {
 			keep[s.Key] = true
 			for _, mihon := range s.MihonIDs {
@@ -150,6 +158,12 @@ func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []Plu
 					return fmt.Errorf("%w: plugin %s claims Mihon source %d for both %s and %s", model.ErrConflict, rec.ID, mihon, other, s.Key)
 				}
 				claimed[mihon] = s.Key
+			}
+			for _, alias := range s.MihonImportAliases {
+				if _, dup := claimed[alias.ID]; dup || len(s.MihonIDs) == 0 || alias.ChapterURLRule != chapteralias.ComicUUIDPath {
+					return fmt.Errorf("%w: invalid Mihon import alias %d for source %s", model.ErrConflict, alias.ID, s.Key)
+				}
+				claimed[alias.ID], rules[alias.ID] = s.Key, alias.ChapterURLRule
 			}
 		}
 		// Released names every key the update drops, renamed ones included.
@@ -177,6 +191,18 @@ func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []Plu
 			}
 			res.MovedManga += moved
 			res.MergedManga += merged
+			if _, err := tx.ExecContext(ctx, `UPDATE source_alias SET chapter_url_rule = ? WHERE mihon_id = ? AND chapter_url_rule != ?`, rules[mihon], mihon, rules[mihon]); err != nil {
+				return err
+			}
+		}
+		for _, s := range sources {
+			// Normalize after all source moves (including export aliases).
+			for _, alias := range s.MihonImportAliases {
+				if err := normalizeLegacyChapterURLs(ctx, tx, ids[s.Key], alias.ChapterURLRule); err != nil {
+					return err
+				}
+				break // declarations currently support one layout only
+			}
 		}
 		// What is left of the dropped sources is released only now: one
 		// merged into a renamed source is gone, and its id may since have

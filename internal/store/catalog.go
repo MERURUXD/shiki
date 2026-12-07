@@ -200,6 +200,16 @@ func (r SyncResult) Changed() bool { return r.Added+r.Missing+r.Updated > 0 }
 // An empty list for a manga with listed chapters is refused: it is far more
 // likely a broken response than a manga that lost every chapter.
 func (db *DB) SyncChapters(ctx context.Context, manga model.MangaID, chapters []model.ChapterInfo) (SyncResult, error) {
+	return db.syncChapters(ctx, manga, chapters, true)
+}
+
+// SyncChaptersByURL only matches canonical chapter URLs. It is used when
+// a manifest promises stable UUIDs and the importer handles legacy aliases.
+func (db *DB) SyncChaptersByURL(ctx context.Context, manga model.MangaID, chapters []model.ChapterInfo) (SyncResult, error) {
+	return db.syncChapters(ctx, manga, chapters, false)
+}
+
+func (db *DB) syncChapters(ctx context.Context, manga model.MangaID, chapters []model.ChapterInfo, inferSuccessors bool) (SyncResult, error) {
 	var res SyncResult
 	err := db.tx(ctx, func(tx *sql.Tx) error {
 		res = SyncResult{}
@@ -293,7 +303,7 @@ func (db *DB) SyncChapters(ctx context.Context, manga model.MangaID, chapters []
 					return err
 				}
 				res.Missing++
-			} else {
+			} else if inferSuccessors {
 				used, err := chapterReferenced(ctx, tx, e.id)
 				if err != nil {
 					return err
@@ -302,11 +312,25 @@ func (db *DB) SyncChapters(ctx context.Context, manga model.MangaID, chapters []
 					continue
 				}
 			}
-			gone = append(gone, e)
+			if inferSuccessors {
+				gone = append(gone, e)
+			}
 		}
-		fresh, err := reconcile(ctx, tx, listed, gone, &res)
-		if err != nil || res.First {
-			return err
+		var fresh []syncChapter
+		if inferSuccessors {
+			fresh, err = reconcile(ctx, tx, listed, gone, &res)
+			if err != nil {
+				return err
+			}
+		} else {
+			for _, c := range listed {
+				if c.added {
+					fresh = append(fresh, c.syncChapter)
+				}
+			}
+		}
+		if res.First {
+			return nil
 		}
 		// Sources list newest first.
 		slices.SortStableFunc(fresh, func(a, b syncChapter) int { return cmp.Compare(b.order, a.order) })

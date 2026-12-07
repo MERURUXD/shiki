@@ -420,7 +420,8 @@ func TestDownloadRetryMigration(t *testing.T) {
 	// Back to the schema before the migration, undoing the later ones too:
 	// migrations run from the highest version applied.
 	for _, q := range []string{`DROP INDEX chapter_state_chapter`, `DROP INDEX read_event_by_chapter`, `DROP INDEX user_meta_target`,
-		`DROP TABLE download_orphan`, `ALTER TABLE download DROP COLUMN retry_at`, `DELETE FROM schema_migrations WHERE version >= 21`} {
+		`DROP TABLE download_orphan`, `ALTER TABLE download DROP COLUMN retry_at`,
+		`ALTER TABLE source_alias DROP COLUMN chapter_url_rule`, `DELETE FROM schema_migrations WHERE version >= 21`} {
 		if _, err := f.db.w.ExecContext(ctx, q); err != nil {
 			t.Fatal(err)
 		}

@@ -14,19 +14,25 @@ type Manifest struct {
 	Icon    []byte       `json:"icon,omitempty"`
 }
 
+type MihonImportAlias struct {
+	ID             int64  `json:"id"`
+	ChapterURLRule string `json:"chapterUrlRule"`
+}
+
 type SourceInfo struct {
-	Key          string            `json:"key"`
-	Name         string            `json:"name"`
-	Lang         string            `json:"lang"`
-	NSFW         bool              `json:"nsfw,omitempty"`
-	MihonIDs     []int64           `json:"mihonIds,omitempty"`
-	Hosts        []string          `json:"hosts,omitempty"`
-	RateLimit    float64           `json:"rateLimit,omitempty"`
-	ImageHeaders map[string]string `json:"imageHeaders,omitempty"`
-	HasLatest    bool              `json:"hasLatest,omitempty"`
-	Filters      []Field           `json:"filters,omitempty"`
-	Preferences  []Field           `json:"preferences,omitempty"`
-	Login        []Field           `json:"login,omitempty"`
+	Key                string             `json:"key"`
+	Name               string             `json:"name"`
+	Lang               string             `json:"lang"`
+	NSFW               bool               `json:"nsfw,omitempty"`
+	MihonIDs           []int64            `json:"mihonIds,omitempty"`
+	MihonImportAliases []MihonImportAlias `json:"mihonImportAliases,omitempty"`
+	Hosts              []string           `json:"hosts,omitempty"`
+	RateLimit          float64            `json:"rateLimit,omitempty"`
+	ImageHeaders       map[string]string  `json:"imageHeaders,omitempty"`
+	HasLatest          bool               `json:"hasLatest,omitempty"`
+	Filters            []Field            `json:"filters,omitempty"`
+	Preferences        []Field            `json:"preferences,omitempty"`
+	Login              []Field            `json:"login,omitempty"`
 }
 
 type FieldType string

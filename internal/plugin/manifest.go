@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/MERURUXD/shiki/internal/chapteralias"
 )
 
 // ABI versions this host runs.
@@ -95,6 +97,15 @@ func (m *Manifest) Validate() error {
 				return fmt.Errorf("source %s: Mihon id %d claimed twice", s.Key, id)
 			}
 			mihon[id] = true
+		}
+		if len(s.MihonImportAliases) > 0 && len(s.MihonIDs) == 0 {
+			return fmt.Errorf("source %s: import aliases require an export ID", s.Key)
+		}
+		for _, alias := range s.MihonImportAliases {
+			if alias.ChapterURLRule != chapteralias.ComicUUIDPath || mihon[alias.ID] {
+				return fmt.Errorf("source %s: invalid or duplicate Mihon import alias %d", s.Key, alias.ID)
+			}
+			mihon[alias.ID] = true
 		}
 		if s.RateLimit < 0 || s.RateLimit > 100 {
 			return fmt.Errorf("source %s: rate limit %v out of range", s.Key, s.RateLimit)

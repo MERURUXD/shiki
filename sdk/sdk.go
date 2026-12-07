@@ -62,6 +62,18 @@ type LoginSource interface {
 	Login(env *Env, form map[string]string) (map[string]string, error)
 }
 
+// MihonImportAlias accepts a backup dialect without selecting its ID for
+// export. Older hosts ignore these declarations and do not claim the ID.
+type MihonImportAlias struct {
+	ID             int64  `json:"id"`
+	ChapterURLRule string `json:"chapterUrlRule"`
+}
+
+// MihonChapterComicUUIDPath accepts /comic/<slug>/chapter/<uuid> for a
+// manga at /comic/<slug>. The plugin must emit stable <slug>/chapter/<uuid>
+// identities; the host does not infer successors by name or number for it.
+const MihonChapterComicUUIDPath = "comic-uuid-path"
+
 // SourceInfo describes a source. Key is permanent: user data hangs off it,
 // so a renamed site keeps its key.
 type SourceInfo struct {
@@ -71,7 +83,8 @@ type SourceInfo struct {
 	NSFW bool   `json:"nsfw,omitempty"`
 	// MihonIDs are the Mihon source ids whose backed-up manga this source
 	// takes over. Manga and chapter URLs must have the Mihon extension's form.
-	MihonIDs []int64 `json:"mihonIds,omitempty"`
+	MihonIDs           []int64            `json:"mihonIds,omitempty"`
+	MihonImportAliases []MihonImportAlias `json:"mihonImportAliases,omitempty"`
 	// Hosts lists the hosts the source contacts, shown to the admin.
 	Hosts []string `json:"hosts,omitempty"`
 	// RateLimit is the most requests per second Shiki sends for this source;
