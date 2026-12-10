@@ -30,18 +30,17 @@ func (s *server) changed(uid model.UserID, manga []model.MangaID, types ...strin
 	}
 }
 
-// sharedMangaChanged tells the users with each manga in their library
-// that it changed; the rest have no reason to know it exists. nil means
-// any manga may have changed, which everyone is told.
+// sharedMangaChanged tells users about changes to manga in their library
+// or works. nil asks all users to reload without naming any manga.
 func (s *server) sharedMangaChanged(manga []model.MangaID) {
 	if manga == nil {
 		s.bus.Broadcast(changeEvent(api.EventLibrary, nil))
 		s.bus.Broadcast(changeEvent(api.EventManga, nil))
 		return
 	}
-	byUser, err := s.DB.FollowedManga(context.Background(), manga)
+	byUser, err := s.DB.CatalogMangaAudience(context.Background(), manga)
 	if err != nil {
-		s.log.Warn("could not tell followers about manga changes", "err", err)
+		s.log.Warn("could not find recipients of manga changes", "err", err)
 		s.bus.Broadcast(changeEvent(api.EventManga, nil))
 		return
 	}

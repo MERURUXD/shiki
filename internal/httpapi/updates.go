@@ -44,10 +44,13 @@ func (s *server) migrate(w http.ResponseWriter, r *http.Request) error {
 	if _, err := s.DB.Manga(r.Context(), from); err != nil {
 		return err
 	}
+	uid := currentUser(r).ID
+	if err := s.DB.CheckWorkMigration(r.Context(), uid, from, to); err != nil {
+		return err
+	}
 	if _, err := m.Refresh(r.Context(), to); err != nil {
 		return err
 	}
-	uid := currentUser(r).ID
 	res, err := s.DB.MigrateManga(r.Context(), uid, from, to, req.RemoveOld)
 	if err != nil {
 		return err

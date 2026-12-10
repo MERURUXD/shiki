@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+
+	"github.com/MERURUXD/shiki/internal/model"
 )
 
 // Moving user data between catalog rows. Merges never drop personal data:
@@ -119,6 +121,9 @@ func mergeManga(ctx context.Context, tx *sql.Tx, from, to int64) error {
 			return err
 		}
 	}
+	if err := mergeWorkMembers(ctx, tx, from, to); err != nil {
+		return err
+	}
 	for _, q := range []string{
 		`INSERT INTO library_entry (user_id, manga_id, added_at)
 			SELECT user_id, ?2, added_at FROM library_entry WHERE manga_id = ?1
@@ -151,6 +156,73 @@ func mergeManga(ctx context.Context, tx *sql.Tx, from, to int64) error {
 		`DELETE FROM manga WHERE id = ?1`,
 	} {
 		if _, err := tx.ExecContext(ctx, q, from, to); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// mergeWorkMembers folds work memberships for the same catalog manga.
+// When both rows belong to works for a user, the destination's work wins.
+func mergeWorkMembers(ctx context.Context, tx *sql.Tx, from, to int64) error {
+	rows, err := tx.QueryContext(ctx, `SELECT f.user_id, f.work_id, f.is_primary, coalesce(t.work_id, 0)
+		FROM work_member f LEFT JOIN work_member t ON t.user_id = f.user_id AND t.manga_id = ?2
+		WHERE f.manga_id = ?1`, from, to)
+	if err != nil {
+		return err
+	}
+	type membership struct {
+		uid              model.UserID
+		fromWork, toWork model.WorkID
+		primary          bool
+	}
+	var members []membership
+	for rows.Next() {
+		var m membership
+		if err := rows.Scan(&m.uid, &m.fromWork, &m.primary, &m.toWork); err != nil {
+			rows.Close()
+			return err
+		}
+		members = append(members, m)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for _, m := range members {
+		if m.toWork == 0 {
+			if _, err := tx.ExecContext(ctx, `UPDATE work_member SET manga_id = ? WHERE user_id = ? AND manga_id = ?`,
+				to, m.uid, from); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM work_member WHERE user_id = ? AND manga_id = ?`,
+				m.uid, from); err != nil {
+				return err
+			}
+			if m.primary {
+				if m.fromWork == m.toWork {
+					if _, err := tx.ExecContext(ctx, `UPDATE work_member SET is_primary = 1 WHERE user_id = ? AND manga_id = ?`,
+						m.uid, to); err != nil {
+						return err
+					}
+				} else {
+					// Choose a deterministic replacement if the losing work retains members.
+					if _, err := tx.ExecContext(ctx, `UPDATE work_member SET is_primary = 1
+						WHERE user_id = ?1 AND manga_id = (
+							SELECT min(manga_id) FROM work_member WHERE user_id = ?1 AND work_id = ?2)`,
+						m.uid, m.fromWork); err != nil {
+						return err
+					}
+				}
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM work WHERE user_id = ?1 AND id = ?2
+				AND NOT EXISTS (SELECT 1 FROM work_member WHERE user_id = ?1 AND work_id = ?2)`,
+				m.uid, m.fromWork); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE work SET revision = revision + 1 WHERE user_id = ? AND id = ?`,
+			m.uid, m.fromWork); err != nil {
 			return err
 		}
 	}

@@ -1,0 +1,445 @@
+package store
+
+import (
+	"errors"
+	"fmt"
+	"reflect"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/MERURUXD/shiki/internal/model"
+)
+
+func addWorkManga(t *testing.T, db *DB, source model.SourceID, url string) model.MangaID {
+	t.Helper()
+	manga, err := db.AddBrowsedManga(t.Context(), source, []model.MangaInfo{{URL: url, Title: url}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return manga[0].ID
+}
+
+func createTestWork(t *testing.T, db *DB, uid model.UserID, primary model.MangaID, members ...model.MangaID) Work {
+	t.Helper()
+	work, changed, err := db.SaveWork(t.Context(), uid, 0, 0, primary, members)
+	if err != nil || !changed || work.ID <= 0 || work.Revision != 1 {
+		t.Fatalf("create work = %+v, %v, %v", work, changed, err)
+	}
+	return work
+}
+
+func assertWork(t *testing.T, got Work, err error, want Work) {
+	t.Helper()
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("work = %+v, %v; want %+v", got, err, want)
+	}
+}
+
+func TestWorkOwnershipAndRevision(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	a := f.manga
+	source := mustManga(t, f.db, a).SourceID
+	b := addWorkManga(t, f.db, source, "/edition/b")
+	c := addWorkManga(t, f.db, source, "/edition/c")
+	members := []model.MangaID{b, a, b}
+	work := createTestWork(t, f.db, f.alice, a, members...)
+	if !slices.Equal(members, []model.MangaID{b, a, b}) || !slices.Equal(work.MangaIDs, []model.MangaID{a, b}) {
+		t.Fatalf("member normalization changed input or returned the wrong set: input %v, work %+v", members, work)
+	}
+	got, changed, err := f.db.SaveWork(ctx, f.alice, 0, 0, a, []model.MangaID{a, b})
+	assertWork(t, got, err, work)
+	if changed {
+		t.Fatal("exact creation retry changed the work")
+	}
+	got, err = f.db.WorkForManga(ctx, f.alice, b)
+	assertWork(t, got, err, work)
+	if _, err := f.db.WorkForManga(ctx, f.bob, b); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("Bob looked up Alice's membership: %v", err)
+	}
+	bob := createTestWork(t, f.db, f.bob, c, a, c)
+	if _, err := f.db.Work(ctx, f.bob, work.ID); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("Bob looked up Alice's work: %v", err)
+	}
+	if _, changed, err := f.db.SaveWork(ctx, f.bob, work.ID, 1, c, []model.MangaID{a, c}); changed || !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("Bob replaced Alice's work: %v, %v", changed, err)
+	}
+	if changed, err := f.db.DeleteWork(ctx, f.bob, work.ID, 1); changed || !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("Bob deleted Alice's work: %v, %v", changed, err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		id       model.WorkID
+		revision int64
+		primary  model.MangaID
+		members  []model.MangaID
+		want     error
+	}{
+		{"wrong primary", work.ID, 1, c, []model.MangaID{a, b}, model.ErrInvalid},
+		{"one distinct member", 0, 0, c, []model.MangaID{c, c}, model.ErrInvalid},
+		{"unknown member", work.ID, 1, b, []model.MangaID{b, 999_999}, model.ErrNotFound},
+		{"overlap at primary", 0, 0, a, []model.MangaID{a, c}, model.ErrConflict},
+		{"overlap at secondary", 0, 0, c, []model.MangaID{a, c}, model.ErrConflict},
+		{"different primary", 0, 0, b, []model.MangaID{a, b}, model.ErrConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, changed, err := f.db.SaveWork(t.Context(), f.alice, tc.id, tc.revision, tc.primary, tc.members); changed || !errors.Is(err, tc.want) {
+				t.Fatalf("save = %v, %v; want %v", changed, err, tc.want)
+			}
+			got, err := f.db.Work(t.Context(), f.alice, work.ID)
+			assertWork(t, got, err, work)
+		})
+	}
+
+	next := Work{ID: work.ID, Revision: 2, PrimaryMangaID: b, MangaIDs: []model.MangaID{b}}
+	got, changed, err = f.db.SaveWork(ctx, f.alice, work.ID, 1, b, []model.MangaID{b})
+	assertWork(t, got, err, next)
+	if !changed {
+		t.Fatal("replacing a work reported no change")
+	}
+	if _, err := f.db.WorkForManga(ctx, f.alice, a); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("unlinked manga still has a work: %v", err)
+	}
+	got, changed, err = f.db.SaveWork(ctx, f.alice, work.ID, 1, b, []model.MangaID{b})
+	assertWork(t, got, err, next)
+	if changed {
+		t.Fatal("exact replacement retry changed the work")
+	}
+	if _, changed, err := f.db.SaveWork(ctx, f.alice, work.ID, 1, b, []model.MangaID{b, c}); changed || !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("stale replacement = %v, %v", changed, err)
+	}
+	other := createTestWork(t, f.db, f.alice, c, a, c)
+	if _, changed, err := f.db.SaveWork(ctx, f.alice, work.ID, 2, b, []model.MangaID{b, c}); changed || !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("replacement using another work's member = %v, %v", changed, err)
+	}
+	got, err = f.db.Work(ctx, f.alice, other.ID)
+	assertWork(t, got, err, other)
+	got, err = f.db.WorkForManga(ctx, f.bob, a)
+	assertWork(t, got, err, bob)
+	if changed, err := f.db.DeleteWork(ctx, f.alice, work.ID, 1); changed || !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("stale delete = %v, %v", changed, err)
+	}
+	if changed, err := f.db.DeleteWork(ctx, f.alice, work.ID, 2); !changed || err != nil {
+		t.Fatalf("delete = %v, %v", changed, err)
+	}
+	if changed, err := f.db.DeleteWork(ctx, f.alice, work.ID, 2); changed || !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("delete retry = %v, %v", changed, err)
+	}
+	// Deleting the highest ID must not allow it to be issued again.
+	if changed, err := f.db.DeleteWork(ctx, f.alice, other.ID, 1); !changed || err != nil {
+		t.Fatalf("delete highest work ID = %v, %v", changed, err)
+	}
+	if newer := createTestWork(t, f.db, f.alice, b, a, b); newer.ID <= other.ID {
+		t.Fatalf("reused deleted work ID: %+v after %+v", newer, other)
+	}
+}
+
+func TestWorkMemberLimit(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	source := mustManga(t, f.db, f.manga).SourceID
+	info := make([]model.MangaInfo, MaxWorkMembers+1)
+	for i := range info {
+		info[i] = model.MangaInfo{URL: fmt.Sprintf("/edition/%d", i), Title: "Fiction"}
+	}
+	manga, err := f.db.AddBrowsedManga(ctx, source, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	members := make([]model.MangaID, len(manga))
+	for i, m := range manga {
+		members[i] = m.ID
+	}
+	if _, changed, err := f.db.SaveWork(ctx, f.alice, 0, 0, members[0], members); changed || !errors.Is(err, model.ErrInvalid) {
+		t.Fatalf("create above member limit = %v, %v", changed, err)
+	}
+	work := createTestWork(t, f.db, f.alice, members[0], members[:MaxWorkMembers]...)
+	if _, changed, err := f.db.SaveWork(ctx, f.alice, work.ID, work.Revision, members[0], members); changed || !errors.Is(err, model.ErrInvalid) {
+		t.Fatalf("replace above member limit = %v, %v", changed, err)
+	}
+	got, err := f.db.Work(ctx, f.alice, work.ID)
+	assertWork(t, got, err, work)
+}
+
+func TestConcurrentWorkCreation(t *testing.T) {
+	f := newFixture(t)
+	a := f.manga
+	source := mustManga(t, f.db, a).SourceID
+	b := addWorkManga(t, f.db, source, "/edition/b")
+	c := addWorkManga(t, f.db, source, "/edition/c")
+	// Use separate handles as well as goroutines so SQLite has to serialize
+	// the membership check with the write.
+	second := openAt(t, f.db.path)
+	type result struct {
+		work    Work
+		changed bool
+		err     error
+	}
+	results := make(chan result, 2)
+	start := make(chan struct{})
+	for i, db := range []*DB{f.db, second} {
+		go func() {
+			<-start
+			member := []model.MangaID{b, c}[i]
+			work, changed, err := db.SaveWork(t.Context(), f.alice, 0, 0, member, []model.MangaID{a, member})
+			results <- result{work, changed, err}
+		}()
+	}
+	close(start)
+	var winner Work
+	var conflicts int
+	for range 2 {
+		got := <-results
+		switch {
+		case got.err == nil && got.changed:
+			if winner.ID != 0 {
+				t.Errorf("two overlapping writes succeeded: %+v and %+v", winner, got.work)
+			}
+			winner = got.work
+		case errors.Is(got.err, model.ErrConflict) && !got.changed:
+			conflicts++
+		default:
+			t.Errorf("unexpected save result: %+v", got)
+		}
+	}
+	if winner.ID == 0 || conflicts != 1 {
+		t.Fatalf("overlapping writes produced %+v and %d conflicts", winner, conflicts)
+	}
+	got, err := second.WorkForManga(t.Context(), f.alice, a)
+	assertWork(t, got, err, winner)
+	got, changed, err := f.db.SaveWork(t.Context(), f.alice, 0, 0, winner.PrimaryMangaID, winner.MangaIDs)
+	assertWork(t, got, err, winner)
+	if changed {
+		t.Fatal("retry after concurrent writes changed the winner")
+	}
+}
+
+func TestLibraryWorksProjectsExistingFavorites(t *testing.T) {
+	ctx := t.Context()
+	db := upgradeFrom(t, 26,
+		`INSERT INTO users (id, name, role, created_at) VALUES (1, 'alice', 'user', 0), (2, 'bob', 'user', 0)`,
+		`INSERT INTO source (id, key, kind, name) VALUES (1, 'fiction', 'plugin', 'Fiction')`,
+		`INSERT INTO manga (id, source_id, url, title, created_at) VALUES
+			(1, 1, '/a', 'A', 0), (2, 1, '/b', 'B', 0), (3, 1, '/c', 'C', 0),
+			(4, 1, '/d', 'D', 0), (5, 1, '/e', 'E', 0), (6, 1, '/f', 'F', 0)`,
+		`INSERT INTO chapter (id, manga_id, url, name, fetched_at) VALUES (1, 1, '/a/1', 'A1', 0),
+			(2, 1, '/a/2', 'A2', 0), (3, 4, '/d/1', 'D1', 0)`,
+		`INSERT INTO library_entry (user_id, manga_id, added_at) VALUES (1, 1, 200), (1, 2, 100), (1, 3, 200), (2, 1, 300)`,
+		`INSERT INTO category (id, user_id, name, sort) VALUES
+			(2, 1, 'Later', 1), (9, 1, 'Earlier', 0), (10, 2, 'Bobs category', 0)`,
+		`INSERT INTO category_manga (user_id, category_id, manga_id) VALUES
+			(1, 2, 1), (1, 9, 2), (1, 2, 2), (2, 10, 1)`,
+	)
+	old, err := db.LibraryItems(ctx, 1)
+	if err != nil || len(old) != 3 || old[0].MangaID != 1 || old[1].MangaID != 3 || old[2].MangaID != 2 {
+		t.Fatalf("legacy library after upgrade = %+v, %v", old, err)
+	}
+	ungrouped, err := db.LibraryWorks(ctx, 1)
+	if err != nil || len(ungrouped) != len(old) {
+		t.Fatalf("ungrouped library = %+v, %v", ungrouped, err)
+	}
+	for i, it := range ungrouped {
+		entry := old[i]
+		if it.ID != 0 || it.Revision != 0 || it.PrimaryMangaID != entry.MangaID ||
+			!slices.Equal(it.MangaIDs, []model.MangaID{entry.MangaID}) || !it.AddedAt.Equal(entry.AddedAt) ||
+			!slices.Equal(it.Categories, entry.Categories) || !reflect.DeepEqual(it.MangaSummary, entry.MangaSummary) {
+			t.Fatalf("ungrouped card = %+v, legacy entry = %+v", it, entry)
+		}
+	}
+
+	work := createTestWork(t, db, 1, 4, 1, 2, 4)
+	createTestWork(t, db, 1, 5, 5, 6)
+	cards, err := db.LibraryWorks(ctx, 1)
+	if err != nil || len(cards) != 2 || cards[0].PrimaryMangaID != 3 {
+		t.Fatalf("grouped library = %+v, %v", cards, err)
+	}
+	card := cards[1]
+	assertWork(t, card.Work, nil, work)
+	if card.Manga.ID != 4 || card.Manga.Title != "D" || card.InLibrary || card.ChapterCount != 1 || card.UnreadCount != 1 ||
+		card.AddedAt.UnixMilli() != 100 || !slices.Equal(card.Categories, []model.CategoryID{9, 2}) {
+		t.Fatalf("grouped card = %+v", card)
+	}
+	bobs, err := db.LibraryWorks(ctx, 2)
+	if err != nil || len(bobs) != 1 || bobs[0].ID != 0 || bobs[0].PrimaryMangaID != 1 ||
+		!slices.Equal(bobs[0].Categories, []model.CategoryID{10}) {
+		t.Fatalf("Bob's library = %+v, %v", bobs, err)
+	}
+	afterGrouping, err := db.LibraryItems(ctx, 1)
+	if err != nil || !reflect.DeepEqual(afterGrouping, old) {
+		t.Fatalf("grouping changed the legacy library: %+v, %v", afterGrouping, err)
+	}
+	if err := db.RemoveFromLibrary(ctx, 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	cards, err = db.LibraryWorks(ctx, 1)
+	if err != nil || len(cards) != 2 || cards[1].ID != work.ID || cards[1].AddedAt.UnixMilli() != 200 ||
+		!slices.Equal(cards[1].Categories, []model.CategoryID{2}) {
+		t.Fatalf("library after removing the oldest favorite = %+v, %v", cards, err)
+	}
+	if err := db.RemoveFromLibrary(ctx, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	cards, err = db.LibraryWorks(ctx, 1)
+	if err != nil || len(cards) != 1 || cards[0].PrimaryMangaID != 3 {
+		t.Fatalf("library after removing the last work favorite = %+v, %v", cards, err)
+	}
+	got, err := db.Work(ctx, 1, work.ID)
+	assertWork(t, got, err, work)
+}
+
+func TestWorkGuardsLegacyMigration(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	source := mustManga(t, f.db, f.manga).SourceID
+	target := addWorkManga(t, f.db, source, "/edition/target")
+	extra := addWorkManga(t, f.db, source, "/edition/extra")
+	sync, err := f.db.SyncChapters(ctx, target, []model.ChapterInfo{{URL: "/edition/target/1", Name: "1", Number: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, uid := range []model.UserID{f.alice, f.bob} {
+		_, err := f.db.RecordReading(ctx, uid, []ReadSession{{
+			Chapter: f.chapters[0], StartedAt: time.Unix(1700000000, 0), Duration: time.Minute,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Even a client that passed preflight earlier must be checked again.
+	if err := f.db.CheckWorkMigration(ctx, f.alice, f.manga, target); err != nil {
+		t.Fatal(err)
+	}
+	createTestWork(t, f.db, f.alice, f.manga, f.manga, extra)
+	for _, pair := range [][2]model.MangaID{{f.manga, target}, {target, f.manga}} {
+		if err := f.db.CheckWorkMigration(ctx, f.alice, pair[0], pair[1]); !errors.Is(err, model.ErrConflict) {
+			t.Fatalf("preflight for %v = %v", pair, err)
+		}
+		if _, err := f.db.MigrateManga(ctx, f.alice, pair[0], pair[1], true); !errors.Is(err, model.ErrConflict) {
+			t.Fatalf("legacy migration for %v = %v", pair, err)
+		}
+	}
+	if err := f.db.CheckWorkMigration(ctx, f.bob, f.manga, target); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := f.db.MigrateManga(ctx, f.bob, f.manga, target, true); err != nil || res.Matched != 1 {
+		t.Fatalf("Bob's ungrouped migration = %+v, %v", res, err)
+	}
+	for _, tc := range []struct {
+		uid model.UserID
+		mid model.MangaID
+		cid model.ChapterID
+	}{{f.alice, f.manga, f.chapters[0]}, {f.bob, target, sync.IDs[0]}} {
+		sessions, _, err := f.db.ReadingSessions(ctx, tc.uid, ReadingQuery{Limit: 2})
+		if err != nil || len(sessions) != 1 || sessions[0].Manga != tc.mid || sessions[0].Chapter != tc.cid {
+			t.Fatalf("user %d sessions = %+v, %v", tc.uid, sessions, err)
+		}
+		lib, err := f.db.Library(ctx, tc.uid)
+		if err != nil || len(lib) != 1 || lib[0].MangaID != tc.mid {
+			t.Fatalf("user %d legacy library = %+v, %v", tc.uid, lib, err)
+		}
+	}
+}
+
+func TestPluginTakeoverFoldsWorkMembers(t *testing.T) {
+	for _, scenario := range []string{"source only", "same work", "distinct works", "empty losing work", "losing secondary"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newFixture(t)
+			ctx := t.Context()
+			install := func(version string, aliases []int64) InstallResult {
+				t.Helper()
+				res, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: version},
+					[]PluginSource{{Key: "plugin", Name: "Plugin", MihonIDs: aliases}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return res
+			}
+			install("1.0.0", nil)
+			sources, err := f.db.Sources(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var native model.SourceID
+			for _, s := range sources {
+				if s.Key == "plugin" {
+					native = s.ID
+				}
+			}
+			to := addWorkManga(t, f.db, native, "/collision")
+			_, from, _ := importForeign(t, f, 42, "/collision")
+			extra := addWorkManga(t, f.db, native, "/extra")
+			backup := addWorkManga(t, f.db, native, "/backup")
+			a := f.manga
+			var alice, retained Work
+			switch scenario {
+			case "source only":
+				alice = createTestWork(t, f.db, f.alice, from, a, from)
+			case "same work":
+				alice = createTestWork(t, f.db, f.alice, from, from, to)
+			case "distinct works":
+				alice = createTestWork(t, f.db, f.alice, from, from, extra, a)
+				retained = createTestWork(t, f.db, f.alice, backup, to, backup)
+			case "empty losing work":
+				alice = createTestWork(t, f.db, f.alice, from, from, a)
+				var changed bool
+				alice, changed, err = f.db.SaveWork(ctx, f.alice, alice.ID, 1, from, []model.MangaID{from})
+				if err != nil || !changed || alice.Revision != 2 {
+					t.Fatalf("unlink leaving one member = %+v, %v, %v", alice, changed, err)
+				}
+				retained = createTestWork(t, f.db, f.alice, to, to, backup)
+			case "losing secondary":
+				alice = createTestWork(t, f.db, f.alice, extra, from, extra, a)
+				retained = createTestWork(t, f.db, f.alice, to, to, backup)
+			}
+			// Bob has only the destination, which stays in his own work.
+			bob := createTestWork(t, f.db, f.bob, a, a, to)
+			if result := install("1.1.0", []int64{42}); result.MergedManga != 1 {
+				t.Fatalf("takeover = %+v", result)
+			}
+			if _, err := f.db.Manga(ctx, from); !errors.Is(err, model.ErrNotFound) {
+				t.Fatalf("catalog still contains the folded manga: %v", err)
+			}
+			if _, err := f.db.WorkForManga(ctx, f.alice, from); !errors.Is(err, model.ErrNotFound) {
+				t.Fatalf("folded manga still has a membership: %v", err)
+			}
+			got, err := f.db.WorkForManga(ctx, f.bob, to)
+			assertWork(t, got, err, bob)
+
+			want := alice
+			want.Revision++
+			switch scenario {
+			case "source only":
+				want.PrimaryMangaID, want.MangaIDs = to, []model.MangaID{a, to}
+			case "same work":
+				want.PrimaryMangaID, want.MangaIDs = to, []model.MangaID{to}
+			case "distinct works":
+				want.PrimaryMangaID, want.MangaIDs = a, []model.MangaID{a, extra}
+			case "losing secondary":
+				want.MangaIDs = []model.MangaID{a, extra}
+			}
+			got, err = f.db.Work(ctx, f.alice, alice.ID)
+			if scenario == "empty losing work" {
+				if !errors.Is(err, model.ErrNotFound) {
+					t.Fatalf("empty losing work survived: %+v, %v", got, err)
+				}
+			} else {
+				assertWork(t, got, err, want)
+			}
+
+			got, err = f.db.WorkForManga(ctx, f.alice, to)
+			if retained.ID != 0 {
+				assertWork(t, got, err, retained)
+			} else {
+				assertWork(t, got, err, want)
+			}
+			cards, err := f.db.LibraryWorks(ctx, f.alice)
+			if err != nil || !slices.ContainsFunc(cards, func(card WorkLibraryItem) bool {
+				return card.ID == got.ID && slices.Contains(card.MangaIDs, to)
+			}) {
+				t.Fatalf("folded work missing from the library: %+v, %v", cards, err)
+			}
+		})
+	}
+}

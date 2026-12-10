@@ -231,14 +231,15 @@ func removeExport(file *os.File) {
 // backup turn or building the archive. The count is advisory; the export
 // file's X-Shiki-Skipped header counts what it actually skipped.
 func (s *server) previewExport(w http.ResponseWriter, r *http.Request) error {
-	skipped, titles, err := s.DB.MihonExportPreview(r.Context(), currentUser(r).ID)
+	estimate, err := s.DB.MihonExportPreview(r.Context(), currentUser(r).ID)
 	if err != nil {
 		return err
 	}
 	writeJSON(w, http.StatusOK, api.BackupExportPreview{
-		Skipped:       skipped,
-		SkippedTitles: titles,
-		Truncated:     skipped > len(titles),
+		Skipped:       estimate.Skipped,
+		SkippedTitles: estimate.SkippedTitles,
+		Truncated:     estimate.Skipped > len(estimate.SkippedTitles),
+		WorksOmitted:  estimate.WorksOmitted,
 	})
 	return nil
 }

@@ -169,6 +169,7 @@ func New(cfg Config) *Handler {
 	admin("PUT /api/v1/users/{id}/password", s.setUserPassword)
 
 	s.libraryRoutes(user)
+	s.workRoutes(user)
 	s.backupRoutes(user)
 	user("GET /api/v1/events", s.events)
 	s.updateRoutes(user)
