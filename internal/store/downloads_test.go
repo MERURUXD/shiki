@@ -407,28 +407,16 @@ func TestMoveDownload(t *testing.T) {
 // TestDownloadRetryMigration: downloads from before retries keep their
 // state, tries and error, with nothing waiting to retry.
 func TestDownloadRetryMigration(t *testing.T) {
-	ctx := context.Background()
-	f := newFixture(t)
-	c0, c1 := f.chapters[0], f.chapters[1]
-	f.db.EnqueueDownloads(ctx, []model.ChapterID{c0, c1})
-	f.db.StartDownload(ctx, c1)
-	f.db.FailDownload(ctx, c1, "HTTP 404", time.Time{})
-	var path string
-	if err := f.db.w.QueryRowContext(ctx, `SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&path); err != nil {
-		t.Fatal(err)
-	}
-	// Back to the schema before the migration, undoing the later ones too:
-	// migrations run from the highest version applied.
-	for _, q := range []string{`DROP INDEX chapter_state_chapter`, `DROP INDEX read_event_by_chapter`, `DROP INDEX user_meta_target`,
-		`DROP TABLE download_orphan`, `ALTER TABLE download DROP COLUMN retry_at`,
-		`ALTER TABLE source_alias DROP COLUMN chapter_url_rule`, `DELETE FROM schema_migrations WHERE version >= 21`} {
-		if _, err := f.db.w.ExecContext(ctx, q); err != nil {
-			t.Fatal(err)
-		}
-	}
-	f.db.Close()
-
-	db := openAt(t, path)
+	ctx := t.Context()
+	const c1 model.ChapterID = 2
+	db := upgradeFrom(t, 20,
+		`INSERT INTO source (id, key, kind, name) VALUES (1, 'fake', 'plugin', 'Fake')`,
+		`INSERT INTO manga (id, source_id, url, title, created_at) VALUES (1, 1, '/m', 'M', 0)`,
+		`INSERT INTO chapter (id, manga_id, url, name, fetched_at)
+			VALUES (1, 1, '/c1', 'C1', 0), (2, 1, '/c2', 'C2', 0)`,
+		`INSERT INTO download (chapter_id, state, position, tries, error, queued_at)
+			VALUES (1, 'queued', 1, 0, '', 0), (2, 'failed', 2, 1, 'HTTP 404', 0)`,
+	)
 	all, err := db.Downloads(ctx)
 	if err != nil || len(all) != 2 {
 		t.Fatalf("downloads after the migration = %+v, %v", all, err)

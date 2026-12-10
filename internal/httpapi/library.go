@@ -411,8 +411,8 @@ const (
 )
 
 // pageQuery reads the limit and cursor of a feed paged newest first by
-// (time, chapter id).
-func pageQuery(r *http.Request) (limit int, at time.Time, chapter model.ChapterID, err error) {
+// (time, id).
+func pageQuery(r *http.Request) (limit int, at time.Time, id int64, err error) {
 	q := r.URL.Query()
 	limit = defaultHistoryLimit
 	if v := q.Get("limit"); v != "" {
@@ -426,20 +426,20 @@ func pageQuery(r *http.Request) (limit int, at time.Time, chapter model.ChapterI
 	if v == "" {
 		return limit, at, 0, nil
 	}
-	ms, id, ok := strings.Cut(v, ".")
+	ms, idText, ok := strings.Cut(v, ".")
 	t, err1 := strconv.ParseInt(ms, 10, 64)
-	c, err2 := strconv.ParseInt(id, 10, 64)
+	c, err2 := strconv.ParseInt(idText, 10, 64)
 	if !ok || err1 != nil || err2 != nil || t <= 0 {
 		return 0, at, 0, badRequest("bad cursor")
 	}
-	return limit, time.UnixMilli(t), model.ChapterID(c), nil
+	return limit, time.UnixMilli(t), c, nil
 }
 
-func cursor(at time.Time, chapter model.ChapterID) string {
+func cursor(at time.Time, id int64) string {
 	if at.IsZero() {
 		return ""
 	}
-	return fmt.Sprintf("%d.%d", at.UnixMilli(), chapter)
+	return fmt.Sprintf("%d.%d", at.UnixMilli(), id)
 }
 
 func (s *server) history(w http.ResponseWriter, r *http.Request) error {
@@ -447,7 +447,7 @@ func (s *server) history(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	hq := store.HistoryQuery{After: store.HistoryCursor{ReadAt: at, Chapter: ch}, Limit: limit}
+	hq := store.HistoryQuery{After: store.HistoryCursor{ReadAt: at, Chapter: model.ChapterID(ch)}, Limit: limit}
 	switch r.URL.Query().Get("group") {
 	case "", "manga":
 	case "chapter":
@@ -464,7 +464,7 @@ func (s *server) history(w http.ResponseWriter, r *http.Request) error {
 		out.Entries[i] = api.HistoryEntry{Manga: toAPIManga(e.Manga), Chapter: toAPIChapter(e.Chapter, e.State)}
 		out.Entries[i].Chapter.Meta = e.Meta
 	}
-	out.Next = cursor(next.ReadAt, next.Chapter)
+	out.Next = cursor(next.ReadAt, int64(next.Chapter))
 	writeJSON(w, http.StatusOK, out)
 	return nil
 }

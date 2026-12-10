@@ -166,11 +166,11 @@ func (s *server) updates(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	entries, next, err := s.DB.Updates(r.Context(), currentUser(r).ID, store.UpdateCursor{FetchedAt: at, Chapter: ch}, limit)
+	entries, next, err := s.DB.Updates(r.Context(), currentUser(r).ID, store.UpdateCursor{FetchedAt: at, Chapter: model.ChapterID(ch)}, limit)
 	if err != nil {
 		return err
 	}
-	out := api.UpdatesPage{Entries: make([]api.UpdateEntry, len(entries)), Next: cursor(next.FetchedAt, next.Chapter)}
+	out := api.UpdatesPage{Entries: make([]api.UpdateEntry, len(entries)), Next: cursor(next.FetchedAt, int64(next.Chapter))}
 	for i, e := range entries {
 		out.Entries[i] = api.UpdateEntry{Manga: toAPIManga(e.Manga), Chapter: toAPIChapter(e.Chapter, e.State)}
 	}

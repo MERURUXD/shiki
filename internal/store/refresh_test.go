@@ -262,6 +262,7 @@ func TestMergeCoversEveryReference(t *testing.T) {
 
 	// Ids kept without a foreign key, which the query above cannot see.
 	unlinked := map[string]string{
+		"read_event.session_id":         "the user's client-assigned session identity",
 		"user_meta.target_id":           "a manga, chapter or category by scope; merge.go moves chapter meta",
 		"source_alias.mihon_id":         "a Mihon source, not a row",
 		"mihon_source_residue.mihon_id": "a Mihon source, not a row",

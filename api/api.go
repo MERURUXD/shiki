@@ -64,7 +64,8 @@ const (
 //	2: ImportMetaAccountParam
 //	3: BackupExportPreview, GET /backup/export/preview
 //	4: BackupValidation.MetaAccounts, ImportResult.MetaAccountWarning
-const Level = 4
+//	5: ReadingSession details, GET /reading/sessions and reading activity stats
+const Level = 5
 
 type ServerInfo struct {
 	Name    string `json:"name"`
@@ -545,14 +546,39 @@ type ServerBackup struct {
 	Auto      bool      `json:"auto"` // made on schedule and pruned by it
 }
 
-// ReadingSession is a stretch of reading one chapter. A client reports a
-// session under its start time and may send it again as it grows; the
-// longest duration is kept. StartedAt must be after 1970 and at most five
-// minutes ahead of the server's clock; DurationMs is at most a day.
+// ReadingSession is one visit to a chapter. Keep SessionID, ChapterID,
+// and StartedAt stable across checkpoints and offline retries. Start a new
+// session on a new visit, including a reread. SessionID is scoped to the
+// caller and takes 1 to 128 ASCII letters, digits, underscores or hyphens
+// (a UUID works). Reports without an ID use chapter and start time for
+// compatibility. An ID is required to report any of the optional details.
+//
+// Times use millisecond precision, must be after the Unix epoch, and can
+// be at most five minutes ahead of the server. DurationMs is cumulative
+// active reading time, at most one day. The server keeps the longest
+// reported duration and unions the reported pages. Pause and background
+// time count toward the wall-clock interval but not toward DurationMs.
+// When the reader cannot observe the end, leave EndedAt absent.
 type ReadingSession struct {
-	ChapterID  int64     `json:"chapterId"`
-	StartedAt  time.Time `json:"startedAt"`
-	DurationMs int64     `json:"durationMs"`
+	ChapterID   int64        `json:"chapterId"`
+	StartedAt   time.Time    `json:"startedAt"`
+	DurationMs  int64        `json:"durationMs"`
+	SessionID   string       `json:"sessionId,omitempty"`
+	EndedAt     *time.Time   `json:"endedAt,omitempty"`     // actual end, if observed
+	CompletedAt *time.Time   `json:"completedAt,omitempty"` // when the reader observed completion
+	PageCount   *int         `json:"pageCount,omitempty"`   // total at the time of reading, 1 to 10000
+	Pages       *[]PageRange `json:"pages,omitempty"`       // nil is unknown, [] is a known empty set
+}
+
+// PageRange covers zero-based page indexes in [Start, End). Report at most
+// 256 ranges in one session update, with End at most 10000 and no greater
+// than PageCount when known. Record pages that enter the active reader's
+// reading viewport, including either page of a spread and pages reached by
+// scrolling. Preloaded images and manual read-status changes are separate
+// from reading. CompletedAt records at most one completion per session.
+type PageRange struct {
+	Start int `json:"start"`
+	End   int `json:"end"`
 }
 
 type ReadingSessions struct {
@@ -565,16 +591,47 @@ type ReadingRecorded struct {
 	Skipped int `json:"skipped"`
 }
 
-// Stats sums up the caller's library and reading. Reading counts within
-// the requested bounds: durations from reported or imported sessions,
-// chapters by when they were last read.
+type ReadingEntry struct {
+	ReadingSession
+	MangaID int64 `json:"mangaId"`
+}
+
+// ReadingPage lists the caller's reported sessions newest first. Imported
+// cumulative durations have no session details and are available in Stats.
+type ReadingPage struct {
+	Entries []ReadingEntry `json:"entries"`
+	Next    string         `json:"next"` // empty at the end
+}
+
+// Stats sums up the caller's library and activity. The library is a current
+// snapshot. DurationMs and Sessions include remaining imported time.
+// ChaptersRead is the legacy count based on the current last-read time.
 type Stats struct {
-	Library      LibraryStats `json:"library"`
-	DurationMs   int64        `json:"durationMs"`
-	Sessions     int          `json:"sessions"`
-	ChaptersRead int          `json:"chaptersRead"`
-	Days         []DayStats   `json:"days"` // oldest first, only days with reading
-	TopManga     []MangaTime  `json:"topManga"`
+	Library      LibraryStats  `json:"library"`
+	DurationMs   int64         `json:"durationMs"`
+	Sessions     int           `json:"sessions"`
+	ChaptersRead int           `json:"chaptersRead"`
+	Days         []DayStats    `json:"days"` // oldest first, only days with reading
+	TopManga     []MangaTime   `json:"topManga"`
+	Reading      ReadingTotals `json:"reading"`
+}
+
+// ReadingActivity counts reported sessions, observed pages, and actual
+// completion events. Sessions and pages belong to the start day in the
+// requested offset. Completions belong to the day they happened.
+// SessionsWithPages counts sessions with known page data. The page
+// total adds the size of each session's page set, so rereads count again.
+type ReadingActivity struct {
+	ReportedSessions  int   `json:"reportedSessions"`
+	SessionsWithPages int   `json:"sessionsWithPages"`
+	PagesRead         int64 `json:"pagesRead"`
+	Completions       int   `json:"completions"`
+}
+
+type ReadingTotals struct {
+	ReadingActivity
+	UniquePages      int64      `json:"uniquePages"`                // distinct (chapter ID, page index) pairs across the window
+	FirstCompletedAt *time.Time `json:"firstCompletedAt,omitempty"` // earliest known completion in the window
 }
 
 type LibraryStats struct {
@@ -586,9 +643,10 @@ type LibraryStats struct {
 }
 
 type DayStats struct {
-	Date         string `json:"date"` // YYYY-MM-DD at the requested UTC offset
-	DurationMs   int64  `json:"durationMs"`
-	ChaptersRead int    `json:"chaptersRead"`
+	Date         string          `json:"date"` // YYYY-MM-DD at the requested UTC offset
+	DurationMs   int64           `json:"durationMs"`
+	ChaptersRead int             `json:"chaptersRead"`
+	Reading      ReadingActivity `json:"reading"`
 }
 
 type MangaTime struct {
