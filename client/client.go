@@ -709,21 +709,43 @@ func (c *Client) RecordReading(ctx context.Context, sessions ...api.ReadingSessi
 	return v.Skipped, err
 }
 
+// ReadingQuery selects reported sessions by start time (Since inclusive,
+// Until exclusive), manga, or chapter. Pass the previous page's Next as
+// Cursor with the same filters. Zero fields use the server defaults.
+type ReadingQuery struct {
+	Since, Until       time.Time
+	MangaID, ChapterID int64
+	Cursor             string
+	Limit              int
+}
+
+func (c *Client) ReadingSessions(ctx context.Context, q ReadingQuery) (api.ReadingPage, error) {
+	v := readingValues(q.Since, q.Until, q.MangaID, q.ChapterID)
+	if q.Cursor != "" {
+		v.Set("cursor", q.Cursor)
+	}
+	if q.Limit != 0 {
+		v.Set("limit", fmt.Sprint(q.Limit))
+	}
+	var out api.ReadingPage
+	return out, c.get(ctx, "/api/v1/reading/sessions?"+v.Encode(), &out)
+}
+
 // StatsQuery bounds Stats; zero values leave a bound open.
+// MangaID and ChapterID scope the activity. Library counts cover the
+// caller's whole library. Time, sessions and pages use the session start.
+// Completions use the time of the completion. Since includes the given
+// time and Until excludes it.
 type StatsQuery struct {
 	Since, Until time.Time
 	UTCOffset    time.Duration // where the caller's days start
 	Top          int           // manga ranked by reading time; 0 means the server's default
+	MangaID      int64
+	ChapterID    int64
 }
 
 func (c *Client) Stats(ctx context.Context, q StatsQuery) (api.Stats, error) {
-	v := url.Values{}
-	if !q.Since.IsZero() {
-		v.Set("since", q.Since.Format(time.RFC3339))
-	}
-	if !q.Until.IsZero() {
-		v.Set("until", q.Until.Format(time.RFC3339))
-	}
+	v := readingValues(q.Since, q.Until, q.MangaID, q.ChapterID)
 	if q.UTCOffset != 0 {
 		v.Set("utcOffset", fmt.Sprint(int(q.UTCOffset/time.Minute)))
 	}
@@ -732,6 +754,23 @@ func (c *Client) Stats(ctx context.Context, q StatsQuery) (api.Stats, error) {
 	}
 	var out api.Stats
 	return out, c.get(ctx, "/api/v1/stats?"+v.Encode(), &out)
+}
+
+func readingValues(since, until time.Time, manga, chapter int64) url.Values {
+	v := url.Values{}
+	if !since.IsZero() {
+		v.Set("since", since.Format(time.RFC3339Nano))
+	}
+	if !until.IsZero() {
+		v.Set("until", until.Format(time.RFC3339Nano))
+	}
+	if manga != 0 {
+		v.Set("mangaId", fmt.Sprint(manga))
+	}
+	if chapter != 0 {
+		v.Set("chapterId", fmt.Sprint(chapter))
+	}
+	return v
 }
 
 // Admin: full server backups.

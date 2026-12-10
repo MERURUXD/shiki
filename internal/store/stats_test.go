@@ -36,8 +36,9 @@ func TestReadingStats(t *testing.T) {
 	if s.Duration != 20*time.Minute || s.Sessions != 2 || s.ChaptersRead != 1 {
 		t.Fatalf("totals = %+v", s)
 	}
-	if len(s.Days) != 2 || s.Days[0] != (DayStats{Date: "2026-11-29", Duration: 15 * time.Minute, ChaptersRead: 1}) ||
-		s.Days[1] != (DayStats{Date: "2026-11-30", Duration: 5 * time.Minute}) {
+	oneSession := ReadingActivity{ReportedSessions: 1}
+	if len(s.Days) != 2 || s.Days[0] != (DayStats{Date: "2026-11-29", Duration: 15 * time.Minute, ChaptersRead: 1, Reading: oneSession}) ||
+		s.Days[1] != (DayStats{Date: "2026-11-30", Duration: 5 * time.Minute, Reading: oneSession}) {
 		t.Fatalf("days = %+v", s.Days)
 	}
 	if s.Library != (LibraryStats{Manga: 1, Chapters: 2, Read: 1}) {

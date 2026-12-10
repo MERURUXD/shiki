@@ -91,10 +91,14 @@ func (db *DB) MigrateManga(ctx context.Context, uid model.UserID, from, to model
 				continue
 			}
 			taken[c.number] = true
+			var otherSources []int64
+			for _, o := range matches[1:] {
+				otherSources = append(otherSources, o.id)
+			}
+			if err := copyChapterData(ctx, tx, uid, matches[0].id, c.id, otherSources...); err != nil {
+				return err
+			}
 			for _, o := range matches {
-				if err := copyChapterData(ctx, tx, uid, o.id, c.id); err != nil {
-					return err
-				}
 				moved = append(moved, move{o.id, c.id})
 			}
 			res.Matched++
@@ -159,8 +163,9 @@ func (db *DB) MigrateManga(ctx context.Context, uid model.UserID, from, to model
 	return res, err
 }
 
-// copyChapterData merges one user's data on chapter from into chapter to.
-func copyChapterData(ctx context.Context, tx *sql.Tx, uid model.UserID, from, to int64) error {
+// copyChapterData merges one user's data from the matching chapters into to.
+func copyChapterData(ctx context.Context, tx *sql.Tx, uid model.UserID, from, to int64, otherSources ...int64) error {
+	chapters := append([]int64{from}, otherSources...)
 	for _, q := range []string{
 		`INSERT INTO chapter_state (user_id, chapter_id, read, bookmarked, last_page, last_read_at, updated_at, residue, history_residue)
 			SELECT user_id, ?3, read, bookmarked, last_page, last_read_at, updated_at, residue, history_residue
@@ -175,22 +180,14 @@ func copyChapterData(ctx context.Context, tx *sql.Tx, uid model.UserID, from, to
 				updated_at = max(updated_at, excluded.updated_at)`,
 		`INSERT OR IGNORE INTO user_meta (user_id, scope, target_id, key, value)
 			SELECT user_id, scope, ?3, key, value FROM user_meta WHERE user_id = ?1 AND scope = 'chapter' AND target_id = ?2`,
-		// As in mergeChapter: colliding events are one reading, not two.
-		`INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms, imported)
-			SELECT user_id, ?3, read_at, duration_ms, 1 FROM read_event WHERE user_id = ?1 AND chapter_id = ?2 AND imported = 1
-			ON CONFLICT (user_id, chapter_id) WHERE imported = 1 DO UPDATE SET
-				read_at = max(read_at, excluded.read_at), duration_ms = max(duration_ms, excluded.duration_ms)`,
-		`INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms)
-			SELECT user_id, ?3, read_at, duration_ms FROM read_event WHERE user_id = ?1 AND chapter_id = ?2 AND imported = 0
-			ON CONFLICT (user_id, chapter_id, read_at) WHERE imported = 0 DO UPDATE SET
-				duration_ms = max(duration_ms, excluded.duration_ms)`,
-		`DELETE FROM read_event WHERE user_id = ?1 AND chapter_id = ?2`,
 	} {
-		if _, err := tx.ExecContext(ctx, q, uid, from, to); err != nil {
-			return err
+		for _, chapter := range chapters {
+			if _, err := tx.ExecContext(ctx, q, uid, chapter, to); err != nil {
+				return err
+			}
 		}
 	}
-	return nil
+	return moveReadingEvents(ctx, tx, &uid, to, chapters...)
 }
 
 type migrChapter struct {

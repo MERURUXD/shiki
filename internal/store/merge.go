@@ -34,18 +34,6 @@ func mergeChapter(ctx context.Context, tx *sql.Tx, from, to int64) error {
 				residue = coalesce(residue, excluded.residue),
 				history_residue = coalesce(history_residue, excluded.history_residue)`,
 		`DELETE FROM chapter_state WHERE chapter_id = ?1`,
-		// A backup stores the chapter's cumulative reading time.
-		`INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms, imported)
-			SELECT user_id, ?2, read_at, duration_ms, 1 FROM read_event WHERE chapter_id = ?1 AND imported = 1
-			ON CONFLICT (user_id, chapter_id) WHERE imported = 1 DO UPDATE SET
-				read_at = max(read_at, excluded.read_at), duration_ms = max(duration_ms, excluded.duration_ms)`,
-		// A session is identified by its start; one reported on both
-		// chapters is the same reading, so it keeps its longer duration.
-		`INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms)
-			SELECT user_id, ?2, read_at, duration_ms FROM read_event WHERE chapter_id = ?1 AND imported = 0
-			ON CONFLICT (user_id, chapter_id, read_at) WHERE imported = 0 DO UPDATE SET
-				duration_ms = max(duration_ms, excluded.duration_ms)`,
-		`DELETE FROM read_event WHERE chapter_id = ?1`,
 		`UPDATE OR IGNORE user_meta SET target_id = ?2 WHERE scope = 'chapter' AND target_id = ?1`,
 		`DELETE FROM user_meta WHERE scope = 'chapter' AND target_id = ?1`,
 		// A finished download the destination's own finished one drops still
@@ -75,7 +63,7 @@ func mergeChapter(ctx context.Context, tx *sql.Tx, from, to int64) error {
 			return err
 		}
 	}
-	return nil
+	return moveReadingEvents(ctx, tx, nil, to, from)
 }
 
 // chapterReferenced reports whether anything still points at a chapter.
