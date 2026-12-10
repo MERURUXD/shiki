@@ -131,16 +131,26 @@ func readingQuery(q url.Values) (store.ReadingQuery, error) {
 	for _, b := range []struct {
 		name string
 		dst  *int64
-	}{{"mangaId", (*int64)(&rq.Manga)}, {"chapterId", (*int64)(&rq.Chapter)}} {
-		if v := q.Get(b.name); v != "" {
-			id, err := strconv.ParseInt(v, 10, 64)
-			if err != nil || id <= 0 {
-				return rq, badRequest("%s must be a positive ID", b.name)
-			}
-			*b.dst = id
+	}{{"workId", (*int64)(&rq.Work)}, {"mangaId", (*int64)(&rq.Manga)}, {"chapterId", (*int64)(&rq.Chapter)}} {
+		id, err := optionalPositiveID(q, b.name)
+		if err != nil {
+			return rq, err
 		}
+		*b.dst = id
 	}
 	return rq, nil
+}
+
+func optionalPositiveID(q url.Values, name string) (int64, error) {
+	v := q.Get(name)
+	if v == "" {
+		return 0, nil
+	}
+	id, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, badRequest("%s must be a positive ID", name)
+	}
+	return id, nil
 }
 
 func (s *server) readingSessions(w http.ResponseWriter, r *http.Request) error {
@@ -183,20 +193,27 @@ func (s *server) readingSessions(w http.ResponseWriter, r *http.Request) error {
 			}
 			rs.Pages = &pages
 		}
-		out.Entries[i] = api.ReadingEntry{ReadingSession: rs, MangaID: int64(entry.Manga)}
+		out.Entries[i] = api.ReadingEntry{ReadingSession: rs, MangaID: int64(entry.Manga), SourceID: int64(entry.Source)}
 	}
 	writeJSON(w, http.StatusOK, out)
 	return nil
 }
 
-// Stats also accepts utcOffset in minutes and top, how many manga to rank.
+// Stats also accepts utcOffset in minutes and top, how many entries to rank.
 func (s *server) stats(w http.ResponseWriter, r *http.Request) error {
 	q := r.URL.Query()
 	rq, err := readingQuery(q)
 	if err != nil {
 		return err
 	}
-	sq := store.StatsQuery{Since: rq.Since, Until: rq.Until, Manga: rq.Manga, Chapter: rq.Chapter}
+	sq := store.StatsQuery{Since: rq.Since, Until: rq.Until, Work: rq.Work, Manga: rq.Manga, Chapter: rq.Chapter}
+	switch q.Get("groupBy") {
+	case "":
+	case "work":
+		sq.GroupByWork = true
+	default:
+		return badRequest("groupBy must be work")
+	}
 	if v := q.Get("utcOffset"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < -14*60 || n > 14*60 {
@@ -234,6 +251,11 @@ func (s *server) stats(w http.ResponseWriter, r *http.Request) error {
 	}
 	for i, m := range st.TopManga {
 		out.TopManga[i] = api.MangaTime{Manga: toAPIManga(m.Manga), DurationMs: m.Duration.Milliseconds()}
+	}
+	for _, work := range st.TopWorks {
+		out.TopWorks = append(out.TopWorks, api.WorkTime{
+			WorkID: int64(work.Work), Manga: toAPIManga(work.Manga), DurationMs: work.Duration.Milliseconds(),
+		})
 	}
 	writeJSON(w, http.StatusOK, out)
 	return nil

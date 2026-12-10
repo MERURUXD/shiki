@@ -14,6 +14,7 @@ type fixture struct {
 	alice    model.UserID
 	bob      model.UserID
 	manga    model.MangaID
+	source   model.SourceID
 	chapters []model.ChapterID
 }
 
@@ -40,7 +41,7 @@ func newFixture(t *testing.T) fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.manga = ms[0].ID
+	f.manga, f.source = ms[0].ID, src
 	sync, err := db.SyncChapters(ctx, f.manga, []model.ChapterInfo{
 		{URL: "fiction/1", Name: "第1话", Number: 1, SourceOrder: 1},
 		{URL: "fiction/2", Name: "第2话", Number: 2, SourceOrder: 0},

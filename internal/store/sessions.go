@@ -33,6 +33,7 @@ type PageRange struct {
 
 type ReadingQuery struct {
 	Since, Until time.Time
+	Work         model.WorkID
 	Manga        model.MangaID
 	Chapter      model.ChapterID
 	Before       ReadingCursor
@@ -46,7 +47,8 @@ type ReadingCursor struct {
 
 type ReadingEntry struct {
 	ReadSession
-	Manga model.MangaID
+	Manga  model.MangaID
+	Source model.SourceID
 }
 
 type readingEvent struct {
@@ -264,10 +266,27 @@ func (db *DB) ReadingSessions(ctx context.Context, uid model.UserID, q ReadingQu
 	if q.Limit <= 0 {
 		return nil, ReadingCursor{}, fmt.Errorf("%w: limit must be positive", model.ErrInvalid)
 	}
-	query := `SELECT ` + readingEventColumns + `, c.manga_id
-		FROM read_event e JOIN chapter c ON c.id = e.chapter_id
-		WHERE e.user_id = ? AND e.imported = 0`
-	args := []any{uid}
+	if q.Work == 0 {
+		return readingSessions(ctx, db.r, uid, q)
+	}
+	var entries []ReadingEntry
+	var next ReadingCursor
+	err := db.readTx(ctx, func(tx *sql.Tx) error {
+		if err := requireOwnedWork(ctx, tx, uid, q.Work); err != nil {
+			return err
+		}
+		var err error
+		entries, next, err = readingSessions(ctx, tx, uid, q)
+		return err
+	})
+	return entries, next, err
+}
+
+func readingSessions(ctx context.Context, db querier, uid model.UserID, q ReadingQuery) ([]ReadingEntry, ReadingCursor, error) {
+	scope, args := workChapterScope(q.Work, []any{uid})
+	query := `SELECT ` + readingEventColumns + `, c.manga_id, m.source_id
+		FROM read_event e JOIN chapter c ON c.id = e.chapter_id JOIN manga m ON m.id = c.manga_id
+		WHERE e.user_id = ?1 AND e.imported = 0` + scope
 	if !q.Since.IsZero() {
 		query += ` AND e.read_at >= ?`
 		args = append(args, readingBound(q.Since))
@@ -290,7 +309,7 @@ func (db *DB) ReadingSessions(ctx context.Context, uid model.UserID, q ReadingQu
 	}
 	query += ` ORDER BY e.read_at DESC, e.id DESC LIMIT ?`
 	args = append(args, int64(q.Limit)+1)
-	rows, err := db.r.QueryContext(ctx, query, args...)
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, ReadingCursor{}, err
 	}
@@ -302,14 +321,38 @@ func (db *DB) ReadingSessions(ctx context.Context, uid model.UserID, q ReadingQu
 			return entries, cursor, nil
 		}
 		var e readingEvent
-		var manga model.MangaID
-		if err := e.scan(rows, &manga); err != nil {
+		var entry ReadingEntry
+		if err := e.scan(rows, &entry.Manga, &entry.Source); err != nil {
 			return nil, ReadingCursor{}, err
 		}
-		entries = append(entries, ReadingEntry{ReadSession: e.ReadSession, Manga: manga})
+		entry.ReadSession = e.ReadSession
+		entries = append(entries, entry)
 		cursor = ReadingCursor{StartedAt: e.StartedAt, ID: e.id}
 	}
 	return entries, ReadingCursor{}, rows.Err()
+}
+
+// requireOwnedWork runs in the activity query's snapshot, including when
+// the caller's filters select no activity.
+func requireOwnedWork(ctx context.Context, tx *sql.Tx, uid model.UserID, work model.WorkID) error {
+	var exists bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work WHERE user_id = ? AND id = ?)`, uid, work).Scan(&exists)
+	if err == nil && !exists {
+		return model.ErrNotFound
+	}
+	return err
+}
+
+// workChapterScope uses the caller's user ID at ?1 and matches actual
+// chapter IDs without mapping reading to the work's primary manga.
+func workChapterScope(work model.WorkID, args []any) (string, []any) {
+	if work == 0 {
+		return "", args
+	}
+	args = append(args, work)
+	return fmt.Sprintf(` AND chapter_id IN (
+		SELECT ch.id FROM work_member wm JOIN chapter ch ON ch.manga_id = wm.manga_id
+		WHERE wm.user_id = ?1 AND wm.work_id = ?%d)`, len(args)), args
 }
 
 // The same integer bound works for >= since and < until. A fractional

@@ -294,6 +294,7 @@ type HistoryCursor struct {
 type HistoryQuery struct {
 	After HistoryCursor
 	Limit int
+	Work  model.WorkID
 	// PerChapter lists every read chapter; otherwise only the last read
 	// chapter of each manga.
 	PerChapter bool
@@ -305,26 +306,38 @@ func (db *DB) History(ctx context.Context, uid model.UserID, hq HistoryQuery) (e
 	if hq.Limit <= 0 {
 		return nil, next, fmt.Errorf("%w: limit must be positive", model.ErrInvalid)
 	}
-	// Per chapter, the (user, last_read_at) index walks the page itself.
+	if hq.Work == 0 {
+		return history(ctx, db.r, uid, hq)
+	}
+	err = db.readTx(ctx, func(tx *sql.Tx) error {
+		if err := requireOwnedWork(ctx, tx, uid, hq.Work); err != nil {
+			return err
+		}
+		var err error
+		entries, next, err = history(ctx, tx, uid, hq)
+		return err
+	})
+	return entries, next, err
+}
+
+func history(ctx context.Context, db querier, uid model.UserID, hq HistoryQuery) (entries []HistoryEntry, next HistoryCursor, err error) {
+	scope, args := workChapterScope(hq.Work, []any{uid})
 	from := `chapter_state h`
 	if !hq.PerChapter {
 		from = `(SELECT s.*, row_number() OVER (PARTITION BY c.manga_id ORDER BY s.last_read_at DESC, s.chapter_id DESC) AS rn
 			FROM chapter_state s JOIN chapter c ON c.id = s.chapter_id
-			WHERE s.user_id = ?1 AND s.last_read_at IS NOT NULL) h`
+			WHERE s.user_id = ?1 AND s.last_read_at IS NOT NULL` + scope + `) h`
+		scope = ` AND h.rn = 1`
 	}
 	q := `SELECT ` + mangaColumns + `, ` + chapterColumns + `, h.read, h.bookmarked, h.last_page, h.last_read_at, h.updated_at
 		FROM ` + from + ` JOIN chapter c ON c.id = h.chapter_id JOIN manga m ON m.id = c.manga_id
-		WHERE h.user_id = ?1 AND h.last_read_at IS NOT NULL`
-	if !hq.PerChapter {
-		q += ` AND h.rn = 1`
-	}
-	args := []any{uid}
+		WHERE h.user_id = ?1 AND h.last_read_at IS NOT NULL` + scope
 	if !hq.After.ReadAt.IsZero() {
-		q += ` AND (h.last_read_at, h.chapter_id) < (?2, ?3)`
+		q += ` AND (h.last_read_at, h.chapter_id) < (?, ?)`
 		args = append(args, hq.After.ReadAt.UnixMilli(), hq.After.Chapter)
 	}
 	q += fmt.Sprintf(` ORDER BY h.last_read_at DESC, h.chapter_id DESC LIMIT %d`, hq.Limit+1)
-	rows, err := db.r.QueryContext(ctx, q, args...)
+	rows, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, next, err
 	}
@@ -356,7 +369,7 @@ func (db *DB) History(ctx context.Context, uid model.UserID, hq HistoryQuery) (e
 	for i, e := range entries {
 		ids[i] = e.Chapter.ID
 	}
-	meta, err := db.chapterMeta(ctx, uid, ids)
+	meta, err := chapterMeta(ctx, db, uid, ids)
 	if err != nil {
 		return nil, next, err
 	}
@@ -367,7 +380,7 @@ func (db *DB) History(ctx context.Context, uid model.UserID, hq HistoryQuery) (e
 }
 
 // chapterMeta returns the user's meta of each of the chapters that has any.
-func (db *DB) chapterMeta(ctx context.Context, uid model.UserID, ids []model.ChapterID) (map[model.ChapterID]map[string]string, error) {
+func chapterMeta(ctx context.Context, db querier, uid model.UserID, ids []model.ChapterID) (map[model.ChapterID]map[string]string, error) {
 	out := map[model.ChapterID]map[string]string{}
 	if len(ids) == 0 {
 		return out, nil
@@ -376,7 +389,7 @@ func (db *DB) chapterMeta(ctx context.Context, uid model.UserID, ids []model.Cha
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.r.QueryContext(ctx, `SELECT target_id, key, value FROM user_meta
+	rows, err := db.QueryContext(ctx, `SELECT target_id, key, value FROM user_meta
 		WHERE user_id = ? AND scope = ? AND target_id IN (SELECT value FROM json_each(?))`, uid, model.MetaChapter, string(list))
 	if err != nil {
 		return nil, err

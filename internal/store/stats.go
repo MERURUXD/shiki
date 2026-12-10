@@ -19,9 +19,11 @@ import (
 type StatsQuery struct {
 	Since, Until time.Time
 	Offset       time.Duration
-	Top          int // how many manga to rank by reading time
+	Top          int // how many entries to rank by reading time
+	Work         model.WorkID
 	Manga        model.MangaID
 	Chapter      model.ChapterID
+	GroupByWork  bool
 }
 
 type LibraryStats struct {
@@ -49,6 +51,11 @@ type MangaTime struct {
 	Duration time.Duration
 }
 
+type WorkTime struct {
+	Work model.WorkID
+	MangaTime
+}
+
 type Stats struct {
 	Library LibraryStats
 	// Reading within the query's bounds: time from reading sessions,
@@ -58,6 +65,7 @@ type Stats struct {
 	ChaptersRead     int
 	Days             []DayStats // oldest first, days with reading only
 	TopManga         []MangaTime
+	TopWorks         []WorkTime
 	Reading          ReadingActivity
 	UniquePages      int64
 	FirstCompletedAt time.Time
@@ -76,6 +84,11 @@ func (db *DB) Stats(ctx context.Context, uid model.UserID, q StatsQuery) (Stats,
 
 func readingStats(ctx context.Context, tx *sql.Tx, uid model.UserID, q StatsQuery) (Stats, error) {
 	var s Stats
+	if q.Work != 0 {
+		if err := requireOwnedWork(ctx, tx, uid, q.Work); err != nil {
+			return s, err
+		}
+	}
 	err := tx.QueryRowContext(ctx, `WITH lib AS (
 			SELECT c.manga_id, c.id, coalesce(st.read, 0) AS read,
 				EXISTS (SELECT 1 FROM download d WHERE d.chapter_id = c.id AND d.state = 'done') AS downloaded
@@ -98,8 +111,7 @@ func readingStats(ctx context.Context, tx *sql.Tx, uid model.UserID, q StatsQuer
 	if !q.Until.IsZero() {
 		until = readingBound(q.Until)
 	}
-	args := []any{uid, since, until, q.Offset.Milliseconds()}
-	scope := ""
+	scope, args := workChapterScope(q.Work, []any{uid, since, until, q.Offset.Milliseconds()})
 	if q.Manga != 0 {
 		args = append(args, q.Manga)
 		scope += fmt.Sprintf(" AND chapter_id IN (SELECT id FROM chapter WHERE manga_id = ?%d)", len(args))
@@ -198,29 +210,55 @@ func readingStats(ctx context.Context, tx *sql.Tx, uid model.UserID, q StatsQuer
 		return s, nil
 	}
 	args[3] = q.Top
-	rows, err = tx.QueryContext(ctx, `SELECT `+mangaColumns+`, t.ms FROM (
-			SELECT c.manga_id, sum(e.duration_ms) AS ms FROM counted_read_event e JOIN chapter c ON c.id = e.chapter_id
-			WHERE e.user_id = ?1 AND e.read_at >= ?2 AND e.read_at < ?3`+scope+`
-			GROUP BY c.manga_id HAVING ms > 0 ORDER BY ms DESC, c.manga_id LIMIT ?4) t
-		JOIN manga m ON m.id = t.manga_id ORDER BY t.ms DESC, m.id`, args...)
+	err = s.rankReading(ctx, tx, scope, args, q.GroupByWork)
+	return s, err
+}
+
+func (s *Stats) rankReading(ctx context.Context, tx *sql.Tx, scope string, args []any, groupByWork bool) error {
+	byManga := `SELECT c.manga_id, sum(e.duration_ms) AS ms FROM counted_read_event e JOIN chapter c ON c.id = e.chapter_id
+		WHERE e.user_id = ?1 AND e.read_at >= ?2 AND e.read_at < ?3` + scope + `
+		GROUP BY c.manga_id`
+	query := `SELECT ` + mangaColumns + `, t.ms, 0 FROM (` + byManga + `
+		HAVING ms > 0 ORDER BY ms DESC, c.manga_id LIMIT ?4) t
+		JOIN manga m ON m.id = t.manga_id ORDER BY t.ms DESC, m.id`
+	if groupByWork {
+		// Keep work IDs and standalone manga IDs in separate grouping keys.
+		// Resolve primary manga only for entries that made the ranking.
+		query = `WITH ranked AS (
+			SELECT wm.work_id, CASE WHEN wm.work_id IS NULL THEN t.manga_id END AS standalone_id, sum(t.ms) AS ms
+			FROM (` + byManga + `) t
+			LEFT JOIN work_member wm ON wm.user_id = ?1 AND wm.manga_id = t.manga_id
+			GROUP BY wm.work_id, standalone_id HAVING sum(t.ms) > 0
+			ORDER BY ms DESC, wm.work_id, standalone_id LIMIT ?4)
+		SELECT ` + mangaColumns + `, r.ms, coalesce(r.work_id, 0)
+		FROM ranked r
+		LEFT JOIN work_member p ON p.user_id = ?1 AND p.work_id = r.work_id AND p.is_primary = 1
+		JOIN manga m ON m.id = coalesce(p.manga_id, r.standalone_id)
+		ORDER BY r.ms DESC, r.work_id, r.standalone_id`
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
-		return s, err
+		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var mt MangaTime
+		var rank WorkTime
 		var ms int64
-		sc := mangaScan{m: &mt.Manga}
-		if err := rows.Scan(append(sc.dest(), &ms)...); err != nil {
-			return s, err
+		sc := mangaScan{m: &rank.Manga}
+		if err := rows.Scan(append(sc.dest(), &ms, &rank.Work)...); err != nil {
+			return err
 		}
 		if err := sc.finish(); err != nil {
-			return s, err
+			return err
 		}
-		mt.Duration = time.Duration(ms) * time.Millisecond
-		s.TopManga = append(s.TopManga, mt)
+		rank.Duration = time.Duration(ms) * time.Millisecond
+		if groupByWork {
+			s.TopWorks = append(s.TopWorks, rank)
+		} else {
+			s.TopManga = append(s.TopManga, rank.MangaTime)
+		}
 	}
-	return s, rows.Err()
+	return rows.Err()
 }
 
 // Count one chapter at a time so Go holds only one session's ranges and

@@ -12,7 +12,7 @@
 // Limits: a JSON request body is at most 1 MiB, and a batch lists at most
 // MaxBatch items, except that one chapter listing (POST /chapters/of)
 // covers at most MaxChaptersOf manga. Feeds (history, updates) take a
-// limit of 1 to 500, 50 by default; stats rank 0 to 100 manga, 10 by
+// limit of 1 to 500, 50 by default; stats rank 0 to 100 entries, 10 by
 // default. Other bounds are on the type they apply to. A value out of
 // bounds is CodeInvalid, a body too large CodeTooLarge.
 package api
@@ -66,7 +66,8 @@ const (
 //	4: BackupValidation.MetaAccounts, ImportResult.MetaAccountWarning
 //	5: ReadingSession details, GET /reading/sessions and reading activity stats
 //	6: personal works, grouped library and Mihon export work omission notice
-const Level = 6
+//	7: work-scoped history, reading sessions and stats, and rankings by work
+const Level = 7
 
 type ServerInfo struct {
 	Name    string `json:"name"`
@@ -594,7 +595,8 @@ type ReadingRecorded struct {
 
 type ReadingEntry struct {
 	ReadingSession
-	MangaID int64 `json:"mangaId"`
+	MangaID  int64 `json:"mangaId"`
+	SourceID int64 `json:"sourceId"`
 }
 
 // ReadingPage lists the caller's reported sessions newest first. Imported
@@ -614,6 +616,7 @@ type Stats struct {
 	ChaptersRead int           `json:"chaptersRead"`
 	Days         []DayStats    `json:"days"` // oldest first, only days with reading
 	TopManga     []MangaTime   `json:"topManga"`
+	TopWorks     []WorkTime    `json:"topWorks,omitempty"` // populated by groupBy=work
 	Reading      ReadingTotals `json:"reading"`
 }
 
@@ -651,6 +654,14 @@ type DayStats struct {
 }
 
 type MangaTime struct {
+	Manga      Manga `json:"manga"`
+	DurationMs int64 `json:"durationMs"`
+}
+
+// WorkTime ranks a work using its primary manga, or an unassociated
+// source manga when WorkID is zero.
+type WorkTime struct {
+	WorkID     int64 `json:"workId,omitempty"`
 	Manga      Manga `json:"manga"`
 	DurationMs int64 `json:"durationMs"`
 }
