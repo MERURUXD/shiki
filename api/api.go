@@ -65,7 +65,8 @@ const (
 //	3: BackupExportPreview, GET /backup/export/preview
 //	4: BackupValidation.MetaAccounts, ImportResult.MetaAccountWarning
 //	5: ReadingSession details, GET /reading/sessions and reading activity stats
-const Level = 5
+//	6: personal works, grouped library and Mihon export work omission notice
+const Level = 6
 
 type ServerInfo struct {
 	Name    string `json:"name"`
@@ -914,11 +915,13 @@ const ImportMetaAccountParam = "metaAccount"
 // manga whose source has no Mihon id; SkippedTitles lists up to 100 of
 // their titles in manga id order, and Truncated says more are skipped than
 // listed. The count is advisory: the file's X-Shiki-Skipped header is the
-// actual number after export.
+// actual number after export. WorksOmitted counts the user's works whose
+// grouping and primary source can only be preserved in a Shiki server backup.
 type BackupExportPreview struct {
 	Skipped       int      `json:"skipped"`
 	SkippedTitles []string `json:"skippedTitles"`
 	Truncated     bool     `json:"truncated"`
+	WorksOmitted  int      `json:"worksOmitted"`
 }
 
 type ImportResult struct {

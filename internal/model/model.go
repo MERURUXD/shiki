@@ -13,6 +13,7 @@ type (
 	UserID     int64
 	SourceID   int64
 	MangaID    int64
+	WorkID     int64
 	ChapterID  int64
 	CategoryID int64
 	TrackID    int64

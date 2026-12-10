@@ -21,6 +21,22 @@ type MigrateResult struct {
 	Unmatched int
 }
 
+// CheckWorkMigration checks work membership before the caller refreshes
+// the target. MigrateManga repeats the same check inside its transaction.
+func (db *DB) CheckWorkMigration(ctx context.Context, uid model.UserID, from, to model.MangaID) error {
+	return checkWorkMigration(ctx, db.r, uid, from, to)
+}
+
+func checkWorkMigration(ctx context.Context, q querier, uid model.UserID, from, to model.MangaID) error {
+	var grouped bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM work_member WHERE user_id = ? AND manga_id IN (?, ?))`, uid, from, to).Scan(&grouped)
+	if err == nil && grouped {
+		return fmt.Errorf("%w: switch the work's primary manga or unlink the manga before migrating", model.ErrConflict)
+	}
+	return err
+}
+
 // MigrateManga copies a user's data on manga from to manga to, as when
 // the user moves a series to another source. The old manga keeps its state
 // for the user, so a migration can be redone or undone by hand. Only with
@@ -46,6 +62,9 @@ func (db *DB) MigrateManga(ctx context.Context, uid model.UserID, from, to model
 	var res MigrateResult
 	err := db.tx(ctx, func(tx *sql.Tx) error {
 		res = MigrateResult{}
+		if err := checkWorkMigration(ctx, tx, uid, from, to); err != nil {
+			return err
+		}
 		old, err := numberedChapters(ctx, tx, uid, from, false)
 		if err != nil {
 			return err
