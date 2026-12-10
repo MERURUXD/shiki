@@ -22,7 +22,7 @@ func TestReadingSessionsUpgrade(t *testing.T) {
 			VALUES (1, 1, 3000, 200, 0), (1, 1, 4000, 800, 1)`,
 	)
 	legacy := ReadSession{Chapter: 1, StartedAt: fromMillis(3000), Duration: 200 * time.Millisecond}
-	wantReadingEntries(t, db, 1, ReadingEntry{ReadSession: legacy, Manga: 1})
+	wantReadingEntries(t, db, 1, ReadingEntry{ReadSession: legacy, Manga: 1, Source: 1})
 	var nullDetails bool
 	if err := db.r.QueryRowContext(t.Context(), `SELECT session_id IS NULL AND ended_at IS NULL
 		AND completed_at IS NULL AND page_count IS NULL AND pages IS NULL
@@ -34,7 +34,7 @@ func TestReadingSessionsUpgrade(t *testing.T) {
 	report.SessionID = "upgraded-session"
 	report.Pages = []PageRange{}
 	recordTestReading(t, db, 1, report)
-	want := ReadingEntry{ReadSession: report, Manga: 1}
+	want := ReadingEntry{ReadSession: report, Manga: 1, Source: 1}
 	wantReadingEntries(t, db, 1, want)
 	stats, err := db.Stats(t.Context(), 1, StatsQuery{})
 	if err != nil || stats.Duration != 800*time.Millisecond {
@@ -81,18 +81,18 @@ func TestReadingSessionReplay(t *testing.T) {
 			want.Duration = 12 * time.Second
 			want.CompletedAt = old.CompletedAt
 			want.Pages = []PageRange{{0, 8}, {9, 10}}
-			wantReadingEntries(t, f.db, f.alice, ReadingEntry{ReadSession: want, Manga: f.manga})
+			wantReadingEntries(t, f.db, f.alice, ReadingEntry{ReadSession: want, Manga: f.manga, Source: f.source})
 
 			another := ReadSession{Chapter: chapter, StartedAt: start, SessionID: "another", Pages: []PageRange{}}
 			recordTestReading(t, f.db, f.alice, another, legacy)
 			wantReadingEntries(t, f.db, f.alice,
-				ReadingEntry{ReadSession: another, Manga: f.manga}, ReadingEntry{ReadSession: want, Manga: f.manga})
+				ReadingEntry{ReadSession: another, Manga: f.manga, Source: f.source}, ReadingEntry{ReadSession: want, Manga: f.manga, Source: f.source})
 
 			bob := another
 			bob.Chapter = f.chapters[1]
 			bob.Pages = nil
 			recordTestReading(t, f.db, f.bob, bob)
-			wantReadingEntries(t, f.db, f.bob, ReadingEntry{ReadSession: bob, Manga: f.manga})
+			wantReadingEntries(t, f.db, f.bob, ReadingEntry{ReadSession: bob, Manga: f.manga, Source: f.source})
 		})
 	}
 }
@@ -117,13 +117,13 @@ func TestReadingSessionLateEndBoundsLegacyDuration(t *testing.T) {
 			for _, i := range order.seq {
 				recordTestReading(t, f.db, f.alice, reports[i])
 			}
-			wantReadingEntries(t, f.db, f.alice, ReadingEntry{ReadSession: ended, Manga: f.manga})
+			wantReadingEntries(t, f.db, f.alice, ReadingEntry{ReadSession: ended, Manga: f.manga, Source: f.source})
 
 			later := ended
 			later.EndedAt = start.Add(90 * time.Second)
 			recordTestReading(t, f.db, f.alice, later)
 			later.Duration = 90 * time.Second
-			wantReadingEntries(t, f.db, f.alice, ReadingEntry{ReadSession: later, Manga: f.manga})
+			wantReadingEntries(t, f.db, f.alice, ReadingEntry{ReadSession: later, Manga: f.manga, Source: f.source})
 		})
 	}
 }
@@ -153,7 +153,7 @@ func TestReadingSessionConflictsRollback(t *testing.T) {
 			if _, err := f.db.RecordReading(t.Context(), f.alice, []ReadSession{insert, bad}); !errors.Is(err, model.ErrConflict) {
 				t.Fatalf("RecordReading = %v, want ErrConflict", err)
 			}
-			wantReadingEntries(t, f.db, f.alice, ReadingEntry{ReadSession: existing, Manga: f.manga})
+			wantReadingEntries(t, f.db, f.alice, ReadingEntry{ReadSession: existing, Manga: f.manga, Source: f.source})
 		})
 	}
 
@@ -165,7 +165,7 @@ func TestReadingSessionConflictsRollback(t *testing.T) {
 		t.Fatalf("RecordReading with late incompatible snapshot = %v, want ErrConflict", err)
 	}
 	wantReadingEntries(t, f.db, f.alice,
-		ReadingEntry{ReadSession: unbounded, Manga: f.manga}, ReadingEntry{ReadSession: existing, Manga: f.manga})
+		ReadingEntry{ReadSession: unbounded, Manga: f.manga, Source: f.source}, ReadingEntry{ReadSession: existing, Manga: f.manga, Source: f.source})
 }
 
 func TestReadingSessionsKeysetAndFilters(t *testing.T) {
@@ -185,13 +185,13 @@ func TestReadingSessionsKeysetAndFilters(t *testing.T) {
 	}
 	q := ReadingQuery{Since: start, Until: end.StartedAt, Manga: f.manga, Chapter: chapter, Limit: 1}
 	entries, next, err := f.db.ReadingSessions(t.Context(), f.alice, q)
-	if err != nil || !slices.EqualFunc(entries, []ReadingEntry{{ReadSession: y, Manga: f.manga}}, sameReadingEntry) ||
+	if err != nil || !slices.EqualFunc(entries, []ReadingEntry{{ReadSession: y, Manga: f.manga, Source: f.source}}, sameReadingEntry) ||
 		!next.StartedAt.Equal(start) || next.ID <= 0 {
 		t.Fatalf("first page = %+v, %+v, %v", entries, next, err)
 	}
 	q.Before = next
 	entries, next, err = f.db.ReadingSessions(t.Context(), f.alice, q)
-	if err != nil || !slices.EqualFunc(entries, []ReadingEntry{{ReadSession: x, Manga: f.manga}}, sameReadingEntry) ||
+	if err != nil || !slices.EqualFunc(entries, []ReadingEntry{{ReadSession: x, Manga: f.manga, Source: f.source}}, sameReadingEntry) ||
 		next != (ReadingCursor{}) {
 		t.Fatalf("second page = %+v, %+v, %v", entries, next, err)
 	}
@@ -232,8 +232,8 @@ func TestReadingSessionsCatalogMerge(t *testing.T) {
 	left.Chapter, moving.Chapter = to, to
 	moving.Duration, moving.Pages = 3*time.Second, []PageRange{{0, 4}}
 	want := []ReadingEntry{
-		{ReadSession: right, Manga: f.manga}, {ReadSession: left, Manga: f.manga},
-		{ReadSession: moving, Manga: f.manga},
+		{ReadSession: right, Manga: f.manga, Source: f.source}, {ReadSession: left, Manga: f.manga, Source: f.source},
+		{ReadSession: moving, Manga: f.manga, Source: f.source},
 	}
 	wantReadingEntries(t, f.db, f.alice, want...)
 
@@ -285,8 +285,8 @@ func TestReadingSessionsMigrateManga(t *testing.T) {
 	wantPending := pending
 	wantPending.Chapter = to
 	want := []ReadingEntry{
-		{ReadSession: wantPending, Manga: dest}, {ReadSession: ambiguous, Manga: dest}, {ReadSession: right, Manga: dest},
-		{ReadSession: left, Manga: dest}, {ReadSession: identified, Manga: dest},
+		{ReadSession: wantPending, Manga: dest, Source: src}, {ReadSession: ambiguous, Manga: dest, Source: src}, {ReadSession: right, Manga: dest, Source: src},
+		{ReadSession: left, Manga: dest, Source: src}, {ReadSession: identified, Manga: dest, Source: src},
 	}
 	want[4].Duration = legacy.Duration
 	for range 2 {
@@ -294,7 +294,7 @@ func TestReadingSessionsMigrateManga(t *testing.T) {
 			t.Fatal(err)
 		}
 		wantReadingEntries(t, f.db, f.alice, want...)
-		wantReadingEntries(t, f.db, f.bob, ReadingEntry{ReadSession: legacy, Manga: f.manga})
+		wantReadingEntries(t, f.db, f.bob, ReadingEntry{ReadSession: legacy, Manga: f.manga, Source: f.source})
 	}
 
 	// Old chapter IDs still identify the moved session when offline

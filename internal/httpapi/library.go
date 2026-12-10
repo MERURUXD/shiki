@@ -447,8 +447,15 @@ func (s *server) history(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	hq := store.HistoryQuery{After: store.HistoryCursor{ReadAt: at, Chapter: model.ChapterID(ch)}, Limit: limit}
-	switch r.URL.Query().Get("group") {
+	q := r.URL.Query()
+	work, err := optionalPositiveID(q, "workId")
+	if err != nil {
+		return err
+	}
+	hq := store.HistoryQuery{
+		After: store.HistoryCursor{ReadAt: at, Chapter: model.ChapterID(ch)}, Limit: limit, Work: model.WorkID(work),
+	}
+	switch q.Get("group") {
 	case "", "manga":
 	case "chapter":
 		hq.PerChapter = true

@@ -476,12 +476,17 @@ func (c *Client) PatchChapters(ctx context.Context, p api.PatchChapters) ([]api.
 // History returns one page of the last read chapter of each manga; pass
 // the previous page's Next as cursor, and limit 0 for the server default.
 func (c *Client) History(ctx context.Context, cursor string, limit int) (api.HistoryPage, error) {
-	return c.history(ctx, "manga", cursor, limit)
+	return c.history(ctx, url.Values{"group": {"manga"}}, cursor, limit)
 }
 
 // ChapterHistory is History listing every read chapter.
 func (c *Client) ChapterHistory(ctx context.Context, cursor string, limit int) (api.HistoryPage, error) {
-	return c.history(ctx, "chapter", cursor, limit)
+	return c.history(ctx, url.Values{"group": {"chapter"}}, cursor, limit)
+}
+
+// WorkHistory lists every read chapter of the caller's work.
+func (c *Client) WorkHistory(ctx context.Context, workID int64, cursor string, limit int) (api.HistoryPage, error) {
+	return c.history(ctx, url.Values{"group": {"chapter"}, "workId": {fmt.Sprint(workID)}}, cursor, limit)
 }
 
 // DeleteHistory forgets when chapters were read and reports how many left
@@ -492,8 +497,7 @@ func (c *Client) DeleteHistory(ctx context.Context, d api.HistoryDelete) (int, e
 	return v.Cleared, err
 }
 
-func (c *Client) history(ctx context.Context, group, cursor string, limit int) (api.HistoryPage, error) {
-	q := url.Values{"group": {group}}
+func (c *Client) history(ctx context.Context, q url.Values, cursor string, limit int) (api.HistoryPage, error) {
 	if cursor != "" {
 		q.Set("cursor", cursor)
 	}
@@ -710,17 +714,19 @@ func (c *Client) RecordReading(ctx context.Context, sessions ...api.ReadingSessi
 }
 
 // ReadingQuery selects reported sessions by start time (Since inclusive,
-// Until exclusive), manga, or chapter. Pass the previous page's Next as
-// Cursor with the same filters. Zero fields use the server defaults.
+// Until exclusive), work, manga and chapter. Filters intersect. Pass the
+// previous page's Next as Cursor with the same filters. Zero fields use the
+// server defaults.
 type ReadingQuery struct {
 	Since, Until       time.Time
+	WorkID             int64
 	MangaID, ChapterID int64
 	Cursor             string
 	Limit              int
 }
 
 func (c *Client) ReadingSessions(ctx context.Context, q ReadingQuery) (api.ReadingPage, error) {
-	v := readingValues(q.Since, q.Until, q.MangaID, q.ChapterID)
+	v := readingValues(q.Since, q.Until, q.WorkID, q.MangaID, q.ChapterID)
 	if q.Cursor != "" {
 		v.Set("cursor", q.Cursor)
 	}
@@ -732,20 +738,25 @@ func (c *Client) ReadingSessions(ctx context.Context, q ReadingQuery) (api.Readi
 }
 
 // StatsQuery bounds Stats; zero values leave a bound open.
-// MangaID and ChapterID scope the activity. Library counts cover the
-// caller's whole library. Time, sessions and pages use the session start.
+// WorkID, MangaID and ChapterID intersect to scope the activity. Library
+// counts cover the caller's whole library. Time, sessions and pages use the session start.
 // Completions use the time of the completion. Since includes the given
 // time and Until excludes it.
 type StatsQuery struct {
 	Since, Until time.Time
 	UTCOffset    time.Duration // where the caller's days start
-	Top          int           // manga ranked by reading time; 0 means the server's default
+	Top          int           // entries ranked by reading time; 0 means the server's default
+	WorkID       int64
 	MangaID      int64
 	ChapterID    int64
+	GroupByWork  bool // return TopWorks in place of TopManga
 }
 
 func (c *Client) Stats(ctx context.Context, q StatsQuery) (api.Stats, error) {
-	v := readingValues(q.Since, q.Until, q.MangaID, q.ChapterID)
+	v := readingValues(q.Since, q.Until, q.WorkID, q.MangaID, q.ChapterID)
+	if q.GroupByWork {
+		v.Set("groupBy", "work")
+	}
 	if q.UTCOffset != 0 {
 		v.Set("utcOffset", fmt.Sprint(int(q.UTCOffset/time.Minute)))
 	}
@@ -756,13 +767,16 @@ func (c *Client) Stats(ctx context.Context, q StatsQuery) (api.Stats, error) {
 	return out, c.get(ctx, "/api/v1/stats?"+v.Encode(), &out)
 }
 
-func readingValues(since, until time.Time, manga, chapter int64) url.Values {
+func readingValues(since, until time.Time, work, manga, chapter int64) url.Values {
 	v := url.Values{}
 	if !since.IsZero() {
 		v.Set("since", since.Format(time.RFC3339Nano))
 	}
 	if !until.IsZero() {
 		v.Set("until", until.Format(time.RFC3339Nano))
+	}
+	if work != 0 {
+		v.Set("workId", fmt.Sprint(work))
 	}
 	if manga != 0 {
 		v.Set("mangaId", fmt.Sprint(manga))
