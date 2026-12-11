@@ -16,6 +16,10 @@ func (s *server) workRoutes(user route) {
 	user("GET /api/v1/works/{id}", s.work)
 	user("PUT /api/v1/works/{id}", s.replaceWork)
 	user("DELETE /api/v1/works/{id}", s.deleteWork)
+	user("POST /api/v1/works/{id}/merge", s.mergeWorks)
+	user("POST /api/v1/works/{id}/undo-link", s.undoWorkLink)
+	user("GET /api/v1/work-marks", s.workMarks)
+	user("PUT /api/v1/work-marks", s.setWorkMarks)
 }
 
 func (s *server) libraryWorks(w http.ResponseWriter, r *http.Request) error {
@@ -132,4 +136,94 @@ func toAPIWork(w store.Work) api.Work {
 		PrimaryMangaID: int64(w.PrimaryMangaID),
 		MangaIDs:       ids(w.MangaIDs),
 	}
+}
+
+func (s *server) workMarks(w http.ResponseWriter, r *http.Request) error {
+	groups, values, err := s.DB.WorkMarks(r.Context(), currentUser(r).ID)
+	if err != nil {
+		return err
+	}
+	sources, err := s.DB.Sources(r.Context())
+	if err != nil {
+		return err
+	}
+	out := api.WorkMarks{Works: make([]api.WorkMarkGroup, len(groups)), Values: values}
+	for _, source := range sources {
+		if source.NSFW {
+			out.AdultSources = append(out.AdultSources, int64(source.ID))
+		}
+	}
+	for i, g := range groups {
+		out.Works[i] = api.WorkMarkGroup{
+			Work: toAPIWork(g.Work), SourceIDs: ids(g.SourceIDs), Values: g.Values,
+			HiddenCoverMangaIDs: ids(g.HiddenCoverMangaIDs),
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+func (s *server) setWorkMarks(w http.ResponseWriter, r *http.Request) error {
+	var req []api.WorkMarkEdit
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	if len(req) > api.MaxBatch {
+		return badRequest("too many work marks")
+	}
+	uid := currentUser(r).ID
+	edits := make([]store.WorkMarkEdit, len(req))
+	for i, e := range req {
+		edits[i] = store.WorkMarkEdit{MangaID: model.MangaID(e.MangaID), WorkID: model.WorkID(e.WorkID),
+			Feature: e.Feature, Previous: e.Previous, Value: e.Value, RequireUnset: e.RequireUnset}
+	}
+	changed, err := s.DB.SetWorkMarks(r.Context(), uid, edits)
+	if err != nil {
+		return err
+	}
+	if changed {
+		s.changed(uid, nil, api.EventMeta)
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *server) mergeWorks(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	var req api.MergeWorks
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	if req.Revision <= 0 || req.OtherID <= 0 || req.OtherRevision <= 0 || id == req.OtherID {
+		return badRequest("two distinct works with positive revisions are required")
+	}
+	uid := currentUser(r).ID
+	work, err := s.DB.MergeWorks(r.Context(), uid, model.WorkID(id), req.Revision, model.WorkID(req.OtherID), req.OtherRevision)
+	if err != nil {
+		return err
+	}
+	s.changed(uid, nil, api.EventLibrary)
+	writeJSON(w, http.StatusOK, toAPIWork(work))
+	return nil
+}
+
+func (s *server) undoWorkLink(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	revision, err := strconv.ParseInt(r.URL.Query().Get("revision"), 10, 64)
+	if err != nil || revision <= 0 {
+		return badRequest("revision must be positive")
+	}
+	uid := currentUser(r).ID
+	if err := s.DB.UndoWorkLink(r.Context(), uid, model.WorkID(id), revision); err != nil {
+		return err
+	}
+	s.changed(uid, nil, api.EventLibrary)
+	w.WriteHeader(http.StatusNoContent)
+	return nil
 }

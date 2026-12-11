@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"maps"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -90,6 +91,9 @@ func (db *DB) ExportUserWithin(ctx context.Context, uid model.UserID, budget int
 		return nil, err
 	}
 	out.GlobalMeta = meta[metaTarget{model.MetaGlobal, 0}]
+	if err := excludeGroupedLegacyMarks(ctx, tx, uid, out.GlobalMeta); err != nil {
+		return nil, err
+	}
 
 	err = tx.QueryRowContext(ctx, `SELECT data FROM backup_residue WHERE user_id = ?`, uid).Scan(&out.BackupResidue)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -156,9 +160,10 @@ const exportPreviewQuery = `WITH manga_ids(id) AS (` + exportedMangaQuery + `)
 	ORDER BY m.id LIMIT ?2`
 
 type MihonExportEstimate struct {
-	Skipped       int
-	SkippedTitles []string
-	WorksOmitted  int
+	Skipped          int
+	SkippedTitles    []string
+	WorksOmitted     int
+	WorkMarksOmitted int
 }
 
 // MihonExportPreview counts the user's omitted work groupings and manga
@@ -173,6 +178,12 @@ func (db *DB) MihonExportPreview(ctx context.Context, uid model.UserID) (MihonEx
 	if err := tx.QueryRowContext(ctx, omittedWorksQuery, uid).Scan(&out.WorksOmitted); err != nil {
 		return MihonExportEstimate{}, err
 	}
+	if out.WorksOmitted > 0 {
+		out.WorkMarksOmitted, err = countOmittedWorkMarks(ctx, tx, uid)
+		if err != nil {
+			return MihonExportEstimate{}, err
+		}
+	}
 	rows, err := tx.QueryContext(ctx, exportPreviewQuery, uid, exportPreviewLimit)
 	if err != nil {
 		return MihonExportEstimate{}, err
@@ -186,6 +197,46 @@ func (db *DB) MihonExportPreview(ctx context.Context, uid model.UserID) (MihonEx
 		out.SkippedTitles = append(out.SkippedTitles, title)
 	}
 	return out, rows.Err()
+}
+
+func countOmittedWorkMarks(ctx context.Context, tx *sql.Tx, uid model.UserID) (int, error) {
+	groups, err := readWorkMarkGroups(ctx, tx, uid)
+	if err != nil {
+		return 0, err
+	}
+	meta, err := globalMarks(ctx, tx, uid)
+	if err != nil {
+		return 0, err
+	}
+	legacyByManga := make(map[model.MangaID]map[string]string)
+	for key, value := range meta {
+		if _, id, ok := parseLegacyWorkMarkKey(key); ok {
+			if legacyByManga[id] == nil {
+				legacyByManga[id] = make(map[string]string)
+			}
+			legacyByManga[id][key] = value
+		}
+	}
+	n := 0
+	for _, group := range groups {
+		var values workMarkValues
+		if raw, ok := meta[workMarkKey(group.ID)]; ok {
+			values, err = decodeWorkMarks(raw)
+			if err != nil {
+				return 0, err
+			}
+		} else {
+			legacy := make(map[string]string)
+			for _, id := range group.MangaIDs {
+				maps.Copy(legacy, legacyByManga[id])
+			}
+			values = fuseLegacyWorkMarks(group.MangaIDs, legacy)
+		}
+		if len(values) > 0 {
+			n++
+		}
+	}
+	return n, nil
 }
 
 // Each row pays for the Go objects, slice growth, maps and protobuf framing.

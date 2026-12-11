@@ -35,3 +35,21 @@ func (c *Client) ReplaceWork(ctx context.Context, id int64, work api.SaveWork) (
 func (c *Client) DeleteWork(ctx context.Context, id, revision int64) error {
 	return c.call(ctx, "DELETE", fmt.Sprintf("/api/v1/works/%d?revision=%d", id, revision), body{}, nil)
 }
+
+func (c *Client) WorkMarks(ctx context.Context) (api.WorkMarks, error) {
+	var v api.WorkMarks
+	return v, c.get(ctx, "/api/v1/work-marks", &v)
+}
+
+func (c *Client) SetWorkMarks(ctx context.Context, entries []api.WorkMarkEdit) error {
+	return c.call(ctx, "PUT", "/api/v1/work-marks", jsonBody(entries), nil)
+}
+
+func (c *Client) MergeWorks(ctx context.Context, id int64, req api.MergeWorks) (api.Work, error) {
+	var v api.Work
+	return v, c.call(ctx, "POST", fmt.Sprintf("/api/v1/works/%d/merge", id), jsonBody(req), &v)
+}
+
+func (c *Client) UndoWorkLink(ctx context.Context, id, revision int64) error {
+	return c.call(ctx, "POST", fmt.Sprintf("/api/v1/works/%d/undo-link?revision=%d", id, revision), body{}, nil)
+}

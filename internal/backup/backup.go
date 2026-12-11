@@ -280,6 +280,9 @@ func SourceName(name string) string {
 func globalMeta(kv map[string]string) map[model.MetaKey]string {
 	out := make(map[model.MetaKey]string, len(kv))
 	for k, v := range kv {
+		if strings.HasPrefix(k, store.WorkMarkPrefix) {
+			continue
+		}
 		if k != "" {
 			out[model.MetaKey{Scope: model.MetaGlobal, Key: k}] = v
 		}
@@ -409,6 +412,7 @@ func ExportWithin(ctx context.Context, db *store.DB, uid model.UserID, budget in
 	if err != nil {
 		return nil, rep, err
 	}
+	maps.DeleteFunc(data.GlobalMeta, func(key, _ string) bool { return strings.HasPrefix(key, store.WorkMarkPrefix) })
 	b := &mihon.Backup{Meta: data.GlobalMeta, Unknown: data.BackupResidue}
 	order := map[model.CategoryID]int64{}
 	for _, c := range data.Categories {

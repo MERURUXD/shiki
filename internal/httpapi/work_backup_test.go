@@ -3,10 +3,13 @@ package httpapi
 import (
 	"bytes"
 	"errors"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/MERURUXD/shiki/api"
@@ -62,15 +65,20 @@ func TestWorkBackupsRoundTrip(t *testing.T) {
 		return w
 	}
 	readerWork := create(reader, int64(manga[1]), int64(manga[0]), int64(manga[1]), linkedOnly)
+	e.want(204, "PUT", "/api/v1/work-marks", reader, []api.WorkMarkEdit{
+		{MangaID: int64(manga[0]), WorkID: readerWork.ID, Feature: "favorite", Value: "101"},
+		{MangaID: linkedOnly, WorkID: readerWork.ID, Feature: "later"},
+	}, nil)
 	const previewPath = "/api/v1/backup/export/preview"
 	for _, tc := range []struct {
-		token string
-		works int
-	}{{reader, 1}, {admin, 0}} {
+		token  string
+		works  int
+		marked int
+	}{{reader, 1, 1}, {admin, 0, 0}} {
 		var preview api.BackupExportPreview
 		e.want(200, "GET", previewPath, tc.token, nil, &preview)
-		if preview.WorksOmitted != tc.works || preview.Skipped != 0 || len(preview.SkippedTitles) != 0 {
-			t.Fatalf("preview = %+v, want %d omitted works and zero skipped manga", preview, tc.works)
+		if preview.WorksOmitted != tc.works || preview.WorkMarksOmitted != tc.marked || preview.Skipped != 0 || len(preview.SkippedTitles) != 0 {
+			t.Fatalf("preview = %+v, want %d works, %d with omitted marks, and zero skipped manga", preview, tc.works, tc.marked)
 		}
 	}
 	adminWork := create(admin, int64(manga[0]), int64(manga[0]), int64(manga[1]))
@@ -114,6 +122,11 @@ func TestWorkBackupsRoundTrip(t *testing.T) {
 	if len(portable.Manga) != 2 || len(portable.Categories) != 1 {
 		t.Fatalf("Mihon export = %+v", portable)
 	}
+	for key := range portable.Meta {
+		if strings.HasPrefix(key, store.WorkMarkPrefix) {
+			t.Fatalf("Mihon export leaked non-portable metadata key %q", key)
+		}
+	}
 	original, alternate := portable.Manga[0], portable.Manga[1]
 	if original.Source != input.Manga[0].Source || !original.Favorite || !slices.Equal(original.Categories, []int64{0}) ||
 		alternate.Source != input.Manga[1].Source || alternate.Favorite || !bytes.Equal(alternate.Unknown, tracking) ||
@@ -143,14 +156,27 @@ func TestWorkBackupsRoundTrip(t *testing.T) {
 	}
 	restored := open(filepath.Join(target, "shiki.db"))
 	assertWorks(restored)
+	marks, _, err := restored.WorkMarks(ctx, readerID)
+	if err != nil || len(marks) != 1 || int64(marks[0].ID) != readerWork.ID ||
+		!maps.Equal(marks[0].Values, map[string]string{"favorite": "101", "later": ""}) {
+		t.Fatalf("native restore marks = %+v, %v", marks, err)
+	}
 	restoredExport, _, err := backup.Export(ctx, restored, readerID)
 	sourceExport, _, sourceErr := backup.Export(ctx, e.db, readerID)
 	if err != nil || sourceErr != nil || !reflect.DeepEqual(restoredExport, sourceExport) {
 		t.Fatalf("restored per-source records differ from original: restore error %v, original error %v", err, sourceErr)
 	}
 
+	if portable.Meta == nil {
+		portable.Meta = make(map[string]string)
+	}
+	portable.Meta[store.WorkMarkPrefix+strconv.FormatInt(readerWork.ID, 10)] = `{"favorite":"999","nsfw":"0"}`
 	importManga(e.db, readerID, portable)
 	assertWorks(e.db)
+	afterImport, _, err := e.db.WorkMarks(ctx, readerID)
+	if err != nil || len(afterImport) != 1 || !maps.Equal(afterImport[0].Values, map[string]string{"favorite": "101", "later": ""}) {
+		t.Fatalf("portable import overwrote a matching Work ID: %+v, %v", afterImport, err)
+	}
 
 	fresh := open(filepath.Join(dir, "fresh.db"))
 	user, err := fresh.CreateUser(ctx, "fictional-reader", model.RoleUser, "")

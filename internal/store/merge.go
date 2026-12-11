@@ -189,6 +189,9 @@ func mergeWorkMembers(ctx context.Context, tx *sql.Tx, from, to int64) error {
 		return err
 	}
 	for _, m := range members {
+		if err := preserveCatalogMergeWorkMarks(ctx, tx, m.uid, m.fromWork, m.toWork); err != nil {
+			return err
+		}
 		if m.toWork == 0 {
 			if _, err := tx.ExecContext(ctx, `UPDATE work_member SET manga_id = ? WHERE user_id = ? AND manga_id = ?`,
 				to, m.uid, from); err != nil {
@@ -279,4 +282,27 @@ func remapSource(ctx context.Context, tx *sql.Tx, from, to int64) (moved, merged
 		}
 	}
 	return moved, merged, nil
+}
+
+func preserveCatalogMergeWorkMarks(ctx context.Context, tx *sql.Tx, uid model.UserID, from, to model.WorkID) error {
+	work, err := getWork(ctx, tx, uid, "w.id = ?2", from)
+	if err != nil {
+		return err
+	}
+	if to != 0 && from != to && len(work.MangaIDs) == 1 {
+		target, err := getWork(ctx, tx, uid, "w.id = ?2", to)
+		if err != nil {
+			return err
+		}
+		return mergeWorkMarks(ctx, tx, uid, target, work, false)
+	}
+	if err := deleteGlobalMark(ctx, tx, uid, workLinkKey(from)); err != nil {
+		return err
+	}
+	meta, err := globalMarks(ctx, tx, uid)
+	if err != nil {
+		return err
+	}
+	_, err = ensureWorkMarks(ctx, tx, uid, work, meta)
+	return err
 }

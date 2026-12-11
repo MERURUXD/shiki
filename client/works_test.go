@@ -102,6 +102,39 @@ func TestWorkLibraryAcrossTransports(t *testing.T) {
 	})
 }
 
+func TestWorkMarksAcrossTransports(t *testing.T) {
+	transports(t, func(t *testing.T, connect func() *client.Client, login func(*client.Client)) {
+		ctx := t.Context()
+		c := connect()
+		if login != nil {
+			login(c)
+		}
+		if info := must[api.ServerInfo](t)(c.Info(ctx)); info.APILevel < 8 {
+			t.Fatalf("work marks capability missing: %+v", info)
+		}
+		if job := waitJob(t, c, must[api.Job](t)(c.ImportBackup(ctx, fictionalBackup(t)))); job.State != api.JobSucceeded {
+			t.Fatalf("import: %+v", job)
+		}
+		lib := must[api.Library](t)(c.Library(ctx))
+		a, b := lib.Entries[0].Manga.ID, lib.Entries[1].Manga.ID
+		if err := c.SetWorkMarks(ctx, []api.WorkMarkEdit{{MangaID: a, Feature: "favorite", Value: "101"}}); err != nil {
+			t.Fatal(err)
+		}
+		work := must[api.Work](t)(c.CreateWork(ctx, api.SaveWork{PrimaryMangaID: a, MangaIDs: []int64{a, b}}))
+		marks := must[api.WorkMarks](t)(c.WorkMarks(ctx))
+		if len(marks.Works) != 1 || marks.Works[0].ID != work.ID || marks.Works[0].Values["favorite"] != "101" {
+			t.Fatalf("migrated marks: %+v", marks)
+		}
+		if err := c.SetWorkMarks(ctx, []api.WorkMarkEdit{{MangaID: b, WorkID: work.ID, Feature: "favorite", Previous: "101"}}); err != nil {
+			t.Fatal(err)
+		}
+		marks = must[api.WorkMarks](t)(c.WorkMarks(ctx))
+		if value, exists := marks.Works[0].Values["favorite"]; !exists || value != "" {
+			t.Fatalf("clear via secondary: %+v", marks)
+		}
+	})
+}
+
 func TestWorkChangesArePrivate(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
