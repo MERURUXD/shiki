@@ -50,6 +50,6 @@ func (c *Client) MergeWorks(ctx context.Context, id int64, req api.MergeWorks) (
 	return v, c.call(ctx, "POST", fmt.Sprintf("/api/v1/works/%d/merge", id), jsonBody(req), &v)
 }
 
-func (c *Client) UndoWorkMerge(ctx context.Context, id, revision int64) error {
-	return c.call(ctx, "POST", fmt.Sprintf("/api/v1/works/%d/undo-merge?revision=%d", id, revision), body{}, nil)
+func (c *Client) UndoWorkLink(ctx context.Context, id, revision int64) error {
+	return c.call(ctx, "POST", fmt.Sprintf("/api/v1/works/%d/undo-link?revision=%d", id, revision), body{}, nil)
 }

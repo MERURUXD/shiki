@@ -17,7 +17,7 @@ func (s *server) workRoutes(user route) {
 	user("PUT /api/v1/works/{id}", s.replaceWork)
 	user("DELETE /api/v1/works/{id}", s.deleteWork)
 	user("POST /api/v1/works/{id}/merge", s.mergeWorks)
-	user("POST /api/v1/works/{id}/undo-merge", s.undoWorkMerge)
+	user("POST /api/v1/works/{id}/undo-link", s.undoWorkLink)
 	user("GET /api/v1/work-marks", s.workMarks)
 	user("PUT /api/v1/work-marks", s.setWorkMarks)
 }
@@ -207,7 +207,7 @@ func (s *server) mergeWorks(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-func (s *server) undoWorkMerge(w http.ResponseWriter, r *http.Request) error {
+func (s *server) undoWorkLink(w http.ResponseWriter, r *http.Request) error {
 	id, err := pathID(r, "id")
 	if err != nil {
 		return err
@@ -217,7 +217,7 @@ func (s *server) undoWorkMerge(w http.ResponseWriter, r *http.Request) error {
 		return badRequest("revision must be positive")
 	}
 	uid := currentUser(r).ID
-	if err := s.DB.UndoWorkMerge(r.Context(), uid, model.WorkID(id), revision); err != nil {
+	if err := s.DB.UndoWorkLink(r.Context(), uid, model.WorkID(id), revision); err != nil {
 		return err
 	}
 	s.changed(uid, nil, api.EventLibrary)

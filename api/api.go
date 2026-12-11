@@ -929,11 +929,13 @@ const ImportMetaAccountParam = "metaAccount"
 // listed. The count is advisory: the file's X-Shiki-Skipped header is the
 // actual number after export. WorksOmitted counts the user's works whose
 // grouping and primary source can only be preserved in a Shiki server backup.
+// WorkMarksOmitted counts those works with a saved mark or explicit clear.
 type BackupExportPreview struct {
-	Skipped       int      `json:"skipped"`
-	SkippedTitles []string `json:"skippedTitles"`
-	Truncated     bool     `json:"truncated"`
-	WorksOmitted  int      `json:"worksOmitted"`
+	Skipped          int      `json:"skipped"`
+	SkippedTitles    []string `json:"skippedTitles"`
+	Truncated        bool     `json:"truncated"`
+	WorksOmitted     int      `json:"worksOmitted"`
+	WorkMarksOmitted int      `json:"workMarksOmitted"`
 }
 
 type ImportResult struct {

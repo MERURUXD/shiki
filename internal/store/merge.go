@@ -296,7 +296,7 @@ func preserveCatalogMergeWorkMarks(ctx context.Context, tx *sql.Tx, uid model.Us
 		}
 		return mergeWorkMarks(ctx, tx, uid, target, work, false)
 	}
-	if err := deleteGlobalMark(ctx, tx, uid, workMergeKey(from)); err != nil {
+	if err := deleteGlobalMark(ctx, tx, uid, workLinkKey(from)); err != nil {
 		return err
 	}
 	meta, err := globalMarks(ctx, tx, uid)

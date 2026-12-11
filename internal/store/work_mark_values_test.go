@@ -131,21 +131,37 @@ func TestFuseLegacyWorkMarksEmptyAndZero(t *testing.T) {
 }
 
 func TestMergeWorkMarkValues(t *testing.T) {
-	for _, feature := range []string{"favorite", "later", "nsfw", "tags"} {
+	for _, feature := range []string{"favorite", "later", "tags"} {
 		target := workMarkValues{feature: ""}
-		source := workMarkValues{"favorite": "100", "later": "200", "nsfw": "0", "tags": `{"add":["Alias"],"hide":[]}`}
+		source := workMarkValues{"favorite": "100", "later": "200", "tags": `{"add":["Alias"],"hide":[]}`}
 		original := maps.Clone(source)
 		want := maps.Clone(source)
 		want[feature] = ""
 		mergeWorkMarkValues(target, source)
 		if !maps.Equal(target, want) || !maps.Equal(source, original) {
-			t.Errorf("merge preserving cleared %q: target = %#v, want %#v, source = %#v", feature, target, want, source)
+			t.Errorf("merge preserving cleared %q: target = %#v, want %#v", feature, target, want)
 		}
 	}
-	target := workMarkValues{"nsfw": "0"}
-	mergeWorkMarkValues(target, workMarkValues{"nsfw": "1", "tags": ""})
-	if want := (workMarkValues{"nsfw": "0", "tags": ""}); !maps.Equal(target, want) {
-		t.Errorf("merge preserving manual allow and importing clear: got %#v, want %#v", target, want)
+	for _, tc := range []struct {
+		left, right workMarkValues
+		value       string
+		present     bool
+	}{
+		{workMarkValues{"nsfw": "0"}, workMarkValues{"nsfw": "1"}, "1", true},
+		{workMarkValues{"nsfw": "1"}, workMarkValues{"nsfw": ""}, "1", true},
+		{workMarkValues{"nsfw": "0"}, workMarkValues{"nsfw": "0"}, "0", true},
+		{workMarkValues{}, workMarkValues{"nsfw": "0"}, "", true},
+		{workMarkValues{}, workMarkValues{}, "", false},
+	} {
+		mergeWorkMarkValues(tc.left, tc.right)
+		if got, present := tc.left["nsfw"]; got != tc.value || present != tc.present {
+			t.Errorf("merged NSFW = %q/%v, want %q/%v", got, present, tc.value, tc.present)
+		}
+	}
+	target := workMarkValues{"tags": `{"add":["海","Forest"],"hide":["雾","北"]}`}
+	mergeWorkMarkValues(target, workMarkValues{"tags": `{"add":["forest","雾"],"hide":["海","山"]}`})
+	if got, want := target["tags"], `{"add":["海","Forest","雾"],"hide":["北","山"]}`; got != want {
+		t.Errorf("merged tags = %s, want %s", got, want)
 	}
 }
 

@@ -127,7 +127,7 @@ func TestMergeWorksPreservesExplicitClear(t *testing.T) {
 	if _, err := f.db.SetWorkMarks(ctx, f.alice, edits[1:2]); !errors.Is(err, model.ErrConflict) {
 		t.Fatalf("write to the old work returned %v", err)
 	}
-	if err := f.db.UndoWorkMerge(ctx, f.alice, got.ID, got.Revision); err != nil {
+	if err := f.db.UndoWorkLink(ctx, f.alice, got.ID, got.Revision); err != nil {
 		t.Fatal(err)
 	}
 	groups, _, err = f.db.WorkMarks(ctx, f.alice)

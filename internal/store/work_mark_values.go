@@ -162,11 +162,7 @@ func fuseLegacyWorkMarks(mangaIDs []model.MangaID, meta map[string]string) workM
 
 	timestamps := map[string]float64{}
 	allowed := 0
-	added, hidden := map[string]bool{}, map[string]bool{}
-	tags := struct {
-		Add  []string `json:"add"`
-		Hide []string `json:"hide"`
-	}{Add: []string{}, Hide: []string{}}
+	var edits []string
 	for _, e := range entries {
 		switch e.feature {
 		case "favorite", "later":
@@ -184,20 +180,14 @@ func fuseLegacyWorkMarks(mangaIDs []model.MangaID, meta map[string]string) workM
 				allowed++
 			}
 		case "tags":
-			edit := decodeLegacyWorkMarkTags(e.value)
-			tags.Add = appendLegacyWorkMarkTags(tags.Add, added, edit["add"])
-			tags.Hide = appendLegacyWorkMarkTags(tags.Hide, hidden, edit["hide"])
+			edits = append(edits, e.value)
 		}
 	}
 	if allowed == len(members) {
 		values["nsfw"] = "0"
 	}
-	tags.Hide = slices.DeleteFunc(tags.Hide, func(name string) bool {
-		return added[strings.ToLower(name)]
-	})
-	if len(tags.Add) > 0 || len(tags.Hide) > 0 {
-		raw, _ := json.Marshal(tags)
-		values["tags"] = string(raw)
+	if tags := mergeLegacyWorkTags(edits...); tags != "" {
+		values["tags"] = tags
 	}
 	return values
 }
@@ -233,10 +223,57 @@ func appendLegacyWorkMarkTags(dst []string, seen map[string]bool, raw any) []str
 	return dst
 }
 
+func mergeLegacyWorkTags(edits ...string) string {
+	added, hidden := map[string]bool{}, map[string]bool{}
+	tags := struct {
+		Add  []string `json:"add"`
+		Hide []string `json:"hide"`
+	}{Add: []string{}, Hide: []string{}}
+	for _, value := range edits {
+		edit := decodeLegacyWorkMarkTags(value)
+		tags.Add = appendLegacyWorkMarkTags(tags.Add, added, edit["add"])
+		tags.Hide = appendLegacyWorkMarkTags(tags.Hide, hidden, edit["hide"])
+	}
+	tags.Hide = slices.DeleteFunc(tags.Hide, func(name string) bool {
+		return added[strings.ToLower(name)]
+	})
+	if len(tags.Add) == 0 && len(tags.Hide) == 0 {
+		return ""
+	}
+	raw, _ := json.Marshal(tags)
+	return string(raw)
+}
+
 func mergeWorkMarkValues(target, source workMarkValues) {
-	for feature, value := range source {
-		if _, exists := target[feature]; !exists {
-			target[feature] = value
+	for _, feature := range workMarkFeatures {
+		left, leftSet := target[feature]
+		right, rightSet := source[feature]
+		if feature == "nsfw" {
+			switch {
+			case left == "1" || right == "1":
+				target[feature] = "1"
+			case left == "0" && right == "0":
+				target[feature] = "0"
+			case leftSet || rightSet:
+				// An allow from only one work must not override the other's inheritance.
+				target[feature] = ""
+			}
+			continue
+		}
+		switch {
+		case !rightSet:
+		case !leftSet:
+			target[feature] = right
+		case left == "" || right == "":
+			target[feature] = ""
+		case feature == "tags":
+			target[feature] = mergeLegacyWorkTags(left, right)
+		default:
+			leftAt, leftOK := legacyWorkMarkNumber(left)
+			rightAt, rightOK := legacyWorkMarkNumber(right)
+			if rightOK && (!leftOK || rightAt > leftAt) {
+				target[feature] = right
+			}
 		}
 	}
 }

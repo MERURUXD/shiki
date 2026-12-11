@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -70,13 +71,14 @@ func TestWorkBackupsRoundTrip(t *testing.T) {
 	}, nil)
 	const previewPath = "/api/v1/backup/export/preview"
 	for _, tc := range []struct {
-		token string
-		works int
-	}{{reader, 1}, {admin, 0}} {
+		token  string
+		works  int
+		marked int
+	}{{reader, 1, 1}, {admin, 0, 0}} {
 		var preview api.BackupExportPreview
 		e.want(200, "GET", previewPath, tc.token, nil, &preview)
-		if preview.WorksOmitted != tc.works || preview.Skipped != 0 || len(preview.SkippedTitles) != 0 {
-			t.Fatalf("preview = %+v, want %d omitted works and zero skipped manga", preview, tc.works)
+		if preview.WorksOmitted != tc.works || preview.WorkMarksOmitted != tc.marked || preview.Skipped != 0 || len(preview.SkippedTitles) != 0 {
+			t.Fatalf("preview = %+v, want %d works, %d with omitted marks, and zero skipped manga", preview, tc.works, tc.marked)
 		}
 	}
 	adminWork := create(admin, int64(manga[0]), int64(manga[0]), int64(manga[1]))
@@ -165,8 +167,16 @@ func TestWorkBackupsRoundTrip(t *testing.T) {
 		t.Fatalf("restored per-source records differ from original: restore error %v, original error %v", err, sourceErr)
 	}
 
+	if portable.Meta == nil {
+		portable.Meta = make(map[string]string)
+	}
+	portable.Meta[store.WorkMarkPrefix+strconv.FormatInt(readerWork.ID, 10)] = `{"favorite":"999","nsfw":"0"}`
 	importManga(e.db, readerID, portable)
 	assertWorks(e.db)
+	afterImport, _, err := e.db.WorkMarks(ctx, readerID)
+	if err != nil || len(afterImport) != 1 || !maps.Equal(afterImport[0].Values, map[string]string{"favorite": "101", "later": ""}) {
+		t.Fatalf("portable import overwrote a matching Work ID: %+v, %v", afterImport, err)
+	}
 
 	fresh := open(filepath.Join(dir, "fresh.db"))
 	user, err := fresh.CreateUser(ctx, "fictional-reader", model.RoleUser, "")

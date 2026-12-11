@@ -123,15 +123,13 @@ func (db *DB) SaveWork(ctx context.Context, uid model.UserID, id model.WorkID, r
 		if err != nil {
 			return err
 		}
+		var previous workMarkValues
 		if id != 0 {
-			if err := deleteGlobalMark(ctx, tx, uid, workMergeKey(id)); err != nil {
-				return err
-			}
-			values, err := ensureWorkMarks(ctx, tx, uid, current, meta)
+			previous, err = ensureWorkMarks(ctx, tx, uid, current, meta)
 			if err != nil {
 				return err
 			}
-			if err := detachWorkMarks(ctx, tx, uid, current, members, meta, values); err != nil {
+			if err := detachWorkMarks(ctx, tx, uid, current, members, meta, previous); err != nil {
 				return err
 			}
 		}
@@ -153,19 +151,17 @@ func (db *DB) SaveWork(ctx context.Context, uid model.UserID, id model.WorkID, r
 				return err
 			}
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO work_member (user_id, work_id, manga_id, is_primary)
-			SELECT ?1, ?2, value, value = ?3 FROM json_each(?4)`, uid, work.ID, primary, string(list))
+		err = insertWorkMembers(ctx, tx, uid, work, list)
 		if isForeignKeyViolation(err) {
 			return fmt.Errorf("%w: a manga does not exist", model.ErrNotFound)
 		}
 		if err != nil {
 			return err
 		}
-		if id == 0 {
-			if _, err := ensureWorkMarks(ctx, tx, uid, work, meta); err != nil {
-				return err
-			}
+		if err := saveLinkMarks(ctx, tx, uid, current, work, previous, meta); err != nil {
+			return err
 		}
+
 		changed = true
 		return nil
 	})
@@ -173,6 +169,43 @@ func (db *DB) SaveWork(ctx context.Context, uid model.UserID, id model.WorkID, r
 		return Work{}, false, err
 	}
 	return work, changed, nil
+}
+
+func insertWorkMembers(ctx context.Context, tx *sql.Tx, uid model.UserID, w Work, members []byte) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO work_member (user_id, work_id, manga_id, is_primary)
+		SELECT ?1, ?2, value, value = ?3 FROM json_each(?4)`, uid, w.ID, w.PrimaryMangaID, string(members))
+	return err
+}
+
+func saveLinkMarks(ctx context.Context, tx *sql.Tx, uid model.UserID, before, after Work, previous workMarkValues, meta map[string]string) error {
+	if before.ID == 0 {
+		if _, err := ensureWorkMarks(ctx, tx, uid, after, meta); err != nil {
+			return err
+		}
+		return putWorkLinkUndo(ctx, tx, uid, after.ID, workLinkUndo{Revision: after.Revision})
+	}
+	added := slices.DeleteFunc(slices.Clone(after.MangaIDs), func(id model.MangaID) bool {
+		return slices.Contains(before.MangaIDs, id)
+	})
+	onlyAdded := len(added) > 0 && len(after.MangaIDs)-len(added) == len(before.MangaIDs)
+	if onlyAdded {
+		rec := workLinkUndo{Revision: after.Revision, Previous: before, PreviousValues: previous}
+		if err := putWorkLinkUndo(ctx, tx, uid, after.ID, rec); err != nil {
+			return err
+		}
+	} else if err := deleteGlobalMark(ctx, tx, uid, workLinkKey(after.ID)); err != nil {
+		return err
+	}
+	if len(added) == 0 {
+		return nil
+	}
+	// A member's old allow cannot clear inheritance for the existing work.
+	for feature, value := range fuseLegacyWorkMarks(added, meta) {
+		if _, set := previous[feature]; !set && !(feature == "nsfw" && value == "0") {
+			previous[feature] = value
+		}
+	}
+	return putWorkMarkValues(ctx, tx, uid, after.ID, previous)
 }
 
 func (db *DB) DeleteWork(ctx context.Context, uid model.UserID, id model.WorkID, revision int64) (bool, error) {
@@ -195,7 +228,7 @@ func (db *DB) DeleteWork(ctx context.Context, uid model.UserID, id model.WorkID,
 		if err := detachWorkMarks(ctx, tx, uid, current, nil, meta, values); err != nil {
 			return err
 		}
-		for _, key := range []string{workMarkKey(id), workMergeKey(id)} {
+		for _, key := range []string{workMarkKey(id), workLinkKey(id)} {
 			if err := deleteGlobalMark(ctx, tx, uid, key); err != nil {
 				return err
 			}
@@ -258,18 +291,14 @@ func mergeWorkMarks(ctx context.Context, tx *sql.Tx, uid model.UserID, target, o
 		return err
 	}
 	if undoable {
-		record := workMergeUndo{Revision: target.Revision + 1, Other: other, TargetValues: values, OtherValues: discarded}
-		encoded, err := json.Marshal(record)
-		if err != nil {
+		rec := workLinkUndo{Revision: target.Revision + 1, Previous: target, Other: other, PreviousValues: values, OtherValues: discarded}
+		if err := putWorkLinkUndo(ctx, tx, uid, target.ID, rec); err != nil {
 			return err
 		}
-		if err := putGlobalMark(ctx, tx, uid, workMergeKey(target.ID), string(encoded)); err != nil {
-			return err
-		}
-	} else if err := deleteGlobalMark(ctx, tx, uid, workMergeKey(target.ID)); err != nil {
+	} else if err := deleteGlobalMark(ctx, tx, uid, workLinkKey(target.ID)); err != nil {
 		return err
 	}
-	if err := deleteGlobalMark(ctx, tx, uid, workMergeKey(other.ID)); err != nil {
+	if err := deleteGlobalMark(ctx, tx, uid, workLinkKey(other.ID)); err != nil {
 		return err
 	}
 	mergeWorkMarkValues(values, discarded)

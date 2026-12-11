@@ -248,7 +248,7 @@ func (db *DB) SetWorkMarks(ctx context.Context, uid model.UserID, edits []WorkMa
 			changed = true
 		}
 		for id := range dirty {
-			if err := deleteGlobalMark(ctx, tx, uid, workMergeKey(id)); err != nil {
+			if err := deleteGlobalMark(ctx, tx, uid, workLinkKey(id)); err != nil {
 				return err
 			}
 			if err := putWorkMarkValues(ctx, tx, uid, id, workValues[id]); err != nil {
