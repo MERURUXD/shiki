@@ -43,8 +43,11 @@ type WorkMarks struct {
 type WorkMarkGroup struct {
 	Work
 	// SourceIDs follows MangaIDs in the same order.
-	SourceIDs []int64           `json:"sourceIds"`
-	Values    map[string]string `json:"values"`
+	SourceIDs []int64 `json:"sourceIds"`
+	// HiddenCoverMangaIDs lists source editions with a legacy manual hide.
+	// Apply this warning to that cover independently of the work's NSFW setting.
+	HiddenCoverMangaIDs []int64           `json:"hiddenCoverMangaIds,omitempty"`
+	Values              map[string]string `json:"values"`
 }
 
 // WorkMarkEdit changes one property only if the manga still resolves to the

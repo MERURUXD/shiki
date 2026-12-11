@@ -17,8 +17,9 @@ const WorkMarkPrefix = "sukimi.work."
 
 type WorkMarkGroup struct {
 	Work
-	SourceIDs []model.SourceID
-	Values    workMarkValues
+	SourceIDs           []model.SourceID
+	HiddenCoverMangaIDs []model.MangaID
+	Values              workMarkValues
 }
 
 type WorkMarkEdit struct {
@@ -143,6 +144,11 @@ func (db *DB) WorkMarks(ctx context.Context, uid model.UserID) ([]WorkMarkGroup,
 			}
 			if err != nil {
 				return err
+			}
+			for _, id := range g.MangaIDs {
+				if meta[legacyWorkMarkKey("nsfw", id)] == "1" {
+					g.HiddenCoverMangaIDs = append(g.HiddenCoverMangaIDs, id)
+				}
 			}
 		}
 		legacy := make(map[model.MangaID]map[string]string)

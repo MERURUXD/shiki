@@ -154,7 +154,10 @@ func (s *server) workMarks(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	for i, g := range groups {
-		out.Works[i] = api.WorkMarkGroup{Work: toAPIWork(g.Work), SourceIDs: ids(g.SourceIDs), Values: g.Values}
+		out.Works[i] = api.WorkMarkGroup{
+			Work: toAPIWork(g.Work), SourceIDs: ids(g.SourceIDs), Values: g.Values,
+			HiddenCoverMangaIDs: ids(g.HiddenCoverMangaIDs),
+		}
 	}
 	writeJSON(w, http.StatusOK, out)
 	return nil

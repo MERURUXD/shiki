@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"maps"
+	"slices"
 	"testing"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -44,6 +45,7 @@ func TestUndoWorkLinkRestoresExistingWorkMarks(t *testing.T) {
 	w := createTestWork(t, f.db, f.alice, f.manga, f.manga, b)
 	if _, err := f.db.SetWorkMarks(ctx, f.alice, []WorkMarkEdit{
 		{MangaID: f.manga, WorkID: w.ID, Feature: "favorite"},
+		{MangaID: f.manga, WorkID: w.ID, Feature: "nsfw", Value: "0"},
 		{MangaID: f.manga, WorkID: w.ID, Feature: "tags", Value: `{"add":["现有"],"hide":[]}`},
 	}); err != nil {
 		t.Fatal(err)
@@ -62,8 +64,8 @@ func TestUndoWorkLinkRestoresExistingWorkMarks(t *testing.T) {
 		t.Fatal(err)
 	}
 	groups, _, err := f.db.WorkMarks(ctx, f.alice)
-	want := workMarkValues{"favorite": "", "later": "300", "nsfw": "1", "tags": `{"add":["现有"],"hide":[]}`}
-	if err != nil || len(groups) != 1 || !maps.Equal(groups[0].Values, want) {
+	want := workMarkValues{"favorite": "", "later": "300", "nsfw": "0", "tags": `{"add":["现有"],"hide":[]}`}
+	if err != nil || len(groups) != 1 || !maps.Equal(groups[0].Values, want) || !slices.Equal(groups[0].HiddenCoverMangaIDs, []model.MangaID{c}) {
 		t.Fatalf("appended marks = %+v, %v; want %v", groups, err, want)
 	}
 	// A legacy client can still write the member's own key. Undo leaves it intact.
@@ -75,7 +77,7 @@ func TestUndoWorkLinkRestoresExistingWorkMarks(t *testing.T) {
 		t.Fatal(err)
 	}
 	groups, memberMarks, err := f.db.WorkMarks(ctx, f.alice)
-	want = workMarkValues{"favorite": "", "tags": `{"add":["现有"],"hide":[]}`}
+	want = workMarkValues{"favorite": "", "nsfw": "0", "tags": `{"add":["现有"],"hide":[]}`}
 	if err != nil || len(groups) != 1 || groups[0].ID != w.ID || groups[0].Revision <= linked.Revision ||
 		len(groups[0].MangaIDs) != 2 || !maps.Equal(groups[0].Values, want) {
 		t.Fatalf("undo append = %+v, %v; want %v", groups, err, want)
