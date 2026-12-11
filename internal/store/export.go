@@ -90,6 +90,9 @@ func (db *DB) ExportUserWithin(ctx context.Context, uid model.UserID, budget int
 		return nil, err
 	}
 	out.GlobalMeta = meta[metaTarget{model.MetaGlobal, 0}]
+	if err := excludeGroupedLegacyMarks(ctx, tx, uid, out.GlobalMeta); err != nil {
+		return nil, err
+	}
 
 	err = tx.QueryRowContext(ctx, `SELECT data FROM backup_residue WHERE user_id = ?`, uid).Scan(&out.BackupResidue)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {

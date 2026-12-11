@@ -31,3 +31,36 @@ type WorkLibrary struct {
 	Categories []Category         `json:"categories"`
 	Entries    []WorkLibraryEntry `json:"entries"`
 }
+
+// WorkMarks is a coherent view of the caller's works and Sukimi metadata,
+// including works with no members in the library.
+type WorkMarks struct {
+	Works        []WorkMarkGroup   `json:"works"`
+	Values       map[string]string `json:"values"`
+	AdultSources []int64           `json:"adultSources"`
+}
+
+type WorkMarkGroup struct {
+	Work
+	// SourceIDs follows MangaIDs in the same order.
+	SourceIDs []int64           `json:"sourceIds"`
+	Values    map[string]string `json:"values"`
+}
+
+// WorkMarkEdit changes one property only if the manga still resolves to the
+// supplied work (zero means ungrouped) and the property still has Previous.
+// Empty Value clears the property.
+type WorkMarkEdit struct {
+	MangaID      int64  `json:"mangaId"`
+	WorkID       int64  `json:"workId,omitempty"`
+	Feature      string `json:"feature"`
+	Previous     string `json:"previous"`
+	Value        string `json:"value"`
+	RequireUnset bool   `json:"requireUnset,omitempty"`
+}
+
+type MergeWorks struct {
+	Revision      int64 `json:"revision"`
+	OtherID       int64 `json:"otherId"`
+	OtherRevision int64 `json:"otherRevision"`
+}

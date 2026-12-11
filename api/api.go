@@ -67,7 +67,8 @@ const (
 //	5: ReadingSession details, GET /reading/sessions and reading activity stats
 //	6: personal works, grouped library and Mihon export work omission notice
 //	7: work-scoped history, reading sessions and stats, and rankings by work
-const Level = 7
+//	8: work-level Sukimi metadata and atomic work merges
+const Level = 8
 
 type ServerInfo struct {
 	Name    string `json:"name"`

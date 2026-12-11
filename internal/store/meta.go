@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/MERURUXD/shiki/internal/model"
 )
@@ -13,6 +14,8 @@ func validMetaKey(k model.MetaKey) error {
 	switch {
 	case !k.Scope.Valid():
 		return fmt.Errorf("%w: meta scope %q", model.ErrInvalid, k.Scope)
+	case k.Scope == model.MetaGlobal && strings.HasPrefix(k.Key, WorkMarkPrefix):
+		return fmt.Errorf("%w: reserved work mark key", model.ErrInvalid)
 	case k.Key == "":
 		return fmt.Errorf("%w: empty meta key", model.ErrInvalid)
 	case (k.Scope == model.MetaGlobal) != (k.TargetID == 0):
@@ -46,6 +49,9 @@ func (db *DB) SetMeta(ctx context.Context, uid model.UserID, entries map[model.M
 func (db *DB) DeleteMeta(ctx context.Context, uid model.UserID, keys ...model.MetaKey) error {
 	return db.tx(ctx, func(tx *sql.Tx) error {
 		for _, k := range keys {
+			if k.Scope == model.MetaGlobal && strings.HasPrefix(k.Key, WorkMarkPrefix) {
+				return fmt.Errorf("%w: reserved work mark key", model.ErrInvalid)
+			}
 			if _, err := tx.ExecContext(ctx, `DELETE FROM user_meta WHERE user_id = ? AND scope = ? AND target_id = ? AND key = ?`,
 				uid, k.Scope, k.TargetID, k.Key); err != nil {
 				return err

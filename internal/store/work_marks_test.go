@@ -1,0 +1,139 @@
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"maps"
+	"testing"
+
+	"github.com/MERURUXD/shiki/internal/model"
+)
+
+func TestLegacyWorkMarksLifecycle(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	a := f.manga
+	source := mustManga(t, f.db, a).SourceID
+	b := addWorkManga(t, f.db, source, "/work-marks/b")
+	c := addWorkManga(t, f.db, source, "/work-marks/c")
+	meta := func(uid model.UserID, id model.MangaID, feature, value string) {
+		t.Helper()
+		key := model.MetaKey{Scope: model.MetaGlobal, Key: legacyWorkMarkKey(feature, id)}
+		if err := f.db.SetMeta(ctx, uid, map[model.MetaKey]string{key: value}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	meta(f.alice, a, "favorite", "20")
+	meta(f.alice, a, "nsfw", "1")
+	meta(f.alice, b, "nsfw", "0")
+	meta(f.alice, b, "tags", `{"add":["Mystery"]}`)
+	meta(f.alice, c, "favorite", "90")
+	meta(f.bob, a, "favorite", "75")
+	work := createTestWork(t, f.db, f.alice, a, a, b)
+	// A database created by API level 7 has no work record.
+	if err := f.db.tx(ctx, func(tx *sql.Tx) error {
+		return deleteGlobalMark(ctx, tx, f.alice, workMarkKey(work.ID))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := func(want workMarkValues) {
+		t.Helper()
+		for range 2 {
+			groups, _, err := f.db.WorkMarks(ctx, f.alice)
+			if err != nil || len(groups) != 1 || groups[0].ID != work.ID || !maps.Equal(groups[0].Values, want) {
+				t.Fatalf("work mark snapshot = %+v, %v; want %v", groups, err, want)
+			}
+		}
+	}
+	want := workMarkValues{"favorite": "20", "nsfw": "1", "tags": `{"add":["Mystery"],"hide":[]}`}
+	snapshot(want)
+	edits := []WorkMarkEdit{{MangaID: b, WorkID: work.ID, Feature: "favorite", Previous: "20"}}
+	if changed, err := f.db.SetWorkMarks(ctx, f.alice, edits); err != nil || !changed {
+		t.Fatalf("clear from secondary = %v, %v", changed, err)
+	}
+	if changed, err := f.db.SetWorkMarks(ctx, f.alice, edits); err != nil || changed {
+		t.Fatalf("retry clear = %v, %v", changed, err)
+	}
+	meta(f.alice, a, "favorite", "1000") // Legacy client keeps writing at Manga ID.
+	got, _, err := f.db.SaveWork(ctx, f.alice, work.ID, work.Revision, b, []model.MangaID{a, b, c})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want["favorite"] = ""
+	snapshot(want)
+	partial := []WorkMarkEdit{
+		{MangaID: c, WorkID: work.ID, Feature: "later", Value: "100"},
+		{MangaID: a, Feature: "favorite", Value: "1"},
+	}
+	if changed, err := f.db.SetWorkMarks(ctx, f.alice, partial); changed || !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("partial stale reassignment = %v, %v", changed, err)
+	}
+	snapshot(want)
+	single, _, err := f.db.SaveWork(ctx, f.alice, work.ID, got.Revision, b, []model.MangaID{b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot(want)
+	if _, err := f.db.DeleteWork(ctx, f.alice, work.ID, single.Revision); err != nil {
+		t.Fatal(err)
+	}
+	groups, legacy, err := f.db.WorkMarks(ctx, f.alice)
+	if err != nil || len(groups) != 0 {
+		t.Fatalf("dissolved work = %+v, %v", groups, err)
+	}
+	for _, id := range []model.MangaID{a, b, c} {
+		if legacy[legacyWorkMarkKey("favorite", id)] != "" || legacy[legacyWorkMarkKey("nsfw", id)] != "1" {
+			t.Fatalf("detached manga %d inherited the wrong marks: %+v", id, legacy)
+		}
+	}
+	groups, legacy, err = f.db.WorkMarks(ctx, f.bob)
+	if err != nil || len(groups) != 0 || legacy[legacyWorkMarkKey("favorite", a)] != "75" {
+		t.Fatalf("other account = %+v, %+v, %v", groups, legacy, err)
+	}
+	legacyEntries, err := f.db.ListMeta(ctx, f.alice, MetaFilter{Scope: model.MetaGlobal, Prefix: WorkMarkPrefix})
+	if err != nil || len(legacyEntries) != 0 {
+		t.Fatalf("orphan work records = %+v, %v", legacyEntries, err)
+	}
+}
+
+func TestMergeWorksPreservesExplicitClear(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	source := mustManga(t, f.db, f.manga).SourceID
+	b := addWorkManga(t, f.db, source, "/merge-marks/b")
+	c := addWorkManga(t, f.db, source, "/merge-marks/c")
+	d := addWorkManga(t, f.db, source, "/merge-marks/d")
+	target := createTestWork(t, f.db, f.alice, f.manga, f.manga, b)
+	other := createTestWork(t, f.db, f.alice, c, c, d)
+	edits := []WorkMarkEdit{
+		{MangaID: f.manga, WorkID: target.ID, Feature: "favorite"},
+		{MangaID: c, WorkID: other.ID, Feature: "favorite", Value: "12"},
+		{MangaID: d, WorkID: other.ID, Feature: "later", Value: "34"},
+	}
+	if _, err := f.db.SetWorkMarks(ctx, f.alice, edits); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.MergeWorks(ctx, f.alice, target.ID, target.Revision, other.ID, other.Revision+1); !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("stale merge returned %v", err)
+	}
+	got, err := f.db.MergeWorks(ctx, f.alice, target.ID, target.Revision, other.ID, other.Revision)
+	if err != nil || got.ID != target.ID || len(got.MangaIDs) != 4 {
+		t.Fatalf("merged = %+v, %v", got, err)
+	}
+	groups, _, err := f.db.WorkMarks(ctx, f.alice)
+	if err != nil || len(groups) != 1 || !maps.Equal(groups[0].Values, workMarkValues{"favorite": "", "later": "34"}) {
+		t.Fatalf("merged marks = %+v, %v", groups, err)
+	}
+	if _, err := f.db.SetWorkMarks(ctx, f.alice, edits[1:2]); !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("write to the old work returned %v", err)
+	}
+	if err := f.db.UndoWorkMerge(ctx, f.alice, got.ID, got.Revision); err != nil {
+		t.Fatal(err)
+	}
+	groups, _, err = f.db.WorkMarks(ctx, f.alice)
+	if err != nil || len(groups) != 2 || groups[1].ID != other.ID ||
+		!maps.Equal(groups[0].Values, workMarkValues{"favorite": ""}) ||
+		!maps.Equal(groups[1].Values, workMarkValues{"favorite": "12", "later": "34"}) {
+		t.Fatalf("undone merge = %+v, %v", groups, err)
+	}
+}
