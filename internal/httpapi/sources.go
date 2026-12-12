@@ -334,7 +334,7 @@ func (s *server) toAPIRepo(ctx context.Context, rp store.Repo) (api.Repo, error)
 			p.Installed = v.Version
 		}
 		for _, src := range e.Sources {
-			p.Sources = append(p.Sources, api.PluginSource{Key: src.Key, Name: src.Name, Lang: src.Lang, NSFW: src.NSFW})
+			p.Sources = append(p.Sources, api.PluginSource{Key: src.Key, Name: src.Name, Lang: src.Lang, ContentRating: src.ContentRating, NSFW: src.NSFW})
 		}
 		out.Plugins = append(out.Plugins, p)
 	}
@@ -447,7 +447,7 @@ func (s *server) toAPIPlugin(rec store.PluginRecord, repos map[int64]store.Repo)
 		UpdatedAt: rec.UpdatedAt, Sources: []api.PluginSource{}, IconURL: iconURL(rec)}
 	if man, err := sources.Manifest(rec); err == nil {
 		for _, src := range man.Sources {
-			ps := api.PluginSource{Key: src.Key, Name: src.Name, Lang: src.Lang, NSFW: src.NSFW, Hosts: src.Hosts}
+			ps := api.PluginSource{Key: src.Key, Name: src.Name, Lang: src.Lang, ContentRating: src.ContentRating, NSFW: src.NSFW, Hosts: src.Hosts}
 			for _, id := range src.MihonIDs {
 				ps.MihonIDs = append(ps.MihonIDs, strconv.FormatInt(id, 10))
 			}

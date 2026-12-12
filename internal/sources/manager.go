@@ -438,7 +438,7 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 	}
 	var srcs []store.PluginSource
 	for _, s := range man.Sources {
-		src := store.PluginSource{Key: s.Key, Name: s.Name, Lang: s.Lang, NSFW: s.NSFW, MihonIDs: s.MihonIDs}
+		src := store.PluginSource{Key: s.Key, Name: s.Name, Lang: s.Lang, NSFW: s.NSFW, ContentRating: s.ContentRating, MihonIDs: s.MihonIDs}
 		for _, a := range s.MihonImportAliases {
 			src.MihonImportAliases = append(src.MihonImportAliases, store.MihonImportAlias{ID: a.ID, ChapterURLRule: a.ChapterURLRule})
 		}
@@ -542,6 +542,7 @@ func StoredIndex(r store.Repo) Index {
 			ix.Plugins[i].Icon = nil
 		}
 	}
+	ix.normalizeRatings()
 	return ix
 }
 
@@ -609,6 +610,7 @@ func resolve(base, ref string) (string, error) {
 func Manifest(rec store.PluginRecord) (plugin.Manifest, error) {
 	var man plugin.Manifest
 	err := json.Unmarshal(rec.Manifest, &man)
+	man.NormalizeRatings()
 	return man, err
 }
 

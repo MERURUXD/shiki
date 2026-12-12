@@ -177,3 +177,23 @@ func TestPublicAddr(t *testing.T) {
 		}
 	}
 }
+
+func TestManifestContentRating(t *testing.T) {
+	for _, tc := range []struct {
+		rating string
+		legacy bool
+		want   string
+	}{
+		{"", false, "safe"}, {"", true, "mixed"},
+		{"safe", true, "safe"}, {"mixed", false, "mixed"}, {"adult", false, "adult"},
+		{"future", true, "mixed"}, {"future", false, "safe"},
+	} {
+		m := Manifest{ABI: 1, ID: "p", Version: "1.0.0", Sources: []SourceInfo{{Key: "s", Name: "S", Lang: "zh", ContentRating: tc.rating, NSFW: tc.legacy}}}
+		if err := m.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		if s := m.Sources[0]; s.ContentRating != tc.want || s.NSFW != (tc.want != "safe") {
+			t.Errorf("rating %q legacy %t: got %q, nsfw %t", tc.rating, tc.legacy, s.ContentRating, s.NSFW)
+		}
+	}
+}

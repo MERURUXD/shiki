@@ -74,13 +74,22 @@ type MihonImportAlias struct {
 // identities; the host does not infer successors by name or number for it.
 const MihonChapterComicUUIDPath = "comic-uuid-path"
 
+const (
+	RatingSafe  = "safe"
+	RatingMixed = "mixed"
+	RatingAdult = "adult"
+)
+
 // SourceInfo describes a source. Key is permanent: user data hangs off it,
 // so a renamed site keeps its key.
 type SourceInfo struct {
 	Key  string `json:"key"`
 	Name string `json:"name"`
 	Lang string `json:"lang"`
-	NSFW bool   `json:"nsfw,omitempty"`
+	// ContentRating describes the whole catalog. Keep NSFW true for mixed
+	// and adult sources so older hosts can still display a warning.
+	ContentRating string `json:"contentRating,omitempty"`
+	NSFW          bool   `json:"nsfw,omitempty"`
 	// MihonIDs are the Mihon source ids whose backed-up manga this source
 	// takes over. Manga and chapter URLs must have the Mihon extension's form.
 	MihonIDs           []int64            `json:"mihonIds,omitempty"`

@@ -147,9 +147,11 @@ func (s *server) workMarks(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	out := api.WorkMarks{Works: make([]api.WorkMarkGroup, len(groups)), Values: values}
+	out := api.WorkMarks{Works: make([]api.WorkMarkGroup, len(groups)), Values: values, SourceRatings: make(map[string]string, len(sources))}
 	for _, source := range sources {
-		if source.NSFW {
+		rating := source.ContentRating
+		out.SourceRatings[strconv.FormatInt(int64(source.ID), 10)] = rating
+		if rating == model.RatingAdult {
 			out.AdultSources = append(out.AdultSources, int64(source.ID))
 		}
 	}
