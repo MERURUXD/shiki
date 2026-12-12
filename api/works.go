@@ -35,9 +35,12 @@ type WorkLibrary struct {
 // WorkMarks is a coherent view of the caller's works and Sukimi metadata,
 // including works with no members in the library.
 type WorkMarks struct {
-	Works        []WorkMarkGroup   `json:"works"`
-	Values       map[string]string `json:"values"`
-	AdultSources []int64           `json:"adultSources"`
+	Works  []WorkMarkGroup   `json:"works"`
+	Values map[string]string `json:"values"`
+	// SourceRatings includes unavailable sources, keyed by decimal source ID.
+	// Before level 9 AdultSources also included mixed sources.
+	SourceRatings map[string]string `json:"sourceRatings"`
+	AdultSources  []int64           `json:"adultSources"`
 }
 
 type WorkMarkGroup struct {
@@ -45,7 +48,7 @@ type WorkMarkGroup struct {
 	// SourceIDs follows MangaIDs in the same order.
 	SourceIDs []int64 `json:"sourceIds"`
 	// HiddenCoverMangaIDs lists source editions with a legacy manual hide.
-	// Apply this warning to that cover independently of the work's NSFW setting.
+	// Historical only. The explicit work setting takes precedence.
 	HiddenCoverMangaIDs []int64           `json:"hiddenCoverMangaIds,omitempty"`
 	Values              map[string]string `json:"values"`
 }

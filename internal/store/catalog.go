@@ -12,16 +12,18 @@ import (
 	"github.com/MERURUXD/shiki/internal/model"
 )
 
-// UpsertSource registers a source by key and returns its id. Name, language
-// and kind are updated when the key already exists.
+// UpsertSource registers a source by key and returns its id. Name, language,
+// kind and content rating are updated when the key already exists.
 func (db *DB) UpsertSource(ctx context.Context, s model.Source) (model.SourceID, error) {
 	if s.Key == "" || (s.Kind != model.SourcePlugin && s.Kind != model.SourceForeign) {
 		return 0, fmt.Errorf("%w: source key and kind are required", model.ErrInvalid)
 	}
+	rating := model.NormalizeRating(s.ContentRating, s.NSFW)
 	var id model.SourceID
-	err := db.w.QueryRowContext(ctx, `INSERT INTO source (key, kind, name, lang) VALUES (?, ?, ?, ?)
-		ON CONFLICT (key) DO UPDATE SET kind = excluded.kind, name = excluded.name, lang = excluded.lang
-		RETURNING id`, s.Key, s.Kind, s.Name, s.Lang).Scan(&id)
+	err := db.w.QueryRowContext(ctx, `INSERT INTO source (key, kind, name, lang, nsfw, content_rating) VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT (key) DO UPDATE SET kind = excluded.kind, name = excluded.name, lang = excluded.lang,
+			nsfw = excluded.nsfw, content_rating = excluded.content_rating
+		RETURNING id`, s.Key, s.Kind, s.Name, s.Lang, rating != model.RatingSafe, rating).Scan(&id)
 	return id, err
 }
 

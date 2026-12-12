@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/MERURUXD/shiki/internal/chapteralias"
+	"github.com/MERURUXD/shiki/internal/model"
 )
 
 // ABI versions this host runs.
@@ -57,6 +58,15 @@ func (v Version) Compare(w Version) int { return slices.Compare(v[:], w[:]) }
 
 func (v Version) String() string { return fmt.Sprintf("%d.%d.%d", v[0], v[1], v[2]) }
 
+// NormalizeRatings also handles stored manifests written before contentRating.
+func (m *Manifest) NormalizeRatings() {
+	for i := range m.Sources {
+		s := &m.Sources[i]
+		s.ContentRating = model.NormalizeRating(s.ContentRating, s.NSFW)
+		s.NSFW = s.ContentRating != model.RatingSafe
+	}
+}
+
 // Validate checks a manifest and fills defaults: a select without a default
 // takes its first option, a toggle "false", a multi none and a tri-state
 // "ignore".
@@ -79,6 +89,7 @@ func (m *Manifest) Validate() error {
 	if len(m.Icon) > 0 && IconType(m.Icon) == "" {
 		return fmt.Errorf("icon must be a PNG, JPEG or WebP of at most %d KiB", MaxIconSize>>10)
 	}
+	m.NormalizeRatings()
 	keys, mihon := map[string]bool{}, map[int64]bool{}
 	for i := range m.Sources {
 		s := &m.Sources[i]

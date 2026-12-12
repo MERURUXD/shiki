@@ -22,6 +22,8 @@ var (
 	pluginID      = "fiction"
 	version       = "1.0.0"
 	sourceKey     = "fiction"
+	contentRating = ""
+	warning       = ""
 	mihonIDs      = ""
 	mangaPrefix   = "/m/"
 	chapterPrefix = "/c/"
@@ -49,6 +51,7 @@ func (source) Info() sdk.SourceInfo {
 		}
 	}
 	return sdk.SourceInfo{
+		ContentRating: contentRating, NSFW: warning == "true",
 		Key: sourceKey, Name: "虚构漫画", Lang: "zh", MihonIDs: ids, Hosts: []string{"api.fiction.test"}, RateLimit: 50,
 		ImageHeaders: map[string]string{"X-Fiction": "1", "Referer": "https://fiction.test/"},
 		Filters: []sdk.Field{

@@ -281,7 +281,7 @@ func TestRepositories(t *testing.T) {
 	// publish lists the module's icon in the index; the served icon file
 	// is served instead when given.
 	publish := func(version string, served []byte) {
-		wasm := plugintest.Fiction(t, map[string]string{"version": version})
+		wasm := plugintest.Fiction(t, map[string]string{"version": version, "contentRating": api.RatingMixed})
 		p, err := rt.Load(ctx, wasm)
 		if err != nil {
 			t.Fatal(err)
@@ -316,6 +316,9 @@ func TestRepositories(t *testing.T) {
 	if repo.Name != "仓库" || len(repo.Plugins) != 1 || repo.Plugins[0].Installed != "" || repo.FetchedAt == nil ||
 		repo.Plugins[0].IconURL == "" {
 		t.Fatalf("repo = %+v", repo)
+	}
+	if src := repo.Plugins[0].Sources[0]; src.ContentRating != api.RatingMixed || !src.NSFW {
+		t.Fatalf("repository source: %+v", src)
 	}
 	// The icon of a plugin not yet installed: checked against the signed
 	// index, then kept.
@@ -952,3 +955,40 @@ func TestSourceLogin(t *testing.T) {
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+func TestSourceContentRatings(t *testing.T) {
+	ctx := t.Context()
+	admin, reader, _ := pluginServer(t)
+	if info := must[api.ServerInfo](t)(reader.Info(ctx)); info.APILevel < 9 {
+		t.Fatalf("level %d", info.APILevel)
+	}
+	var adult []int64
+	for i, tc := range []struct{ rating, warning, want string }{
+		{"", "", api.RatingSafe}, {"", "true", api.RatingMixed}, {"other", "true", api.RatingMixed},
+		{api.RatingMixed, "", api.RatingMixed}, {api.RatingAdult, "", api.RatingAdult},
+	} {
+		key := fmt.Sprintf("fiction%d", i)
+		mod := plugintest.Fiction(t, map[string]string{"pluginID": key, "sourceKey": key, "contentRating": tc.rating, "warning": tc.warning})
+		inst := must[api.InstallResult](t)(admin.UploadPlugin(ctx, mod))
+		ps := inst.Plugin.Sources[0]
+		if ps.ContentRating != tc.want || ps.NSFW != (tc.want != api.RatingSafe) {
+			t.Fatalf("%s: %+v", key, ps)
+		}
+		srcs := must[[]api.Source](t)(reader.Sources(ctx))
+		n := slices.IndexFunc(srcs, func(s api.Source) bool { return s.Key == key })
+		if n < 0 || srcs[n].ContentRating != tc.want || srcs[n].NSFW != ps.NSFW {
+			t.Fatalf("%s: %+v", key, srcs)
+		}
+		id := srcs[n].ID
+		if tc.want == api.RatingAdult {
+			adult = append(adult, id)
+		}
+		if err := admin.UninstallPlugin(ctx, key); err != nil {
+			t.Fatal(err)
+		}
+		marks := must[api.WorkMarks](t)(reader.WorkMarks(ctx))
+		if marks.SourceRatings[strconv.FormatInt(id, 10)] != tc.want || !slices.Equal(marks.AdultSources, adult) {
+			t.Fatalf("after uninstall %s: %+v", key, marks)
+		}
+	}
+}

@@ -13,11 +13,11 @@ import (
 	"github.com/MERURUXD/shiki/internal/model"
 )
 
-const sourceColumns = `id, key, kind, name, lang, nsfw, coalesce(plugin_id, ''),
+const sourceColumns = `id, key, kind, name, lang, nsfw, content_rating, coalesce(plugin_id, ''),
 	coalesce((SELECT substr(p.sha256, 1, 12) FROM plugin p WHERE p.id = source.plugin_id AND length(p.icon) > 0), '')`
 
 func sourceDest(s *model.Source) []any {
-	return []any{&s.ID, &s.Key, &s.Kind, &s.Name, &s.Lang, &s.NSFW, &s.PluginID, &s.IconVersion}
+	return []any{&s.ID, &s.Key, &s.Kind, &s.Name, &s.Lang, &s.NSFW, &s.ContentRating, &s.PluginID, &s.IconVersion}
 }
 
 // Source returns a source by id.
@@ -86,6 +86,7 @@ type PluginSource struct {
 	Name               string
 	Lang               string
 	NSFW               bool
+	ContentRating      string
 	MihonIDs           []int64
 	MihonImportAliases []MihonImportAlias
 }
@@ -289,11 +290,12 @@ func claimSource(ctx context.Context, tx *sql.Tx, plugin string, s PluginSource)
 	if owner.Valid && owner.String != plugin {
 		return 0, fmt.Errorf("%w: source %s is served by plugin %s", model.ErrConflict, s.Key, owner.String)
 	}
+	rating := model.NormalizeRating(s.ContentRating, s.NSFW)
 	var id int64
-	err = tx.QueryRowContext(ctx, `INSERT INTO source (key, kind, name, lang, nsfw, plugin_id) VALUES (?, 'plugin', ?, ?, ?, ?)
+	err = tx.QueryRowContext(ctx, `INSERT INTO source (key, kind, name, lang, nsfw, content_rating, plugin_id) VALUES (?, 'plugin', ?, ?, ?, ?, ?)
 		ON CONFLICT (key) DO UPDATE SET kind = 'plugin', name = excluded.name, lang = excluded.lang,
-			nsfw = excluded.nsfw, plugin_id = excluded.plugin_id
-		RETURNING id`, s.Key, s.Name, s.Lang, s.NSFW, plugin).Scan(&id)
+			nsfw = excluded.nsfw, content_rating = excluded.content_rating, plugin_id = excluded.plugin_id
+		RETURNING id`, s.Key, s.Name, s.Lang, rating != model.RatingSafe, rating, plugin).Scan(&id)
 	return id, err
 }
 

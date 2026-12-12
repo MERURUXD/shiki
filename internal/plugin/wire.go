@@ -24,6 +24,7 @@ type SourceInfo struct {
 	Name               string             `json:"name"`
 	Lang               string             `json:"lang"`
 	NSFW               bool               `json:"nsfw,omitempty"`
+	ContentRating      string             `json:"contentRating,omitempty"`
 	MihonIDs           []int64            `json:"mihonIds,omitempty"`
 	MihonImportAliases []MihonImportAlias `json:"mihonImportAliases,omitempty"`
 	Hosts              []string           `json:"hosts,omitempty"`

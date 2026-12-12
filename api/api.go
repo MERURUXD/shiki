@@ -68,7 +68,8 @@ const (
 //	6: personal works, grouped library and Mihon export work omission notice
 //	7: work-scoped history, reading sessions and stats, and rankings by work
 //	8: work-level Sukimi metadata and atomic work merges
-const Level = 8
+//	9: source content ratings, including WorkMarks.SourceRatings
+const Level = 9
 
 type ServerInfo struct {
 	Name    string `json:"name"`
@@ -139,18 +140,25 @@ type SetPasswordRequest struct {
 	Password        string `json:"password"`
 }
 
+const (
+	RatingSafe  = "safe"
+	RatingMixed = "mixed"
+	RatingAdult = "adult"
+)
+
 // Source is a site in one language. A foreign source is known only from an
 // imported backup; it, and a plugin source whose plugin is not installed,
 // is not Available: its manga stay readable but cannot be refreshed.
 type Source struct {
-	ID        int64  `json:"id"`
-	Key       string `json:"key"`
-	Kind      string `json:"kind"` // "plugin" or "foreign"
-	Name      string `json:"name"`
-	Lang      string `json:"lang"`
-	NSFW      bool   `json:"nsfw"`
-	Plugin    string `json:"plugin,omitempty"`
-	Available bool   `json:"available"`
+	ID            int64  `json:"id"`
+	Key           string `json:"key"`
+	Kind          string `json:"kind"` // "plugin" or "foreign"
+	Name          string `json:"name"`
+	Lang          string `json:"lang"`
+	ContentRating string `json:"contentRating"`
+	NSFW          bool   `json:"nsfw"` // Mixed or Adult, for earlier clients.
+	Plugin        string `json:"plugin,omitempty"`
+	Available     bool   `json:"available"`
 	// IconURL is the serving plugin's icon (an authenticated GET); empty
 	// when it ships none.
 	IconURL string `json:"iconUrl,omitempty"`
@@ -278,12 +286,13 @@ type Plugin struct {
 }
 
 type PluginSource struct {
-	Key      string   `json:"key"`
-	Name     string   `json:"name"`
-	Lang     string   `json:"lang"`
-	NSFW     bool     `json:"nsfw,omitempty"`
-	Hosts    []string `json:"hosts,omitempty"`
-	MihonIDs []string `json:"mihonIds,omitempty"`
+	Key           string   `json:"key"`
+	Name          string   `json:"name"`
+	Lang          string   `json:"lang"`
+	ContentRating string   `json:"contentRating"`
+	NSFW          bool     `json:"nsfw,omitempty"`
+	Hosts         []string `json:"hosts,omitempty"`
+	MihonIDs      []string `json:"mihonIds,omitempty"`
 }
 
 type InstallRequest struct {

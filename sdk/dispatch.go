@@ -76,6 +76,13 @@ func run(ctx context.Context, p *Plugin, c call, client HTTPClient, logf func(st
 		m := manifest{ABI: ABIVersion, ID: p.ID, Version: p.Version, Sources: []SourceInfo{}, Icon: p.Icon}
 		for _, s := range p.Sources {
 			info := s.Info()
+			// Older hosts only read the boolean warning.
+			switch info.ContentRating {
+			case RatingSafe:
+				info.NSFW = false
+			case RatingMixed, RatingAdult:
+				info.NSFW = true
+			}
 			// Go cannot make a source with a form implement Login, so the
 			// manifest refuses one that does not.
 			if _, ok := s.(LoginSource); len(info.Login) > 0 && !ok {

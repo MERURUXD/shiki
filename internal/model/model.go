@@ -77,12 +77,13 @@ type User struct {
 }
 
 type Source struct {
-	ID   SourceID
-	Key  string
-	Kind SourceKind
-	Name string
-	Lang string
-	NSFW bool
+	ID            SourceID
+	Key           string
+	Kind          SourceKind
+	Name          string
+	Lang          string
+	NSFW          bool // Legacy flag for both mixed and adult sources.
+	ContentRating string
 	// PluginID is the installed plugin serving the source; empty for
 	// foreign sources and for plugin sources whose plugin is gone.
 	PluginID string

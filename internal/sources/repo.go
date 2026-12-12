@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/plugin"
 )
 
@@ -52,10 +53,24 @@ type IndexFile struct {
 }
 
 type IndexSource struct {
-	Key  string `json:"key"`
-	Name string `json:"name"`
-	Lang string `json:"lang"`
-	NSFW bool   `json:"nsfw,omitempty"`
+	Key           string `json:"key"`
+	Name          string `json:"name"`
+	Lang          string `json:"lang"`
+	NSFW          bool   `json:"nsfw,omitempty"`
+	ContentRating string `json:"contentRating,omitempty"`
+}
+
+func (s *IndexSource) normalizeRating() {
+	s.ContentRating = model.NormalizeRating(s.ContentRating, s.NSFW)
+	s.NSFW = s.ContentRating != model.RatingSafe
+}
+
+func (ix *Index) normalizeRatings() {
+	for _, e := range ix.Plugins {
+		for i := range e.Sources {
+			e.Sources[i].normalizeRating()
+		}
+	}
 }
 
 // Entry returns the index entry of a plugin.
@@ -119,6 +134,7 @@ func VerifyIndex(key ed25519.PublicKey, data, sig []byte) (Index, error) {
 			return Index{}, fmt.Errorf("repository index: plugin %s: icon needs a URL and a SHA-256", e.ID)
 		}
 	}
+	ix.normalizeRatings()
 	return ix, nil
 }
 
@@ -131,7 +147,9 @@ func isSHA256(s string) bool {
 func IndexEntryFor(m plugin.Manifest, sha256 string, size int64, url string) IndexEntry {
 	e := IndexEntry{ID: m.ID, Version: m.Version, ABI: m.ABI, SHA256: sha256, Size: size, URL: url}
 	for _, s := range m.Sources {
-		e.Sources = append(e.Sources, IndexSource{Key: s.Key, Name: s.Name, Lang: s.Lang, NSFW: s.NSFW})
+		src := IndexSource{Key: s.Key, Name: s.Name, Lang: s.Lang, NSFW: s.NSFW, ContentRating: s.ContentRating}
+		src.normalizeRating()
+		e.Sources = append(e.Sources, src)
 	}
 	return e
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -256,11 +257,40 @@ func TestPinnedPluginFilesSurviveUninstall(t *testing.T) {
 	}
 }
 
+func TestLegacySignedRatings(t *testing.T) {
+	pub, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const manifest = `{"id":"fiction","version":"1.0.0","sources":[{"key":"fiction","nsfw":true}]}`
+	data := []byte(`{"format":1,"plugins":[` + manifest + `]}`)
+	sig := []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(key, data)))
+	ix, err := sources.VerifyIndex(pub, data, sig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, index := range []sources.Index{ix, sources.StoredIndex(store.Repo{Index: data})} {
+		if got := index.Plugins[0].Sources[0]; got.ContentRating != model.RatingMixed || !got.NSFW {
+			t.Fatalf("legacy index: %+v", got)
+		}
+	}
+	if _, err := sources.VerifyIndex(pub, append(data, ' '), sig); err == nil {
+		t.Fatal("modified index verified")
+	}
+	man, err := sources.Manifest(store.PluginRecord{Manifest: []byte(manifest)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := man.Sources[0]; got.ContentRating != model.RatingMixed || !got.NSFW {
+		t.Fatalf("legacy manifest: %+v", got)
+	}
+}
+
 func TestRepoInstallUpdateUninstall(t *testing.T) {
 	e := newEnv(t)
 	r := newRepo(t)
 	v1 := plugintest.Fiction(t, nil)
-	v2 := plugintest.Fiction(t, map[string]string{"version": "1.1.0"})
+	v2 := plugintest.Fiction(t, map[string]string{"version": "1.1.0", "contentRating": "adult"})
 	r.publish(e.rt, v1)
 
 	if _, _, err := e.m.AddRepo(e.ctx, r.url(), "ed25519:AAAA"); !errors.Is(err, model.ErrInvalid) {
@@ -309,8 +339,18 @@ func TestRepoInstallUpdateUninstall(t *testing.T) {
 
 	// Update, then a replayed old index cannot roll it back.
 	r.publish(e.rt, v2)
+	_, updated, err := e.m.RefreshRepo(e.ctx, repo.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := updated.Plugins[0].Sources[0]; got.ContentRating != model.RatingAdult || !got.NSFW {
+		t.Fatalf("updated index: %+v", got)
+	}
 	if inst, err := e.m.UpdatePlugin(e.ctx, "fiction"); err != nil || inst.Manifest.Version != "1.1.0" {
 		t.Fatalf("update = %+v, %v", inst, err)
+	}
+	if got, err := e.db.Source(e.ctx, src); err != nil || got.ContentRating != model.RatingAdult || !got.NSFW {
+		t.Fatalf("updated source = %+v, %v", got, err)
 	}
 	r.publish(e.rt, v1)
 	if _, err := e.m.UpdatePlugin(e.ctx, "fiction"); !errors.Is(err, model.ErrConflict) {
