@@ -43,6 +43,7 @@ func (s *server) sourceRoutes(user, admin route) {
 	admin("GET /api/v1/repos", s.listRepos)
 	admin("POST /api/v1/repos", s.addRepo)
 	admin("POST /api/v1/repos/{id}/refresh", s.refreshRepo)
+	admin("PUT /api/v1/repos/{id}/key", s.setRepoKey)
 	admin("DELETE /api/v1/repos/{id}", s.deleteRepo)
 	admin("GET /api/v1/repos/{id}/plugins/{plugin}/icon", s.repoIcon)
 
@@ -323,7 +324,7 @@ func (s *server) toAPIRepo(ctx context.Context, rp store.Repo) (api.Repo, error)
 		return api.Repo{}, err
 	}
 	out := api.Repo{ID: rp.ID, URL: rp.URL, Name: rp.Name, PublicKey: sources.FormatPublicKey(rp.PublicKey),
-		FetchedAt: optTime(rp.FetchedAt), Plugins: []api.RepoPlugin{}}
+		Fingerprint: sources.Fingerprint(rp.PublicKey), FetchedAt: optTime(rp.FetchedAt), Plugins: []api.RepoPlugin{}}
 	for _, e := range sources.StoredIndex(rp).Plugins {
 		p := api.RepoPlugin{ID: e.ID, Version: e.Version, Sources: []api.PluginSource{}}
 		if e.Icon != nil {
@@ -419,6 +420,31 @@ func (s *server) refreshRepo(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	rp, _, err := m.RefreshRepo(r.Context(), id)
+	if err != nil {
+		return err
+	}
+	ar, err := s.toAPIRepo(r.Context(), rp)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, ar)
+	return nil
+}
+
+func (s *server) setRepoKey(w http.ResponseWriter, r *http.Request) error {
+	m, err := s.manager()
+	if err != nil {
+		return err
+	}
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	var req api.RepoKeyRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	rp, err := m.TrustRepoKey(r.Context(), id, req.PublicKey, req.Replaces)
 	if err != nil {
 		return err
 	}

@@ -60,6 +60,8 @@ func (c *Client) Repos(ctx context.Context) ([]api.Repo, error) {
 	return v, c.get(ctx, "/api/v1/repos", &v)
 }
 
+// AddRepo adds a repository. An empty publicKey has the server take the
+// one the repository publishes; see api.AddRepoRequest.
 func (c *Client) AddRepo(ctx context.Context, indexURL, publicKey string) (api.Repo, error) {
 	var v api.Repo
 	return v, c.call(ctx, "POST", "/api/v1/repos", jsonBody(api.AddRepoRequest{URL: indexURL, PublicKey: publicKey}), &v)
@@ -68,6 +70,13 @@ func (c *Client) AddRepo(ctx context.Context, indexURL, publicKey string) (api.R
 func (c *Client) RefreshRepo(ctx context.Context, id int64) (api.Repo, error) {
 	var v api.Repo
 	return v, c.call(ctx, "POST", fmt.Sprintf("/api/v1/repos/%d/refresh", id), body{}, &v)
+}
+
+// SetRepoKey replaces the pinned key replaces with publicKey, the answer to
+// a CodeKeyChanged error the admin has accepted.
+func (c *Client) SetRepoKey(ctx context.Context, id int64, publicKey, replaces string) (api.Repo, error) {
+	var v api.Repo
+	return v, c.call(ctx, "PUT", fmt.Sprintf("/api/v1/repos/%d/key", id), jsonBody(api.RepoKeyRequest{PublicKey: publicKey, Replaces: replaces}), &v)
 }
 
 func (c *Client) DeleteRepo(ctx context.Context, id int64) error {

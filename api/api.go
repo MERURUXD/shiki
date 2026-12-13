@@ -31,6 +31,19 @@ const (
 type Error struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
+	// KeyChange is set with CodeKeyChanged.
+	KeyChange *KeyChange `json:"keyChange,omitempty"`
+}
+
+// KeyChange is a plugin repository signing with another key than the one
+// pinned, which the server keeps until an admin accepts the new one with
+// RepoKeyRequest.
+type KeyChange struct {
+	RepoID         int64  `json:"repoId"`
+	PublicKey      string `json:"publicKey"` // pinned
+	Fingerprint    string `json:"fingerprint"`
+	NewPublicKey   string `json:"newPublicKey"` // as the repository publishes it now
+	NewFingerprint string `json:"newFingerprint"`
 }
 
 func (e *Error) Error() string { return e.Code + ": " + e.Message }
@@ -52,6 +65,12 @@ const (
 	// CodeTooManyRequests: a rate or concurrency limit was reached.
 	// Login responses include Retry-After.
 	CodeTooManyRequests = "too_many_requests"
+	// CodeNoPublicKey: a repository added without its public key publishes
+	// none that can be taken; give the key instead.
+	CodeNoPublicKey = "no_public_key"
+	// CodeKeyChanged: a plugin repository's signing key changed; see
+	// Error.KeyChange.
+	CodeKeyChanged = "key_changed"
 )
 
 // ServerInfo is served without authentication so a client can decide how
@@ -69,7 +88,9 @@ const (
 //	7: work-scoped history, reading sessions and stats, and rankings by work
 //	8: work-level Sukimi metadata and atomic work merges
 //	9: source content ratings, including WorkMarks.SourceRatings
-const Level = 9
+//	10: AddRepoRequest.PublicKey is optional, Repo.Fingerprint,
+//	    CodeKeyChanged and PUT /repos/{id}/key
+const Level = 10
 
 type ServerInfo struct {
 	Name    string `json:"name"`
@@ -250,12 +271,15 @@ type Setting struct {
 
 // Repo is a plugin repository, pinned to its public key.
 type Repo struct {
-	ID        int64        `json:"id"`
-	URL       string       `json:"url"`
-	Name      string       `json:"name"`
-	PublicKey string       `json:"publicKey"`
-	FetchedAt *time.Time   `json:"fetchedAt"`
-	Plugins   []RepoPlugin `json:"plugins"`
+	ID        int64  `json:"id"`
+	URL       string `json:"url"`
+	Name      string `json:"name"`
+	PublicKey string `json:"publicKey"`
+	// Fingerprint is "SHA256:" and the unpadded base64 SHA-256 of the raw
+	// public key.
+	Fingerprint string       `json:"fingerprint"`
+	FetchedAt   *time.Time   `json:"fetchedAt"`
+	Plugins     []RepoPlugin `json:"plugins"`
 }
 
 type RepoPlugin struct {
@@ -268,9 +292,20 @@ type RepoPlugin struct {
 	IconURL string `json:"iconUrl,omitempty"`
 }
 
+// AddRepoRequest adds a plugin repository. Without PublicKey the server
+// takes the key the repository publishes as repo.pub beside its index and
+// pins it, which needs an https URL and trusts the server on first use; a
+// key obtained from the publisher by other means is stronger.
 type AddRepoRequest struct {
 	URL       string `json:"url"`
+	PublicKey string `json:"publicKey,omitempty"`
+}
+
+// RepoKeyRequest replaces a repository's pinned key. PublicKey must verify
+// the index served now; Replaces is the key pinned until then.
+type RepoKeyRequest struct {
 	PublicKey string `json:"publicKey"`
+	Replaces  string `json:"replaces"`
 }
 
 // Plugin is an installed plugin. RepoID is 0 for one installed from a file.

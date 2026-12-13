@@ -193,7 +193,7 @@ func (m *Manager) RepoIcon(ctx context.Context, repoID int64, pluginID string) (
 	if err != nil {
 		return nil, err
 	}
-	b, err := m.fetch(ctx, u, plugin.MaxIconSize)
+	b, err := fetch(ctx, m.cfg.HTTP, u, plugin.MaxIconSize)
 	if err != nil {
 		return nil, err
 	}
@@ -359,7 +359,7 @@ func (m *Manager) InstallFromRepo(ctx context.Context, repoID int64, pluginID st
 	if err != nil {
 		return Installed{}, err
 	}
-	wasm, err := m.fetch(ctx, u, maxModuleSize)
+	wasm, err := fetch(ctx, m.cfg.HTTP, u, maxModuleSize)
 	if err != nil {
 		return Installed{}, err
 	}
@@ -494,41 +494,6 @@ func (m *Manager) Uninstall(ctx context.Context, id string) error {
 	return nil
 }
 
-// AddRepo pins a repository to its key after its index verifies.
-func (m *Manager) AddRepo(ctx context.Context, indexURL, key string) (store.Repo, Index, error) {
-	pub, err := ParsePublicKey(key)
-	if err != nil {
-		return store.Repo{}, Index{}, fmt.Errorf("%w: %v", model.ErrInvalid, err)
-	}
-	u, err := url.Parse(indexURL)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return store.Repo{}, Index{}, fmt.Errorf("%w: repository URL must be http(s)", model.ErrInvalid)
-	}
-	data, ix, err := m.fetchIndex(ctx, indexURL, pub)
-	if err != nil {
-		return store.Repo{}, Index{}, err
-	}
-	repo, err := m.cfg.DB.AddRepo(ctx, indexURL, ix.Name, pub, data)
-	return repo, ix, err
-}
-
-// RefreshRepo fetches and verifies a repository's current index.
-func (m *Manager) RefreshRepo(ctx context.Context, id int64) (store.Repo, Index, error) {
-	repo, err := m.cfg.DB.Repo(ctx, id)
-	if err != nil {
-		return repo, Index{}, err
-	}
-	data, ix, err := m.fetchIndex(ctx, repo.URL, repo.PublicKey)
-	if err != nil {
-		return repo, Index{}, err
-	}
-	if err := m.cfg.DB.SetRepoIndex(ctx, id, ix.Name, data); err != nil {
-		return repo, Index{}, err
-	}
-	repo.Name, repo.Index = ix.Name, data
-	return repo, ix, nil
-}
-
 // StoredIndex parses the last verified index of a repository. A build
 // before icons stored indexes without checking their icon entries, so
 // malformed ones are dropped here.
@@ -546,22 +511,6 @@ func StoredIndex(r store.Repo) Index {
 	return ix
 }
 
-func (m *Manager) fetchIndex(ctx context.Context, indexURL string, pub []byte) ([]byte, Index, error) {
-	data, err := m.fetch(ctx, indexURL, maxIndexSize)
-	if err != nil {
-		return nil, Index{}, err
-	}
-	sig, err := m.fetch(ctx, indexURL+".sig", 4<<10)
-	if err != nil {
-		return nil, Index{}, err
-	}
-	ix, err := VerifyIndex(pub, data, sig)
-	if err != nil {
-		return nil, Index{}, fmt.Errorf("%w: %v", model.ErrInvalid, err)
-	}
-	return data, ix, nil
-}
-
 // FetchError is a failed repository download.
 type FetchError struct {
 	URL string
@@ -571,12 +520,12 @@ type FetchError struct {
 func (e *FetchError) Error() string { return fmt.Sprintf("fetch %s: %v", e.URL, e.Err) }
 func (e *FetchError) Unwrap() error { return e.Err }
 
-func (m *Manager) fetch(ctx context.Context, u string, limit int64) ([]byte, error) {
+func fetch(ctx context.Context, c *http.Client, u string, limit int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, &FetchError{URL: u, Err: err}
 	}
-	resp, err := m.cfg.HTTP.Do(req)
+	resp, err := c.Do(req)
 	if err != nil {
 		return nil, &FetchError{URL: u, Err: err}
 	}

@@ -12,6 +12,15 @@ First-run setup reads the token written to `data/setup-token`. The HTTP API is u
 
 GitHub Actions tests both Go modules on Linux and Windows. Runs for `v*` tags produce versioned server artifacts after checking the binary's `/api/v1/info` response.
 
+## Plugin repositories
+
+A plugin repository is a directory of static files that `shiki-repo build` writes: a signed `index.json`, the plugin modules and `repo.pub`, the public key. An administrator adds it with the URL of `index.json`. Shiki pins the repository's key, verifies every later index against it, and never replaces it on its own.
+
+- With only the URL (API level 10), Shiki takes the key from `repo.pub` in the same directory. Every request and redirect of this step must be HTTPS. This trusts whoever serves the files at that moment.
+- With `publicKey` given, Shiki uses that key and ignores `repo.pub`. Obtain it from the publisher through another channel to rule out a tampered server.
+
+If a repository starts signing with another key, refreshing, installing and updating fail with `key_changed` and both fingerprints, and the pinned key stays. An administrator who has confirmed the change with the publisher accepts it with `PUT /api/v1/repos/{id}/key`. A fingerprint is `SHA256:` followed by the unpadded base64 SHA-256 of the 32-byte key, as `shiki-repo build` prints it.
+
 ## Back up and restore
 
 Use a Mihon `.tachibk` backup to transfer a user's library, reading progress and compatible history. Imports merge with the account's data. Use a Shiki server snapshot to recover the database and installed plugins. Downloads and the image cache start empty after a restore.

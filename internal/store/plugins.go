@@ -498,16 +498,29 @@ func (db *DB) Repos(ctx context.Context) ([]Repo, error) {
 	return out, rows.Err()
 }
 
-// SetRepoIndex stores a freshly verified index.
-func (db *DB) SetRepoIndex(ctx context.Context, id int64, name string, index []byte) error {
-	r, err := db.w.ExecContext(ctx, `UPDATE plugin_repo SET name = ?, index_json = ?, fetched_at = ? WHERE id = ?`, name, index, now(), id)
-	if err != nil {
-		return err
+// SetRepoIndex stores an index verified against key, unless the pinned key
+// is no longer that one.
+func (db *DB) SetRepoIndex(ctx context.Context, id int64, key []byte, name string, index []byte) error {
+	_, err := db.SetRepoKey(ctx, id, key, key, name, index)
+	return err
+}
+
+// SetRepoKey pins next in place of old together with the index verified
+// against it. It conflicts if the repository is no longer pinned to old, so
+// that an index never sits beside a key it does not verify against.
+func (db *DB) SetRepoKey(ctx context.Context, id int64, old, next []byte, name string, index []byte) (Repo, error) {
+	r, err := scanRepo(db.w.QueryRowContext(ctx, `UPDATE plugin_repo SET name = ?, public_key = ?, index_json = ?, fetched_at = ?
+		WHERE id = ? AND public_key = ? RETURNING `+repoColumns, name, next, index, now(), id, old))
+	if !errors.Is(err, model.ErrNotFound) {
+		return r, err
 	}
-	if n, _ := r.RowsAffected(); n == 0 {
-		return fmt.Errorf("%w: repository %d", model.ErrNotFound, id)
+	if _, err := db.Repo(ctx, id); err != nil {
+		if errors.Is(err, model.ErrNotFound) {
+			err = fmt.Errorf("%w: repository %d", model.ErrNotFound, id)
+		}
+		return Repo{}, err
 	}
-	return nil
+	return Repo{}, fmt.Errorf("%w: repository %d is pinned to another key", model.ErrConflict, id)
 }
 
 // DeleteRepo removes a repository that no installed plugin came from.

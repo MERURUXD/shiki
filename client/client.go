@@ -87,6 +87,8 @@ type Error struct {
 	Status  int
 	Code    string // one of api.Code*
 	Message string
+	// KeyChange is set with api.CodeKeyChanged.
+	KeyChange *api.KeyChange
 }
 
 func (e *Error) Error() string { return fmt.Sprintf("shiki: %d %s: %s", e.Status, e.Code, e.Message) }
@@ -270,7 +272,7 @@ func (c *Client) do(ctx context.Context, method, path, token string, in body) (*
 	if json.Unmarshal(data, &ae) != nil || ae.Code == "" {
 		ae.Code, ae.Message = api.CodeInternal, strings.TrimSpace(string(data))
 	}
-	return nil, &Error{Status: resp.StatusCode, Code: ae.Code, Message: ae.Message}
+	return nil, &Error{Status: resp.StatusCode, Code: ae.Code, Message: ae.Message, KeyChange: ae.KeyChange}
 }
 
 func (c *Client) send(ctx context.Context, method, path, token string, in body, out any) error {
