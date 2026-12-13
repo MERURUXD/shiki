@@ -8,8 +8,10 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -82,6 +84,22 @@ func moduleRoot() (string, error) {
 	return filepath.Dir(mod), nil
 }
 
+// goLicense finds the Go distribution's license. Homebrew keeps it one level
+// above GOROOT, next to the libexec directory that is GOROOT.
+func goLicense(goroot string) (string, error) {
+	for _, dir := range []string{goroot, filepath.Dir(goroot)} {
+		path := filepath.Join(dir, "LICENSE")
+		_, err := os.Stat(path)
+		if err == nil {
+			return path, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("no Go license in or above %s", goroot)
+}
+
 // component is one licensed body of code: a module at a version, or the Go
 // distribution. files maps a path relative to its root to the file on disk.
 type component struct {
@@ -146,6 +164,11 @@ func render(root string) (string, error) {
 	if err := add(goName, gorootDir, gorootDir); err != nil {
 		return "", err
 	}
+	license, err := goLicense(gorootDir)
+	if err != nil {
+		return "", err
+	}
+	comps[goName].files["LICENSE"] = license
 	for _, platform := range platforms {
 		goos, goarch, _ := strings.Cut(platform, "/")
 		args := append([]string{"list", "-deps", "-mod=readonly",
