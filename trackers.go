@@ -23,9 +23,8 @@ const (
 // stand-ins (package trackingtest), so nothing here is reached from tests.
 func trackers(hc *http.Client) []tracking.Tracker {
 	// Bangumi asks API users for a User-Agent of developer ID, app name and,
-	// for distributed apps, version; the homepage joins once the repository
-	// is public.
-	ua := "MERURUXD/shiki/" + Version
+	// for distributed apps, version, followed by the homepage.
+	ua := "MERURUXD/shiki/" + Version + " (https://github.com/MERURUXD/shiki)"
 	al := tracking.AniListEndpoints()
 	al.ClientID, al.UA, al.HTTP = aniListClientID, ua, hc
 	bgm := tracking.BangumiEndpoints()
