@@ -72,18 +72,27 @@ type repo struct {
 	pub  string
 	mu   sync.Mutex
 	file map[string][]byte
+	// redirect maps a path to where it is answered from instead.
+	redirect map[string]string
 }
 
-func newRepo(t *testing.T) *repo {
+func newRepo(t *testing.T) *repo { return newRepoOn(t, httptest.NewServer) }
+
+func newRepoOn(t *testing.T, serve func(http.Handler) *httptest.Server) *repo {
 	pub, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r := &repo{t: t, key: priv, pub: sources.FormatPublicKey(pub), file: map[string][]byte{}}
-	r.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	r.srv = serve(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		r.mu.Lock()
 		b, ok := r.file[req.URL.Path]
+		to := r.redirect[req.URL.Path]
 		r.mu.Unlock()
+		if to != "" {
+			http.Redirect(w, req, to, http.StatusFound)
+			return
+		}
 		if !ok {
 			http.NotFound(w, req)
 			return
@@ -156,7 +165,10 @@ func newEnv(t *testing.T) *env {
 }
 
 func (e *env) manager(t *testing.T) *sources.Manager {
-	m, err := sources.New(sources.Config{DB: e.db, Runtime: e.rt, Dir: e.dir})
+	// Trusts the certificate every httptest TLS server presents.
+	tls := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(tls.Close)
+	m, err := sources.New(sources.Config{DB: e.db, Runtime: e.rt, Dir: e.dir, HTTP: tls.Client()})
 	if err != nil {
 		t.Fatal(err)
 	}

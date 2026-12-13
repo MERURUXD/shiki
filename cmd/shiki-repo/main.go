@@ -3,10 +3,11 @@
 //	shiki-repo keygen KEYFILE
 //	shiki-repo build -key KEYFILE -name NAME -out DIR MODULE.wasm...
 //
-// keygen writes a new private key and prints the public key admins add the
-// repository with. build copies the modules and the icons they ship into
-// DIR and writes a signed index.json listing exactly them; serve DIR over
-// HTTPS and give admins DIR's index.json URL.
+// keygen writes a new private key and prints its public key. build copies
+// the modules and the icons they ship into DIR, writes a signed index.json
+// listing exactly them and publishes the public key as repo.pub; serve DIR
+// over HTTPS and give admins DIR's index.json URL. Admins who want to check
+// what they trust also need the key's fingerprint, by another channel.
 package main
 
 import (
@@ -190,23 +191,28 @@ func build(ctx context.Context, keyPath, name, out string, modules []string, std
 	if err != nil {
 		return err
 	}
-	if err := publishIndex(out, stage, assets, data, sig); err != nil {
+	published := []byte(sources.FormatPublicKey(key.Public().(ed25519.PublicKey)) + "\n")
+	if err := publishIndex(out, stage, assets, data, sig, published); err != nil {
 		return err
 	}
 	fmt.Fprint(stdout, built.String())
-	// Admins add the repository with it, and keygen printed it only once.
-	fmt.Fprintln(stdout, "public key:", sources.FormatPublicKey(key.Public().(ed25519.PublicKey)))
+	// For admins to check against, and keygen printed the key only once.
+	pub := key.Public().(ed25519.PublicKey)
+	fmt.Fprintln(stdout, "public key:", sources.FormatPublicKey(pub))
+	fmt.Fprintln(stdout, "fingerprint:", sources.Fingerprint(pub))
 	return nil
 }
 
-func publishIndex(out, stage string, assets []sources.IndexFile, data, sig []byte) (err error) {
-	const index, signature = "index.json", "index.json.sig"
+func publishIndex(out, stage string, assets []sources.IndexFile, data, sig, publicKey []byte) (err error) {
+	// The key goes first, so that a new one is in place by the time an index
+	// signed with it is.
+	names := []string{sources.PublicKeyFile, "index.json.sig", "index.json"}
+	replacements := [][]byte{publicKey, sig, data}
 	if _, err := os.Stat(out); errors.Is(err, os.ErrNotExist) {
-		if err := fsutil.WriteFileAtomic(filepath.Join(stage, index), data, 0o644); err != nil {
-			return err
-		}
-		if err := fsutil.WriteFileAtomic(filepath.Join(stage, signature), sig, 0o644); err != nil {
-			return err
+		for i, name := range names {
+			if err := fsutil.WriteFileAtomic(filepath.Join(stage, name), replacements[i], 0o644); err != nil {
+				return err
+			}
 		}
 		if err := os.Chmod(stage, 0o755); err != nil {
 			return err
@@ -240,8 +246,10 @@ func publishIndex(out, stage string, assets []sources.IndexFile, data, sig []byt
 		}
 	}
 
-	paths := []string{filepath.Join(out, signature), filepath.Join(out, index)}
-	replacements := [][]byte{sig, data}
+	paths := make([]string, len(names))
+	for i, name := range names {
+		paths[i] = filepath.Join(out, name)
+	}
 	previous := make([][]byte, len(paths))
 	for i, path := range paths {
 		previous[i], err = os.ReadFile(path)

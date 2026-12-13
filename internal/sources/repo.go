@@ -18,11 +18,12 @@ import (
 //
 //	index.json      the Index, as JSON
 //	index.json.sig  base64 ed25519 signature of index.json's exact bytes
+//	repo.pub        optional public key, for adding by URL alone
 //	*.wasm          plugin modules, at URLs relative to index.json
 //	icons           optional plugin icons, likewise
 //
-// The admin adds a repository with its public key, which is pinned: an
-// index that does not verify against it is never used.
+// Adding a repository pins its public key, given by the admin or discovered
+// (see repokey.go): an index that does not verify against it is never used.
 
 // IndexFormat is the index format this build reads.
 const IndexFormat = 1

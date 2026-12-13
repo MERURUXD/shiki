@@ -12,6 +12,7 @@ import (
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/plugin"
+	"github.com/MERURUXD/shiki/internal/sources"
 )
 
 const maxJSONBody = 1 << 20
@@ -98,6 +99,7 @@ func (s *server) handle(fn func(http.ResponseWriter, *http.Request) error) http.
 		var he *httpError
 		var mbe *http.MaxBytesError
 		var tmr *tooManyRequests
+		var changed *sources.KeyChangedError
 		switch {
 		case errors.As(err, &he):
 			writeError(w, he.status, he.code, he.msg)
@@ -105,6 +107,16 @@ func (s *server) handle(fn func(http.ResponseWriter, *http.Request) error) http.
 			tmr.write(w)
 		case errors.As(err, &mbe):
 			writeError(w, http.StatusRequestEntityTooLarge, api.CodeTooLarge, "request body too large")
+		// Ahead of the kinds these wrap: a failed download of the key, and
+		// a conflict.
+		case errors.Is(err, sources.ErrNoPublicKey):
+			writeError(w, http.StatusBadRequest, api.CodeNoPublicKey, err.Error())
+		case errors.As(err, &changed):
+			writeJSON(w, http.StatusConflict, api.Error{Code: api.CodeKeyChanged, Message: err.Error(), KeyChange: &api.KeyChange{
+				RepoID:    changed.RepoID,
+				PublicKey: sources.FormatPublicKey(changed.Pinned), Fingerprint: sources.Fingerprint(changed.Pinned),
+				NewPublicKey: sources.FormatPublicKey(changed.Published), NewFingerprint: sources.Fingerprint(changed.Published),
+			}})
 		case errors.Is(err, model.ErrNotFound):
 			writeError(w, http.StatusNotFound, api.CodeNotFound, err.Error())
 		case errors.Is(err, model.ErrConflict):

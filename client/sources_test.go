@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -112,7 +113,11 @@ func pluginHandlerLogging(t *testing.T, tcp bool, dir string, log *slog.Logger) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := sources.New(sources.Config{DB: db, Runtime: rt, Dir: filepath.Join(dir, "plugins"), Images: imgs,
+	// Trusts the certificate every httptest TLS server presents, for
+	// repositories served over HTTPS.
+	secure := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(secure.Close)
+	m, err := sources.New(sources.Config{DB: db, Runtime: rt, Dir: filepath.Join(dir, "plugins"), Images: imgs, HTTP: secure.Client(),
 		Downloads: filepath.Join(dir, "downloads"), Log: log})
 	if err != nil {
 		t.Fatal(err)
@@ -990,5 +995,72 @@ func TestSourceContentRatings(t *testing.T) {
 		if marks.SourceRatings[strconv.FormatInt(id, 10)] != tc.want || !slices.Equal(marks.AdultSources, adult) {
 			t.Fatalf("after uninstall %s: %+v", key, marks)
 		}
+	}
+}
+
+// A repository added by URL alone, and its key change as a client sees it
+// and accepts it.
+func TestRepositoryKeys(t *testing.T) {
+	ctx := context.Background()
+	admin, reader, _ := pluginServer(t)
+	var mu sync.Mutex
+	files := map[string][]byte{}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		b, ok := files[r.URL.Path]
+		mu.Unlock()
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Write(b)
+	})
+	srv := httptest.NewTLSServer(handler)
+	defer srv.Close()
+	// publish signs an empty index with a new key and publishes that key.
+	publish := func() string {
+		pub, priv, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, sig, err := sources.SignIndex(priv, sources.Index{Name: "仓库"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := sources.FormatPublicKey(pub)
+		mu.Lock()
+		files["/index.json"], files["/index.json.sig"], files["/repo.pub"] = data, sig, []byte(key+"\n")
+		mu.Unlock()
+		return key
+	}
+	first := publish()
+
+	plain := httptest.NewServer(handler)
+	defer plain.Close()
+	if _, err := admin.AddRepo(ctx, plain.URL+"/index.json", ""); !client.IsCode(err, api.CodeNoPublicKey) {
+		t.Fatalf("add over http without a key: %v", err)
+	}
+	repo := must[api.Repo](t)(admin.AddRepo(ctx, srv.URL+"/index.json", ""))
+	if repo.PublicKey != first || !strings.HasPrefix(repo.Fingerprint, "SHA256:") {
+		t.Fatalf("repo = %+v", repo)
+	}
+
+	second := publish()
+	_, err := admin.RefreshRepo(ctx, repo.ID)
+	var ce *client.Error
+	if !errors.As(err, &ce) || ce.Code != api.CodeKeyChanged || ce.Status != http.StatusConflict || ce.KeyChange == nil {
+		t.Fatalf("refresh after rotation: %v", err)
+	}
+	change := *ce.KeyChange
+	if change.RepoID != repo.ID || change.PublicKey != first || change.NewPublicKey != second ||
+		change.Fingerprint != repo.Fingerprint || change.NewFingerprint == repo.Fingerprint {
+		t.Fatalf("key change = %+v", change)
+	}
+	if _, err := reader.SetRepoKey(ctx, repo.ID, second, first); !client.IsCode(err, api.CodeForbidden) {
+		t.Fatalf("user replaces the key: %v", err)
+	}
+	got := must[api.Repo](t)(admin.SetRepoKey(ctx, repo.ID, change.NewPublicKey, change.PublicKey))
+	if got.PublicKey != second || got.Fingerprint != change.NewFingerprint {
+		t.Fatalf("after accepting = %+v", got)
 	}
 }

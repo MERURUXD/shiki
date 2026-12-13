@@ -35,6 +35,10 @@ func TestKeygenAndBuild(t *testing.T) {
 	if err := run(ctx, []string{"build", "-key", key, "-name", "测试", "-out", dist, mod}, &out); err != nil {
 		t.Fatal(err)
 	}
+	published, _ := os.ReadFile(filepath.Join(dist, "repo.pub"))
+	if key, err := sources.ParsePublicKey(string(published)); err != nil || !key.Equal(pub) {
+		t.Fatalf("repo.pub = %q, %v", published, err)
+	}
 	data, _ := os.ReadFile(filepath.Join(dist, "index.json"))
 	sig, _ := os.ReadFile(filepath.Join(dist, "index.json.sig"))
 	ix, err := sources.VerifyIndex(pub, data, sig)
@@ -111,8 +115,13 @@ func TestBuildUpdatesRepositoryUnderReadOnlyParent(t *testing.T) {
 		if err := build(t.Context(), key, name, dist, []string{mod}, &stdout); err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(stdout.String(), "public key: "+sources.FormatPublicKey(pub)+"\n") {
+		if !strings.Contains(stdout.String(), "public key: "+sources.FormatPublicKey(pub)+"\n") ||
+			!strings.Contains(stdout.String(), "fingerprint: "+sources.Fingerprint(pub)+"\n") {
 			t.Fatalf("build printed %q, without the public key", stdout.String())
+		}
+		published, err := os.ReadFile(filepath.Join(dist, "repo.pub"))
+		if err != nil || string(published) != sources.FormatPublicKey(pub)+"\n" {
+			t.Fatalf("repo.pub = %q, %v", published, err)
 		}
 		data, err := os.ReadFile(filepath.Join(dist, "index.json"))
 		if err != nil {
