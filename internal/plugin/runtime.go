@@ -380,8 +380,11 @@ type Plugin struct {
 	compiling *compileCall          // the compile callers are waiting on
 	idle      []*instance
 	live      int
-	lastUsed  time.Time
-	closed    bool
+	// starting counts instances being instantiated off the lock; Close
+	// waits for them, so the runtime is not freed under one.
+	starting sync.WaitGroup
+	lastUsed time.Time
+	closed   bool
 }
 
 // compileCall is one compile of a plugin's module, shared by every caller
@@ -455,6 +458,7 @@ func (p *Plugin) Close() {
 	p.idle = nil
 	p.dropCompiledLocked()
 	p.mu.Unlock()
+	p.starting.Wait()
 	p.rt.mu.Lock()
 	delete(p.rt.plugins, p)
 	p.rt.mu.Unlock()
@@ -493,12 +497,27 @@ func (p *Plugin) take(ctx context.Context) (*instance, error) {
 			p.mu.Unlock()
 			return in, nil
 		}
-		if p.compiled != nil {
-			in, err := p.instantiateLocked(ctx)
-			if err == nil {
-				p.live++
+		if c := p.compiled; c != nil {
+			// Counted live from here, so the module is not freed under the
+			// instance, which starts off the lock: its start functions may
+			// run for a while, and releases and the reaper must not wait.
+			p.live++
+			p.starting.Add(1)
+			p.mu.Unlock()
+			in, err := p.instantiate(ctx, c)
+			p.mu.Lock()
+			if err == nil && p.closed {
+				in.close()
+				in, err = nil, ErrClosed
+			}
+			if err != nil {
+				p.live--
+				if p.closed {
+					p.dropCompiledLocked()
+				}
 			}
 			p.mu.Unlock()
+			p.starting.Done()
 			return in, err
 		}
 		call := p.compiling
@@ -653,7 +672,7 @@ func checkExports(c wazero.CompiledModule) error {
 	return nil
 }
 
-func (p *Plugin) instantiateLocked(ctx context.Context) (*instance, error) {
+func (p *Plugin) instantiate(ctx context.Context, c wazero.CompiledModule) (*instance, error) {
 	in := &instance{stderr: &tail{max: 4 << 10}}
 	mc := wazero.NewModuleConfig().
 		WithName("").
@@ -667,7 +686,7 @@ func (p *Plugin) instantiateLocked(ctx context.Context) (*instance, error) {
 	ictx, cancel := context.WithTimeout(ctx, instantiateTimeout)
 	defer cancel()
 	defer in.serve(ictx)()
-	mod, err := p.rt.rt.InstantiateModule(ictx, p.compiled, mc)
+	mod, err := p.rt.rt.InstantiateModule(ictx, c, mc)
 	if err != nil {
 		return nil, fmt.Errorf("plugin: instantiate: %w", err)
 	}

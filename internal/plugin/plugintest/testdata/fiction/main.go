@@ -33,9 +33,14 @@ var (
 	loginKeeps = "token"
 	// loginBlank, when set, has Login keep an empty token.
 	loginBlank = ""
+	// initSleep, a duration, makes every instance that long to start.
+	initSleep = ""
 )
 
 func init() {
+	if d, err := time.ParseDuration(initSleep); err == nil {
+		time.Sleep(d)
+	}
 	sdk.Register(sdk.Plugin{ID: pluginID, Version: version, Sources: []sdk.Source{source{}}, Icon: []byte("\x89PNG\r\n\x1a\nfiction-icon")})
 }
 

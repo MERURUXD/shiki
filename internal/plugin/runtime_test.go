@@ -425,6 +425,58 @@ func TestPoolConcurrencyAndIdle(t *testing.T) {
 	}
 }
 
+// TestSlowStartBlocksNoRelease checks that an instance whose start
+// functions take a while does not hold up calls on the plugin's other
+// instances, which must be able to finish and give theirs back meanwhile.
+func TestSlowStartBlocksNoRelease(t *testing.T) {
+	const start = time.Second
+	rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), MaxInstances: 2})
+	p := load(t, rt, map[string]string{"initSleep": start.String()})
+	// The first call keeps the instance Load left idle, until cancelled.
+	ctx, cancel := context.WithCancel(context.Background())
+	first := make(chan time.Time, 1)
+	go func() {
+		p.Search(ctx, "fiction", nil, plugin.SearchQuery{Query: "sleep", Page: 1})
+		first <- time.Now()
+	}()
+	for _, live := plugin.Resident(p); live != 1; _, live = plugin.Resident(p) {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond) // let the call take the instance
+	// The second needs a new instance, which takes start to begin.
+	second := make(chan error, 1)
+	go func() {
+		_, err := p.Search(context.Background(), "fiction", nil, plugin.SearchQuery{Query: "pref:mirror", Page: 1})
+		second <- err
+	}()
+	time.Sleep(start / 5)
+	cancelled := time.Now()
+	cancel()
+	if took := (<-first).Sub(cancelled); took > start/2 {
+		t.Errorf("a cancelled call took %v to return while another instance started", took)
+	}
+	if err := <-second; err != nil {
+		t.Fatal(err)
+	}
+	// Closing waits for an instance still starting, and frees it.
+	rt = newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), MaxInstances: 1})
+	p = load(t, rt, map[string]string{"initSleep": start.String()})
+	plugin.DropIdle(p)
+	third := make(chan error, 1)
+	go func() {
+		_, err := p.Search(context.Background(), "fiction", nil, plugin.SearchQuery{Query: "pref:mirror", Page: 1})
+		third <- err
+	}()
+	time.Sleep(start / 5)
+	p.Close()
+	if compiled, live := plugin.Resident(p); compiled || live != 0 {
+		t.Fatalf("after close: compiled %v, %d instances", compiled, live)
+	}
+	if err := <-third; !errors.Is(err, plugin.ErrClosed) {
+		t.Fatalf("call starting an instance during close = %v", err)
+	}
+}
+
 func TestLogs(t *testing.T) {
 	var buf syncBuffer
 	rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), Log: slog.New(slog.NewJSONHandler(&buf, nil))})
