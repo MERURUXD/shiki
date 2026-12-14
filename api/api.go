@@ -91,7 +91,8 @@ const (
 //	10: AddRepoRequest.PublicKey is optional, Repo.Fingerprint,
 //	    CodeKeyChanged and PUT /repos/{id}/key
 //	11: atomic work library edits (POST /library/works)
-const Level = 11
+//	12: work-level tracking under /works/{id}/tracks
+const Level = 12
 
 type ServerInfo struct {
 	Name    string `json:"name"`
@@ -1262,6 +1263,39 @@ type TrackBind struct {
 	TrackerID int64 `json:"trackerId"`
 	RemoteID  int64 `json:"remoteId"`
 	Private   *bool `json:"private,omitempty"`
+}
+
+// WorkTrack is a work's binding to one entry on a tracker. Track is the
+// primary member's record when it has one, and MangaIDs are the members
+// bound to the entry; work writes bind every member. Two WorkTracks on
+// one tracker are a conflict: until one is unbound, the others' writes on
+// that tracker fail with CodeConflict.
+type WorkTrack struct {
+	Track
+	MangaIDs []int64 `json:"mangaIds"`
+}
+
+type WorkTracks struct {
+	Tracks []WorkTrack `json:"tracks"`
+}
+
+// WorkTrackBind binds a work as TrackBind binds a manga, except that the
+// entry is brought up to LastChapterRead, the progress the client worked
+// out across the members: chapter numbers of different sources do not
+// compare. A work bound to another entry on the tracker must be unbound
+// from it first.
+type WorkTrackBind struct {
+	TrackerID       int64   `json:"trackerId"`
+	RemoteID        int64   `json:"remoteId"`
+	Private         *bool   `json:"private,omitempty"`
+	LastChapterRead float64 `json:"lastChapterRead,omitempty"`
+}
+
+// TrackProgress moves an entry forward to LastChapterRead, capped at the
+// entry's chapter count. The server reads the entry from the tracker first
+// and never moves it back, so stale or concurrent pushes are harmless.
+type TrackProgress struct {
+	LastChapterRead float64 `json:"lastChapterRead"`
 }
 
 // TrackPatch changes a track record and the tracker's entry with it;

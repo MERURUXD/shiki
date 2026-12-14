@@ -20,6 +20,7 @@ func (s *server) trackingRoutes(user route) {
 	user("PATCH /api/v1/tracks/{id}", s.patchTrack)
 	user("POST /api/v1/tracks/{id}/refresh", s.refreshTrack)
 	user("DELETE /api/v1/tracks/{id}", s.unbindTrack)
+	s.workTrackingRoutes(user)
 }
 
 func (s *server) trackers(w http.ResponseWriter, r *http.Request) error {

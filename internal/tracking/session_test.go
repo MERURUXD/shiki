@@ -42,9 +42,10 @@ func TestLoginReplacedDuringRenewalIsKept(t *testing.T) {
 	}
 
 	// Hold the renewal as if another call were renewing.
-	turn := make(chan struct{}, 1)
-	s.renews[renewKey{u.ID, model.TrackerBangumi}] = turn
-	turn <- struct{}{}
+	release, err := s.turn(ctx, renewKey{u.ID, model.TrackerBangumi})
+	if err != nil {
+		t.Fatal(err)
+	}
 	got := make(chan model.TrackerLogin)
 	errs := make(chan error, 1)
 	go func() {
@@ -61,7 +62,7 @@ func TestLoginReplacedDuringRenewalIsKept(t *testing.T) {
 	if err := db.SaveTrackerLogin(ctx, u.ID, pasted); err != nil {
 		t.Fatal(err)
 	}
-	<-turn
+	release()
 	if err := <-errs; err != nil {
 		t.Fatal(err)
 	}
@@ -73,6 +74,32 @@ func TestLoginReplacedDuringRenewalIsKept(t *testing.T) {
 	}
 	if calls.Load() != 0 {
 		t.Fatal("renewed a login that was replaced")
+	}
+}
+
+// TestTurnsAreReclaimed: a key leaves the map with its last holder or
+// waiter, so turns asked for entries that came to nothing do not pile up.
+func TestTurnsAreReclaimed(t *testing.T) {
+	s := New(nil, nil)
+	ctx := context.Background()
+	release, err := s.turn(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gave, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := s.turn(gave, "a"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled waiter: %v", err)
+	}
+	got := make(chan func())
+	go func() {
+		r, _ := s.turn(ctx, "a")
+		got <- r
+	}()
+	release()
+	(<-got)()
+	if len(s.turns) != 0 {
+		t.Fatalf("turns left: %d", len(s.turns))
 	}
 }
 
@@ -94,8 +121,9 @@ func TestRenewalWaitEndsWithTheCall(t *testing.T) {
 	if err := db.SaveTrackerLogin(ctx, u.ID, due); err != nil {
 		t.Fatal(err)
 	}
-	s.renews[renewKey{u.ID, model.TrackerBangumi}] = make(chan struct{}, 1)
-	s.renews[renewKey{u.ID, model.TrackerBangumi}] <- struct{}{} // never released
+	if _, err := s.turn(ctx, renewKey{u.ID, model.TrackerBangumi}); err != nil { // never released
+		t.Fatal(err)
+	}
 	cctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
 	if _, err := s.session(cctx, u.ID, bgm); !errors.Is(err, context.DeadlineExceeded) {
