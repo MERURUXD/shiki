@@ -58,6 +58,22 @@ func TestPluginTakeoverKeepsLegacyWorkMarks(t *testing.T) {
 	set(carol.ID, from, "nsfw", "1")
 	set(carol.ID, from, "later", "5")
 	work := createTestWork(t, f.db, carol.ID, to, to, other)
+	// Dave's work predates work mark records: its marks come from its own
+	// members, then the folded manga fills only what they leave unset.
+	dave, err := f.db.CreateUser(ctx, "dave", model.RoleUser, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	set(dave.ID, to, "favorite", "30")
+	set(dave.ID, other, "nsfw", "0")
+	set(dave.ID, from, "favorite", "70")
+	set(dave.ID, from, "nsfw", "0")
+	set(dave.ID, from, "later", "9")
+	daveWork := createTestWork(t, f.db, dave.ID, to, to, other)
+	if _, err := f.db.w.ExecContext(ctx, `DELETE FROM user_meta WHERE user_id = ? AND key = ?`,
+		dave.ID, workMarkKey(daveWork.ID)); err != nil {
+		t.Fatal(err)
+	}
 
 	install("1.1.0", []int64{42})
 	if _, err := f.db.Manga(ctx, from); err == nil {
@@ -93,5 +109,12 @@ func TestPluginTakeoverKeepsLegacyWorkMarks(t *testing.T) {
 	}
 	if got := groups[0].Values; got["nsfw"] != "1" || got["later"] != "5" {
 		t.Fatalf("carol work marks = %v", got)
+	}
+	groups, _, err = f.db.WorkMarks(ctx, dave.ID)
+	if err != nil || len(groups) != 1 || groups[0].ID != daveWork.ID {
+		t.Fatalf("dave works = %+v, %v", groups, err)
+	}
+	if got := groups[0].Values; got["favorite"] != "30" || got["later"] != "9" || got["nsfw"] != "" {
+		t.Fatalf("dave work marks = %v; want favorite 30, later 9, nsfw inherited", got)
 	}
 }

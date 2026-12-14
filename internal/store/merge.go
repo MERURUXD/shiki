@@ -364,6 +364,23 @@ func mergeLegacyWorkMarks(ctx context.Context, tx *sql.Tx, from, to model.MangaI
 		}
 		moved := fuseLegacyWorkMarks([]model.MangaID{from}, meta)
 		kept := fuseLegacyWorkMarks([]model.MangaID{to}, meta)
+		// A work without a record takes its marks from its members; read
+		// them before from's keys land on to.
+		var work Work
+		var values workMarkValues
+		if !grouped[uid] {
+			work, err = workForManga(ctx, tx, uid, to)
+			switch {
+			case errors.Is(err, model.ErrNotFound):
+				work = Work{}
+			case err != nil:
+				return err
+			default:
+				if values, err = ensureWorkMarks(ctx, tx, uid, work, meta); err != nil {
+					return err
+				}
+			}
+		}
 		for _, feature := range workMarkFeatures {
 			if err := setLegacyWorkMark(ctx, tx, uid, from, feature, "", meta); err != nil {
 				return err
@@ -381,19 +398,8 @@ func mergeLegacyWorkMarks(ctx context.Context, tx *sql.Tx, from, to model.MangaI
 				return err
 			}
 		}
-		if grouped[uid] {
+		if work.ID == 0 {
 			continue
-		}
-		work, err := workForManga(ctx, tx, uid, to)
-		if errors.Is(err, model.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		values, err := ensureWorkMarks(ctx, tx, uid, work, meta)
-		if err != nil {
-			return err
 		}
 		changed := false
 		for feature, value := range moved {
