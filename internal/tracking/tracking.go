@@ -116,8 +116,8 @@ type Service struct {
 	trackers []Tracker
 	now      func() time.Time
 
-	mu     sync.Mutex
-	renews map[renewKey]chan struct{} // one renewal at a time; a waiter can give up
+	mu    sync.Mutex
+	turns map[any]chan struct{} // see turn
 
 	loginChanged atomic.Pointer[func(model.UserID)]
 }
@@ -146,11 +146,29 @@ type renewKey struct {
 	tracker model.TrackerID
 }
 
+// turn waits until no one else holds key and takes it; a waiter can give
+// up with ctx. The channels stay in the map: there are few keys per user.
+func (s *Service) turn(ctx context.Context, key any) (release func(), err error) {
+	s.mu.Lock()
+	ch := s.turns[key]
+	if ch == nil {
+		ch = make(chan struct{}, 1)
+		s.turns[key] = ch
+	}
+	s.mu.Unlock()
+	select {
+	case ch <- struct{}{}:
+		return func() { <-ch }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func New(db *store.DB, log *slog.Logger, trackers ...Tracker) *Service {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Service{db: db, log: log, trackers: trackers, now: time.Now, renews: map[renewKey]chan struct{}{}}
+	return &Service{db: db, log: log, trackers: trackers, now: time.Now, turns: map[any]chan struct{}{}}
 }
 
 // HTTPClient is what tracker clients use unless given another.
@@ -268,20 +286,11 @@ func (s *Service) renew(ctx context.Context, uid model.UserID, t Tracker, stale 
 	// A renewal spends the refresh token, so only one may run. Whoever
 	// waited reads the login again: renewed by the first, or replaced by
 	// a new login meanwhile.
-	s.mu.Lock()
-	k := renewKey{uid, id}
-	turn := s.renews[k]
-	if turn == nil {
-		turn = make(chan struct{}, 1)
-		s.renews[k] = turn
+	release, err := s.turn(ctx, renewKey{uid, id})
+	if err != nil {
+		return model.TrackerLogin{}, err
 	}
-	s.mu.Unlock()
-	select {
-	case turn <- struct{}{}:
-	case <-ctx.Done():
-		return model.TrackerLogin{}, ctx.Err()
-	}
-	defer func() { <-turn }()
+	defer release()
 	l, err := s.usableLogin(ctx, uid, t)
 	if err != nil || l.AccessToken != stale && !s.renewable(l) {
 		return l, err
@@ -442,9 +451,20 @@ func (s *Service) Bind(ctx context.Context, uid model.UserID, manga model.MangaI
 	if err != nil {
 		return Record{}, err
 	}
+	tr, err := s.bind(ctx, uid, t, remoteID, private, read)
+	if err != nil {
+		return Record{}, err
+	}
+	tr.UserID, tr.MangaID, tr.Tracker, tr.RemoteID = uid, manga, id, remoteID
+	return s.saved(ctx, uid, tr)
+}
+
+// bind takes over or adds the user's entry for remoteID and brings it up
+// to read.
+func (s *Service) bind(ctx context.Context, uid model.UserID, t Tracker, remoteID int64, private *bool, read store.ReadProgress) (model.Track, error) {
 	info := t.Info()
 	var tr model.Track
-	err = s.call(ctx, uid, t, func(ss Session, _ model.TrackerLogin) error {
+	err := s.call(ctx, uid, t, func(ss Session, _ model.TrackerLogin) error {
 		remote, found, err := t.Find(ctx, ss, remoteID)
 		if err != nil {
 			return err
@@ -480,11 +500,7 @@ func (s *Service) Bind(ctx context.Context, uid model.UserID, manga model.MangaI
 		}
 		return err
 	})
-	if err != nil {
-		return Record{}, err
-	}
-	tr.UserID, tr.MangaID, tr.Tracker, tr.RemoteID = uid, manga, id, remoteID
-	return s.saved(ctx, uid, tr)
+	return tr, err
 }
 
 // progress moves the record to chapter, as Suwayomi does: a first chapter
@@ -530,8 +546,15 @@ func (s *Service) Update(ctx context.Context, uid model.UserID, id model.TrackID
 	if err != nil {
 		return Record{}, err
 	}
+	if tr, err = s.update(ctx, uid, t, tr, p); err != nil {
+		return Record{}, err
+	}
+	return s.saved(ctx, uid, tr)
+}
+
+func (s *Service) update(ctx context.Context, uid model.UserID, t Tracker, tr model.Track, p Patch) (model.Track, error) {
 	info := t.Info()
-	err = s.call(ctx, uid, t, func(ss Session, l model.TrackerLogin) error {
+	err := s.call(ctx, uid, t, func(ss Session, l model.TrackerLogin) error {
 		if p.Status != nil {
 			if !slices.ContainsFunc(info.Statuses, func(st Status) bool { return st.Value == *p.Status }) {
 				return fmt.Errorf("%w: no status %d on %s", model.ErrInvalid, *p.Status, info.Name)
@@ -576,10 +599,7 @@ func (s *Service) Update(ctx context.Context, uid model.UserID, id model.TrackID
 		tr, err = t.Update(ctx, ss, tr)
 		return err
 	})
-	if err != nil {
-		return Record{}, err
-	}
-	return s.saved(ctx, uid, tr)
+	return tr, err
 }
 
 // Refresh takes the tracker's entry over the record.
@@ -588,25 +608,30 @@ func (s *Service) Refresh(ctx context.Context, uid model.UserID, id model.TrackI
 	if err != nil {
 		return Record{}, err
 	}
-	err = s.call(ctx, uid, t, func(ss Session, _ model.TrackerLogin) error {
-		remote, found, err := t.Find(ctx, ss, tr.RemoteID)
-		if err != nil {
-			return err
-		}
-		if !found {
-			return fmt.Errorf("%w: the entry is no longer on the user's %s list", model.ErrNotFound, t.Info().Name)
-		}
-		remote.ID, remote.UserID, remote.MangaID, remote.Tracker, remote.RemoteID = tr.ID, uid, tr.MangaID, tr.Tracker, tr.RemoteID
-		if remote.URL == "" {
-			remote.URL = tr.URL
-		}
-		tr = remote
-		return nil
+	err = s.call(ctx, uid, t, func(ss Session, _ model.TrackerLogin) (err error) {
+		tr, err = s.fetch(ctx, ss, t, tr)
+		return err
 	})
 	if err != nil {
 		return Record{}, err
 	}
 	return s.saved(ctx, uid, tr)
+}
+
+// fetch returns the tracker's entry for tr's binding.
+func (s *Service) fetch(ctx context.Context, ss Session, t Tracker, tr model.Track) (model.Track, error) {
+	remote, found, err := t.Find(ctx, ss, tr.RemoteID)
+	if err != nil {
+		return tr, err
+	}
+	if !found {
+		return tr, fmt.Errorf("%w: the entry is no longer on the user's %s list", model.ErrNotFound, t.Info().Name)
+	}
+	remote.ID, remote.UserID, remote.MangaID, remote.Tracker, remote.RemoteID = tr.ID, tr.UserID, tr.MangaID, tr.Tracker, tr.RemoteID
+	if remote.URL == "" {
+		remote.URL = tr.URL
+	}
+	return remote, nil
 }
 
 // Unbind forgets the record, and with deleteRemote also removes the entry

@@ -42,9 +42,10 @@ func TestLoginReplacedDuringRenewalIsKept(t *testing.T) {
 	}
 
 	// Hold the renewal as if another call were renewing.
-	turn := make(chan struct{}, 1)
-	s.renews[renewKey{u.ID, model.TrackerBangumi}] = turn
-	turn <- struct{}{}
+	release, err := s.turn(ctx, renewKey{u.ID, model.TrackerBangumi})
+	if err != nil {
+		t.Fatal(err)
+	}
 	got := make(chan model.TrackerLogin)
 	errs := make(chan error, 1)
 	go func() {
@@ -61,7 +62,7 @@ func TestLoginReplacedDuringRenewalIsKept(t *testing.T) {
 	if err := db.SaveTrackerLogin(ctx, u.ID, pasted); err != nil {
 		t.Fatal(err)
 	}
-	<-turn
+	release()
 	if err := <-errs; err != nil {
 		t.Fatal(err)
 	}
@@ -94,8 +95,9 @@ func TestRenewalWaitEndsWithTheCall(t *testing.T) {
 	if err := db.SaveTrackerLogin(ctx, u.ID, due); err != nil {
 		t.Fatal(err)
 	}
-	s.renews[renewKey{u.ID, model.TrackerBangumi}] = make(chan struct{}, 1)
-	s.renews[renewKey{u.ID, model.TrackerBangumi}] <- struct{}{} // never released
+	if _, err := s.turn(ctx, renewKey{u.ID, model.TrackerBangumi}); err != nil { // never released
+		t.Fatal(err)
+	}
 	cctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
 	if _, err := s.session(cctx, u.ID, bgm); !errors.Is(err, context.DeadlineExceeded) {

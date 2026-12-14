@@ -870,6 +870,44 @@ func (c *Client) RefreshTrack(ctx context.Context, id int64) (api.Track, error) 
 	return v, c.call(ctx, "POST", fmt.Sprintf("/api/v1/tracks/%d/refresh", id), body{}, &v)
 }
 
+// WorkTracks lists a work's bindings.
+func (c *Client) WorkTracks(ctx context.Context, work int64) ([]api.WorkTrack, error) {
+	var v api.WorkTracks
+	err := c.get(ctx, fmt.Sprintf("/api/v1/works/%d/tracks", work), &v)
+	return v.Tracks, err
+}
+
+// BindWorkTrack binds every member of a work to an entry on a tracker.
+func (c *Client) BindWorkTrack(ctx context.Context, work int64, req api.WorkTrackBind) (api.WorkTrack, error) {
+	var v api.WorkTrack
+	return v, c.call(ctx, "POST", fmt.Sprintf("/api/v1/works/%d/tracks", work), jsonBody(req), &v)
+}
+
+// UpdateWorkTrack changes a work's binding to entry on tracker.
+func (c *Client) UpdateWorkTrack(ctx context.Context, work, tracker, entry int64, p api.TrackPatch) (api.WorkTrack, error) {
+	var v api.WorkTrack
+	return v, c.call(ctx, "PATCH", fmt.Sprintf("/api/v1/works/%d/tracks/%d/%d", work, tracker, entry), jsonBody(p), &v)
+}
+
+// RefreshWorkTrack takes the tracker's entry over a work's binding.
+func (c *Client) RefreshWorkTrack(ctx context.Context, work, tracker, entry int64) (api.WorkTrack, error) {
+	var v api.WorkTrack
+	return v, c.call(ctx, "POST", fmt.Sprintf("/api/v1/works/%d/tracks/%d/%d/refresh", work, tracker, entry), body{}, &v)
+}
+
+// AdvanceWorkTrack moves a work's entry forward, never back.
+func (c *Client) AdvanceWorkTrack(ctx context.Context, work, tracker, entry int64, p api.TrackProgress) (api.WorkTrack, error) {
+	var v api.WorkTrack
+	return v, c.call(ctx, "POST", fmt.Sprintf("/api/v1/works/%d/tracks/%d/%d/progress", work, tracker, entry), jsonBody(p), &v)
+}
+
+// UnbindWorkTrack forgets a work's binding to entry on tracker;
+// deleteRemote also removes the entry from the caller's list on trackers
+// that allow it.
+func (c *Client) UnbindWorkTrack(ctx context.Context, work, tracker, entry int64, deleteRemote bool) error {
+	return c.call(ctx, "DELETE", fmt.Sprintf("/api/v1/works/%d/tracks/%d/%d?remote=%t", work, tracker, entry, deleteRemote), body{}, nil)
+}
+
 // UnbindTrack forgets a track record; deleteRemote also removes the entry
 // from the caller's list on trackers that allow it.
 func (c *Client) UnbindTrack(ctx context.Context, id int64, deleteRemote bool) error {
