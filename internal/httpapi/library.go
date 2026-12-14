@@ -378,8 +378,10 @@ func (s *server) patchChapters(w http.ResponseWriter, r *http.Request) error {
 	p := store.StatePatch{Read: req.Read, Bookmarked: req.Bookmarked, LastPage: req.LastPage}
 	if req.ReadAt != nil {
 		// Feeds page by read time and take no cursor at or before 1970.
-		if req.ReadAt.UnixMilli() <= 0 {
-			return badRequest("readAt must be after 1970")
+		// JSON cannot write a time past the year 9999, which an RFC 3339
+		// offset can reach.
+		if req.ReadAt.UnixMilli() <= 0 || req.ReadAt.UTC().Year() > 9999 {
+			return badRequest("readAt must be after 1970 and before the year 10000")
 		}
 		p.ReadAt = *req.ReadAt
 	}
