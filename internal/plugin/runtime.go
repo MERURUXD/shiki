@@ -870,8 +870,7 @@ func (r *Runtime) hostLog(ctx context.Context, mod api.Module, ptr, n uint32) {
 	if st == nil || !ok {
 		return
 	}
-	text := redactSecrets(string(b), st.secrets)
-	text = text[:min(len(text), maxLogLine)]
+	text := redactLine(string(b), st.secrets, maxLogLine)
 	attrs := []any{"plugin", st.p.man.ID, "text", text}
 	if st.src != nil {
 		attrs = append(attrs, "source", st.src.info.Key)
