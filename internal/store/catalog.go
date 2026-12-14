@@ -233,18 +233,14 @@ func (db *DB) syncChapters(ctx context.Context, manga model.MangaID, chapters []
 			}
 			return nil
 		}
-		st, err := tx.PrepareContext(ctx, `INSERT INTO chapter
-			(id, manga_id, url, name, scanlator, number, source_order, uploaded_at, fetched_at)
-			VALUES (`+nextChapterID+`, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT (manga_id, url) DO UPDATE SET
-				name = excluded.name, scanlator = excluded.scanlator, number = excluded.number,
-				source_order = excluded.source_order, uploaded_at = excluded.uploaded_at,
-				missing_since = NULL
-			RETURNING id`)
-		if err != nil {
-			return err
-		}
-		defer st.Close()
+		// Prepared on the first chapter to write: most refreshes write none,
+		// and preparing took about a tenth of an unchanged sync.
+		var st *sql.Stmt
+		defer func() {
+			if st != nil {
+				st.Close()
+			}
+		}()
 		t := now()
 		seen := map[string]model.ChapterID{}
 		listed := make([]syncListing, 0, len(chapters))
@@ -270,6 +266,11 @@ func (db *DB) syncChapters(ctx context.Context, manga model.MangaID, chapters []
 			// long series would only bloat the WAL.
 			id := model.ChapterID(e.id)
 			if !unchanged {
+				if st == nil {
+					if st, err = tx.PrepareContext(ctx, upsertChapter); err != nil {
+						return err
+					}
+				}
 				err := st.QueryRowContext(ctx, manga, c.URL, c.Name, c.Scanlator, c.Number, c.SourceOrder,
 					uploaded, t).Scan(&id)
 				if isForeignKeyViolation(err) {
@@ -346,6 +347,15 @@ func (db *DB) syncChapters(ctx context.Context, manga model.MangaID, chapters []
 	}
 	return res, nil
 }
+
+const upsertChapter = `INSERT INTO chapter
+	(id, manga_id, url, name, scanlator, number, source_order, uploaded_at, fetched_at)
+	VALUES (` + nextChapterID + `, ?, ?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT (manga_id, url) DO UPDATE SET
+		name = excluded.name, scanlator = excluded.scanlator, number = excluded.number,
+		source_order = excluded.source_order, uploaded_at = excluded.uploaded_at,
+		missing_since = NULL
+	RETURNING id`
 
 type syncChapter struct {
 	id        int64
