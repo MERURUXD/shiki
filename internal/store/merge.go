@@ -121,7 +121,14 @@ func mergeManga(ctx context.Context, tx *sql.Tx, from, to int64) error {
 			return err
 		}
 	}
+	grouped, err := userIDSet(ctx, tx, `SELECT user_id FROM work_member WHERE manga_id = ?`, from)
+	if err != nil {
+		return err
+	}
 	if err := mergeWorkMembers(ctx, tx, from, to); err != nil {
+		return err
+	}
+	if err := mergeLegacyWorkMarks(ctx, tx, model.MangaID(from), model.MangaID(to), grouped); err != nil {
 		return err
 	}
 	for _, q := range []string{
@@ -305,4 +312,105 @@ func preserveCatalogMergeWorkMarks(ctx context.Context, tx *sql.Tx, uid model.Us
 	}
 	_, err = ensureWorkMarks(ctx, tx, uid, work, meta)
 	return err
+}
+
+func userIDSet(ctx context.Context, tx *sql.Tx, query string, args ...any) (map[model.UserID]bool, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[model.UserID]bool{}
+	for rows.Next() {
+		var uid model.UserID
+		if err := rows.Scan(&uid); err != nil {
+			return nil, err
+		}
+		out[uid] = true
+	}
+	return out, rows.Err()
+}
+
+// mergeLegacyWorkMarks moves the personal marks clients keep in global
+// meta under from's ID onto to, combined with to's own as works combine
+// them. grouped holds the users with from in a work before the merge:
+// that work's record already holds its marks. For the others, a to in a
+// work takes from's marks the way SaveWork takes an added member's.
+func mergeLegacyWorkMarks(ctx context.Context, tx *sql.Tx, from, to model.MangaID, grouped map[model.UserID]bool) error {
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT user_id, key FROM user_meta
+		WHERE scope = 'global' AND target_id = 0 AND key GLOB 'sukimi.*' AND key NOT GLOB 'sukimi.work.*'`)
+	if err != nil {
+		return err
+	}
+	users := map[model.UserID]bool{}
+	for rows.Next() {
+		var uid model.UserID
+		var key string
+		if err := rows.Scan(&uid, &key); err != nil {
+			rows.Close()
+			return err
+		}
+		if _, id, ok := parseLegacyWorkMarkKey(key); ok && id == from {
+			users[uid] = true
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for uid := range users {
+		meta, err := globalMarks(ctx, tx, uid)
+		if err != nil {
+			return err
+		}
+		moved := fuseLegacyWorkMarks([]model.MangaID{from}, meta)
+		kept := fuseLegacyWorkMarks([]model.MangaID{to}, meta)
+		for _, feature := range workMarkFeatures {
+			if err := setLegacyWorkMark(ctx, tx, uid, from, feature, "", meta); err != nil {
+				return err
+			}
+			value, ok := moved[feature]
+			if !ok {
+				continue
+			}
+			if current, ok := kept[feature]; ok {
+				both := workMarkValues{feature: current}
+				mergeWorkMarkValues(both, workMarkValues{feature: value})
+				value = both[feature]
+			}
+			if err := setLegacyWorkMark(ctx, tx, uid, to, feature, value, meta); err != nil {
+				return err
+			}
+		}
+		if grouped[uid] {
+			continue
+		}
+		work, err := workForManga(ctx, tx, uid, to)
+		if errors.Is(err, model.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		values, err := ensureWorkMarks(ctx, tx, uid, work, meta)
+		if err != nil {
+			return err
+		}
+		changed := false
+		for feature, value := range moved {
+			if _, set := values[feature]; !set && !(feature == "nsfw" && value == "0") {
+				values[feature] = value
+				changed = true
+			}
+		}
+		if !changed {
+			continue
+		}
+		if err := deleteGlobalMark(ctx, tx, uid, workLinkKey(work.ID)); err != nil {
+			return err
+		}
+		if err := putWorkMarkValues(ctx, tx, uid, work.ID, values); err != nil {
+			return err
+		}
+	}
+	return nil
 }
