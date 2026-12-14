@@ -44,8 +44,7 @@ func (s *server) libraryWorks(w http.ResponseWriter, r *http.Request) error {
 			},
 		}
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 func (s *server) workForManga(w http.ResponseWriter, r *http.Request) error {
@@ -57,8 +56,7 @@ func (s *server) workForManga(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, toAPIWork(work))
-	return nil
+	return writeJSON(w, http.StatusOK, toAPIWork(work))
 }
 
 func (s *server) work(w http.ResponseWriter, r *http.Request) error {
@@ -70,8 +68,7 @@ func (s *server) work(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, toAPIWork(work))
-	return nil
+	return writeJSON(w, http.StatusOK, toAPIWork(work))
 }
 
 func (s *server) createWork(w http.ResponseWriter, r *http.Request) error {
@@ -105,8 +102,7 @@ func (s *server) saveWork(w http.ResponseWriter, r *http.Request, id model.WorkI
 	if changed {
 		s.changed(uid, nil, api.EventLibrary)
 	}
-	writeJSON(w, http.StatusOK, toAPIWork(work))
-	return nil
+	return writeJSON(w, http.StatusOK, toAPIWork(work))
 }
 
 func (s *server) deleteWork(w http.ResponseWriter, r *http.Request) error {
@@ -162,8 +158,7 @@ func (s *server) workMarks(w http.ResponseWriter, r *http.Request) error {
 			HiddenCoverMangaIDs: ids(g.HiddenCoverMangaIDs),
 		}
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 func (s *server) setWorkMarks(w http.ResponseWriter, r *http.Request) error {
@@ -209,8 +204,7 @@ func (s *server) mergeWorks(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	s.changed(uid, nil, api.EventLibrary)
-	writeJSON(w, http.StatusOK, toAPIWork(work))
-	return nil
+	return writeJSON(w, http.StatusOK, toAPIWork(work))
 }
 
 func (s *server) undoWorkLink(w http.ResponseWriter, r *http.Request) error {

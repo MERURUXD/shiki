@@ -52,8 +52,7 @@ func (s *server) workTracks(w http.ResponseWriter, r *http.Request) error {
 	for _, rec := range recs {
 		out.Tracks = append(out.Tracks, toAPIWorkTrack(rec))
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 func (s *server) writtenWorkTrack(w http.ResponseWriter, uid model.UserID, rec tracking.WorkRecord, err error) error {
@@ -61,8 +60,7 @@ func (s *server) writtenWorkTrack(w http.ResponseWriter, uid model.UserID, rec t
 		return err
 	}
 	s.changed(uid, rec.MangaIDs, api.EventManga)
-	writeJSON(w, http.StatusOK, toAPIWorkTrack(rec))
-	return nil
+	return writeJSON(w, http.StatusOK, toAPIWorkTrack(rec))
 }
 
 func (s *server) bindWorkTrack(w http.ResponseWriter, r *http.Request) error {

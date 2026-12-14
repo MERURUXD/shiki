@@ -218,8 +218,7 @@ func (r *statusRecorder) Write(b []byte) (int, error) { return len(b), nil }
 func (r *statusRecorder) WriteHeader(status int)      { r.status = status }
 
 func (s *server) health(w http.ResponseWriter, _ *http.Request) error {
-	writeJSON(w, http.StatusOK, api.Health{Status: "ok"})
-	return nil
+	return writeJSON(w, http.StatusOK, api.Health{Status: "ok"})
 }
 
 type ctxKey struct{}

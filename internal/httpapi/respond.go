@@ -1,12 +1,14 @@
 package httpapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/MERURUXD/shiki/api"
@@ -19,15 +21,44 @@ const maxJSONBody = 1 << 20
 
 var jsonBodyTimeout = 30 * time.Second
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
+// jsonBuffers holds the buffers answers are encoded into, so that a value
+// JSON cannot write fails before the status is sent. Buffers past
+// maxPooledJSON, a library of thousands of manga, are left to the
+// collector.
+var jsonBuffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+
+const maxPooledJSON = 4 << 20
+
+// writeJSON writes v as the answer. If v cannot be encoded, such as a
+// time past the year 9999, it answers 500 instead and returns an
+// *answeredError for handle to log.
+func writeJSON(w http.ResponseWriter, status int, v any) error {
+	buf := jsonBuffers.Get().(*bytes.Buffer)
+	defer func() {
+		if buf.Cap() <= maxPooledJSON {
+			buf.Reset()
+			jsonBuffers.Put(buf)
+		}
+	}()
+	if err := json.NewEncoder(buf).Encode(v); err != nil {
+		writeError(w, http.StatusInternalServerError, api.CodeInternal, "internal error")
+		return &answeredError{fmt.Errorf("encode %T: %w", v, err)}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(buf.Bytes())
+	return nil
 }
 
 func writeError(w http.ResponseWriter, status int, code, msg string) {
-	writeJSON(w, status, api.Error{Code: code, Message: msg})
+	_ = writeJSON(w, status, api.Error{Code: code, Message: msg})
 }
+
+// answeredError is a failure whose answer was already sent.
+type answeredError struct{ err error }
+
+func (e *answeredError) Error() string { return e.err.Error() }
+func (e *answeredError) Unwrap() error { return e.err }
 
 // serveContent is http.ServeContent with the failures it answers itself,
 // an unsatisfiable range or a failed precondition, sent as api.Error like
@@ -100,7 +131,10 @@ func (s *server) handle(fn func(http.ResponseWriter, *http.Request) error) http.
 		var mbe *http.MaxBytesError
 		var tmr *tooManyRequests
 		var changed *sources.KeyChangedError
+		var answered *answeredError
 		switch {
+		case errors.As(err, &answered):
+			s.log.Error("request failed", "method", r.Method, "path", r.URL.Path, "err", err)
 		case errors.As(err, &he):
 			writeError(w, he.status, he.code, he.msg)
 		case errors.As(err, &tmr):

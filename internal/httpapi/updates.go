@@ -57,9 +57,8 @@ func (s *server) migrate(w http.ResponseWriter, r *http.Request) error {
 	}
 	s.changed(uid, []model.MangaID{from, to}, api.EventLibrary, api.EventManga)
 	s.changed(uid, nil, api.EventMeta)
-	writeJSON(w, http.StatusOK, api.MigrateResult{MangaID: int64(from), TargetID: int64(to),
+	return writeJSON(w, http.StatusOK, api.MigrateResult{MangaID: int64(from), TargetID: int64(to),
 		Matched: res.Matched, MarkedRead: res.MarkedRead, Unmatched: res.Unmatched})
-	return nil
 }
 
 // updateLibrary refreshes the caller's library, or one category of it, as
@@ -89,8 +88,7 @@ func (s *server) updateLibrary(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusAccepted, s.toAPIJob(j))
-	return nil
+	return writeJSON(w, http.StatusAccepted, s.toAPIJob(j))
 }
 
 // UpdateEveryLibrary runs the scheduled update of ids as a "library.update"
@@ -160,8 +158,7 @@ func (s *server) libraryUpdateStatus(w http.ResponseWriter, r *http.Request) err
 			out.Running = append(out.Running, s.toAPIJob(j))
 		}
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 func (s *server) updates(w http.ResponseWriter, r *http.Request) error {
@@ -177,6 +174,5 @@ func (s *server) updates(w http.ResponseWriter, r *http.Request) error {
 	for i, e := range entries {
 		out.Entries[i] = api.UpdateEntry{Manga: toAPIManga(e.Manga), Chapter: toAPIChapter(e.Chapter, e.State)}
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }

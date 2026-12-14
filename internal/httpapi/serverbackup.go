@@ -42,8 +42,7 @@ func (s *server) listServerBackups(w http.ResponseWriter, r *http.Request) error
 	for i, b := range all {
 		out[i] = toAPIServerBackup(b)
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 func (s *server) createServerBackup(w http.ResponseWriter, r *http.Request) error {
@@ -55,8 +54,7 @@ func (s *server) createServerBackup(w http.ResponseWriter, r *http.Request) erro
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusCreated, toAPIServerBackup(b))
-	return nil
+	return writeJSON(w, http.StatusCreated, toAPIServerBackup(b))
 }
 
 func (s *server) downloadServerBackup(w http.ResponseWriter, r *http.Request) error {

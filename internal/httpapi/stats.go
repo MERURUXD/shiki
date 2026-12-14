@@ -39,8 +39,7 @@ func (s *server) recordReading(w http.ResponseWriter, r *http.Request) error {
 		return badRequest("sessions must list at most %d sessions", maxBatch)
 	}
 	if len(req.Sessions) == 0 {
-		writeJSON(w, http.StatusOK, api.ReadingRecorded{})
-		return nil
+		return writeJSON(w, http.StatusOK, api.ReadingRecorded{})
 	}
 	latest := time.Now().Add(clockSkew)
 	out := make([]store.ReadSession, len(req.Sessions))
@@ -55,8 +54,7 @@ func (s *server) recordReading(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, api.ReadingRecorded{Skipped: skipped})
-	return nil
+	return writeJSON(w, http.StatusOK, api.ReadingRecorded{Skipped: skipped})
 }
 
 func readingReport(rs api.ReadingSession, i int, latest time.Time) (store.ReadSession, error) {
@@ -195,8 +193,7 @@ func (s *server) readingSessions(w http.ResponseWriter, r *http.Request) error {
 		}
 		out.Entries[i] = api.ReadingEntry{ReadingSession: rs, MangaID: int64(entry.Manga), SourceID: int64(entry.Source)}
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 // Stats also accepts utcOffset in minutes and top, how many entries to rank.
@@ -257,6 +254,5 @@ func (s *server) stats(w http.ResponseWriter, r *http.Request) error {
 			WorkID: int64(work.Work), Manga: toAPIManga(work.Manga), DurationMs: work.Duration.Milliseconds(),
 		})
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }

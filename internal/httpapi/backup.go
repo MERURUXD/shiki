@@ -107,8 +107,7 @@ func (s *server) validateBackup(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 // missingTrackers lists the trackers with entries in the backup that the
@@ -161,8 +160,7 @@ func (s *server) importBackup(w http.ResponseWriter, r *http.Request) error {
 		release()
 		return err
 	}
-	writeJSON(w, http.StatusAccepted, s.toAPIJob(j))
-	return nil
+	return writeJSON(w, http.StatusAccepted, s.toAPIJob(j))
 }
 
 func toAPIImportResult(rep backup.Report) api.ImportResult {
@@ -235,14 +233,13 @@ func (s *server) previewExport(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, api.BackupExportPreview{
+	return writeJSON(w, http.StatusOK, api.BackupExportPreview{
 		Skipped:          estimate.Skipped,
 		SkippedTitles:    estimate.SkippedTitles,
 		Truncated:        estimate.Skipped > len(estimate.SkippedTitles),
 		WorksOmitted:     estimate.WorksOmitted,
 		WorkMarksOmitted: estimate.WorkMarksOmitted,
 	})
-	return nil
 }
 
 func (s *server) encodeExport(ctx context.Context, uid model.UserID) (_ *os.File, _ int64, _ int, err error) {
@@ -286,8 +283,7 @@ func (s *server) listJobs(w http.ResponseWriter, r *http.Request) error {
 	for i, j := range js {
 		out[i] = s.toAPIJob(j)
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 func (s *server) getJob(w http.ResponseWriter, r *http.Request) error {
@@ -295,8 +291,7 @@ func (s *server) getJob(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, s.toAPIJob(j))
-	return nil
+	return writeJSON(w, http.StatusOK, s.toAPIJob(j))
 }
 
 func (s *server) toAPIJob(j jobs.Job) api.Job {
