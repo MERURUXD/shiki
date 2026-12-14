@@ -18,6 +18,9 @@ type WorkRecord struct {
 	MangaIDs []model.MangaID
 }
 
+// entryKey is the turn every work write on one entry takes from reading
+// the binding to saving the result: a patch sends the whole record, so
+// one that read before a concurrent push would send the old progress back.
 type entryKey struct {
 	user    model.UserID
 	tracker model.TrackerID
@@ -111,6 +114,11 @@ func (s *Service) BindWork(ctx context.Context, uid model.UserID, id model.WorkI
 	if !validChapter(chapter) {
 		return WorkRecord{}, fmt.Errorf("%w: bad chapter", model.ErrInvalid)
 	}
+	release, err := s.turn(ctx, entryKey{uid, tracker, remoteID})
+	if err != nil {
+		return WorkRecord{}, err
+	}
+	defer release()
 	// Before anything reaches the tracker.
 	_, tracks, err := s.db.WorkTracks(ctx, uid, id)
 	if err != nil {
@@ -134,6 +142,11 @@ func (s *Service) BindWork(ctx context.Context, uid model.UserID, id model.WorkI
 
 // UpdateWork changes the work's binding and the tracker's entry with it.
 func (s *Service) UpdateWork(ctx context.Context, uid model.UserID, id model.WorkID, tracker model.TrackerID, remote int64, p Patch) (WorkRecord, error) {
+	release, err := s.turn(ctx, entryKey{uid, tracker, remote})
+	if err != nil {
+		return WorkRecord{}, err
+	}
+	defer release()
 	tr, t, err := s.workBinding(ctx, uid, id, tracker, remote)
 	if err != nil {
 		return WorkRecord{}, err
@@ -146,6 +159,11 @@ func (s *Service) UpdateWork(ctx context.Context, uid model.UserID, id model.Wor
 
 // RefreshWork takes the tracker's entry over the work's binding.
 func (s *Service) RefreshWork(ctx context.Context, uid model.UserID, id model.WorkID, tracker model.TrackerID, remote int64) (WorkRecord, error) {
+	release, err := s.turn(ctx, entryKey{uid, tracker, remote})
+	if err != nil {
+		return WorkRecord{}, err
+	}
+	defer release()
 	tr, t, err := s.workBinding(ctx, uid, id, tracker, remote)
 	if err != nil {
 		return WorkRecord{}, err
@@ -162,7 +180,7 @@ func (s *Service) RefreshWork(ctx context.Context, uid model.UserID, id model.Wo
 
 // AdvanceWork moves the entry forward to chapter, and never back: it reads
 // the entry from the tracker first, so progress made elsewhere (another
-// client, the tracker's own site) is kept. Calls for one entry take turns.
+// client, the tracker's own site) is kept.
 // An entry no longer on the user's list is not added again.
 func (s *Service) AdvanceWork(ctx context.Context, uid model.UserID, id model.WorkID, tracker model.TrackerID, remote int64, chapter float64) (WorkRecord, error) {
 	if !validChapter(chapter) || chapter == 0 {
@@ -209,6 +227,11 @@ func (s *Service) UnbindWork(ctx context.Context, uid model.UserID, id model.Wor
 	if err != nil {
 		return nil, fmt.Errorf("%w: tracker %d is not supported", model.ErrUnavailable, tracker)
 	}
+	release, err := s.turn(ctx, entryKey{uid, tracker, remote})
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	_, tracks, err := s.db.WorkTracks(ctx, uid, id)
 	if err != nil {
 		return nil, err

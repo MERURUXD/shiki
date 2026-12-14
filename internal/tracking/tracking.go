@@ -117,7 +117,7 @@ type Service struct {
 	now      func() time.Time
 
 	mu    sync.Mutex
-	turns map[any]chan struct{} // see turn
+	turns map[any]*turnLock // see turn
 
 	loginChanged atomic.Pointer[func(model.UserID)]
 }
@@ -146,20 +146,37 @@ type renewKey struct {
 	tracker model.TrackerID
 }
 
+// turnLock is one key's turn; users counts its holder and waiters, and
+// the last one out removes it, so keys from requests that came to nothing
+// do not pile up.
+type turnLock struct {
+	ch    chan struct{}
+	users int
+}
+
 // turn waits until no one else holds key and takes it; a waiter can give
-// up with ctx. The channels stay in the map: there are few keys per user.
+// up with ctx.
 func (s *Service) turn(ctx context.Context, key any) (release func(), err error) {
 	s.mu.Lock()
-	ch := s.turns[key]
-	if ch == nil {
-		ch = make(chan struct{}, 1)
-		s.turns[key] = ch
+	l := s.turns[key]
+	if l == nil {
+		l = &turnLock{ch: make(chan struct{}, 1)}
+		s.turns[key] = l
 	}
+	l.users++
 	s.mu.Unlock()
+	leave := func() {
+		s.mu.Lock()
+		if l.users--; l.users == 0 {
+			delete(s.turns, key)
+		}
+		s.mu.Unlock()
+	}
 	select {
-	case ch <- struct{}{}:
-		return func() { <-ch }, nil
+	case l.ch <- struct{}{}:
+		return func() { <-l.ch; leave() }, nil
 	case <-ctx.Done():
+		leave()
 		return nil, ctx.Err()
 	}
 }
@@ -168,7 +185,7 @@ func New(db *store.DB, log *slog.Logger, trackers ...Tracker) *Service {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Service{db: db, log: log, trackers: trackers, now: time.Now, turns: map[any]chan struct{}{}}
+	return &Service{db: db, log: log, trackers: trackers, now: time.Now, turns: map[any]*turnLock{}}
 }
 
 // HTTPClient is what tracker clients use unless given another.

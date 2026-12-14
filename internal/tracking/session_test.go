@@ -77,6 +77,32 @@ func TestLoginReplacedDuringRenewalIsKept(t *testing.T) {
 	}
 }
 
+// TestTurnsAreReclaimed: a key leaves the map with its last holder or
+// waiter, so turns asked for entries that came to nothing do not pile up.
+func TestTurnsAreReclaimed(t *testing.T) {
+	s := New(nil, nil)
+	ctx := context.Background()
+	release, err := s.turn(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gave, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := s.turn(gave, "a"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled waiter: %v", err)
+	}
+	got := make(chan func())
+	go func() {
+		r, _ := s.turn(ctx, "a")
+		got <- r
+	}()
+	release()
+	(<-got)()
+	if len(s.turns) != 0 {
+		t.Fatalf("turns left: %d", len(s.turns))
+	}
+}
+
 // TestRenewalWaitEndsWithTheCall: a call waiting for another's renewal
 // gives up when it is cancelled rather than outlive it by a tracker call.
 func TestRenewalWaitEndsWithTheCall(t *testing.T) {

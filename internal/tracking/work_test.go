@@ -3,6 +3,7 @@ package tracking_test
 import (
 	"errors"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -151,8 +152,9 @@ func TestWorkBinding(t *testing.T) {
 	}
 }
 
-// TestConcurrentAdvancesNeverGoBack: pushes for one entry take turns, so
-// a slower, lower one cannot land after a higher one.
+// TestConcurrentAdvancesNeverGoBack: writes to one entry take turns, so
+// a slower, lower push or a patch that read old progress cannot land after
+// a higher push.
 func TestConcurrentAdvancesNeverGoBack(t *testing.T) {
 	e := newEnv(t)
 	if _, err := e.svc.Login(e.ctx, e.user, model.TrackerAniList, "", "al-token"); err != nil {
@@ -166,10 +168,18 @@ func TestConcurrentAdvancesNeverGoBack(t *testing.T) {
 	if _, err := e.svc.BindWork(e.ctx, e.user, work.ID, model.TrackerAniList, 1001, nil, 0); err != nil {
 		t.Fatal(err)
 	}
+	// A score edit sends the whole record, progress included, so it takes
+	// the same turn as the pushes.
 	var wg sync.WaitGroup
 	for n := 1; n <= 15; n++ {
 		wg.Go(func() {
 			if _, err := e.svc.AdvanceWork(e.ctx, e.user, work.ID, model.TrackerAniList, 1001, float64(n)); err != nil {
+				t.Error(err)
+			}
+		})
+		score := strconv.Itoa(n % 10)
+		wg.Go(func() {
+			if _, err := e.svc.UpdateWork(e.ctx, e.user, work.ID, model.TrackerAniList, 1001, tracking.Patch{Score: &score}); err != nil {
 				t.Error(err)
 			}
 		})
