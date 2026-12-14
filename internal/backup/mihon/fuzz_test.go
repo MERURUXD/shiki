@@ -48,8 +48,20 @@ func FuzzDecode(f *testing.F) {
 			for _, tr := range taken {
 				out = AppendTracking(out, tr)
 			}
-			if len(out) != len(m.Unknown) {
-				t.Fatalf("split and rejoined tracking is %d bytes, want %d", len(out), len(m.Unknown))
+			// Rejoining writes each entry's tag and length canonically, so
+			// compare the entries and the other fields, not the bytes.
+			again, rest2, err := SplitTracking(out, func(Tracking) bool { return true })
+			if err != nil {
+				t.Fatalf("rejoined tracking does not parse: %v", err)
+			}
+			if !bytes.Equal(rest2, rest) || len(again) != len(taken) {
+				t.Fatalf("split and rejoined tracking has %d entries and %d other bytes, want %d and %d",
+					len(again), len(rest2), len(taken), len(rest))
+			}
+			for i := range taken {
+				if !bytes.Equal(again[i].Raw, taken[i].Raw) {
+					t.Fatalf("tracking entry %d changed when rejoined", i)
+				}
 			}
 		}
 	})
