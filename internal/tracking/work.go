@@ -18,13 +18,15 @@ type WorkRecord struct {
 	MangaIDs []model.MangaID
 }
 
-// entryKey is the turn every work write on one entry takes from reading
-// the binding to saving the result: a patch sends the whole record, so
-// one that read before a concurrent push would send the old progress back.
-type entryKey struct {
+// writeKey is the turn a user's work writes on one tracker take, from
+// reading the bindings to saving the result. Per entry would not do: a
+// patch sends the whole record, so one that read before a concurrent push
+// would send the old progress back, and two binds of one work to different
+// entries would both pass the conflict check and both reach the tracker.
+// The writes are the user's own and few, so one at a time costs nothing.
+type writeKey struct {
 	user    model.UserID
 	tracker model.TrackerID
-	remote  int64
 }
 
 // WorkRecords returns the work's bindings, by tracker and entry.
@@ -114,7 +116,7 @@ func (s *Service) BindWork(ctx context.Context, uid model.UserID, id model.WorkI
 	if !validChapter(chapter) {
 		return WorkRecord{}, fmt.Errorf("%w: bad chapter", model.ErrInvalid)
 	}
-	release, err := s.turn(ctx, entryKey{uid, tracker, remoteID})
+	release, err := s.turn(ctx, writeKey{uid, tracker})
 	if err != nil {
 		return WorkRecord{}, err
 	}
@@ -142,7 +144,7 @@ func (s *Service) BindWork(ctx context.Context, uid model.UserID, id model.WorkI
 
 // UpdateWork changes the work's binding and the tracker's entry with it.
 func (s *Service) UpdateWork(ctx context.Context, uid model.UserID, id model.WorkID, tracker model.TrackerID, remote int64, p Patch) (WorkRecord, error) {
-	release, err := s.turn(ctx, entryKey{uid, tracker, remote})
+	release, err := s.turn(ctx, writeKey{uid, tracker})
 	if err != nil {
 		return WorkRecord{}, err
 	}
@@ -159,7 +161,7 @@ func (s *Service) UpdateWork(ctx context.Context, uid model.UserID, id model.Wor
 
 // RefreshWork takes the tracker's entry over the work's binding.
 func (s *Service) RefreshWork(ctx context.Context, uid model.UserID, id model.WorkID, tracker model.TrackerID, remote int64) (WorkRecord, error) {
-	release, err := s.turn(ctx, entryKey{uid, tracker, remote})
+	release, err := s.turn(ctx, writeKey{uid, tracker})
 	if err != nil {
 		return WorkRecord{}, err
 	}
@@ -186,7 +188,7 @@ func (s *Service) AdvanceWork(ctx context.Context, uid model.UserID, id model.Wo
 	if !validChapter(chapter) || chapter == 0 {
 		return WorkRecord{}, fmt.Errorf("%w: bad chapter", model.ErrInvalid)
 	}
-	release, err := s.turn(ctx, entryKey{uid, tracker, remote})
+	release, err := s.turn(ctx, writeKey{uid, tracker})
 	if err != nil {
 		return WorkRecord{}, err
 	}
@@ -227,7 +229,7 @@ func (s *Service) UnbindWork(ctx context.Context, uid model.UserID, id model.Wor
 	if err != nil {
 		return nil, fmt.Errorf("%w: tracker %d is not supported", model.ErrUnavailable, tracker)
 	}
-	release, err := s.turn(ctx, entryKey{uid, tracker, remote})
+	release, err := s.turn(ctx, writeKey{uid, tracker})
 	if err != nil {
 		return nil, err
 	}

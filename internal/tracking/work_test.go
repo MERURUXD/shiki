@@ -152,9 +152,10 @@ func TestWorkBinding(t *testing.T) {
 	}
 }
 
-// TestConcurrentAdvancesNeverGoBack: writes to one entry take turns, so
-// a slower, lower push or a patch that read old progress cannot land after
-// a higher push.
+// TestConcurrentAdvancesNeverGoBack: a user's writes on one tracker take
+// turns, so a slower, lower push or a patch that read old progress cannot
+// land after a higher push, and of two binds to different entries only the
+// first reaches the tracker.
 func TestConcurrentAdvancesNeverGoBack(t *testing.T) {
 	e := newEnv(t)
 	if _, err := e.svc.Login(e.ctx, e.user, model.TrackerAniList, "", "al-token"); err != nil {
@@ -191,5 +192,21 @@ func TestConcurrentAdvancesNeverGoBack(t *testing.T) {
 	recs, _ := e.svc.WorkRecords(e.ctx, e.user, work.ID)
 	if len(recs) != 1 || recs[0].LastChapterRead != 15 {
 		t.Fatalf("records %+v", recs)
+	}
+
+	c, d := e.addManga(t, "/c"), e.addManga(t, "/d")
+	other, _, err := e.db.SaveWork(e.ctx, e.user, 0, 0, c, []model.MangaID{c, d})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bound sync.WaitGroup
+	for _, remote := range []int64{1002, 1003} {
+		bound.Go(func() { e.svc.BindWork(e.ctx, e.user, other.ID, model.TrackerAniList, remote, nil, 0) })
+	}
+	bound.Wait()
+	_, ok2 := e.al.Entry(1002)
+	_, ok3 := e.al.Entry(1003)
+	if ok2 == ok3 {
+		t.Fatalf("binds that reached the tracker: 1002 %v, 1003 %v", ok2, ok3)
 	}
 }
