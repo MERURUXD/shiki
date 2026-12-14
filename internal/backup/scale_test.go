@@ -82,6 +82,14 @@ func BenchmarkLibraryScale(b *testing.B) {
 					}
 				}
 			})
+			// Reading statistics sum the time of every imported session.
+			b.Run("stats", func(b *testing.B) {
+				for range b.N {
+					if s, err := db.Stats(ctx, u.ID, store.StatsQuery{Top: 10}); err != nil || len(s.TopManga) == 0 {
+						b.Fatalf("stats: %+v, %v", s.Library, err)
+					}
+				}
+			})
 			all := make([]model.Manga, n)
 			for i, e := range entries {
 				if all[i], err = db.Manga(ctx, e.MangaID); err != nil {

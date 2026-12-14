@@ -69,6 +69,25 @@ func TestChapterReadEventsUseIndex(t *testing.T) {
 	}
 }
 
+// TestReadingTimeUsesIndexes: summing a period's reading time reads the
+// events and the local sessions subtracted from imported ones from indexes
+// alone, without visiting each event's row, and an export still finds a
+// chapter's events through read_event_chapter rather than walking all of
+// the user's events in read_event_span for every chapter.
+func TestReadingTimeUsesIndexes(t *testing.T) {
+	db := openTest(t)
+	plan := queryPlan(t, db, `SELECT sum(duration_ms) FROM counted_read_event
+		WHERE user_id = ?1 AND read_at >= ?2 AND read_at < ?3`, 1, 0, 1<<62)
+	if !strings.Contains(plan, "COVERING INDEX read_event_span (user_id=? AND read_at>? AND read_at<?)") ||
+		strings.Contains(plan, "SEARCH local USING INDEX") {
+		t.Errorf("period sum visits event rows: %s", plan)
+	}
+	plan = queryPlan(t, db, exportStatesQuery, 1, 2)
+	if strings.Contains(plan, "read_event_span") || strings.Contains(plan, "USING INDEX read_event") {
+		t.Errorf("export reads a chapter's events through the wrong index: %s", plan)
+	}
+}
+
 // TestWALSizeLimit: the writer cuts a WAL that a long read let grow back to
 // walSizeLimit when it starts over, instead of keeping the peak on disk.
 func TestWALSizeLimit(t *testing.T) {
