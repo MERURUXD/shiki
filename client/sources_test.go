@@ -99,12 +99,7 @@ func pluginHandlerLogging(t *testing.T, tcp bool, dir string, log *slog.Logger) 
 		w.Header().Set("Content-Type", "text/plain") // the bytes decide
 		fmt.Fprint(w, "\x89PNG\r\n\x1a\n"+r.PathValue("f"))
 	})
-	cache, err := os.MkdirTemp("", "shiki-client-test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(cache) })
-	rt, err = plugin.NewRuntime(ctx, plugin.Config{CacheDir: cache, Transport: plugintest.Site(t, site), Log: log})
+	rt, err = plugin.NewRuntime(ctx, plugin.Config{CacheDir: pluginCache, Transport: plugintest.Site(t, site), Log: log})
 	if err != nil {
 		t.Fatal(err)
 	}
