@@ -90,7 +90,8 @@ const (
 //	9: source content ratings, including WorkMarks.SourceRatings
 //	10: AddRepoRequest.PublicKey is optional, Repo.Fingerprint,
 //	    CodeKeyChanged and PUT /repos/{id}/key
-const Level = 10
+//	11: atomic work library edits (POST /library/works)
+const Level = 11
 
 type ServerInfo struct {
 	Name    string `json:"name"`

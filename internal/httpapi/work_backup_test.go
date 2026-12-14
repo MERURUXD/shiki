@@ -69,6 +69,13 @@ func TestWorkBackupsRoundTrip(t *testing.T) {
 		{MangaID: int64(manga[0]), WorkID: readerWork.ID, Feature: "favorite", Value: "101"},
 		{MangaID: linkedOnly, WorkID: readerWork.ID, Feature: "later"},
 	}, nil)
+	var extra api.Category
+	e.want(201, "POST", "/api/v1/categories", reader, map[string]string{"name": "Extra"}, &extra)
+	e.want(204, "POST", "/api/v1/library/works", reader, api.WorkLibraryEdit{
+		Targets: []api.WorkLibraryTarget{{MangaID: linkedOnly, WorkID: readerWork.ID, Revision: readerWork.Revision}},
+		Action:  "change", Categories: []int64{extra.ID},
+	}, nil)
+	readerWork.Revision++
 	const previewPath = "/api/v1/backup/export/preview"
 	for _, tc := range []struct {
 		token  string
@@ -119,7 +126,7 @@ func TestWorkBackupsRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(portable.Manga) != 2 || len(portable.Categories) != 1 {
+	if len(portable.Manga) != 2 || len(portable.Categories) != 2 {
 		t.Fatalf("Mihon export = %+v", portable)
 	}
 	for key := range portable.Meta {
@@ -128,7 +135,7 @@ func TestWorkBackupsRoundTrip(t *testing.T) {
 		}
 	}
 	original, alternate := portable.Manga[0], portable.Manga[1]
-	if original.Source != input.Manga[0].Source || !original.Favorite || !slices.Equal(original.Categories, []int64{0}) ||
+	if original.Source != input.Manga[0].Source || !original.Favorite || !slices.Equal(original.Categories, []int64{0, 1}) ||
 		alternate.Source != input.Manga[1].Source || alternate.Favorite || !bytes.Equal(alternate.Unknown, tracking) ||
 		len(alternate.Chapters) != 1 || alternate.Chapters[0].LastPageRead != 3 ||
 		len(alternate.History) != 1 || alternate.History[0].LastRead != input.Manga[1].History[0].LastRead {
@@ -194,7 +201,7 @@ func TestWorkBackupsRoundTrip(t *testing.T) {
 		}
 	}
 	lib, err := fresh.Library(ctx, user.ID)
-	if err != nil || len(lib) != 1 || lib[0].MangaID != resolved[0] || len(lib[0].Categories) != 1 {
+	if err != nil || len(lib) != 1 || lib[0].MangaID != resolved[0] || len(lib[0].Categories) != 2 {
 		t.Fatalf("library after portable import = %+v, %v", lib, err)
 	}
 }

@@ -158,6 +158,9 @@ func (db *DB) SaveWork(ctx context.Context, uid model.UserID, id model.WorkID, r
 		if err != nil {
 			return err
 		}
+		if err := preserveWorkLibrary(ctx, tx, uid, current, work); err != nil {
+			return err
+		}
 		if err := saveLinkMarks(ctx, tx, uid, current, work, previous, meta); err != nil {
 			return err
 		}

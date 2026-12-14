@@ -70,3 +70,24 @@ type MergeWorks struct {
 	OtherID       int64 `json:"otherId"`
 	OtherRevision int64 `json:"otherRevision"`
 }
+
+// WorkLibraryTarget identifies one card by any member and its observed
+// grouping. Leave WorkID and Revision zero only for an ungrouped manga.
+type WorkLibraryTarget struct {
+	MangaID  int64 `json:"mangaId"`
+	WorkID   int64 `json:"workId,omitempty"`
+	Revision int64 `json:"revision,omitempty"`
+}
+
+// WorkLibraryEdit changes all targets atomically (API level 11).
+// "add" favorites the primary only if no member is in the library and
+// optionally adds Categories. "remove" drops all favorites in the work.
+// "set" replaces categories on favorited members. "change" adds Categories
+// and subtracts Remove on favorited members. An effective work edit advances
+// its revision. Refresh the work before submitting a different edit.
+type WorkLibraryEdit struct {
+	Targets    []WorkLibraryTarget `json:"targets"`
+	Action     string              `json:"action"`
+	Categories []int64             `json:"categories,omitempty"`
+	Remove     []int64             `json:"remove,omitempty"`
+}

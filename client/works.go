@@ -53,3 +53,7 @@ func (c *Client) MergeWorks(ctx context.Context, id int64, req api.MergeWorks) (
 func (c *Client) UndoWorkLink(ctx context.Context, id, revision int64) error {
 	return c.call(ctx, "POST", fmt.Sprintf("/api/v1/works/%d/undo-link?revision=%d", id, revision), body{}, nil)
 }
+
+func (c *Client) EditWorkLibrary(ctx context.Context, edit api.WorkLibraryEdit) error {
+	return c.call(ctx, "POST", "/api/v1/library/works", jsonBody(edit), nil)
+}

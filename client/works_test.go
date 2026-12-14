@@ -181,3 +181,73 @@ func TestWorkChangesArePrivate(t *testing.T) {
 		t.Fatalf("unexpected event from another user's work mutation: %+v", got)
 	}
 }
+
+func TestEditWorkLibraryAcrossTransports(t *testing.T) {
+	transports(t, func(t *testing.T, connect func() *client.Client, login func(*client.Client)) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c := connect()
+		if login != nil {
+			login(c)
+		}
+		if info := must[api.ServerInfo](t)(c.Info(ctx)); info.APILevel < 11 {
+			t.Fatalf("missing work library edits: %+v", info)
+		}
+		if job := waitJob(t, c, must[api.Job](t)(c.ImportBackup(ctx, fictionalBackup(t)))); job.State != api.JobSucceeded {
+			t.Fatalf("import: %+v", job)
+		}
+		lib := must[api.Library](t)(c.Library(ctx))
+		a, b := lib.Entries[0].Manga.ID, lib.Entries[1].Manga.ID
+		before := must[api.MangaDetail](t)(c.Manga(ctx, a))
+		cat := must[api.Category](t)(c.CreateCategory(ctx, "Extra"))
+		work := must[api.Work](t)(c.CreateWork(ctx, api.SaveWork{PrimaryMangaID: a, MangaIDs: []int64{a, b}}))
+		targets := []api.WorkLibraryTarget{{MangaID: b, WorkID: work.ID, Revision: work.Revision}}
+		events := must[<-chan api.Event](t)(c.Events(ctx))
+		edit := api.WorkLibraryEdit{Targets: targets, Action: "set", Categories: []int64{cat.ID}}
+		for range 2 {
+			if err := c.EditWorkLibrary(ctx, edit); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if ev := nextChange(t, events); ev.Type != api.EventLibrary || ev.Changed == nil || !slices.Equal(ev.Changed.MangaIDs, work.MangaIDs) {
+			t.Fatalf("wanted one invalidation covering both members, got %+v", ev)
+		}
+		edit.Action, edit.Categories = "remove", nil
+		if err := c.EditWorkLibrary(ctx, edit); !client.IsCode(err, api.CodeConflict) {
+			t.Fatalf("stale removal: %v", err)
+		}
+		after := must[api.Library](t)(c.Library(ctx))
+		if len(after.Entries) != 2 {
+			t.Fatalf("stale removal changed the library: %+v", after.Entries)
+		}
+		for i, entry := range after.Entries {
+			if !slices.Equal(entry.Categories, []int64{cat.ID}) || !entry.AddedAt.Equal(lib.Entries[i].AddedAt) {
+				t.Fatalf("source entry after set: %+v", entry)
+			}
+		}
+		if err := c.SetMeta(ctx, api.MetaEntry{MetaKey: api.MetaKey{Scope: "global", Key: "marker"}, Value: "1"}); err != nil {
+			t.Fatal(err)
+		}
+		if ev := nextChange(t, events); ev.Type != api.EventMeta {
+			t.Fatalf("retry or conflict emitted a change: %+v", ev)
+		}
+		targets[0].Revision++
+		if err := c.EditWorkLibrary(ctx, edit); err != nil {
+			t.Fatal(err)
+		}
+		if got := must[api.Library](t)(c.Library(ctx)); len(got.Entries) != 0 {
+			t.Fatalf("members left after removal: %+v", got.Entries)
+		}
+		if got := must[api.MangaDetail](t)(c.Manga(ctx, a)); !reflect.DeepEqual(before.Chapters, got.Chapters) {
+			t.Fatal("removal changed chapter data")
+		}
+		targets[0].Revision++
+		edit.Action, edit.Categories = "add", []int64{cat.ID}
+		if err := c.EditWorkLibrary(ctx, edit); err != nil {
+			t.Fatal(err)
+		}
+		if got := must[api.Library](t)(c.Library(ctx)); len(got.Entries) != 1 || got.Entries[0].Manga.ID != a || !slices.Equal(got.Entries[0].Categories, edit.Categories) {
+			t.Fatalf("expected only the primary favorite: %+v", got.Entries)
+		}
+	})
+}
