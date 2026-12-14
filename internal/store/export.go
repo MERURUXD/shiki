@@ -374,7 +374,7 @@ func exportStates(ctx context.Context, q querier, uid model.UserID, manga model.
 			nullif(max(coalesce(s.last_read_at, 0), coalesce((SELECT max(read_at) FROM read_event e
 				WHERE e.user_id = s.user_id AND e.chapter_id = s.chapter_id), 0)), 0),
 			s.updated_at, s.residue, s.history_residue,
-			(SELECT coalesce(sum(duration_ms), 0) FROM counted_read_event e WHERE e.user_id = s.user_id AND e.chapter_id = s.chapter_id)
+			(SELECT total(duration_ms) FROM counted_read_event e WHERE e.user_id = s.user_id AND e.chapter_id = s.chapter_id)
 		FROM chapter_state s JOIN chapter c ON c.id = s.chapter_id
 		WHERE s.user_id = ? AND c.manga_id = ?`, uid, manga)
 	if err != nil {
@@ -385,11 +385,12 @@ func exportStates(ctx context.Context, q querier, uid model.UserID, manga model.
 	for rows.Next() {
 		var s exportState
 		var readAt sql.NullInt64
-		var updated, dur int64
+		var updated int64
+		var dur float64
 		if err := rows.Scan(&s.ChapterID, &s.Read, &s.Bookmarked, &s.LastPage, &readAt, &updated, &s.residue, &s.historyResidue, &dur); err != nil {
 			return nil, err
 		}
-		s.LastReadAt, s.UpdatedAt, s.duration = fromNullMillis(readAt), fromMillis(updated), time.Duration(dur)*time.Millisecond
+		s.LastReadAt, s.UpdatedAt, s.duration = fromNullMillis(readAt), fromMillis(updated), millisDuration(dur)
 		out[s.ChapterID] = s
 	}
 	return out, rows.Err()
