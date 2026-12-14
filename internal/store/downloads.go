@@ -234,8 +234,7 @@ func (db *DB) DeleteDownloads(ctx context.Context, ids []model.ChapterID) (remov
 			return err
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT m.id,
-			(SELECT count(*) FROM chapter c JOIN download d ON d.chapter_id = c.id
-			 WHERE c.manga_id = m.id AND c.missing_since IS NULL AND d.state = 'done')
+			`+downloadedCount+`
 			FROM manga m WHERE m.id IN (SELECT value FROM json_each(?)) ORDER BY m.id`, string(list))
 		if err != nil {
 			return err

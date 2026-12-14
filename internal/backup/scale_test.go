@@ -189,6 +189,36 @@ func BenchmarkLibraryScale(b *testing.B) {
 						n, before>>10, held>>10, walSize()>>10)
 				}
 			})
+			// Listing a library whose chapters are partly downloaded: two
+			// chapters of each of up to a thousand manga.
+			var downloaded []model.ChapterID
+			for _, m := range all[:min(1000, n)] {
+				chs, _, err := db.ChaptersOf(ctx, u.ID, []model.MangaID{m.ID})
+				if err != nil {
+					b.Fatal(err)
+				}
+				for _, c := range chs[:2] {
+					downloaded = append(downloaded, c.ID)
+				}
+			}
+			if _, err := db.EnqueueDownloads(ctx, downloaded); err != nil {
+				b.Fatal(err)
+			}
+			for _, id := range downloaded {
+				if ok, err := db.StartDownload(ctx, id); err != nil || !ok {
+					b.Fatalf("start download: %v, %v", ok, err)
+				}
+				if ok, err := db.FinishDownload(ctx, id, strconv.Itoa(int(id)), 10, 1000); err != nil || !ok {
+					b.Fatalf("finish download: %v, %v", ok, err)
+				}
+			}
+			b.Run("list-downloaded", func(b *testing.B) {
+				for range b.N {
+					if _, err := db.LibraryItems(ctx, u.ID); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
 		})
 	}
 }
