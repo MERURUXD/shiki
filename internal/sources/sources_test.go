@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -415,6 +416,27 @@ func TestModuleTamperingIsRefused(t *testing.T) {
 	_, _, err := fresh.Browse(e.ctx, e.sourceID(t, "fiction"), sources.BrowseRequest{Listing: sources.Popular, Page: 1})
 	if !errors.Is(err, model.ErrUnavailable) {
 		t.Fatalf("tampered module: %v", err)
+	}
+}
+
+// TestMissingModuleKeepsPathOut: the API passes unavailable errors to
+// clients, so a module file that cannot be read must not name its path.
+func TestMissingModuleKeepsPathOut(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.m.InstallFile(e.ctx, plugintest.Fiction(t, nil)); err != nil {
+		t.Fatal(err)
+	}
+	mods, _ := filepath.Glob(filepath.Join(e.dir, "*.wasm"))
+	if len(mods) != 1 {
+		t.Fatalf("modules: %v", mods)
+	}
+	if err := os.Remove(mods[0]); err != nil {
+		t.Fatal(err)
+	}
+	fresh := e.manager(t) // a restart: nothing loaded yet
+	_, _, err := fresh.Browse(e.ctx, e.sourceID(t, "fiction"), sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+	if !errors.Is(err, model.ErrUnavailable) || strings.Contains(err.Error(), e.dir) || strings.Contains(err.Error(), filepath.Base(mods[0])) {
+		t.Fatalf("missing module: %v", err)
 	}
 }
 
