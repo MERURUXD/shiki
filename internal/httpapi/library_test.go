@@ -502,3 +502,48 @@ func TestWorkLibraryBatch(t *testing.T) {
 		t.Fatalf("expected a work and a singleton: %+v", lib.Entries)
 	}
 }
+
+// TestTimesPastJSONRange: stored times outside the years 0 to 9999 in UTC,
+// which JSON cannot write and an RFC 3339 offset can reach, come back
+// clamped to that range instead of failing the answers that carry them.
+func TestTimesPastJSONRange(t *testing.T) {
+	e := newEnv(t, nil)
+	session := e.setupAdmin()
+	tok, uid := session.AccessToken, model.UserID(session.User.ID)
+	ctx := context.Background()
+	mid, ch := e.seedManga("far", 2)
+	far := time.Date(9999, 12, 31, 23, 59, 59, 0, time.FixedZone("", -(23*3600+59*60)))
+	last := time.Date(9999, 12, 31, 23, 59, 59, 999e6, time.UTC)
+	early := time.Date(0, 1, 1, 0, 0, 0, 0, time.FixedZone("", 23*3600+59*60))
+	first := time.Date(0, 1, 1, 0, 0, 0, 0, time.UTC)
+	info := []model.ChapterInfo{
+		{URL: "/comic/far/1", Name: "1", Number: 1, SourceOrder: 0, UploadedAt: far},
+		{URL: "/comic/far/2", Name: "2", Number: 2, SourceOrder: 1, UploadedAt: early},
+	}
+	if _, err := e.db.SyncChapters(ctx, model.MangaID(mid), info); err != nil {
+		t.Fatal(err)
+	}
+	e.want(204, "PUT", fmt.Sprintf("/api/v1/library/%d", mid), tok, nil, nil)
+	if err := e.db.PatchChapterStates(ctx, uid, []model.ChapterID{model.ChapterID(ch[0])}, store.StatePatch{Read: ptr(true), ReadAt: far}); err != nil {
+		t.Fatal(err)
+	}
+
+	var lib api.Library
+	e.want(200, "GET", "/api/v1/library", tok, nil, &lib)
+	if len(lib.Entries) != 1 || lib.Entries[0].LastReadAt == nil || !lib.Entries[0].LastReadAt.Equal(last) ||
+		lib.Entries[0].LatestUploadedAt == nil || !lib.Entries[0].LatestUploadedAt.Equal(last) {
+		t.Fatalf("library = %+v", lib)
+	}
+	var d api.MangaDetail
+	e.want(200, "GET", fmt.Sprintf("/api/v1/manga/%d", mid), tok, nil, &d)
+	if len(d.Chapters) != 2 || d.Chapters[0].State.LastReadAt == nil || !d.Chapters[0].State.LastReadAt.Equal(last) ||
+		d.Chapters[0].UploadedAt == nil || !d.Chapters[0].UploadedAt.Equal(last) ||
+		d.Chapters[1].UploadedAt == nil || !d.Chapters[1].UploadedAt.Equal(first) {
+		t.Fatalf("manga = %+v", d)
+	}
+	var h api.HistoryPage
+	e.want(200, "GET", "/api/v1/history", tok, nil, &h)
+	if len(h.Entries) != 1 || h.Entries[0].Chapter.State.LastReadAt == nil || !h.Entries[0].Chapter.State.LastReadAt.Equal(last) {
+		t.Fatalf("history = %+v", h)
+	}
+}
