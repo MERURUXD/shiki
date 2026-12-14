@@ -34,7 +34,7 @@ type imageSite struct {
 	mu          sync.Mutex
 	hits        map[string]int
 	headers     map[string]http.Header
-	pages       int
+	pages       atomic.Int32
 	chapters    atomic.Int32 // listed as c1, c2, …
 	detail      atomic.Pointer[string]
 	emptyPages  atomic.Bool
@@ -92,7 +92,7 @@ func (s *imageSite) handler() http.Handler {
 			return
 		}
 		var urls []string
-		for i := range s.pages {
+		for i := range s.pages.Load() {
 			urls = append(urls, fmt.Sprintf(`"https://img.fiction.test/p%d.png?gen=%d"`, i, s.gen.Load()))
 		}
 		if s.comments.Load() {
@@ -163,7 +163,8 @@ func newImageEnv(t *testing.T, pages int, withCache bool) *imageEnv {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	site := &imageSite{hits: map[string]int{}, headers: map[string]http.Header{}, pages: pages, gate: make(chan struct{})}
+	site := &imageSite{hits: map[string]int{}, headers: map[string]http.Header{}, gate: make(chan struct{})}
+	site.pages.Store(int32(pages))
 	site.gen.Store(1)
 	site.chapters.Store(1)
 	rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: cacheDir, Transport: plugintest.Site(t, site.handler())})
