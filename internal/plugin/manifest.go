@@ -343,8 +343,11 @@ func (f Field) ValidValue(v string) bool {
 	case FieldGroup, FieldHeader, FieldSeparator:
 		return false
 	}
-	return len(v) <= 4096
+	return len(v) <= maxPrefValue
 }
+
+// maxPrefValue bounds a text or secret value.
+const maxPrefValue = 4096
 
 func cutLast(s, sep string) (before, after string, found bool) {
 	if i := strings.LastIndex(s, sep); i >= 0 {

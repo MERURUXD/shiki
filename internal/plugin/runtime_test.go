@@ -570,3 +570,19 @@ func (s *syncBuffer) String() string {
 	defer s.mu.Unlock()
 	return s.b.String()
 }
+
+// TestLogRedactsSecrets: a plugin logging a secret preference it was
+// handed, as it may when it logs a request or a site's reply, does not put
+// the secret in the server's log, as its crash output does not either.
+func TestLogRedactsSecrets(t *testing.T) {
+	var buf syncBuffer
+	rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), Log: slog.New(slog.NewJSONHandler(&buf, nil))})
+	p := load(t, rt, nil)
+	if _, err := p.Search(context.Background(), "fiction", map[string]string{"token": "tok-secret"},
+		plugin.SearchQuery{Query: "log:GET /list?auth=tok-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "GET /list?auth=***") || strings.Contains(buf.String(), "tok-secret") {
+		t.Fatalf("log = %s", buf.String())
+	}
+}

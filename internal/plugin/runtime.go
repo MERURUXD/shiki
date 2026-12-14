@@ -729,6 +729,8 @@ type stateKey struct{}
 type callState struct {
 	p   *Plugin
 	src *sourceState
+	// secrets are the call's secret values, masked in what it logs.
+	secrets []string
 }
 
 // do runs one call. Prefs travel inside the request and are never logged.
@@ -741,6 +743,7 @@ func (p *Plugin) do(ctx context.Context, c call, out any) error {
 		}
 		c.Prefs = effectivePrefs(st.src.info, c.Prefs)
 		secrets = c.secrets(st.src.info)
+		st.secrets = secrets
 		if c.Method == "login" {
 			st.src = st.src.withOwnCookies()
 		}
@@ -861,11 +864,15 @@ func (s *sourceState) do(ctx context.Context, r httpRequest) (*httpResponse, err
 
 func (r *Runtime) hostLog(ctx context.Context, mod api.Module, ptr, n uint32) {
 	st, _ := ctx.Value(stateKey{}).(*callState)
-	b, ok := mod.Memory().Read(ptr, min(n, maxLogLine))
+	// A secret cut at the line's end is masked whole first: secret values
+	// are at most maxPrefValue bytes.
+	b, ok := mod.Memory().Read(ptr, min(n, maxLogLine+maxPrefValue))
 	if st == nil || !ok {
 		return
 	}
-	attrs := []any{"plugin", st.p.man.ID, "text", string(b)}
+	text := redactSecrets(string(b), st.secrets)
+	text = text[:min(len(text), maxLogLine)]
+	attrs := []any{"plugin", st.p.man.ID, "text", text}
 	if st.src != nil {
 		attrs = append(attrs, "source", st.src.info.Key)
 	}
