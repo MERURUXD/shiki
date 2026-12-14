@@ -142,7 +142,9 @@ func (s *Service) BindWork(ctx context.Context, uid model.UserID, id model.WorkI
 	return s.savedWork(ctx, uid, id, tr)
 }
 
-// UpdateWork changes the work's binding and the tracker's entry with it.
+// UpdateWork changes the work's binding and the tracker's entry with it,
+// starting from the entry as the tracker has it now: another work or
+// client may have moved it since this work's records were saved.
 func (s *Service) UpdateWork(ctx context.Context, uid model.UserID, id model.WorkID, tracker model.TrackerID, remote int64, p Patch) (WorkRecord, error) {
 	release, err := s.turn(ctx, writeKey{uid, tracker})
 	if err != nil {
@@ -153,7 +155,7 @@ func (s *Service) UpdateWork(ctx context.Context, uid model.UserID, id model.Wor
 	if err != nil {
 		return WorkRecord{}, err
 	}
-	if tr, err = s.update(ctx, uid, t, tr, p); err != nil {
+	if tr, err = s.update(ctx, uid, t, tr, p, true); err != nil {
 		return WorkRecord{}, err
 	}
 	return s.savedWork(ctx, uid, id, tr)

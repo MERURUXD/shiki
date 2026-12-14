@@ -152,6 +152,39 @@ func TestWorkBinding(t *testing.T) {
 	}
 }
 
+// TestPatchKeepsProgressMadeElsewhere: two works bound to one entry; a
+// score edit on the second, whose records still say chapter 5, must not
+// send that back after the first pushed chapter 10.
+func TestPatchKeepsProgressMadeElsewhere(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.svc.Login(e.ctx, e.user, model.TrackerAniList, "", "al-token"); err != nil {
+		t.Fatal(err)
+	}
+	var works []model.WorkID
+	for _, urls := range [][2]string{{"/b", "/c"}, {"/d", "/e"}} {
+		a, b := e.addManga(t, urls[0]), e.addManga(t, urls[1])
+		w, _, err := e.db.SaveWork(e.ctx, e.user, 0, 0, a, []model.MangaID{a, b})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.svc.BindWork(e.ctx, e.user, w.ID, model.TrackerAniList, 1001, nil, 5); err != nil {
+			t.Fatal(err)
+		}
+		works = append(works, w.ID)
+	}
+	if _, err := e.svc.AdvanceWork(e.ctx, e.user, works[0], model.TrackerAniList, 1001, 10); err != nil {
+		t.Fatal(err)
+	}
+	seven := "7"
+	rec, err := e.svc.UpdateWork(e.ctx, e.user, works[1], model.TrackerAniList, 1001, tracking.Patch{Score: &seven})
+	if err != nil || rec.LastChapterRead != 10 || rec.Score != 70 {
+		t.Fatalf("patched %+v, %v", rec, err)
+	}
+	if entry, _ := e.al.Entry(1001); entry.Progress != 10 || entry.Score != 70 {
+		t.Fatalf("remote entry %+v", entry)
+	}
+}
+
 // TestConcurrentAdvancesNeverGoBack: a user's writes on one tracker take
 // turns, so a slower, lower push or a patch that read old progress cannot
 // land after a higher push, and of two binds to different entries only the

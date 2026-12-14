@@ -563,15 +563,26 @@ func (s *Service) Update(ctx context.Context, uid model.UserID, id model.TrackID
 	if err != nil {
 		return Record{}, err
 	}
-	if tr, err = s.update(ctx, uid, t, tr, p); err != nil {
+	if tr, err = s.update(ctx, uid, t, tr, p, false); err != nil {
 		return Record{}, err
 	}
 	return s.saved(ctx, uid, tr)
 }
 
-func (s *Service) update(ctx context.Context, uid model.UserID, t Tracker, tr model.Track, p Patch) (model.Track, error) {
+// update applies p to the binding tr and sends the whole entry. With fresh
+// it starts from the tracker's entry rather than tr: the tracker takes
+// every field, so a stale record would send old values back.
+func (s *Service) update(ctx context.Context, uid model.UserID, t Tracker, base model.Track, p Patch, fresh bool) (model.Track, error) {
 	info := t.Info()
+	var tr model.Track
 	err := s.call(ctx, uid, t, func(ss Session, l model.TrackerLogin) error {
+		tr = base
+		if fresh {
+			var err error
+			if tr, err = s.fetch(ctx, ss, t, base); err != nil {
+				return err
+			}
+		}
 		if p.Status != nil {
 			if !slices.ContainsFunc(info.Statuses, func(st Status) bool { return st.Value == *p.Status }) {
 				return fmt.Errorf("%w: no status %d on %s", model.ErrInvalid, *p.Status, info.Name)
