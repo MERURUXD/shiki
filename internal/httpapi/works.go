@@ -11,6 +11,7 @@ import (
 
 func (s *server) workRoutes(user route) {
 	user("GET /api/v1/library/works", s.libraryWorks)
+	user("POST /api/v1/library/works", s.editWorkLibrary)
 	user("GET /api/v1/works", s.workForManga)
 	user("POST /api/v1/works", s.createWork)
 	user("GET /api/v1/works/{id}", s.work)
@@ -226,6 +227,39 @@ func (s *server) undoWorkLink(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	s.changed(uid, nil, api.EventLibrary)
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *server) editWorkLibrary(w http.ResponseWriter, r *http.Request) error {
+	var req api.WorkLibraryEdit
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	if len(req.Targets) > maxBatch || len(req.Categories)+len(req.Remove) > maxBatch {
+		return badRequest("at most %d library targets and %d category IDs", maxBatch, maxBatch)
+	}
+	edit := store.WorkLibraryEdit{
+		Action:     req.Action,
+		Targets:    make([]store.WorkLibraryTarget, len(req.Targets)),
+		Categories: typed[model.CategoryID](req.Categories),
+		Remove:     typed[model.CategoryID](req.Remove),
+	}
+	for i, target := range req.Targets {
+		edit.Targets[i] = store.WorkLibraryTarget{
+			MangaID:  model.MangaID(target.MangaID),
+			WorkID:   model.WorkID(target.WorkID),
+			Revision: target.Revision,
+		}
+	}
+	uid := currentUser(r).ID
+	changed, err := s.DB.EditWorkLibrary(r.Context(), uid, edit)
+	if err != nil {
+		return err
+	}
+	if len(changed) != 0 {
+		s.changed(uid, changed, api.EventLibrary)
+	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }

@@ -9,6 +9,8 @@ import (
 
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/settings"
+	"github.com/MERURUXD/shiki/internal/store"
 )
 
 // seedManga adds a fictional manga with n chapters and returns its id and
@@ -421,4 +423,82 @@ func TestMeta(t *testing.T) {
 	e.want(400, "GET", "/api/v1/meta?scope=manga&target=x", reader, nil, nil)
 	e.want(400, "PUT", "/api/v1/meta", reader, api.MetaList{Entries: []api.MetaEntry{{MetaKey: api.MetaKey{Scope: "manga", Key: "k"}, Value: "v"}}}, nil)
 	e.want(400, "PUT", "/api/v1/meta", reader, api.MetaList{Entries: []api.MetaEntry{{MetaKey: api.MetaKey{Scope: "global", Target: 3, Key: "k"}, Value: "v"}}}, nil)
+}
+
+func TestWorkCategoryPolicies(t *testing.T) {
+	ctx := t.Context()
+	e := newEnv(t, nil)
+	session := e.setupAdmin()
+	token, uid := session.AccessToken, model.UserID(session.User.ID)
+	a, ac := e.seedManga("first", 1)
+	b, bc := e.seedManga("second", 1)
+	c, cc := e.seedManga("spare", 1)
+	for _, id := range []int64{a, b} {
+		e.want(204, "PUT", fmt.Sprintf("/api/v1/library/%d", id), token, nil, nil)
+	}
+	var work api.Work
+	e.want(200, "POST", "/api/v1/works", token, api.SaveWork{PrimaryMangaID: c, MangaIDs: []int64{a, b, c}}, &work)
+	var cat api.Category
+	e.want(201, "POST", "/api/v1/categories", token, map[string]string{"name": "Policy"}, &cat)
+	e.want(200, "PATCH", fmt.Sprintf("/api/v1/categories/%d", cat.ID), token,
+		api.CategoryPatch{IncludeInUpdate: ptr("include"), IncludeInDownload: ptr("exclude")}, nil)
+	user := settings.User{AutoDownload: true}
+	check := func(categorized bool) {
+		t.Helper()
+		items, err := e.db.LibraryItems(ctx, uid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cats, err := e.db.Categories(ctx, uid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		updates, _ := user.UpdateTargets(items, cats, nil)
+		for id, chapters := range map[int64][]int64{a: ac, b: bc, c: cc} {
+			mid := model.MangaID(id)
+			view, err := e.db.MangaView(ctx, uid, mid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := user.NewChapterDownloads(cats, view, store.SyncResult{New: typed[model.ChapterID](chapters)})
+			if slices.Contains(updates, mid) != (id != c && categorized) || (len(got) > 0) != (id != c && !categorized) {
+				t.Fatalf("manga %d, categorized=%v: updates %v, downloads %v", id, categorized, updates, got)
+			}
+		}
+	}
+	check(false)
+	e.want(204, "POST", "/api/v1/library/works", token, api.WorkLibraryEdit{
+		Targets: []api.WorkLibraryTarget{{MangaID: c, WorkID: work.ID, Revision: work.Revision}},
+		Action:  "set", Categories: []int64{cat.ID},
+	}, nil)
+	check(true)
+}
+
+func TestWorkLibraryBatch(t *testing.T) {
+	e := newEnv(t, nil)
+	token := e.setupAdmin().AccessToken
+	const path = "/api/v1/library/works"
+	a, _ := e.seedManga("a", 1)
+	b, _ := e.seedManga("b", 1)
+	c, _ := e.seedManga("c", 1)
+	var work api.Work
+	e.want(200, "POST", "/api/v1/works", token, api.SaveWork{PrimaryMangaID: a, MangaIDs: []int64{a, b}}, &work)
+	e.want(204, "POST", path, token, api.WorkLibraryEdit{Action: "remove"}, nil)
+	e.want(400, "POST", path, token, api.WorkLibraryEdit{Action: "unknown"}, nil)
+	e.want(400, "POST", path, token, api.WorkLibraryEdit{Action: "set", Categories: make([]int64, api.MaxBatch+1)}, nil)
+	e.want(400, "POST", path, token, api.WorkLibraryEdit{Action: "add", Targets: slices.Repeat([]api.WorkLibraryTarget{{MangaID: c}}, api.MaxBatch+1)}, nil)
+
+	edit := api.WorkLibraryEdit{Action: "add", Targets: []api.WorkLibraryTarget{{MangaID: c}, {MangaID: b}}}
+	e.want(409, "POST", path, token, edit, nil)
+	var lib api.WorkLibrary
+	e.want(200, "GET", path, token, nil, &lib)
+	if len(lib.Entries) != 0 {
+		t.Fatalf("grouping conflict left partial library: %+v", lib.Entries)
+	}
+	edit.Targets[1] = api.WorkLibraryTarget{MangaID: b, WorkID: work.ID, Revision: work.Revision}
+	e.want(204, "POST", path, token, edit, nil)
+	e.want(200, "GET", path, token, nil, &lib)
+	if len(lib.Entries) != 2 {
+		t.Fatalf("expected a work and a singleton: %+v", lib.Entries)
+	}
 }
