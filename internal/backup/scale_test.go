@@ -126,6 +126,14 @@ func BenchmarkLibraryScale(b *testing.B) {
 					}
 				}
 			})
+			// One page of history, one entry per manga.
+			b.Run("history-page", func(b *testing.B) {
+				for range b.N {
+					if es, _, err := db.History(ctx, u.ID, store.HistoryQuery{Limit: 50}); err != nil || len(es) != 50 {
+						b.Fatalf("history: %d, %v", len(es), err)
+					}
+				}
+			})
 			// A site moves one chapter of every running manga to a new URL;
 			// the read ones carry state over, which checks every table that
 			// can reference the old chapter.
