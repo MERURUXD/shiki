@@ -50,8 +50,11 @@ type DownloadProgress struct {
 
 // downloads is the download side of the manager.
 type downloads struct {
-	dir  string
-	wake chan struct{}
+	dir string
+	// syncDir makes a file renamed into dir durable before its download is
+	// marked done.
+	syncDir func(string) error
+	wake    chan struct{}
 	// atOnce is how many chapters download at once, never two of one
 	// source: the queue is the only throttle on image requests.
 	atOnce atomic.Int64
@@ -714,6 +717,13 @@ func (m *Manager) writeChapter(ctx context.Context, id model.ChapterID) (file st
 	file = fmt.Sprintf("%d-%s.cbz", id, hex.EncodeToString(r[:]))
 	if err = os.Rename(tmp.Name(), filepath.Join(m.dl.dir, file)); err != nil {
 		return "", 0, 0, err
+	}
+	// The row is marked done next, so the file's name must be durable
+	// first: a power loss would otherwise leave a done row whose file is
+	// gone, and the next start would forget the download. A directory
+	// that cannot be synced is no worse off than before.
+	if err := m.dl.syncDir(m.dl.dir); err != nil {
+		m.log.Warn("syncing the downloads directory failed", "chapter", id, "err", err)
 	}
 	return file, n, info.Size(), nil
 }

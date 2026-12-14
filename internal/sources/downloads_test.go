@@ -722,3 +722,33 @@ func TestQueueingNewChaptersLeavesTheSourceFree(t *testing.T) {
 		t.Fatal("the next refresh waited for new chapters to be queued")
 	}
 }
+
+// TestDownloadSyncsItsFileBeforeDone: the downloads directory is synced
+// once the chapter's file has its name and before the row says done, so
+// a power loss cannot leave a done row whose file is gone.
+func TestDownloadSyncsItsFileBeforeDone(t *testing.T) {
+	e := newImageEnv(t, 2, false)
+	var mu sync.Mutex
+	var synced []string
+	sources.SetDownloadDirSync(e.m, func(dir string) error {
+		// On the download's goroutine: no t.Fatal here.
+		d, err := e.db.Download(e.ctx, e.chapter)
+		var names []string
+		entries, rerr := os.ReadDir(dir)
+		for _, f := range entries {
+			names = append(names, f.Name())
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		synced = append(synced, fmt.Sprintf("%s %s %v %v %v", dir, d.State, names, err, rerr))
+		return nil
+	})
+	e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter})
+	d := e.waitState(t, store.DownloadDone)
+	mu.Lock()
+	defer mu.Unlock()
+	want := fmt.Sprintf("%s %s %v <nil> <nil>", e.cfg.Downloads, store.DownloadDownloading, []string{d.File})
+	if !slices.Equal(synced, []string{want}) {
+		t.Fatalf("synced %q, want %q", synced, want)
+	}
+}

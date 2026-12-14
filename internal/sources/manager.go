@@ -139,7 +139,7 @@ func New(cfg Config) (*Manager, error) {
 	m := &Manager{cfg: cfg, log: cfg.Log, loaded: map[string]*plugin.Plugin{},
 		ctx: ctx, cancel: cancel, cache: cfg.Images, images: cfg.Runtime.ImageClient(),
 		lists: map[model.ChapterID]pageList{}, prefHash: map[model.SourceID]string{}, prefGen: map[model.SourceID]uint64{}, prefetchSlots: make(chan struct{}, 4), updating: map[model.SourceID]chan struct{}{},
-		dl: downloads{dir: cfg.Downloads, wake: make(chan struct{}, 1), unremoved: map[string]int64{},
+		dl: downloads{dir: cfg.Downloads, syncDir: fsutil.SyncDir, wake: make(chan struct{}, 1), unremoved: map[string]int64{},
 			running: map[model.ChapterID]context.CancelFunc{}, progress: map[model.ChapterID][2]int{}}}
 	m.fetches.Go, m.listFlight.Go = m.background, m.background
 	m.fetches.Context, m.listFlight.Context = ctx, ctx
