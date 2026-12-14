@@ -187,3 +187,25 @@ func TestFakeIP(t *testing.T) {
 	g.fakeIP.Store(false)
 	check(false)
 }
+
+// TestLimiterCancelReturnsSlot: a request that gives up while waiting for
+// its turn gives the turn back, so the next request is spaced from the
+// last one that went out, not from the one that never did.
+func TestLimiterCancelReturnsSlot(t *testing.T) {
+	l := newLimiter(1) // one per second
+	if err := l.wait(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := l.wait(ctx); err == nil {
+		t.Fatal("wait outlived its context")
+	}
+	if err := l.wait(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 1500*time.Millisecond {
+		t.Fatalf("next request waited %v after a cancelled one; want about 1s", d)
+	}
+}
