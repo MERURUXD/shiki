@@ -784,7 +784,8 @@ func (m *Manager) downloadedPage(d store.Download, index int) (*images.Image, er
 		return nil, err
 	}
 	defer rc.Close()
-	data, err := io.ReadAll(io.LimitReader(rc, maxImage+1))
+	// Reading on to EOF has the archive check the size and checksum.
+	data, err := readImage(rc, int64(min(files[index].UncompressedSize64, maxImage+1)))
 	if err != nil {
 		return nil, err
 	}

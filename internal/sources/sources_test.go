@@ -176,7 +176,7 @@ func (e *env) manager(t *testing.T) *sources.Manager {
 	return m
 }
 
-func (e *env) sourceID(t *testing.T, key string) model.SourceID {
+func (e *env) sourceID(t testing.TB, key string) model.SourceID {
 	t.Helper()
 	all, err := e.db.Sources(e.ctx)
 	if err != nil {
