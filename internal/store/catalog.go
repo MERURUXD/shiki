@@ -506,11 +506,11 @@ func listChapters(ctx context.Context, q querier, manga model.MangaID, includeMi
 	defer rows.Close()
 	var out []model.Chapter
 	for rows.Next() {
-		var c model.Chapter
-		if err := scanChapter(rows, &c); err != nil {
+		// Scanning into the slice keeps each row from escaping on its own.
+		out = append(out, model.Chapter{})
+		if err := scanChapter(rows, &out[len(out)-1]); err != nil {
 			return nil, err
 		}
-		out = append(out, c)
 	}
 	return out, rows.Err()
 }
