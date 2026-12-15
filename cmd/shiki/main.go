@@ -49,12 +49,15 @@ func restore(args []string) error {
 	if fs.NArg() != 1 {
 		return errors.New("usage: shiki restore -data DIR ARCHIVE")
 	}
-	aside, err := snapshot.Restore(context.Background(), fs.Arg(0), *dataDir)
-	if err != nil {
-		return err
-	}
+	// An interrupt stops the unpacking and removes what it unpacked.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	aside, err := snapshot.Restore(ctx, fs.Arg(0), *dataDir)
 	if aside != "" {
 		slog.Info("previous data directory kept, with its backups", "path", aside)
+	}
+	if err != nil {
+		return err
 	}
 	slog.Info("server backup restored; downloads and the image cache start empty", "data", *dataDir)
 	return nil

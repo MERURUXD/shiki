@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 )
 
 // queryPlan returns the details of SQLite's plan for q.
@@ -37,6 +38,23 @@ func TestChapterReferencesUseIndexes(t *testing.T) {
 	for _, table := range []string{"chapter_state", "read_event", "user_meta", "download"} {
 		if !strings.Contains(plan, "SEARCH "+table+" ") {
 			t.Errorf("%s is not searched by index: %s", table, plan)
+		}
+	}
+}
+
+// TestDownloadedCountWalksChapters: a manga's finished downloads are counted
+// from its chapters. Driven by download_queue instead, a library listing
+// visits every finished download of the server for each manga, which took
+// seconds once a few thousand chapters were downloaded.
+func TestDownloadedCountWalksChapters(t *testing.T) {
+	db := openTest(t)
+	for name, q := range map[string]string{
+		"summary":   summaryQuery(``, `manga m`) + ` WHERE m.id = 1`,
+		"downloads": `SELECT ` + downloadedCount + ` FROM manga m WHERE m.id = 1`,
+	} {
+		plan := queryPlan(t, db, q, 1)
+		if strings.Contains(plan, "download_queue") || !strings.Contains(plan, "SEARCH d USING INTEGER PRIMARY KEY") {
+			t.Errorf("%s: downloads are not looked up by chapter: %s", name, plan)
 		}
 	}
 }
@@ -76,5 +94,25 @@ func TestWALSizeLimit(t *testing.T) {
 	var limit int64
 	if err := db.w.QueryRowContext(context.Background(), `PRAGMA journal_size_limit`).Scan(&limit); err != nil || limit != walSizeLimit {
 		t.Fatalf("journal_size_limit = %d, %v", limit, err)
+	}
+}
+
+// TestHistoryWalksIndex: a history page reads the user's history newest
+// first by index and stops when the page is full, instead of sorting all of
+// it. Picking each manga's last read chapter before sorting took half a
+// second per page in a library of a few thousand manga.
+func TestHistoryWalksIndex(t *testing.T) {
+	db := openTest(t)
+	after := HistoryCursor{ReadAt: time.UnixMilli(1700000000000), Chapter: 3}
+	for _, hq := range []HistoryQuery{
+		{Limit: 50}, {Limit: 50, After: after},
+		{Limit: 50, PerChapter: true}, {Limit: 50, PerChapter: true, After: after},
+		{Limit: 50, PerChapter: true, Work: 2, After: after},
+	} {
+		q, args := historyQuery(1, hq)
+		plan := queryPlan(t, db, q, args...)
+		if !strings.HasPrefix(plan, "SEARCH h USING INDEX chapter_state_history ") || strings.Contains(plan, "TEMP B-TREE") {
+			t.Errorf("%+v: history is not read in index order: %s", hq, plan)
+		}
 	}
 }

@@ -329,6 +329,8 @@ func TestCompileTimeout(t *testing.T) {
 	if _, err := other.Search(context.Background(), "fiction", nil, plugin.SearchQuery{}); err != nil {
 		t.Fatalf("another plugin: %v", err)
 	}
+	// The held compiles ignore Close stopping them; it gives up on them.
+	defer plugin.SetCloseWait(10 * time.Millisecond)()
 	if err := rt.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -621,4 +623,43 @@ func (s *syncBuffer) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.b.String()
+}
+
+// TestCloseStopsCompiles: closing the runtime while a module compiles
+// stops the compile and waits for it, so that wazero no longer writes to
+// the compilation cache once Close returns and its owner lets go of the
+// directory.
+func TestCloseStopsCompiles(t *testing.T) {
+	wasm := plugintest.Fiction(t, map[string]string{"version": "3.0.0"})
+	rt, err := plugin.NewRuntime(context.Background(), plugin.Config{CacheDir: t.TempDir(), Transport: fictionSite(t, nil)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, finished := make(chan struct{}, 1), make(chan error, 1)
+	restore := plugin.WatchCompiles(started, finished)
+	defer restore()
+	loaded := make(chan error, 1)
+	go func() {
+		_, err := rt.Load(context.Background(), wasm)
+		loaded <- err
+	}()
+	<-started
+	start := time.Now()
+	if err := rt.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-finished:
+		if err == nil {
+			t.Log("the compile finished before Close stopped it")
+		}
+	default:
+		t.Fatal("Close returned while the module was still compiling")
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("Close took %v", d)
+	}
+	if err := <-loaded; !errors.Is(err, plugin.ErrClosed) {
+		t.Fatalf("load cut short by Close = %v, want ErrClosed", err)
+	}
 }

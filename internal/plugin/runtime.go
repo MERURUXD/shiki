@@ -76,6 +76,12 @@ var compileModule = func(ctx context.Context, rt wazero.Runtime, wasm []byte) (w
 	return rt.CompileModule(ctx, wasm)
 }
 
+// closeWait bounds how long Close waits for compiles it stopped to return.
+// wazero stops a compile between functions, within milliseconds, but not
+// while it decodes and validates a module or compiles one function, which
+// a crafted module can stretch out. Tests change it.
+var closeWait = 5 * time.Second
+
 // maxManifestReply caps a plugin's manifest, icon included. The manifest
 // is stored and parsed again whenever sources are listed, so it is held
 // far below other replies. Tests lower it.
@@ -120,6 +126,11 @@ type Runtime struct {
 	// freeing to the last of them, setting freeLater.
 	compiling int
 	freeLater bool
+	// freed is closed once a runtime left to the last compile is freed.
+	freed chan struct{}
+	// compiles is the parent of every compile's context; Close cancels it.
+	compiles     context.Context
+	stopCompiles context.CancelFunc
 	// compileSlots bounds the compiles running at once, including those
 	// still running after their callers gave up.
 	compileSlots chan struct{}
@@ -147,7 +158,9 @@ func NewRuntime(ctx context.Context, cfg Config) (*Runtime, error) {
 		cfg.MemoryLimit = 256 << 20
 	}
 	r := &Runtime{cfg: cfg, log: cfg.Log, transport: cfg.Transport, plugins: map[*Plugin]struct{}{},
-		compileSlots: make(chan struct{}, maxCompiles), stop: make(chan struct{}), done: make(chan struct{})}
+		compileSlots: make(chan struct{}, maxCompiles), stop: make(chan struct{}), done: make(chan struct{}),
+		freed: make(chan struct{})}
+	r.compiles, r.stopCompiles = context.WithCancel(context.Background())
 	if r.transport == nil {
 		r.transport = r.guard.newTransport(cfg.Proxy)
 	}
@@ -164,6 +177,7 @@ func NewRuntime(ctx context.Context, cfg Config) (*Runtime, error) {
 	}
 	r.rt = wazero.NewRuntimeWithConfig(ctx, rc)
 	if _, err := wasi_snapshot_preview1.Instantiate(ctx, r.rt); err != nil {
+		r.stopCompiles()
 		return nil, errors.Join(err, r.rt.Close(ctx))
 	}
 	_, err := r.rt.NewHostModuleBuilder("shiki").
@@ -171,13 +185,17 @@ func NewRuntime(ctx context.Context, cfg Config) (*Runtime, error) {
 		NewFunctionBuilder().WithFunc(r.hostLog).Export("log").
 		Instantiate(ctx)
 	if err != nil {
+		r.stopCompiles()
 		return nil, errors.Join(err, r.rt.Close(ctx))
 	}
 	go r.reaper()
 	return r, nil
 }
 
-// Close stops every plugin and frees the runtime.
+// Close stops every plugin and frees the runtime. Compiles in progress are
+// stopped and waited for, up to closeWait or until ctx ends, so that
+// wazero is done with Config.CacheDir when Close returns; one that runs
+// on past that frees the runtime when it ends.
 func (r *Runtime) Close(ctx context.Context) error {
 	r.mu.Lock()
 	if r.closed {
@@ -195,14 +213,23 @@ func (r *Runtime) Close(ctx context.Context) error {
 	for _, p := range ps {
 		p.Close()
 	}
+	r.stopCompiles()
 	r.mu.Lock()
 	later := r.compiling > 0
 	r.freeLater = later
 	r.mu.Unlock()
-	if later {
-		return nil
+	if !later {
+		return r.free(ctx)
 	}
-	return r.free(ctx)
+	t := time.NewTimer(closeWait)
+	defer t.Stop()
+	select {
+	case <-r.freed:
+	case <-t.C:
+		r.log.Warn("a plugin module is still compiling; the runtime is freed when it ends")
+	case <-ctx.Done():
+	}
+	return nil
 }
 
 func (r *Runtime) free(ctx context.Context) error {
@@ -261,6 +288,7 @@ func (r *Runtime) endCompile() {
 		if err := r.free(context.Background()); err != nil {
 			r.log.Warn("closing the plugin runtime failed", "err", err)
 		}
+		close(r.freed)
 	}
 }
 
@@ -388,8 +416,8 @@ type Plugin struct {
 }
 
 // compileCall is one compile of a plugin's module, shared by every caller
-// that needs it. Callers stop waiting at its deadline even when wazero
-// does not.
+// that needs it. Callers stop waiting at its deadline, or once the
+// runtime closes, even when wazero does not.
 type compileCall struct {
 	deadline <-chan struct{}
 	done     chan struct{}
@@ -553,6 +581,9 @@ func (p *Plugin) take(ctx context.Context) (*instance, error) {
 				}
 				continue
 			default:
+				if p.rt.compiles.Err() != nil {
+					return nil, ErrClosed
+				}
 				return nil, fmt.Errorf("plugin: compile: %w", context.DeadlineExceeded)
 			}
 		case <-ctx.Done():
@@ -566,7 +597,7 @@ func (p *Plugin) take(ctx context.Context) (*instance, error) {
 // others; a result that arrives after the plugin closed is freed. The
 // caller holds a slot from admitCompile, which the compile gives back.
 func (p *Plugin) compile(deadline time.Time) *compileCall {
-	cctx, cancel := context.WithDeadline(context.Background(), deadline)
+	cctx, cancel := context.WithDeadline(p.rt.compiles, deadline)
 	call := &compileCall{deadline: cctx.Done(), done: make(chan struct{})}
 	p.compiling = call
 	go func() {
@@ -581,6 +612,8 @@ func (p *Plugin) compile(deadline time.Time) *compileCall {
 			if err = checkExports(c); err != nil {
 				_ = c.Close(context.Background())
 			}
+		} else if p.rt.compiles.Err() != nil {
+			err = ErrClosed
 		} else {
 			err = fmt.Errorf("plugin: compile: %w", err)
 		}

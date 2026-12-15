@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -58,3 +61,85 @@ type brokenContent struct{}
 
 func (brokenContent) Read([]byte) (int, error)       { return 0, errors.New("broken") }
 func (brokenContent) Seek(int64, int) (int64, error) { return 0, errors.New("broken") }
+
+// TestWriteJSONEncodeFailure: a value JSON cannot write, here a time past
+// the year 9999, is a logged 500 rather than a 200 with an empty body,
+// even when the handler does not pass writeJSON's error on.
+func TestWriteJSONEncodeFailure(t *testing.T) {
+	far := struct{ At time.Time }{time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}
+	var logs bytes.Buffer
+	s := &server{log: slog.New(slog.NewTextHandler(&logs, nil))}
+	for name, fn := range map[string]func(http.ResponseWriter, *http.Request) error{
+		"returned": func(w http.ResponseWriter, _ *http.Request) error { return writeJSON(w, http.StatusOK, far) },
+		"ignored": func(w http.ResponseWriter, _ *http.Request) error {
+			writeJSON(w, http.StatusOK, far)
+			return nil
+		},
+	} {
+		logs.Reset()
+		w := httptest.NewRecorder()
+		s.handle(fn)(w, httptest.NewRequest("GET", "/x", nil))
+		var e api.Error
+		if w.Code != http.StatusInternalServerError || json.Unmarshal(w.Body.Bytes(), &e) != nil || e.Code != api.CodeInternal {
+			t.Errorf("%s: %d %q", name, w.Code, w.Body.String())
+		}
+		if name == "returned" && !strings.Contains(logs.String(), "year outside of range") {
+			t.Errorf("%s: not logged: %q", name, logs.String())
+		}
+	}
+	w := httptest.NewRecorder()
+	if err := writeJSON(w, http.StatusCreated, struct{ A int }{1}); err != nil || w.Code != http.StatusCreated ||
+		w.Body.String() != "{\"A\":1}\n" || w.Header().Get("Content-Type") != "application/json" {
+		t.Errorf("ok: %v %d %q", err, w.Code, w.Body.String())
+	}
+}
+
+// BenchmarkWriteJSON writes small and library-sized answers.
+//
+//	go test ./internal/httpapi -run '^$' -bench WriteJSON -benchmem -count 6
+func BenchmarkWriteJSON(b *testing.B) {
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	library := func(n int) api.Library {
+		lib := api.Library{Categories: []api.Category{{ID: 1, Name: "Reading"}, {ID: 2, Name: "Later", Sort: 1}}}
+		for i := range n {
+			id := int64(i + 1)
+			lib.Entries = append(lib.Entries, api.LibraryEntry{
+				MangaSummary: api.MangaSummary{
+					Manga: api.Manga{ID: id, SourceID: 7, URL: fmt.Sprintf("/comic/%d", i), Title: fmt.Sprintf("Manga title %d", i),
+						Author: "Author", Artist: "Artist", Description: strings.Repeat("A description of the manga. ", 8),
+						Genres: []string{"Action", "Comedy", "Drama"}, Status: 1, ThumbnailURL: fmt.Sprintf("https://example.com/cover/%d.jpg", i),
+						Cover: fmt.Sprintf("/api/v1/manga/%d/cover?v=abcdef", id), Initialized: true},
+					InLibrary: true, ChapterCount: 100, UnreadCount: 50, LastReadAt: &at,
+					LastReadChapter:  &api.ChapterRef{ID: id * 100, Name: "Chapter 50", Number: 50},
+					LatestFetchedAt:  &at,
+					LatestUploadedAt: &at,
+				},
+				AddedAt:    at,
+				Categories: []int64{1},
+			})
+		}
+		return lib
+	}
+	for _, tc := range []struct {
+		name string
+		v    any
+	}{
+		{"small", api.Error{Code: api.CodeNotFound, Message: "not found"}},
+		{"library-500", library(500)},
+		{"library-3000", library(3000)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			w := discardResponse{http.Header{}}
+			b.ReportAllocs()
+			for b.Loop() {
+				writeJSON(w, http.StatusOK, tc.v)
+			}
+		})
+	}
+}
+
+type discardResponse struct{ h http.Header }
+
+func (d discardResponse) Header() http.Header         { return d.h }
+func (d discardResponse) Write(b []byte) (int, error) { return len(b), nil }
+func (d discardResponse) WriteHeader(int)             {}

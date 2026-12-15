@@ -80,9 +80,9 @@ func fromEntry(e mihon.Tracking) model.Track {
 		Title:           e.Title,
 		URL:             e.URL,
 		Status:          int(e.Status),
-		LastChapterRead: float64(e.LastChapterRead),
+		LastChapterRead: finite(e.LastChapterRead, 0),
 		TotalChapters:   int(e.TotalChapters),
-		Score:           float64(e.Score),
+		Score:           finite(e.Score, 0),
 		StartedAt:       dayOf(e.StartedAt),
 		FinishedAt:      dayOf(e.FinishedAt),
 		Private:         e.Private,
@@ -130,7 +130,7 @@ func sameTrack(a, b model.Track) bool {
 // dayOf is the calendar day of a Mihon reading time, which Mihon takes at
 // the device's midnight.
 func dayOf(ms int64) time.Time {
-	if ms <= 0 {
+	if ms <= 0 || ms >= maxMillis {
 		return time.Time{}
 	}
 	return tracking.Day(time.UnixMilli(ms))

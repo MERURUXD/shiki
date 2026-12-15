@@ -69,12 +69,11 @@ func (s *server) info(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, api.ServerInfo{
+	return writeJSON(w, http.StatusOK, api.ServerInfo{
 		Name: "Shiki", Version: s.Version, APILevel: api.Level, InstanceID: s.InstanceID,
 		AuthRequired:  s.LocalUser == nil,
 		SetupRequired: s.LocalUser == nil && len(users) == 0,
 	})
-	return nil
 }
 
 // setup creates the first admin. It needs the setup token the server wrote
@@ -179,8 +178,7 @@ func (s *server) startSession(w http.ResponseWriter, r *http.Request, u model.Us
 	if err := s.DB.CreateSession(r.Context(), u.ID, hash, session, pair); err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, api.Session{AccessToken: access, RefreshToken: refresh, ExpiresIn: int(s.AccessTTL.Seconds()), User: toAPIUser(u)})
-	return nil
+	return writeJSON(w, http.StatusOK, api.Session{AccessToken: access, RefreshToken: refresh, ExpiresIn: int(s.AccessTTL.Seconds()), User: toAPIUser(u)})
 }
 
 func (s *server) refresh(w http.ResponseWriter, r *http.Request) error {
@@ -196,8 +194,7 @@ func (s *server) refresh(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, api.Session{AccessToken: access, RefreshToken: refresh, ExpiresIn: int(s.AccessTTL.Seconds()), User: toAPIUser(u)})
-	return nil
+	return writeJSON(w, http.StatusOK, api.Session{AccessToken: access, RefreshToken: refresh, ExpiresIn: int(s.AccessTTL.Seconds()), User: toAPIUser(u)})
 }
 
 func (s *server) logout(w http.ResponseWriter, r *http.Request) error {
@@ -215,8 +212,7 @@ func (s *server) logout(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *server) me(w http.ResponseWriter, r *http.Request) error {
-	writeJSON(w, http.StatusOK, toAPIUser(currentUser(r)))
-	return nil
+	return writeJSON(w, http.StatusOK, toAPIUser(currentUser(r)))
 }
 
 // setOwnPassword asks for the current password so a leaked access token
@@ -289,8 +285,7 @@ func (s *server) listUsers(w http.ResponseWriter, r *http.Request) error {
 	for i, u := range users {
 		out[i] = toAPIUser(u)
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 func (s *server) createUser(w http.ResponseWriter, r *http.Request) error {
@@ -309,8 +304,7 @@ func (s *server) createUser(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusCreated, toAPIUser(u))
-	return nil
+	return writeJSON(w, http.StatusCreated, toAPIUser(u))
 }
 
 func (s *server) deleteUser(w http.ResponseWriter, r *http.Request) error {

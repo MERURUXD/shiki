@@ -34,7 +34,7 @@ type imageSite struct {
 	mu          sync.Mutex
 	hits        map[string]int
 	headers     map[string]http.Header
-	pages       int
+	pages       atomic.Int32
 	chapters    atomic.Int32 // listed as c1, c2, …
 	detail      atomic.Pointer[string]
 	emptyPages  atomic.Bool
@@ -53,6 +53,8 @@ type imageSite struct {
 	gated   atomic.Bool
 	gate    chan struct{}
 	dropped atomic.Int32
+	// pageSize pads pages to that many bytes, for benchmarks.
+	pageSize int
 }
 
 func (s *imageSite) handler() http.Handler {
@@ -92,7 +94,7 @@ func (s *imageSite) handler() http.Handler {
 			return
 		}
 		var urls []string
-		for i := range s.pages {
+		for i := range s.pages.Load() {
 			urls = append(urls, fmt.Sprintf(`"https://img.fiction.test/p%d.png?gen=%d"`, i, s.gen.Load()))
 		}
 		if s.comments.Load() {
@@ -123,6 +125,11 @@ func (s *imageSite) handler() http.Handler {
 		case s.imageType.Load() != nil:
 			w.Header().Set("Content-Type", *s.imageType.Load())
 			w.Write([]byte{0xff, 0x00, 0x42})
+		case s.pageSize > 0:
+			b := png(f)
+			b = append(b, make([]byte, max(0, s.pageSize-len(b)))...)
+			w.Header().Set("Content-Length", fmt.Sprint(len(b)))
+			w.Write(b)
 		default:
 			w.Write(png(f))
 		}
@@ -154,7 +161,7 @@ type imageEnv struct {
 // newImageEnv installs the fiction plugin against imageSite and refreshes
 // one manga with one chapter of the given pages. withCache false leaves
 // the manager without a cache, which also turns prefetch off.
-func newImageEnv(t *testing.T, pages int, withCache bool) *imageEnv {
+func newImageEnv(t testing.TB, pages int, withCache bool) *imageEnv {
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -163,7 +170,8 @@ func newImageEnv(t *testing.T, pages int, withCache bool) *imageEnv {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	site := &imageSite{hits: map[string]int{}, headers: map[string]http.Header{}, pages: pages, gate: make(chan struct{})}
+	site := &imageSite{hits: map[string]int{}, headers: map[string]http.Header{}, gate: make(chan struct{})}
+	site.pages.Store(int32(pages))
 	site.gen.Store(1)
 	site.chapters.Store(1)
 	rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: cacheDir, Transport: plugintest.Site(t, site.handler())})

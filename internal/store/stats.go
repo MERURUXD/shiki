@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/bits"
 	"slices"
 	"strings"
@@ -129,7 +130,7 @@ func readingStats(ctx context.Context, tx *sql.Tx, uid model.UserID, q StatsQuer
 		return days[d]
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT date((read_at + ?4) / 1000.0, 'unixepoch') AS day,
-		sum(duration_ms), count(*), count(*) FILTER (WHERE imported = 0)
+		total(duration_ms), count(*), count(*) FILTER (WHERE imported = 0)
 		FROM counted_read_event WHERE user_id = ?1 AND read_at >= ?2 AND read_at < ?3
 		AND (imported = 0 OR duration_ms > 0)`+scope+` GROUP BY day`, args...)
 	if err != nil {
@@ -137,16 +138,16 @@ func readingStats(ctx context.Context, tx *sql.Tx, uid model.UserID, q StatsQuer
 	}
 	for rows.Next() {
 		var d string
-		var ms int64
+		var ms float64
 		var n, reported int
 		if err := rows.Scan(&d, &ms, &n, &reported); err != nil {
 			rows.Close()
 			return s, err
 		}
 		bucket := day(d)
-		bucket.Duration = time.Duration(ms) * time.Millisecond
+		bucket.Duration = millisDuration(ms)
 		bucket.Reading.ReportedSessions = reported
-		s.Duration += time.Duration(ms) * time.Millisecond
+		s.Duration = addDurations(s.Duration, bucket.Duration)
 		s.Sessions += n
 		s.Reading.ReportedSessions += reported
 	}
@@ -215,7 +216,7 @@ func readingStats(ctx context.Context, tx *sql.Tx, uid model.UserID, q StatsQuer
 }
 
 func (s *Stats) rankReading(ctx context.Context, tx *sql.Tx, scope string, args []any, groupByWork bool) error {
-	byManga := `SELECT c.manga_id, sum(e.duration_ms) AS ms FROM counted_read_event e JOIN chapter c ON c.id = e.chapter_id
+	byManga := `SELECT c.manga_id, total(e.duration_ms) AS ms FROM counted_read_event e JOIN chapter c ON c.id = e.chapter_id
 		WHERE e.user_id = ?1 AND e.read_at >= ?2 AND e.read_at < ?3` + scope + `
 		GROUP BY c.manga_id`
 	query := `SELECT ` + mangaColumns + `, t.ms, 0 FROM (` + byManga + `
@@ -225,10 +226,10 @@ func (s *Stats) rankReading(ctx context.Context, tx *sql.Tx, scope string, args 
 		// Keep work IDs and standalone manga IDs in separate grouping keys.
 		// Resolve primary manga only for entries that made the ranking.
 		query = `WITH ranked AS (
-			SELECT wm.work_id, CASE WHEN wm.work_id IS NULL THEN t.manga_id END AS standalone_id, sum(t.ms) AS ms
+			SELECT wm.work_id, CASE WHEN wm.work_id IS NULL THEN t.manga_id END AS standalone_id, total(t.ms) AS ms
 			FROM (` + byManga + `) t
 			LEFT JOIN work_member wm ON wm.user_id = ?1 AND wm.manga_id = t.manga_id
-			GROUP BY wm.work_id, standalone_id HAVING sum(t.ms) > 0
+			GROUP BY wm.work_id, standalone_id HAVING total(t.ms) > 0
 			ORDER BY ms DESC, wm.work_id, standalone_id LIMIT ?4)
 		SELECT ` + mangaColumns + `, r.ms, coalesce(r.work_id, 0)
 		FROM ranked r
@@ -243,7 +244,7 @@ func (s *Stats) rankReading(ctx context.Context, tx *sql.Tx, scope string, args 
 	defer rows.Close()
 	for rows.Next() {
 		var rank WorkTime
-		var ms int64
+		var ms float64
 		sc := mangaScan{m: &rank.Manga}
 		if err := rows.Scan(append(sc.dest(), &ms, &rank.Work)...); err != nil {
 			return err
@@ -251,7 +252,7 @@ func (s *Stats) rankReading(ctx context.Context, tx *sql.Tx, scope string, args 
 		if err := sc.finish(); err != nil {
 			return err
 		}
-		rank.Duration = time.Duration(ms) * time.Millisecond
+		rank.Duration = millisDuration(ms)
 		if groupByWork {
 			s.TopWorks = append(s.TopWorks, rank)
 		} else {
@@ -309,4 +310,27 @@ func (s *Stats) countReadingPages(ctx context.Context, tx *sql.Tx, scope string,
 		s.Reading.PagesRead += n
 	}
 	return rows.Err()
+}
+
+// millisDuration converts a total of milliseconds summed in SQL, where
+// total() cannot overflow, to a Duration that stops at its limits instead
+// of wrapping around.
+func millisDuration(ms float64) time.Duration {
+	const limit = float64(math.MaxInt64 / int64(time.Millisecond))
+	switch {
+	case ms > limit:
+		return math.MaxInt64
+	case ms < -limit:
+		return math.MinInt64
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+// addDurations adds a duration to a non-negative total, stopping at the largest
+// Duration.
+func addDurations(a, b time.Duration) time.Duration {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
 }
