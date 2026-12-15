@@ -143,11 +143,16 @@ func TestReadDownloadsFindWorkFollowersByIndex(t *testing.T) {
 	for _, step := range []string{
 		"SEARCH wm USING INDEX work_member_manga (manga_id=?)",
 		"SEARCH wo USING COVERING INDEX work_member_work (user_id=? AND work_id=?)",
-		"SEARCH e USING PRIMARY KEY (user_id=? AND manga_id=?)",
 	} {
 		if !strings.Contains(plan, step) {
 			t.Errorf("plan lacks %q: %s", step, plan)
 		}
+	}
+	// Either index of library_entry finds the entry by both keys; the
+	// manga index covers the lookup, so SQLite may prefer it.
+	if !strings.Contains(plan, "SEARCH e USING PRIMARY KEY (user_id=? AND manga_id=?)") &&
+		!strings.Contains(plan, "SEARCH e USING COVERING INDEX library_entry_manga (manga_id=? AND user_id=?)") {
+		t.Errorf("plan does not look e up by user and manga: %s", plan)
 	}
 }
 
