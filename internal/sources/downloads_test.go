@@ -479,6 +479,51 @@ func TestFailedDownloadRetries(t *testing.T) {
 	}
 }
 
+// TestDiskFullDownloadWaits: a try that fails for a full disk uses up no
+// try and waits its own while, however often it happens, and the chapter
+// downloads once there is space.
+func TestDiskFullDownloadWaits(t *testing.T) {
+	e := newImageEnv(t, 3, true)
+	e.cfg.DownloadRetries = []time.Duration{time.Millisecond, time.Millisecond}
+	e.cfg.DiskFullRetry = 50 * time.Millisecond
+	e.restart(t)
+	var r reports
+	e.m.OnDownload(r.add)
+	var full atomic.Int32
+	full.Store(5) // more than the tries a chapter has
+	sources.SetDownloadCreate(e.m, func(dir, pattern string) (*os.File, error) {
+		if full.Add(-1) >= 0 {
+			return nil, &os.PathError{Op: "open", Path: filepath.Join(dir, pattern), Err: sources.ErrDiskFull}
+		}
+		return os.CreateTemp(dir, pattern)
+	})
+	e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter})
+	var waiting sources.DownloadProgress
+	waitFor(t, "a wait for space", func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		for _, p := range r.all {
+			if p.ChapterID == e.chapter && p.State == store.DownloadQueued && !p.RetryAt.IsZero() {
+				waiting = p
+				return true
+			}
+		}
+		return false
+	})
+	if !strings.Contains(waiting.Error, "disk is full") {
+		t.Fatalf("report while waiting = %+v", waiting)
+	}
+	if d := e.waitState(t, store.DownloadDone); d.Tries != 1 || d.Error != "" {
+		t.Fatalf("after space came back = %+v", d)
+	}
+	if n := full.Load(); n >= 0 {
+		t.Fatalf("%d disk full failures left", n+1)
+	}
+	if got := r.states(e.chapter); slices.Contains(got, store.DownloadFailed) {
+		t.Fatalf("reports = %v", got)
+	}
+}
+
 // TestCancelStopsARunningDownload: the row goes at once, and the file
 // being written never appears.
 func TestCancelStopsARunningDownload(t *testing.T) {
