@@ -83,6 +83,19 @@ func (db *DB) Stats(ctx context.Context, uid model.UserID, q StatsQuery) (Stats,
 	return s, err
 }
 
+// libraryStatsQuery counts the library in one pass over its chapters, a
+// manga at a time. A manga without listed chapters joins one row without a
+// chapter, so it counts as a manga but not as finished.
+const libraryStatsQuery = `SELECT count(*), coalesce(sum(lowest = 1), 0), coalesce(sum(n), 0),
+		coalesce(sum(read), 0), coalesce(sum(downloaded), 0)
+	FROM (SELECT count(c.id) AS n, sum(coalesce(st.read, 0)) AS read,
+			min(coalesce(st.read, 0)) AS lowest,
+			sum(EXISTS (SELECT 1 FROM download d WHERE d.chapter_id = c.id AND d.state = 'done')) AS downloaded
+		FROM library_entry e
+		LEFT JOIN chapter c ON c.manga_id = e.manga_id AND c.missing_since IS NULL
+		LEFT JOIN chapter_state st ON st.user_id = e.user_id AND st.chapter_id = c.id
+		WHERE e.user_id = ?1 GROUP BY e.manga_id)`
+
 func readingStats(ctx context.Context, tx *sql.Tx, uid model.UserID, q StatsQuery) (Stats, error) {
 	var s Stats
 	if q.Work != 0 {
@@ -90,17 +103,7 @@ func readingStats(ctx context.Context, tx *sql.Tx, uid model.UserID, q StatsQuer
 			return s, err
 		}
 	}
-	err := tx.QueryRowContext(ctx, `WITH lib AS (
-			SELECT c.manga_id, c.id, coalesce(st.read, 0) AS read,
-				EXISTS (SELECT 1 FROM download d WHERE d.chapter_id = c.id AND d.state = 'done') AS downloaded
-			FROM library_entry e
-			JOIN chapter c ON c.manga_id = e.manga_id AND c.missing_since IS NULL
-			LEFT JOIN chapter_state st ON st.user_id = e.user_id AND st.chapter_id = c.id
-			WHERE e.user_id = ?1)
-		SELECT (SELECT count(*) FROM library_entry WHERE user_id = ?1),
-			(SELECT count(*) FROM (SELECT manga_id FROM lib GROUP BY manga_id HAVING min(read) = 1)),
-			count(*), coalesce(sum(read), 0), coalesce(sum(downloaded), 0)
-		FROM lib`, uid).Scan(&s.Library.Manga, &s.Library.Finished, &s.Library.Chapters, &s.Library.Read, &s.Library.Downloaded)
+	err := tx.QueryRowContext(ctx, libraryStatsQuery, uid).Scan(&s.Library.Manga, &s.Library.Finished, &s.Library.Chapters, &s.Library.Read, &s.Library.Downloaded)
 	if err != nil {
 		return s, err
 	}
@@ -129,10 +132,7 @@ func readingStats(ctx context.Context, tx *sql.Tx, uid model.UserID, q StatsQuer
 		}
 		return days[d]
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT date((read_at + ?4) / 1000.0, 'unixepoch') AS day,
-		total(duration_ms), count(*), count(*) FILTER (WHERE imported = 0)
-		FROM counted_read_event WHERE user_id = ?1 AND read_at >= ?2 AND read_at < ?3
-		AND (imported = 0 OR duration_ms > 0)`+scope+` GROUP BY day`, args...)
+	rows, err := tx.QueryContext(ctx, readingDaysQuery(scope), args...)
 	if err != nil {
 		return s, err
 	}
@@ -215,17 +215,37 @@ func readingStats(ctx context.Context, tx *sql.Tx, uid model.UserID, q StatsQuer
 	return s, err
 }
 
-func (s *Stats) rankReading(ctx context.Context, tx *sql.Tx, scope string, args []any, groupByWork bool) error {
-	byManga := `SELECT c.manga_id, total(e.duration_ms) AS ms FROM counted_read_event e JOIN chapter c ON c.id = e.chapter_id
-		WHERE e.user_id = ?1 AND e.read_at >= ?2 AND e.read_at < ?3` + scope + `
+// countedEvents defines ev, the period's events with the reading time
+// counted_read_event gives them. Materialized, the local sessions taken off
+// an imported event are summed once per event rather than once for each
+// place a query reads its duration.
+func countedEvents(scope string) string {
+	return `ev AS MATERIALIZED (SELECT chapter_id, read_at, imported, duration_ms FROM counted_read_event
+		WHERE user_id = ?1 AND read_at >= ?2 AND read_at < ?3` + scope + `)`
+}
+
+// readingDaysQuery sums the reading time and sessions of each day; ?4 is the
+// offset from UTC in milliseconds.
+func readingDaysQuery(scope string) string {
+	return `WITH ` + countedEvents(scope) + `
+		SELECT date((read_at + ?4) / 1000.0, 'unixepoch') AS day,
+		total(duration_ms), count(*), count(*) FILTER (WHERE imported = 0)
+		FROM ev WHERE imported = 0 OR duration_ms > 0 GROUP BY day`
+}
+
+// rankQuery ranks manga, or works and standalone manga, by reading time;
+// ?4 is how many to return.
+func rankQuery(scope string, groupByWork bool) string {
+	byManga := `SELECT c.manga_id, total(e.duration_ms) AS ms FROM ev e JOIN chapter c ON c.id = e.chapter_id
 		GROUP BY c.manga_id`
-	query := `SELECT ` + mangaColumns + `, t.ms, 0 FROM (` + byManga + `
+	query := `WITH ` + countedEvents(scope) + `
+		SELECT ` + mangaColumns + `, t.ms, 0 FROM (` + byManga + `
 		HAVING ms > 0 ORDER BY ms DESC, c.manga_id LIMIT ?4) t
 		JOIN manga m ON m.id = t.manga_id ORDER BY t.ms DESC, m.id`
 	if groupByWork {
 		// Keep work IDs and standalone manga IDs in separate grouping keys.
 		// Resolve primary manga only for entries that made the ranking.
-		query = `WITH ranked AS (
+		query = `WITH ` + countedEvents(scope) + `, ranked AS (
 			SELECT wm.work_id, CASE WHEN wm.work_id IS NULL THEN t.manga_id END AS standalone_id, total(t.ms) AS ms
 			FROM (` + byManga + `) t
 			LEFT JOIN work_member wm ON wm.user_id = ?1 AND wm.manga_id = t.manga_id
@@ -237,7 +257,11 @@ func (s *Stats) rankReading(ctx context.Context, tx *sql.Tx, scope string, args 
 		JOIN manga m ON m.id = coalesce(p.manga_id, r.standalone_id)
 		ORDER BY r.ms DESC, r.work_id, r.standalone_id`
 	}
-	rows, err := tx.QueryContext(ctx, query, args...)
+	return query
+}
+
+func (s *Stats) rankReading(ctx context.Context, tx *sql.Tx, scope string, args []any, groupByWork bool) error {
+	rows, err := tx.QueryContext(ctx, rankQuery(scope, groupByWork), args...)
 	if err != nil {
 		return err
 	}

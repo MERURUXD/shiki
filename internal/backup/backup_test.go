@@ -467,3 +467,45 @@ func TestImportSharedCategoryOrder(t *testing.T) {
 		t.Fatalf("manga in %v, want First", names)
 	}
 }
+
+// TestImportKeepsOnlyLegacyMarksOfItsManga: a legacy personal mark names a
+// manga by the exporting server's ID. Imported, it is kept only when that ID
+// is, here, the manga of one of the backup's entries.
+func TestImportKeepsOnlyLegacyMarksOfItsManga(t *testing.T) {
+	e := newEnv(t)
+	e.mustImport(t, e.alice, &mihon.Backup{Manga: []mihon.Manga{
+		{Source: copyID, URL: "/x", Title: "X", Favorite: true},
+		{Source: copyID, URL: "/y", Title: "Y", Favorite: true},
+	}})
+	ids := map[string]model.MangaID{}
+	exported, err := e.db.ExportUser(e.ctx, e.alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range exported.Manga {
+		ids[m.URL] = m.ID
+	}
+	x, y := strconv.FormatInt(int64(ids["/x"]), 10), strconv.FormatInt(int64(ids["/y"]), 10)
+	e.mustImport(t, e.bob, &mihon.Backup{
+		Manga: []mihon.Manga{{Source: copyID, URL: "/x", Title: "X", Favorite: true}},
+		Meta: map[string]string{
+			"sukimi.favorite." + x: "100", // the entry's own manga
+			"sukimi.nsfw.m." + y:   "1",   // another manga on this server
+			"sukimi.later.999999":  "200", // no manga on this server
+			"sukimi.later.1.7":     "300", // not a legacy manga key
+			"sukimi.other":         "v",
+		},
+	})
+	got, err := e.db.ListMeta(e.ctx, e.bob, store.MetaFilter{Scope: model.MetaGlobal, Prefix: "sukimi."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := map[string]string{}
+	for k, v := range got {
+		keys[k.Key] = v
+	}
+	want := map[string]string{"sukimi.favorite." + x: "100", "sukimi.later.1.7": "300", "sukimi.other": "v"}
+	if !reflect.DeepEqual(keys, want) {
+		t.Fatalf("imported global meta = %v, want %v", keys, want)
+	}
+}

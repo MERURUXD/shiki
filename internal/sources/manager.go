@@ -55,6 +55,10 @@ type Config struct {
 	// DownloadRetries are the waits before a failed download tries again,
 	// one per retry; nil means 30 seconds, then 2 minutes.
 	DownloadRetries []time.Duration
+	// DiskFullRetry is the wait before a download that failed for a full
+	// disk tries again; such a try is not counted against DownloadRetries.
+	// Zero means 10 minutes.
+	DiskFullRetry time.Duration
 	// NewChapterDownloads picks which of the chapters a refresh found
 	// (res.New) to download; nil downloads none.
 	NewChapterDownloads func(ctx context.Context, manga model.MangaID, res store.SyncResult) ([]model.ChapterID, error)
@@ -139,7 +143,7 @@ func New(cfg Config) (*Manager, error) {
 	m := &Manager{cfg: cfg, log: cfg.Log, loaded: map[string]*plugin.Plugin{},
 		ctx: ctx, cancel: cancel, cache: cfg.Images, images: cfg.Runtime.ImageClient(),
 		lists: map[model.ChapterID]pageList{}, prefHash: map[model.SourceID]string{}, prefGen: map[model.SourceID]uint64{}, prefetchSlots: make(chan struct{}, 4), updating: map[model.SourceID]chan struct{}{},
-		dl: downloads{dir: cfg.Downloads, syncDir: fsutil.SyncDir, wake: make(chan struct{}, 1), unremoved: map[string]int64{},
+		dl: downloads{dir: cfg.Downloads, syncDir: fsutil.SyncDir, createTemp: os.CreateTemp, wake: make(chan struct{}, 1), unremoved: map[string]int64{},
 			running: map[model.ChapterID]context.CancelFunc{}, progress: map[model.ChapterID][2]int{}}}
 	m.fetches.Go, m.listFlight.Go = m.background, m.background
 	m.fetches.Context, m.listFlight.Context = ctx, ctx
