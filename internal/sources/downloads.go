@@ -41,6 +41,11 @@ const (
 // as in Suwayomi. Pauses, restarts and cancels use up no try.
 var defaultDownloadRetries = []time.Duration{30 * time.Second, 2 * time.Minute}
 
+// defaultDiskFullRetry is the wait before a download that failed for a
+// full disk tries again. Such a try is not counted: the chapter waits for
+// space until it downloads or is cancelled.
+const defaultDiskFullRetry = 10 * time.Minute
+
 // DownloadProgress reports a running download's state; Done and Total
 // count pages. A zero ChapterID says the queue changed as a whole, so a
 // batch of thousands is one report and not thousands.
@@ -59,7 +64,9 @@ type downloads struct {
 	// syncDir makes a file renamed into dir durable before its download is
 	// marked done.
 	syncDir func(string) error
-	wake    chan struct{}
+	// createTemp creates the file a chapter is written to.
+	createTemp func(dir, pattern string) (*os.File, error)
+	wake       chan struct{}
 	// atOnce is how many chapters download at once, never two of one
 	// source: with pagesAtOnce, the queue is the only throttle on image
 	// requests, at most pagesAtOnce in flight per source.
@@ -635,6 +642,23 @@ func (m *Manager) download(ctx context.Context, d store.Download) {
 		if ok {
 			m.report(DownloadProgress{ChapterID: id, State: store.DownloadQueued})
 		}
+	case isDiskFull(err):
+		// Not the chapter's fault, and every chapter would fail alike:
+		// the try is not counted, and the chapter waits for space.
+		wait := m.cfg.DiskFullRetry
+		if wait <= 0 {
+			wait = defaultDiskFullRetry
+		}
+		again := time.Now().Add(wait)
+		msg := "the disk is full: " + err.Error()
+		m.log.Warn("download failed: the disk is full", "chapter", id, "err", err, "retryAt", again)
+		ok, ferr := m.cfg.DB.PostponeDownload(m.ctx, id, msg, again)
+		if ferr != nil && m.ctx.Err() == nil {
+			m.log.Error("recording a failed download failed", "chapter", id, "err", ferr)
+		}
+		if ok {
+			m.report(DownloadProgress{ChapterID: id, State: store.DownloadQueued, Error: msg, RetryAt: again})
+		}
 	default:
 		// d was read before this try started.
 		waits := m.cfg.DownloadRetries
@@ -670,7 +694,7 @@ func (m *Manager) writeChapter(ctx context.Context, id model.ChapterID) (file st
 		return "", 0, 0, err
 	}
 	n := len(list.pages)
-	tmp, err := os.CreateTemp(m.dl.dir, ".tmp-*")
+	tmp, err := m.dl.createTemp(m.dl.dir, ".tmp-*")
 	if err != nil {
 		return "", 0, 0, err
 	}

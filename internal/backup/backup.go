@@ -143,7 +143,13 @@ func Import(ctx context.Context, db *store.DB, uid model.UserID, b *mihon.Backup
 	if err != nil {
 		return rep, fmt.Errorf("backup: categories: %w", err)
 	}
-	if err := db.SetMeta(ctx, uid, globalMeta(b.Meta)); err != nil {
+	// Before any entry is imported, so a mark cannot match a manga this
+	// import creates.
+	refs := make([]store.BackupMangaRef, len(b.Manga))
+	for i, m := range b.Manga {
+		refs[i] = store.BackupMangaRef{MihonSource: m.Source, URL: m.URL}
+	}
+	if err := db.ImportGlobalMeta(ctx, uid, globalMeta(b.Meta), refs); err != nil {
 		return rep, fmt.Errorf("backup: global meta: %w", err)
 	}
 	if err := db.SetBackupResidue(ctx, uid, b.Unknown); err != nil {

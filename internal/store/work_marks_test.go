@@ -137,3 +137,30 @@ func TestMergeWorksPreservesExplicitClear(t *testing.T) {
 		t.Fatalf("undone merge = %+v, %v", groups, err)
 	}
 }
+
+func TestSaveWorkInheritsAddedMemberHide(t *testing.T) {
+	for _, explicit := range []string{"0", ""} {
+		t.Run("nsfw="+explicit, func(t *testing.T) {
+			f := newFixture(t)
+			ctx := t.Context()
+			source := mustManga(t, f.db, f.manga).SourceID
+			b := addWorkManga(t, f.db, source, "/inherit/b")
+			c := addWorkManga(t, f.db, source, "/inherit/c")
+			w := createTestWork(t, f.db, f.alice, f.manga, f.manga, b)
+			if _, err := f.db.SetWorkMarks(ctx, f.alice, []WorkMarkEdit{{MangaID: f.manga, WorkID: w.ID, Feature: "nsfw", Value: explicit}}); err != nil {
+				t.Fatal(err)
+			}
+			key := model.MetaKey{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("nsfw", c)}
+			if err := f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{key: "1"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := f.db.SaveWork(ctx, f.alice, w.ID, w.Revision, f.manga, []model.MangaID{f.manga, b, c}); err != nil {
+				t.Fatal(err)
+			}
+			groups, _, err := f.db.WorkMarks(ctx, f.alice)
+			if err != nil || len(groups) != 1 || groups[0].Values["nsfw"] != "1" {
+				t.Fatalf("work after adding a hidden manga = %+v, %v; want nsfw 1", groups, err)
+			}
+		})
+	}
+}

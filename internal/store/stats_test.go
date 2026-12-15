@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -114,6 +116,126 @@ func TestReadingDurationsSaturate(t *testing.T) {
 		for _, c := range m.Chapters {
 			if c.ReadDuration < huge {
 				t.Fatalf("exported chapter %s duration = %v, want at least %v", c.URL, c.ReadDuration, huge)
+			}
+		}
+	}
+}
+
+// TestStatsQueriesMatchReference: the library is counted in one pass and the
+// period's counted events are materialized once; both give what the queries
+// that scanned the library twice and summed each imported event's local
+// sessions at every use of its duration gave, for every user and scope.
+func TestStatsQueriesMatchReference(t *testing.T) {
+	const refLibrary = `WITH lib AS (
+			SELECT c.manga_id, c.id, coalesce(st.read, 0) AS read,
+				EXISTS (SELECT 1 FROM download d WHERE d.chapter_id = c.id AND d.state = 'done') AS downloaded
+			FROM library_entry e
+			JOIN chapter c ON c.manga_id = e.manga_id AND c.missing_since IS NULL
+			LEFT JOIN chapter_state st ON st.user_id = e.user_id AND st.chapter_id = c.id
+			WHERE e.user_id = ?1)
+		SELECT (SELECT count(*) FROM library_entry WHERE user_id = ?1),
+			(SELECT count(*) FROM (SELECT manga_id FROM lib GROUP BY manga_id HAVING min(read) = 1)),
+			count(*), coalesce(sum(read), 0), coalesce(sum(downloaded), 0)
+		FROM lib`
+	refDays := func(scope string) string {
+		return `SELECT date((read_at + ?4) / 1000.0, 'unixepoch') AS day,
+			total(duration_ms), count(*), count(*) FILTER (WHERE imported = 0)
+			FROM counted_read_event WHERE user_id = ?1 AND read_at >= ?2 AND read_at < ?3
+			AND (imported = 0 OR duration_ms > 0)` + scope + ` GROUP BY day`
+	}
+	refRank := func(scope string, groupByWork bool) string {
+		byManga := `SELECT c.manga_id, total(e.duration_ms) AS ms FROM counted_read_event e JOIN chapter c ON c.id = e.chapter_id
+			WHERE e.user_id = ?1 AND e.read_at >= ?2 AND e.read_at < ?3` + scope + `
+			GROUP BY c.manga_id`
+		if !groupByWork {
+			return `SELECT ` + mangaColumns + `, t.ms, 0 FROM (` + byManga + `
+				HAVING ms > 0 ORDER BY ms DESC, c.manga_id LIMIT ?4) t
+				JOIN manga m ON m.id = t.manga_id ORDER BY t.ms DESC, m.id`
+		}
+		return `WITH ranked AS (
+			SELECT wm.work_id, CASE WHEN wm.work_id IS NULL THEN t.manga_id END AS standalone_id, total(t.ms) AS ms
+			FROM (` + byManga + `) t
+			LEFT JOIN work_member wm ON wm.user_id = ?1 AND wm.manga_id = t.manga_id
+			GROUP BY wm.work_id, standalone_id HAVING total(t.ms) > 0
+			ORDER BY ms DESC, wm.work_id, standalone_id LIMIT ?4)
+		SELECT ` + mangaColumns + `, r.ms, coalesce(r.work_id, 0)
+		FROM ranked r
+		LEFT JOIN work_member p ON p.user_id = ?1 AND p.work_id = r.work_id AND p.is_primary = 1
+		JOIN manga m ON m.id = coalesce(p.manga_id, r.standalone_id)
+		ORDER BY r.ms DESC, r.work_id, r.standalone_id`
+	}
+	ctx := t.Context()
+	all := func(db *DB, q string, args ...any) string {
+		t.Helper()
+		rows, err := db.r.QueryContext(ctx, q, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		cols, _ := rows.Columns()
+		var out []string
+		for rows.Next() {
+			vals := make([]any, len(cols))
+			ptrs := make([]any, len(cols))
+			for i := range vals {
+				ptrs[i] = &vals[i]
+			}
+			if err := rows.Scan(ptrs...); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, fmt.Sprint(vals...))
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(out, "\n")
+	}
+	for seed := range uint64(4) {
+		db := openTest(t)
+		users := exportFixture(t, db, seed)
+		// Local sessions before an imported total are taken off it; some
+		// add up to more than the total, which leaves it no time.
+		if _, err := db.w.ExecContext(ctx, `INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms)
+			SELECT user_id, chapter_id, read_at - 1000 * (chapter_id % 4), duration_ms * (chapter_id % 3) / 2
+			FROM read_event WHERE imported = 1 AND chapter_id % 4 > 0`); err != nil {
+			t.Fatal(err)
+		}
+		var work model.WorkID
+		var chapter model.ChapterID
+		if err := db.r.QueryRowContext(ctx, `SELECT (SELECT id FROM work WHERE user_id = ?1),
+			(SELECT max(chapter_id) FROM read_event WHERE user_id = ?1 AND imported = 1)`, users[0]).Scan(&work, &chapter); err != nil {
+			t.Fatal(err)
+		}
+		for _, uid := range users {
+			if got, want := all(db, libraryStatsQuery, uid), all(db, refLibrary, uid); got != want {
+				t.Errorf("seed %d user %d library = %s, want %s", seed, uid, got, want)
+			}
+			for _, q := range []StatsQuery{
+				{},
+				{Since: time.UnixMilli(1_700_500_000_000), Until: time.UnixMilli(1_703_000_000_000)},
+				{Manga: 3}, {Chapter: chapter}, {Work: work},
+			} {
+				scope, args := workChapterScope(q.Work, []any{uid, readingBound(q.Since), int64(1 << 62), int64(8 * time.Hour / time.Millisecond)})
+				if !q.Until.IsZero() {
+					args[2] = readingBound(q.Until)
+				}
+				if q.Manga != 0 {
+					args = append(args, q.Manga)
+					scope += fmt.Sprintf(" AND chapter_id IN (SELECT id FROM chapter WHERE manga_id = ?%d)", len(args))
+				}
+				if q.Chapter != 0 {
+					args = append(args, q.Chapter)
+					scope += fmt.Sprintf(" AND chapter_id = ?%d", len(args))
+				}
+				if got, want := all(db, readingDaysQuery(scope), args...), all(db, refDays(scope), args...); got != want {
+					t.Errorf("seed %d user %d %+v days = %s, want %s", seed, uid, q, got, want)
+				}
+				args[3] = 5
+				for _, byWork := range []bool{false, true} {
+					if got, want := all(db, rankQuery(scope, byWork), args...), all(db, refRank(scope, byWork), args...); got != want {
+						t.Errorf("seed %d user %d %+v by work %v: top = %s, want %s", seed, uid, q, byWork, got, want)
+					}
+				}
 			}
 		}
 	}
