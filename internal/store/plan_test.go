@@ -100,7 +100,7 @@ func TestReadingTimeUsesIndexes(t *testing.T) {
 		strings.Contains(plan, "SEARCH local USING INDEX") {
 		t.Errorf("period sum visits event rows: %s", plan)
 	}
-	plan = queryPlan(t, db, exportStatesQuery, 1, 2)
+	plan = queryPlan(t, db, exportChaptersQuery, 1)
 	if strings.Contains(plan, "read_event_span") || strings.Contains(plan, "USING INDEX read_event") {
 		t.Errorf("export reads a chapter's events through the wrong index: %s", plan)
 	}
