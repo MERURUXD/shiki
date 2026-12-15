@@ -40,7 +40,20 @@ func (e *imageEnv) downloadNow(b *testing.B) {
 }
 
 func BenchmarkDownloadChapter(b *testing.B) {
+	benchmarkDownloadChapter(b, 0)
+}
+
+// BenchmarkDownloadChapterLatency serves each page after a delay, as a
+// remote image host would.
+func BenchmarkDownloadChapterLatency(b *testing.B) {
+	benchmarkDownloadChapter(b, 20*time.Millisecond)
+}
+
+func benchmarkDownloadChapter(b *testing.B, latency time.Duration) {
 	e := benchEnv(b, false)
+	if latency > 0 {
+		e.site.latency = func(string) time.Duration { return latency }
+	}
 	b.SetBytes(benchPages * benchSize)
 	for b.Loop() {
 		e.downloadNow(b)

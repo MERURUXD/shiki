@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -479,6 +480,60 @@ func TestFailedDownloadRetries(t *testing.T) {
 	}
 }
 
+// TestDownloadFetchesPagesTwoAtOnce: a chapter's pages are fetched two at
+// a time, and the file holds them in order however they arrive, with
+// progress counting up.
+func TestDownloadFetchesPagesTwoAtOnce(t *testing.T) {
+	const pages = 8
+	e := newImageEnv(t, pages, true)
+	// Even pages take longer, so odd ones arrive first.
+	e.site.latency = func(f string) time.Duration {
+		var i int
+		fmt.Sscanf(f, "p%d.png", &i)
+		return time.Duration(10+20*(1-i%2)) * time.Millisecond
+	}
+	var r reports
+	e.m.OnDownload(r.add)
+	e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter})
+	d := e.waitState(t, store.DownloadDone)
+	if n := e.site.maxInImage.Load(); n != 2 {
+		t.Errorf("%d page requests at once, want 2", n)
+	}
+	zr, err := zip.OpenReader(filepath.Join(e.cfg.Downloads, d.File))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+	if len(zr.File) != pages {
+		t.Fatalf("%d pages in the file", len(zr.File))
+	}
+	for i, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := fmt.Sprintf("%04d.png", i+1); f.Name != want || !bytes.Equal(data, png(fmt.Sprintf("p%d.png", i))) {
+			t.Errorf("entry %d = %s %q, want %s with page %d", i, f.Name, data, want, i)
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	last := 0
+	for _, p := range r.all {
+		if p.ChapterID == e.chapter && p.State == store.DownloadDownloading && p.Total > 0 {
+			if p.Done < last || p.Total != pages {
+				t.Fatalf("progress %d/%d after %d", p.Done, p.Total, last)
+			}
+			last = p.Done
+		}
+	}
+}
+
 // TestCancelStopsARunningDownload: the row goes at once, and the file
 // being written never appears.
 func TestCancelStopsARunningDownload(t *testing.T) {
@@ -533,9 +588,13 @@ func TestPauseLeavesReadersFetch(t *testing.T) {
 		}
 		return err == nil
 	})
-	if hits, dropped := e.site.hit("p0.png"), e.site.dropped.Load(); hits != 1 || dropped != 0 {
-		t.Fatalf("%d requests, %d dropped", hits, dropped)
+	if hits := e.site.hit("p0.png"); hits != 1 {
+		t.Fatalf("%d requests for the reader's page", hits)
 	}
+	// Only the download wanted the next page: the pause dropped that one.
+	waitFor(t, "only the download's own page dropped", func() bool {
+		return e.site.dropped.Load() == int32(e.site.hit("p1.png"))
+	})
 }
 
 // TestDownloadsSurviveRestart: the database is the truth. A download cut
@@ -649,7 +708,7 @@ func TestPauseRequeuesAndResumes(t *testing.T) {
 	e.m.OnDownload(rep.add)
 	e.site.gated.Store(true)
 	e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter})
-	waitFor(t, "the first page request", func() bool { return e.site.hit("p0.png") > 0 })
+	waitFor(t, "the first page requests", func() bool { return e.site.hit("p0.png") > 0 && e.site.hit("p1.png") > 0 })
 	if err := e.m.PauseDownloads(); err != nil || !e.m.DownloadsPaused() {
 		t.Fatalf("pause: %v", err)
 	}
@@ -657,8 +716,8 @@ func TestPauseRequeuesAndResumes(t *testing.T) {
 		t.Fatalf("paused download = %+v", d)
 	}
 	waitFor(t, "the partial file to go", func() bool { return len(e.files(t)) == 0 })
-	// Only the download wanted the page: its request is dropped too.
-	waitFor(t, "the page request to stop", func() bool { return e.site.dropped.Load() == 1 })
+	// Only the download wanted the pages: their requests are dropped too.
+	waitFor(t, "the page requests to stop", func() bool { return e.site.dropped.Load() == 2 })
 	e.site.gated.Store(false)
 	close(e.site.gate)
 	// Paused, the queue stays put.
