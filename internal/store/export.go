@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"maps"
+	"slices"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -330,6 +331,7 @@ func exportManga(ctx context.Context, tx *sql.Tx, uid model.UserID, id model.Man
 	if err != nil {
 		return m, err
 	}
+	m.Chapters = slices.Grow(m.Chapters, len(chapters))
 	for _, c := range chapters {
 		ec := ExportChapter{Chapter: c, Meta: meta[metaTarget{model.MetaChapter, int64(c.ID)}]}
 		if s, ok := states[c.ID]; ok {

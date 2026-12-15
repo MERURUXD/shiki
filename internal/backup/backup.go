@@ -439,6 +439,7 @@ func ExportWithin(ctx context.Context, db *store.DB, uid model.UserID, budget in
 	for _, s := range data.SourceResidue {
 		sourceResidue[s.ID] = s.Data
 	}
+	b.Manga = slices.Grow(b.Manga, len(data.Manga))
 	for _, m := range data.Manga {
 		if !m.HasMihonSource {
 			rep.NoMihonSource = append(rep.NoMihonSource, m.Title)
@@ -463,6 +464,7 @@ func ExportWithin(ctx context.Context, db *store.DB, uid model.UserID, budget in
 		for _, c := range m.Categories {
 			bm.Categories = append(bm.Categories, order[c])
 		}
+		bm.Chapters = slices.Grow(bm.Chapters, len(m.Chapters))
 		for _, c := range m.Chapters {
 			bc := mihon.Chapter{
 				URL: c.URL, Name: c.Name, Scanlator: c.Scanlator, ChapterNumber: float32(c.Number),
