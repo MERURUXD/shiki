@@ -286,12 +286,18 @@ func (s *Stats) rankReading(ctx context.Context, tx *sql.Tx, scope string, args 
 	return rows.Err()
 }
 
+// readingPagesQuery lists the period's sessions that recorded pages, one
+// chapter at a time.
+func readingPagesQuery(scope string) string {
+	return `SELECT chapter_id, date((read_at + ?4) / 1000.0, 'unixepoch'), pages
+		FROM read_event WHERE user_id = ?1 AND read_at >= ?2 AND read_at < ?3 AND pages IS NOT NULL` + scope + `
+		ORDER BY chapter_id`
+}
+
 // Count one chapter at a time so Go holds only one session's ranges and
 // one chapter's coverage, even for an all-time report.
 func (s *Stats) countReadingPages(ctx context.Context, tx *sql.Tx, scope string, args []any, day func(string) *DayStats) error {
-	rows, err := tx.QueryContext(ctx, `SELECT chapter_id, date((read_at + ?4) / 1000.0, 'unixepoch'), pages
-		FROM read_event WHERE user_id = ?1 AND read_at >= ?2 AND read_at < ?3 AND pages IS NOT NULL`+scope+`
-		ORDER BY chapter_id`, args...)
+	rows, err := tx.QueryContext(ctx, readingPagesQuery(scope), args...)
 	if err != nil {
 		return err
 	}
