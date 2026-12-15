@@ -93,3 +93,28 @@ func redactSecrets(msg string, secrets []string) string {
 
 // urlText is what redactURLs does not cut at.
 var urlText = regexp.MustCompile(`[^?#/@]+`)
+
+// redactLine keeps the first limit bytes of line with every secret that
+// starts among them masked whole. It cuts at the original offset: cutting
+// after masking would let masks shorten the text and pull the start of a
+// secret cut off at the end of line into what is kept.
+func redactLine(line string, secrets []string, limit int) string {
+	secrets = slices.SortedFunc(slices.Values(secrets), func(a, b string) int { return cmp.Compare(len(b), len(a)) })
+	var out strings.Builder
+	for i := 0; i < len(line) && i < limit; {
+		matched := false
+		for _, v := range secrets {
+			if v != "" && strings.HasPrefix(line[i:], v) {
+				out.WriteString(redactSecrets(v, []string{v}))
+				i += len(v)
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			out.WriteByte(line[i])
+			i++
+		}
+	}
+	return out.String()
+}

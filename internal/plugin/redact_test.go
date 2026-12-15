@@ -1,6 +1,9 @@
 package plugin
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestRedactURLs(t *testing.T) {
 	for in, want := range map[string]string{
@@ -75,5 +78,27 @@ func TestRedactSecrets(t *testing.T) {
 		if got := redactURLs(redactSecrets(tc.msg, tc.secrets)); got != tc.want {
 			t.Errorf("%q with %q = %q, want %q", tc.msg, tc.secrets, got, tc.want)
 		}
+	}
+}
+
+// TestRedactLineCutsAtOriginalOffset: masks shorten what they replace, so
+// a line cut after masking would take in the start of a secret that the
+// read cut off; cutting at the original offset never does.
+func TestRedactLineCutsAtOriginalOffset(t *testing.T) {
+	a, b := strings.Repeat("a", 100), strings.Repeat("b", 200)
+	limit := 2048
+	line := strings.Repeat(a, 60) + b[:144]
+	got := redactLine(line, []string{a, b}, limit)
+	if strings.Contains(got, "b") || strings.Contains(got, "aa") {
+		t.Fatalf("redacted line leaks a secret: %.80q...", got)
+	}
+	if want := strings.Repeat("***", 21); got != want {
+		t.Fatalf("redacted line = %q, want %q", got, want)
+	}
+	if got := redactLine("x="+a+" y", []string{a}, limit); got != "x=*** y" {
+		t.Fatalf("short line = %q", got)
+	}
+	if got := redactLine("x="+a, []string{a}, 3); got != "x=***" {
+		t.Fatalf("secret starting before the cut = %q, want it masked whole", got)
 	}
 }
