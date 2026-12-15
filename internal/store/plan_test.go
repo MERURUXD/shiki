@@ -150,3 +150,37 @@ func TestReadDownloadsFindWorkFollowersByIndex(t *testing.T) {
 		}
 	}
 }
+
+// TestStatsQueryPlans: the library is counted in one pass over the user's
+// entries in key order, without a second walk of their chapters or a sort,
+// and the period's events are materialized once, so the local sessions
+// taken off each imported event are summed once per event rather than at
+// every use of its duration. Both walks of the library took half of a
+// report over a few thousand manga.
+func TestStatsQueryPlans(t *testing.T) {
+	db := openTest(t)
+	plan := queryPlan(t, db, libraryStatsQuery, 1)
+	if strings.Count(plan, "library_entry") != 0 || strings.Count(plan, "SEARCH e USING PRIMARY KEY (user_id=?)") != 1 ||
+		strings.Count(plan, "SEARCH c ") != 1 || strings.Contains(plan, "TEMP B-TREE") ||
+		!strings.Contains(plan, "SEARCH d USING INTEGER PRIMARY KEY") {
+		t.Errorf("library: %s", plan)
+	}
+	for name, q := range map[string]string{
+		"days":         readingDaysQuery(""),
+		"top manga":    rankQuery("", false),
+		"top works":    rankQuery("", true),
+		"chapter days": readingDaysQuery(" AND chapter_id = ?5"),
+		"chapter top":  rankQuery(" AND chapter_id = ?5", false),
+	} {
+		plan := queryPlan(t, db, q, 1, 0, 1<<62, 5, 3)
+		index := "read_event_span (user_id=? AND read_at>? AND read_at<?)"
+		if strings.HasPrefix(name, "chapter") {
+			index = "read_event_chapter (user_id=? AND chapter_id=? AND read_at>? AND read_at<?)"
+		}
+		if strings.Count(plan, "MATERIALIZE ev") != 1 || strings.Count(plan, "CORRELATED SCALAR SUBQUERY") != 1 ||
+			!strings.Contains(plan, "SEARCH e USING COVERING INDEX "+index) ||
+			!strings.Contains(plan, "SEARCH local USING COVERING INDEX read_event_local") {
+			t.Errorf("%s: %s", name, plan)
+		}
+	}
+}
