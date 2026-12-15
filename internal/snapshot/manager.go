@@ -175,13 +175,14 @@ func (m *Manager) List() ([]Backup, error) {
 	return out, nil
 }
 
-// Open opens a backup for download.
+// Open opens a backup for download. The backup can still be deleted or
+// pruned meanwhile; its file goes once the download closes it.
 func (m *Manager) Open(name string) (*os.File, Backup, error) {
 	b, err := m.stat(name)
 	if err != nil {
 		return nil, b, err
 	}
-	f, err := os.Open(filepath.Join(m.cfg.Dir, name))
+	f, err := openShared(filepath.Join(m.cfg.Dir, name))
 	return f, b, err
 }
 
