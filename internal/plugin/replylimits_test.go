@@ -32,6 +32,24 @@ func TestReplyLimits(t *testing.T) {
 	long := strings.Repeat("x", maxReplyString)
 	// Escapes count as the bytes they decode to: é is two.
 	escaped := strings.Repeat(`é`, maxReplyString/2)
+	// A surrogate pair decodes to four bytes, a lone surrogate to three.
+	emoji := strings.Repeat(`\ud83d\ude00`, maxReplyString/4)
+	lone := strings.Repeat(`\ud83d`, maxReplyString/3+1)
+	// Members repeated under one name, or in another case, decode into one
+	// map: 300 headers objects of 1,000 names make one map of 300,000.
+	headers := jsonList(maxReplyEntries, func(i int) string { return fmt.Sprintf(`"h%d":"v"`, i) })
+	headers = "{" + headers[1:len(headers)-1] + "}"
+	var repeated strings.Builder
+	for i := range 300 {
+		name := "headers"
+		if i%2 == 1 {
+			name = "Headers"
+		}
+		fmt.Fprintf(&repeated, `,"%s":%s`, name, headers)
+	}
+	fullChapter := func(i int) string {
+		return fmt.Sprintf(`{"url":"/c/%d","name":"第%d话","scanlator":"s","number":%d,"uploadedAt":"2024-01-01T00:00:00Z"}`, i, i, i)
+	}
 	cases := []struct {
 		name, method, result string
 		ok                   bool
@@ -50,6 +68,11 @@ func TestReplyLimits(t *testing.T) {
 		{"genres over limit", "details", `{"url":"/m/1","title":"甲","genres":` + jsonList(maxReplyEntries+1, func(int) string { return `"g"` }) + `}`, false},
 		{"text lines over limit", "pages", `[{"text":{"lines":` + jsonList(maxReplyEntries+1, func(int) string { return `""` }) + `}}]`, false},
 		{"null chapters", "chapters", `null`, true},
+		{"surrogate pairs at limit", "chapters", `[{"url":"/c/1","name":"` + emoji + `"}]`, true},
+		{"surrogate pairs over limit", "chapters", `[{"url":"/c/1","name":"` + emoji + `x"}]`, false},
+		{"lone surrogates over limit", "chapters", `[{"url":"/c/1","name":"` + lone + `"}]`, false},
+		{"chapters at limit with every field", "chapters", jsonList(maxReplyChapters, fullChapter), true},
+		{"repeated members", "pages", `[{"url":"https://img.test/1.jpg"` + repeated.String() + `}]`, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

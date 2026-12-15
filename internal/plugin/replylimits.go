@@ -23,6 +23,14 @@ const (
 	// maxReplyString bounds the decoded bytes of any one string, keys
 	// included.
 	maxReplyString = 64 << 10
+	// maxReplyTotal bounds the entries of all lists and objects of a
+	// result together. The limits above count each list or object as
+	// written, but members repeated under one name, or names that differ
+	// only in case, decode into the same list or map; the decoded entries
+	// are never more than the written ones, which this counts. It is far
+	// above what results within the other limits hold: 20,000 chapters of
+	// every field take 140,000.
+	maxReplyTotal = 1 << 18
 )
 
 // replyList is the list a method's result holds: the result itself when
@@ -52,6 +60,7 @@ func checkReply(b []byte, list replyList) error {
 	}
 	var st []frame
 	var key []byte // the last key read
+	total := 0
 	for i := 0; i < len(b); i++ {
 		c := b[i]
 		switch c {
@@ -69,6 +78,9 @@ func checkReply(b []byte, list replyList) error {
 		if len(st) > 0 {
 			if f := &st[len(st)-1]; f.want {
 				f.want = false
+				if total++; total > maxReplyTotal {
+					return fmt.Errorf("lists and objects have more than %d entries in all", maxReplyTotal)
+				}
 				if f.n++; f.n > f.limit {
 					if f.what == "" {
 						return fmt.Errorf("a list or object has more than %d entries", f.limit)
@@ -112,8 +124,8 @@ func isDelim(c byte) bool {
 }
 
 // scanString returns the index of the closing quote of the string that
-// opens at b[i] and the bytes it decodes to. A surrogate pair counts as
-// six, two more than it decodes to.
+// opens at b[i] and the bytes it decodes to. A surrogate pair decodes to
+// four bytes and a lone surrogate to U+FFFD, three.
 func scanString(b []byte, i int) (end, n int) {
 	for j := i + 1; j < len(b); {
 		switch b[j] {
@@ -121,16 +133,18 @@ func scanString(b []byte, i int) (end, n int) {
 			return j, n
 		case '\\':
 			if b[j+1] == 'u' {
-				var r rune
-				for _, h := range b[j+2 : j+6] {
-					r = r<<4 | rune(unhex(h))
-				}
-				if r >= 0xD800 && r < 0xE000 {
+				r := hex4(b[j+2 : j+6])
+				j += 6
+				switch {
+				case r >= 0xD800 && r < 0xDC00 && j+6 <= len(b) && b[j] == '\\' && b[j+1] == 'u' &&
+					hex4(b[j+2:j+6]) >= 0xDC00 && hex4(b[j+2:j+6]) < 0xE000:
+					n += 4
+					j += 6
+				case r >= 0xD800 && r < 0xE000:
 					n += 3
-				} else {
+				default:
 					n += utf8.RuneLen(r)
 				}
-				j += 6
 			} else {
 				n++
 				j += 2
@@ -141,6 +155,15 @@ func scanString(b []byte, i int) (end, n int) {
 		}
 	}
 	return len(b), n
+}
+
+// hex4 decodes the four hex digits of a \\u escape.
+func hex4(h []byte) rune {
+	var r rune
+	for _, c := range h {
+		r = r<<4 | rune(unhex(c))
+	}
+	return r
 }
 
 func unhex(c byte) byte {
