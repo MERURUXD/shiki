@@ -384,16 +384,32 @@ func (db *DB) ClearDownloadOrphan(ctx context.Context, file string) error {
 	return err
 }
 
+// readDownloadsQuery selects the downloads among chapters ?1 that ?3 and
+// every follower of the manga, with it in their library or as an edition of
+// a work in their library, can lose under setting ?2.
+const readDownloadsQuery = `SELECT d.chapter_id FROM download d JOIN chapter c ON c.id = d.chapter_id
+	WHERE d.chapter_id IN (SELECT value FROM json_each(?1)) AND c.missing_since IS NULL
+	AND NOT EXISTS (SELECT 1 FROM chapter_state s WHERE s.chapter_id = c.id AND s.bookmarked)
+	AND NOT EXISTS (
+		SELECT 1 FROM (SELECT user_id FROM library_entry WHERE manga_id = c.manga_id
+			UNION SELECT wm.user_id FROM work_member wm WHERE wm.manga_id = c.manga_id AND EXISTS (
+				SELECT 1 FROM work_member wo JOIN library_entry e ON e.user_id = wo.user_id AND e.manga_id = wo.manga_id
+				WHERE wo.user_id = wm.user_id AND wo.work_id = wm.work_id)
+			UNION SELECT ?3) u
+		WHERE NOT EXISTS (SELECT 1 FROM user_setting o WHERE o.user_id = u.user_id AND o.key = ?2 AND o.value = 'true')
+		OR NOT EXISTS (SELECT 1 FROM chapter_state s WHERE s.user_id = u.user_id AND s.chapter_id = c.id AND s.read))
+	ORDER BY d.chapter_id`
+
 // DeleteReadDownloads deletes the downloads of chapters that reader has
 // just read and nobody wants kept, and returns them; files are the
 // caller's to remove. Queued and running downloads go too, or the file
 // would arrive after the read and stay. Downloads are shared, so a
 // download goes only when the reader and everyone with the manga in their
-// library have the user setting optIn stored as true and have read the
-// chapter, no user bookmarked it, and the source still lists it: a
-// chapter it withdrew may exist nowhere else. Settings are read in the
-// deleting transaction, so a follower who has just turned optIn off is
-// heard.
+// library, directly or through a work, have the user setting optIn stored
+// as true and have read the chapter, no user bookmarked it, and the source
+// still lists it: a chapter it withdrew may exist nowhere else. Settings
+// are read in the deleting transaction, so a follower who has just turned
+// optIn off is heard.
 func (db *DB) DeleteReadDownloads(ctx context.Context, reader model.UserID, chapters []model.ChapterID, optIn string) ([]Download, error) {
 	chapterList, err := json.Marshal(chapters)
 	if err != nil {
@@ -408,14 +424,7 @@ func (db *DB) DeleteReadDownloads(ctx context.Context, reader model.UserID, chap
 	}
 	var out []Download
 	err = db.tx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT d.chapter_id FROM download d JOIN chapter c ON c.id = d.chapter_id
-			WHERE d.chapter_id IN (SELECT value FROM json_each(?1)) AND c.missing_since IS NULL
-			AND NOT EXISTS (SELECT 1 FROM chapter_state s WHERE s.chapter_id = c.id AND s.bookmarked)
-			AND NOT EXISTS (
-				SELECT 1 FROM (SELECT user_id FROM library_entry WHERE manga_id = c.manga_id UNION SELECT ?3) u
-				WHERE NOT EXISTS (SELECT 1 FROM user_setting o WHERE o.user_id = u.user_id AND o.key = ?2 AND o.value = 'true')
-				OR NOT EXISTS (SELECT 1 FROM chapter_state s WHERE s.user_id = u.user_id AND s.chapter_id = c.id AND s.read))
-			ORDER BY d.chapter_id`, string(chapterList), optIn, reader)
+		rows, err := tx.QueryContext(ctx, readDownloadsQuery, string(chapterList), optIn, reader)
 		if err != nil {
 			return err
 		}

@@ -136,6 +136,21 @@ func TestHistoryWalksIndex(t *testing.T) {
 	}
 }
 
+// TestReadDownloadsFindWorkFollowersByIndex: the work followers of a read
+// chapter's manga are looked up by manga and then by work, not scanned.
+func TestReadDownloadsFindWorkFollowersByIndex(t *testing.T) {
+	plan := queryPlan(t, openTest(t), readDownloadsQuery, "[1]", "deleteAfterRead", 1)
+	for _, step := range []string{
+		"SEARCH wm USING INDEX work_member_manga (manga_id=?)",
+		"SEARCH wo USING COVERING INDEX work_member_work (user_id=? AND work_id=?)",
+		"SEARCH e USING PRIMARY KEY (user_id=? AND manga_id=?)",
+	} {
+		if !strings.Contains(plan, step) {
+			t.Errorf("plan lacks %q: %s", step, plan)
+		}
+	}
+}
+
 // TestStatsQueryPlans: the library is counted in one pass over the user's
 // entries in key order, without a second walk of their chapters or a sort,
 // and the period's events are materialized once, so the local sessions
