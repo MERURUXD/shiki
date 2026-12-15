@@ -209,3 +209,24 @@ func TestMangaAudienceUsesIndex(t *testing.T) {
 		}
 	}
 }
+
+// TestReadingPagesQueryPlans: the pages read in a period are counted from
+// the events that recorded pages only, not from every event of the period
+// looked up in the table, imported ones included; a report on a chapter,
+// manga or work still searches by chapter.
+func TestReadingPagesQueryPlans(t *testing.T) {
+	db := openTest(t)
+	for scope, index := range map[string]string{
+		"":                     "read_event_pages (user_id=? AND read_at>? AND read_at<?)",
+		" AND chapter_id = ?5": "read_event_chapter (user_id=? AND chapter_id=? AND read_at>? AND read_at<?)",
+		" AND chapter_id IN (SELECT id FROM chapter WHERE manga_id = ?5)": "read_event_chapter (user_id=? AND chapter_id=? AND read_at>? AND read_at<?)",
+	} {
+		if plan := queryPlan(t, db, readingPagesQuery(scope), 1, 0, 1<<62, 5, 3); !strings.HasPrefix(plan, "SEARCH read_event USING INDEX "+index) {
+			t.Errorf("%q: %s", scope, plan)
+		}
+	}
+	work, args := workChapterScope(2, []any{1, 0, 1 << 62, 5})
+	if plan := queryPlan(t, db, readingPagesQuery(work), args...); !strings.HasPrefix(plan, "SEARCH read_event USING INDEX read_event_chapter ") {
+		t.Errorf("work: %s", plan)
+	}
+}
