@@ -75,6 +75,8 @@ type repo struct {
 	file map[string][]byte
 	// redirect maps a path to where it is answered from instead.
 	redirect map[string]string
+	// seq is the sequence publish signs into the index.
+	seq int64
 }
 
 func newRepo(t *testing.T) *repo { return newRepoOn(t, httptest.NewServer) }
@@ -109,7 +111,7 @@ func (r *repo) url() string { return r.srv.URL + "/repo/index.json" }
 // publish replaces the index with the given plugin builds.
 func (r *repo) publish(rt *plugin.Runtime, builds ...[]byte) {
 	r.t.Helper()
-	ix := sources.Index{Name: "测试仓库"}
+	ix := sources.Index{Name: "测试仓库", Sequence: r.seq}
 	files := map[string][]byte{}
 	for _, wasm := range builds {
 		p, err := rt.Load(context.Background(), wasm)
@@ -201,7 +203,7 @@ func TestFailedInstallKeepsRegisteredPluginModule(t *testing.T) {
 	if err := os.WriteFile(file, wasm, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	repo, err := e.db.AddRepo(e.ctx, "https://repo.fiction.test/index.json", "fictional", make([]byte, ed25519.PublicKeySize), nil)
+	repo, err := e.db.AddRepo(e.ctx, "https://repo.fiction.test/index.json", "fictional", make([]byte, ed25519.PublicKeySize), nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

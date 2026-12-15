@@ -130,7 +130,7 @@ func (m *Manager) AddRepo(ctx context.Context, indexURL, key string) (store.Repo
 	if err != nil {
 		return store.Repo{}, Index{}, err
 	}
-	repo, err := m.cfg.DB.AddRepo(ctx, indexURL, ix.Name, pub, data)
+	repo, err := m.cfg.DB.AddRepo(ctx, indexURL, ix.Name, pub, data, ix.Sequence)
 	return repo, ix, err
 }
 
@@ -158,10 +158,12 @@ func (m *Manager) RefreshRepo(ctx context.Context, id int64) (store.Repo, Index,
 		}
 		return repo, Index{}, err
 	}
-	if err := m.cfg.DB.SetRepoIndex(ctx, id, repo.PublicKey, ix.Name, data); err != nil {
+	// An index older than one already accepted, though validly signed, is
+	// refused there: it may be replayed to bring back replaced plugins.
+	if err := m.cfg.DB.SetRepoIndex(ctx, id, repo.PublicKey, ix.Name, data, ix.Sequence); err != nil {
 		return repo, Index{}, err
 	}
-	repo.Name, repo.Index = ix.Name, data
+	repo.Name, repo.Index, repo.IndexSequence = ix.Name, data, ix.Sequence
 	return repo, ix, nil
 }
 
@@ -189,7 +191,7 @@ func (m *Manager) TrustRepoKey(ctx context.Context, id int64, key, replaces stri
 	if err != nil {
 		return repo, err
 	}
-	if repo, err = m.cfg.DB.SetRepoKey(ctx, id, old, pub, ix.Name, data); err != nil {
+	if repo, err = m.cfg.DB.SetRepoKey(ctx, id, old, pub, ix.Name, data, ix.Sequence); err != nil {
 		return repo, err
 	}
 	m.log.Info("repository key replaced", "repo", id, "old", Fingerprint(old), "new", Fingerprint(pub))

@@ -29,9 +29,16 @@ import (
 const IndexFormat = 1
 
 type Index struct {
-	Format  int          `json:"format"`
-	Name    string       `json:"name"`
-	Plugins []IndexEntry `json:"plugins"`
+	Format int    `json:"format"`
+	Name   string `json:"name"`
+	// Sequence numbers the repository's indexes in the order they were
+	// issued. It is part of the signed bytes, so a server that has accepted
+	// one index refuses an older one replayed in its place, which would
+	// bring back plugin versions the repository has since replaced. Zero,
+	// or no field, is an index from before sequences: a repository that
+	// never served a sequence keeps working, one that has refuses it.
+	Sequence int64        `json:"sequence,omitempty"`
+	Plugins  []IndexEntry `json:"plugins"`
 }
 
 type IndexEntry struct {
@@ -123,6 +130,9 @@ func VerifyIndex(key ed25519.PublicKey, data, sig []byte) (Index, error) {
 	}
 	if ix.Format != IndexFormat {
 		return Index{}, fmt.Errorf("repository index format %d not supported", ix.Format)
+	}
+	if ix.Sequence < 0 {
+		return Index{}, fmt.Errorf("repository index: negative sequence %d", ix.Sequence)
 	}
 	for _, e := range ix.Plugins {
 		if !plugin.ValidID(e.ID) {

@@ -14,7 +14,7 @@ GitHub Actions tests both Go modules on Linux and Windows. Runs for `v*` tags pr
 
 ## Plugin repositories
 
-A plugin repository is a directory of static files that `shiki-repo build` writes: a signed `index.json`, the plugin modules and `repo.pub`, the public key. An administrator adds it with the URL of `index.json`. Shiki pins the repository's key, verifies every later index against it, and never replaces it on its own.
+A plugin repository is a directory of static files that `shiki-repo build` writes: a signed `index.json`, the plugin modules and `repo.pub`, the public key. An administrator adds it with the URL of `index.json`. Shiki pins the repository's key, verifies every later index against it, and never replaces it on its own. Each index also carries a signed `sequence`, the time `shiki-repo build` issued it: once a repository has served one, Shiki refuses an index with a lower sequence or none, so an older index, though validly signed, cannot be served again to bring back plugin versions the repository has replaced.
 
 - With only the URL (API level 10), Shiki takes the key from `repo.pub` in the same directory. Every request and redirect of this step must be HTTPS. This trusts whoever serves the files at that moment.
 - With `publicKey` given, Shiki uses that key and ignores `repo.pub`. Obtain it from the publisher through another channel to rule out a tampered server.
