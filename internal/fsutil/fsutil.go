@@ -13,7 +13,7 @@ import (
 // It then syncs the parent directory on non-Windows systems. A directory sync
 // error means the file was replaced but the rename's durability is uncertain.
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
-	return writeFileAtomic(path, data, perm, syncParentDir)
+	return writeFileAtomic(path, data, perm, SyncDir)
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode, syncDir func(string) error) error {
@@ -43,7 +43,9 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode, syncDir func(st
 	return syncDir(dir)
 }
 
-func syncParentDir(path string) error {
+// SyncDir flushes the entries of directory path, such as a rename into
+// it, on non-Windows systems.
+func SyncDir(path string) error {
 	if runtime.GOOS == "windows" {
 		// os.File.Sync cannot portably flush a directory on Windows.
 		return nil

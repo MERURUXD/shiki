@@ -22,10 +22,12 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/datadir"
+	"github.com/MERURUXD/shiki/internal/fsutil"
 	"github.com/MERURUXD/shiki/internal/plugin"
 	"github.com/MERURUXD/shiki/internal/store"
 )
@@ -152,8 +154,11 @@ func Write(ctx context.Context, src Source, dst string) (Manifest, error) {
 		return Manifest{}, err
 	}
 	ok = true
-	return man, nil
+	return man, syncDir(dir)
 }
+
+// syncDir makes a rename into a directory durable. Tests replace it.
+var syncDir = fsutil.SyncDir
 
 func stage(ctx context.Context, src Source, dbFile string) (Manifest, error) {
 	if src.PinPluginFiles != nil {
@@ -269,6 +274,9 @@ func Restore(ctx context.Context, archive, dataDir string) (aside string, err er
 	}
 	defer lock.Close()
 	dataDir = lock.Path()
+	if _, err := os.Lstat(dataDir); err == nil {
+		removeStaged(dataDir)
+	}
 	parent := filepath.Dir(dataDir)
 	tmp, err := os.MkdirTemp(parent, "."+filepath.Base(dataDir)+stagedInfix+"*")
 	if err != nil {
@@ -314,7 +322,33 @@ func restoreDirectory(tmp, dataDir string, rename func(string, string) error) (s
 		}
 		return "", err
 	}
+	if err := syncDir(filepath.Dir(dataDir)); err != nil {
+		return aside, fmt.Errorf("snapshot: restored, but syncing %q failed: %w", filepath.Dir(dataDir), err)
+	}
 	return aside, nil
+}
+
+// removeStaged removes archives that a restore of dataDir unpacked beside
+// it but never put in its place: it was stopped while unpacking. Call it
+// holding the data directory lock, with dataDir present.
+func removeStaged(dataDir string) {
+	parent, prefix := filepath.Dir(dataDir), "."+filepath.Base(dataDir)+stagedInfix
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return
+	}
+	for _, d := range entries {
+		// os.MkdirTemp puts a decimal number in place of its "*", so
+		// another data directory's staging cannot match.
+		name := d.Name()
+		rest, ok := strings.CutPrefix(name, prefix)
+		if !ok || !d.IsDir() {
+			continue
+		}
+		if _, err := strconv.ParseUint(rest, 10, 64); err == nil {
+			os.RemoveAll(filepath.Join(parent, name))
+		}
+	}
 }
 
 // InterruptedRestoreError means the data directory is missing while a
@@ -340,9 +374,14 @@ func (e *InterruptedRestoreError) Error() string {
 // CheckInterrupted returns an *InterruptedRestoreError when dataDir is
 // missing and a directory moved aside by Restore is next to it, so that a
 // server does not mistake an interrupted restore for its first start and
-// create an empty one. Call it holding the data directory lock.
+// create an empty one. When dataDir is present, it removes what a restore
+// stopped while unpacking left beside it. Call it holding the data
+// directory lock.
 func CheckInterrupted(dataDir string) error {
-	if _, err := os.Lstat(dataDir); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(dataDir); err == nil {
+		removeStaged(dataDir)
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	parent, base := filepath.Dir(dataDir), filepath.Base(dataDir)
@@ -379,7 +418,7 @@ func unpack(ctx context.Context, archive, dir string) error {
 	}
 	defer zr.Close()
 	budget := archiveBudget{remaining: maxArchiveBytes}
-	man, err := readManifest(zr, &budget)
+	man, err := readManifest(ctx, zr, &budget)
 	if err != nil {
 		return err
 	}
@@ -404,7 +443,7 @@ func unpack(ctx context.Context, archive, dir string) error {
 		if err := budget.reserve(f.Name, f.UncompressedSize64); err != nil {
 			return err
 		}
-		if err := extract(f, filepath.Join(dir, filepath.FromSlash(f.Name))); err != nil {
+		if err := extract(ctx, f, filepath.Join(dir, filepath.FromSlash(f.Name))); err != nil {
 			return err
 		}
 	}
@@ -436,7 +475,7 @@ func unpack(ctx context.Context, archive, dir string) error {
 	return nil
 }
 
-func readManifest(zr *zip.ReadCloser, budget *archiveBudget) (Manifest, error) {
+func readManifest(ctx context.Context, zr *zip.ReadCloser, budget *archiveBudget) (Manifest, error) {
 	var man Manifest
 	var member *zip.File
 	for _, f := range zr.File {
@@ -455,7 +494,7 @@ func readManifest(zr *zip.ReadCloser, budget *archiveBudget) (Manifest, error) {
 		return man, err
 	}
 	var raw bytes.Buffer
-	if err := copyMember(&raw, member); err != nil {
+	if err := copyMember(ctx, &raw, member); err != nil {
 		return man, fmt.Errorf("snapshot: reading manifest: %w", err)
 	}
 	if err := json.Unmarshal(raw.Bytes(), &man); err != nil {
@@ -470,17 +509,18 @@ func readManifest(zr *zip.ReadCloser, budget *archiveBudget) (Manifest, error) {
 	return man, nil
 }
 
-// safeName is a plain file name: no directories, nothing hidden.
+// safeName is a plain file name: no directories, nothing hidden, and no
+// name that IsLocal rejects, such as a reserved device name on Windows.
 func safeName(n string) bool {
-	return n != "" && n == path.Base(n) && n == filepath.Base(n) && !strings.HasPrefix(n, ".") && !strings.ContainsAny(n, `\:`)
+	return filepath.IsLocal(n) && n == path.Base(n) && n == filepath.Base(n) && !strings.HasPrefix(n, ".") && !strings.ContainsAny(n, `\:`)
 }
 
-func extract(f *zip.File, dst string) error {
+func extract(ctx context.Context, f *zip.File, dst string) error {
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
-	if err := copyMember(out, f); err != nil {
+	if err := copyMember(ctx, out, f); err != nil {
 		out.Close()
 		return err
 	}
@@ -493,14 +533,17 @@ func extract(f *zip.File, dst string) error {
 
 // The caller has reserved the declared size. Read through EOF to verify
 // the ZIP checksum, with a one-byte probe to detect excess data.
-func copyMember(dst io.Writer, f *zip.File) error {
+func copyMember(ctx context.Context, dst io.Writer, f *zip.File) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	rc, err := f.Open()
 	if err != nil {
 		return err
 	}
 	defer rc.Close()
 	size := int64(f.UncompressedSize64)
-	n, err := io.Copy(dst, io.LimitReader(rc, size+1))
+	n, err := io.Copy(dst, io.LimitReader(ctxReader{ctx, rc}, size+1))
 	if err != nil {
 		return err
 	}
@@ -508,4 +551,17 @@ func copyMember(dst io.Writer, f *zip.File) error {
 		return fmt.Errorf("snapshot: %s does not match its declared size", f.Name)
 	}
 	return nil
+}
+
+// ctxReader stops a long copy, such as a large database, once ctx ends.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r ctxReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
 }

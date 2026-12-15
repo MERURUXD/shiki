@@ -1,6 +1,7 @@
 package sources
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -111,7 +112,7 @@ func (m *Manager) fetchImage(ctx context.Context, what, rawURL string, header ma
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return fail(resp.StatusCode, nil)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxImage+1))
+	data, err := readImage(resp.Body, resp.ContentLength)
 	if err != nil {
 		return fail(0, err)
 	}
@@ -123,6 +124,19 @@ func (m *Manager) fetchImage(ctx context.Context, what, rawURL string, header ma
 		return fail(0, errors.New("not an image"))
 	}
 	return fetched{contentType: ct, data: data, at: time.Now()}, nil
+}
+
+// readImage reads r to its end, but no more than one byte past maxImage,
+// for the caller to refuse. size, when known and not over maxImage, is how
+// many bytes r is expected to hold: the buffer is made for them at once
+// instead of growing, and copying, as they arrive.
+func readImage(r io.Reader, size int64) ([]byte, error) {
+	if size < 0 || size > maxImage {
+		size = 0
+	}
+	buf := bytes.NewBuffer(make([]byte, 0, size+bytes.MinRead))
+	_, err := buf.ReadFrom(io.LimitReader(r, maxImage+1))
+	return buf.Bytes(), err
 }
 
 // imageType sniffs the bytes, falling back to the declared type for

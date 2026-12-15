@@ -358,7 +358,7 @@ func toImport(m mihon.Manga, byOrder map[int64]string, catIDs map[string]model.C
 		delete(history, u)
 		in.Chapters = append(in.Chapters, store.ImportChapter{
 			Info: model.ChapterInfo{
-				URL: u, Name: c.Name, Scanlator: c.Scanlator, Number: float64(c.ChapterNumber),
+				URL: u, Name: c.Name, Scanlator: c.Scanlator, Number: finite(c.ChapterNumber, -1),
 				SourceOrder: int(c.SourceOrder), UploadedAt: millis(c.DateUpload),
 			},
 			FetchedAt:      millis(c.DateFetch),
@@ -387,8 +387,23 @@ func toImport(m mihon.Manga, byOrder map[int64]string, catIDs map[string]model.C
 	return in, len(history), unknownCats, nil
 }
 
+// finite returns v, or unknown when v is NaN or infinite: SQLite stores NaN
+// as NULL, and JSON has no infinities, so either would fail every response
+// that carries the value.
+func finite(v float32, unknown float64) float64 {
+	if f := float64(v); !math.IsNaN(f) && !math.IsInf(f, 0) {
+		return f
+	}
+	return unknown
+}
+
+// maxMillis is the start of the year 9999. Later times cannot be written as
+// JSON or RFC 3339, so every response carrying one would fail; a backup that
+// holds one holds no real time.
+const maxMillis = 253370764800000
+
 func millis(ms int64) time.Time {
-	if ms <= 0 {
+	if ms <= 0 || ms >= maxMillis {
 		return time.Time{}
 	}
 	return time.UnixMilli(ms).UTC()
@@ -424,6 +439,7 @@ func ExportWithin(ctx context.Context, db *store.DB, uid model.UserID, budget in
 	for _, s := range data.SourceResidue {
 		sourceResidue[s.ID] = s.Data
 	}
+	b.Manga = slices.Grow(b.Manga, len(data.Manga))
 	for _, m := range data.Manga {
 		if !m.HasMihonSource {
 			rep.NoMihonSource = append(rep.NoMihonSource, m.Title)
@@ -448,6 +464,7 @@ func ExportWithin(ctx context.Context, db *store.DB, uid model.UserID, budget in
 		for _, c := range m.Categories {
 			bm.Categories = append(bm.Categories, order[c])
 		}
+		bm.Chapters = slices.Grow(bm.Chapters, len(m.Chapters))
 		for _, c := range m.Chapters {
 			bc := mihon.Chapter{
 				URL: c.URL, Name: c.Name, Scanlator: c.Scanlator, ChapterNumber: float32(c.Number),

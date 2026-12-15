@@ -112,12 +112,31 @@ func (m *Manager) lastAuto() (time.Time, bool) {
 		m.cfg.Log.Warn("listing backups failed", "err", err)
 		return time.Now(), true // try again after a full period
 	}
-	for _, b := range all {
-		if b.Auto {
+	for _, b := range autoBackups(all) {
+		if !b.CreatedAt.After(time.Now()) {
 			return b.CreatedAt, true
 		}
 	}
 	return time.Time{}, false
+}
+
+// autoBackups returns the scheduled backups in all, newest first, with
+// those named after a time still to come last: they were made while the
+// clock was ahead, and must neither put off the next backup nor be kept
+// for ever as the newest.
+func autoBackups(all []Backup) []Backup {
+	now := time.Now()
+	var past, future []Backup
+	for _, b := range all {
+		switch {
+		case !b.Auto:
+		case b.CreatedAt.After(now):
+			future = append(future, b)
+		default:
+			past = append(past, b)
+		}
+	}
+	return append(past, future...)
 }
 
 // Create makes a backup now.
@@ -201,10 +220,7 @@ func (m *Manager) prune() error {
 	keep := int(m.keep.Load())
 	var errs []error
 	kept := 0
-	for _, b := range all {
-		if !b.Auto {
-			continue
-		}
+	for _, b := range autoBackups(all) {
 		if kept++; kept > keep {
 			// Another prune may have got there first.
 			if err := os.Remove(filepath.Join(m.cfg.Dir, b.Name)); !errors.Is(err, os.ErrNotExist) {

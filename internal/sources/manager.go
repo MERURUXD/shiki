@@ -311,7 +311,9 @@ func (m *Manager) loadPlugin(ctx context.Context, id string) (*plugin.Plugin, er
 	b, err := os.ReadFile(m.modulePath(rec.ID, rec.SHA256))
 	m.filesMu.RUnlock()
 	if err != nil {
-		return nil, fmt.Errorf("%w: plugin %s: %v", model.ErrUnavailable, id, err)
+		// Its error, which names the file, goes to the log only.
+		m.log.Error("plugin module unreadable", "plugin", id, "err", err)
+		return nil, fmt.Errorf("%w: plugin %s: module file unreadable", model.ErrUnavailable, id)
 	}
 	if digest(b) != rec.SHA256 {
 		return nil, fmt.Errorf("%w: plugin %s: module file does not match the installed plugin", model.ErrUnavailable, id)
