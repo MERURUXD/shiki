@@ -100,8 +100,7 @@ func (s *server) listSources(w http.ResponseWriter, r *http.Request) error {
 		}
 		out = append(out, as)
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 func (s *server) browse(w http.ResponseWriter, r *http.Request) error {
@@ -126,8 +125,7 @@ func (s *server) browse(w http.ResponseWriter, r *http.Request) error {
 	for i, mg := range list {
 		out.Manga[i] = toAPIManga(mg)
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 // refreshManga fetches details and chapters from the source and answers
@@ -164,8 +162,7 @@ func (s *server) pages(w http.ResponseWriter, r *http.Request) error {
 	for i := range out {
 		out[i] = api.Page{Index: i, URL: pagePath(model.ChapterID(id), i)}
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 func (s *server) pageImage(w http.ResponseWriter, r *http.Request) error {
@@ -268,8 +265,7 @@ func (s *server) sourceSettings(w http.ResponseWriter, r *http.Request) error {
 	for i, st := range set {
 		out[i] = api.Setting{Field: toAPIFields([]plugin.Field{st.Field})[0], Value: st.Value, Set: st.Set}
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 // setSourceSettings takes {key: value} where null resets a key to its
@@ -385,8 +381,7 @@ func (s *server) listRepos(w http.ResponseWriter, r *http.Request) error {
 		}
 		out = append(out, ar)
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 func (s *server) addRepo(w http.ResponseWriter, r *http.Request) error {
@@ -406,8 +401,7 @@ func (s *server) addRepo(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusCreated, ar)
-	return nil
+	return writeJSON(w, http.StatusCreated, ar)
 }
 
 func (s *server) refreshRepo(w http.ResponseWriter, r *http.Request) error {
@@ -427,8 +421,7 @@ func (s *server) refreshRepo(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, ar)
-	return nil
+	return writeJSON(w, http.StatusOK, ar)
 }
 
 func (s *server) setRepoKey(w http.ResponseWriter, r *http.Request) error {
@@ -452,8 +445,7 @@ func (s *server) setRepoKey(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, ar)
-	return nil
+	return writeJSON(w, http.StatusOK, ar)
 }
 
 func (s *server) deleteRepo(w http.ResponseWriter, r *http.Request) error {
@@ -510,8 +502,7 @@ func (s *server) listPlugins(w http.ResponseWriter, r *http.Request) error {
 		out = append(out, s.toAPIPlugin(rec, repos))
 	}
 	slices.SortFunc(out, func(a, b api.Plugin) int { return cmp.Compare(a.ID, b.ID) })
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 func (s *server) writeInstalled(w http.ResponseWriter, r *http.Request, status int, inst sources.Installed) error {
@@ -523,9 +514,8 @@ func (s *server) writeInstalled(w http.ResponseWriter, r *http.Request, status i
 		}
 	}
 	s.bus.Broadcast(changeEvent(api.EventSources, nil))
-	writeJSON(w, status, api.InstallResult{Plugin: s.toAPIPlugin(rec, repos), MovedManga: inst.MovedManga,
+	return writeJSON(w, status, api.InstallResult{Plugin: s.toAPIPlugin(rec, repos), MovedManga: inst.MovedManga,
 		MergedManga: inst.MergedManga, Released: inst.Released})
-	return nil
 }
 
 func (s *server) installPlugin(w http.ResponseWriter, r *http.Request) error {

@@ -75,6 +75,12 @@ const unreadCount = `(SELECT count(*) FROM chapter c
 	LEFT JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
 	WHERE c.manga_id = m.id AND c.missing_since IS NULL AND coalesce(s.read, 0) = 0)`
 
+// downloadedCount counts the finished downloads of manga m's available
+// chapters. The CROSS JOIN keeps SQLite walking the manga's chapters; left to
+// itself it walks every finished download of the server for every manga.
+const downloadedCount = `(SELECT count(*) FROM chapter c CROSS JOIN download d ON d.chapter_id = c.id
+	WHERE c.manga_id = m.id AND c.missing_since IS NULL AND d.state = 'done')`
+
 // summaryQuery selects mangaColumns, the MangaSummary fields and then cols
 // for manga m of user ?1, joined as from says. The CROSS JOIN keeps SQLite
 // walking one manga's chapters to find the last read one; left to itself it
@@ -85,8 +91,7 @@ func summaryQuery(cols, from string) string {
 		EXISTS (SELECT 1 FROM library_entry le WHERE le.user_id = ?1 AND le.manga_id = m.id),
 		(SELECT count(*) FROM chapter c WHERE c.manga_id = m.id AND c.missing_since IS NULL),
 		` + unreadCount + `,
-		(SELECT count(*) FROM chapter c JOIN download d ON d.chapter_id = c.id
-			WHERE c.manga_id = m.id AND c.missing_since IS NULL AND d.state = 'done'),
+		` + downloadedCount + `,
 		(SELECT max(s.last_read_at) FROM chapter c
 			JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
 			WHERE c.manga_id = m.id),
@@ -320,29 +325,21 @@ func (db *DB) History(ctx context.Context, uid model.UserID, hq HistoryQuery) (e
 	return entries, next, err
 }
 
+// history lists one page of the user's reading history. Listing one entry
+// per manga, it keeps the first chapter it meets of each manga, which is the
+// manga's last read one; on a later page the query leaves out the manga that
+// have a chapter read at or after the cursor, since an earlier page listed
+// them. Picking the last read chapter of every manga before sorting took half
+// a second for each page of a library of a few thousand manga.
 func history(ctx context.Context, db querier, uid model.UserID, hq HistoryQuery) (entries []HistoryEntry, next HistoryCursor, err error) {
-	scope, args := workChapterScope(hq.Work, []any{uid})
-	from := `chapter_state h`
-	if !hq.PerChapter {
-		from = `(SELECT s.*, row_number() OVER (PARTITION BY c.manga_id ORDER BY s.last_read_at DESC, s.chapter_id DESC) AS rn
-			FROM chapter_state s JOIN chapter c ON c.id = s.chapter_id
-			WHERE s.user_id = ?1 AND s.last_read_at IS NOT NULL` + scope + `) h`
-		scope = ` AND h.rn = 1`
-	}
-	q := `SELECT ` + mangaColumns + `, ` + chapterColumns + `, h.read, h.bookmarked, h.last_page, h.last_read_at, h.updated_at
-		FROM ` + from + ` JOIN chapter c ON c.id = h.chapter_id JOIN manga m ON m.id = c.manga_id
-		WHERE h.user_id = ?1 AND h.last_read_at IS NOT NULL` + scope
-	if !hq.After.ReadAt.IsZero() {
-		q += ` AND (h.last_read_at, h.chapter_id) < (?, ?)`
-		args = append(args, hq.After.ReadAt.UnixMilli(), hq.After.Chapter)
-	}
-	q += fmt.Sprintf(` ORDER BY h.last_read_at DESC, h.chapter_id DESC LIMIT %d`, hq.Limit+1)
+	q, args := historyQuery(uid, hq)
 	rows, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, next, err
 	}
 	defer rows.Close()
-	for rows.Next() {
+	listed := map[model.MangaID]bool{}
+	for len(entries) <= hq.Limit && rows.Next() {
 		var e HistoryEntry
 		var readAt, updated int64
 		ms, cs := mangaScan{m: &e.Manga}, chapterScan{c: &e.Chapter}
@@ -355,9 +352,18 @@ func history(ctx context.Context, db querier, uid model.UserID, hq HistoryQuery)
 		}
 		cs.finish()
 		e.State.ChapterID, e.State.LastReadAt, e.State.UpdatedAt = e.Chapter.ID, fromMillis(readAt), fromMillis(updated)
+		if !hq.PerChapter {
+			if listed[e.Manga.ID] {
+				continue
+			}
+			listed[e.Manga.ID] = true
+		}
 		entries = append(entries, e)
 	}
 	if err := rows.Err(); err != nil {
+		return nil, next, err
+	}
+	if err := rows.Close(); err != nil {
 		return nil, next, err
 	}
 	if len(entries) > hq.Limit {
@@ -377,6 +383,39 @@ func history(ctx context.Context, db querier, uid model.UserID, hq HistoryQuery)
 		entries[i].Meta = meta[entries[i].Chapter.ID]
 	}
 	return entries, next, nil
+}
+
+// historyQuery selects the history after hq.After newest first. Without a
+// work it reads the user's whole history by index and leaves the page limit
+// to history when listing one entry per manga. A work's history is small, so
+// its query picks each manga's last read chapter before sorting; walking the
+// whole history for a few manga took a quarter of a second.
+func historyQuery(uid model.UserID, hq HistoryQuery) (string, []any) {
+	scope, args := workChapterScope(hq.Work, []any{uid})
+	from, byWork := `chapter_state h`, !hq.PerChapter && hq.Work != 0
+	if byWork {
+		from = `(SELECT s.*, row_number() OVER (PARTITION BY c.manga_id ORDER BY s.last_read_at DESC, s.chapter_id DESC) AS rn
+			FROM chapter_state s JOIN chapter c ON c.id = s.chapter_id
+			WHERE s.user_id = ?1 AND s.last_read_at IS NOT NULL` + scope + `) h`
+		scope = ` AND h.rn = 1`
+	}
+	q := `SELECT ` + mangaColumns + `, ` + chapterColumns + `, h.read, h.bookmarked, h.last_page, h.last_read_at, h.updated_at
+		FROM ` + from + ` JOIN chapter c ON c.id = h.chapter_id JOIN manga m ON m.id = c.manga_id
+		WHERE h.user_id = ?1 AND h.last_read_at IS NOT NULL` + scope
+	if !hq.After.ReadAt.IsZero() {
+		args = append(args, hq.After.ReadAt.UnixMilli(), hq.After.Chapter)
+		at, ch := len(args)-1, len(args)
+		q += fmt.Sprintf(` AND (h.last_read_at, h.chapter_id) < (?%d, ?%d)`, at, ch)
+		if !hq.PerChapter && !byWork {
+			q += fmt.Sprintf(` AND c.manga_id NOT IN (SELECT lc.manga_id FROM chapter_state ls JOIN chapter lc ON lc.id = ls.chapter_id
+				WHERE ls.user_id = ?1 AND ls.last_read_at IS NOT NULL AND (ls.last_read_at, ls.chapter_id) >= (?%d, ?%d))`, at, ch)
+		}
+	}
+	q += ` ORDER BY h.last_read_at DESC, h.chapter_id DESC`
+	if hq.PerChapter || byWork {
+		q += fmt.Sprintf(` LIMIT %d`, hq.Limit+1)
+	}
+	return q, args
 }
 
 // chapterMeta returns the user's meta of each of the chapters that has any.

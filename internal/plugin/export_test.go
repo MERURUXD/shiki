@@ -59,3 +59,23 @@ func Resident(p *Plugin) (compiled bool, live int) {
 	defer p.mu.Unlock()
 	return p.compiled != nil, p.live
 }
+
+// WatchCompiles reports when each compile reaches wazero on started and
+// when wazero returns on finished, leaving the compile itself as it is.
+func WatchCompiles(started chan<- struct{}, finished chan<- error) (restore func()) {
+	old := compileModule
+	compileModule = func(ctx context.Context, rt wazero.Runtime, wasm []byte) (wazero.CompiledModule, error) {
+		started <- struct{}{}
+		c, err := old(ctx, rt, wasm)
+		finished <- err
+		return c, err
+	}
+	return func() { compileModule = old }
+}
+
+// SetCloseWait changes how long Close waits for compiles to stop.
+func SetCloseWait(d time.Duration) (restore func()) {
+	old := closeWait
+	closeWait = d
+	return func() { closeWait = old }
+}

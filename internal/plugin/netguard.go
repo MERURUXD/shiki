@@ -217,6 +217,14 @@ func (l *limiter) wait(ctx context.Context) error {
 		select {
 		case <-t.C:
 		case <-ctx.Done():
+			// Give the turn back unless a later request already queued
+			// behind it: that one is spaced from this turn and waits for
+			// it whether or not it is used.
+			l.mu.Lock()
+			if l.next.Equal(at.Add(l.interval)) {
+				l.next = at
+			}
+			l.mu.Unlock()
 			return ctx.Err()
 		}
 	}

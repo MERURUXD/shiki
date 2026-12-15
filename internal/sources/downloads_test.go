@@ -752,3 +752,31 @@ func TestDownloadSyncsItsFileBeforeDone(t *testing.T) {
 		t.Fatalf("synced %q, want %q", synced, want)
 	}
 }
+
+// TestDownloadFollowsAChangedPageList: a chapter whose page list changes
+// while it downloads, here grown by a page when its expired image links
+// are listed again, is not recorded as done with the pages of the old
+// list.
+func TestDownloadFollowsAChangedPageList(t *testing.T) {
+	e := newImageEnv(t, 2, false)
+	e.cfg.DownloadRetries = []time.Duration{time.Millisecond, time.Millisecond}
+	e.restart(t)
+	if n, err := e.m.PageCount(e.ctx, e.chapter); err != nil || n != 2 {
+		t.Fatalf("page count = %d, %v", n, err)
+	}
+	// The listed links expire and the source now has a third page.
+	e.site.gen.Store(2)
+	e.site.pages.Store(3)
+	e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter})
+	d := e.waitState(t, store.DownloadDone)
+	if d.Pages != 3 {
+		t.Fatalf("done with %d pages, the source lists 3", d.Pages)
+	}
+	if n, err := e.m.PageCount(e.ctx, e.chapter); err != nil || n != 3 {
+		t.Fatalf("page count = %d, %v", n, err)
+	}
+	body, _ := readImage(t)(e.m.PageImage(e.ctx, e.chapter, 2))
+	if body != string(png("p2.png")) {
+		t.Fatalf("page 3 = %q", body)
+	}
+}

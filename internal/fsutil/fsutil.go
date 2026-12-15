@@ -43,8 +43,8 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode, syncDir func(st
 	return syncDir(dir)
 }
 
-// SyncDir makes the entries of directory path durable, such as a file just
-// renamed into it. It does nothing on Windows.
+// SyncDir flushes the entries of directory path, such as a rename into
+// it, on non-Windows systems.
 func SyncDir(path string) error {
 	if runtime.GOOS == "windows" {
 		// os.File.Sync cannot portably flush a directory on Windows.

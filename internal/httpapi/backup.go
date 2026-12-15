@@ -29,7 +29,46 @@ var (
 	maxBackupUpload int64 = 256 << 20
 	maxBackupMemory int64 = 512 << 20
 	maxBackupExport int64 = 512 << 20 // estimated before loading the export snapshot
+	// An upload is read in the server's one backup slot, so it must keep
+	// coming: after the grace, at least 32 KiB/s on average, as exports are
+	// sent.
+	backupUploadGrace = time.Minute
 )
+
+// pacedBody reads a request body under a read deadline that moves on as
+// the bytes arrive, so a client that stops sending, or trickles, cannot
+// hold the backup slot. Without a network connection underneath
+// (in-process transport) there is no deadline.
+type pacedBody struct {
+	r     io.Reader
+	rc    *http.ResponseController
+	start time.Time
+	n     int64
+	off   bool
+}
+
+func newPacedBody(w http.ResponseWriter, r io.Reader) *pacedBody {
+	return &pacedBody{r: r, rc: http.NewResponseController(w), start: time.Now()}
+}
+
+func (p *pacedBody) Read(b []byte) (int, error) {
+	if !p.off {
+		p.off = p.rc.SetReadDeadline(p.start.Add(backupUploadGrace+time.Duration(p.n>>15)*time.Second)) != nil
+	}
+	n, err := p.r.Read(b)
+	p.n += int64(n)
+	return n, err
+}
+
+// done reads what is left of the body and lifts the deadline, which
+// would otherwise fire in net/http's background read and cancel the
+// request. A body not read to its end keeps the deadline, so net/http
+// gives up on the rest and closes the connection.
+func (p *pacedBody) done() {
+	if _, err := io.Copy(io.Discard, p); err == nil && !p.off {
+		_ = p.rc.SetReadDeadline(time.Time{})
+	}
+}
 
 const jobBackupImport = "backup.import"
 
@@ -70,8 +109,10 @@ func (s *server) readBackup(w http.ResponseWriter, r *http.Request) (b *mihon.Ba
 	if release, err = s.backupTurn(r.Context()); err != nil {
 		return nil, nil, err
 	}
-	b, err = mihon.Decode(http.MaxBytesReader(w, r.Body, maxBackupUpload), maxBackupMemory)
+	body := newPacedBody(w, http.MaxBytesReader(w, r.Body, maxBackupUpload))
+	b, err = mihon.Decode(body, maxBackupMemory)
 	if err == nil {
+		body.done()
 		return b, release, nil
 	}
 	release()
@@ -79,6 +120,8 @@ func (s *server) readBackup(w http.ResponseWriter, r *http.Request) (b *mihon.Ba
 	switch {
 	case errors.As(err, &mbe), errors.Is(err, mihon.ErrTooLarge):
 		return nil, nil, &httpError{http.StatusRequestEntityTooLarge, api.CodeTooLarge, "backup too large"}
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		return nil, nil, &httpError{http.StatusRequestTimeout, api.CodeInvalid, "backup upload too slow"}
 	case r.Context().Err() != nil:
 		return nil, nil, r.Context().Err()
 	}
@@ -107,8 +150,7 @@ func (s *server) validateBackup(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 // missingTrackers lists the trackers with entries in the backup that the
@@ -161,8 +203,7 @@ func (s *server) importBackup(w http.ResponseWriter, r *http.Request) error {
 		release()
 		return err
 	}
-	writeJSON(w, http.StatusAccepted, s.toAPIJob(j))
-	return nil
+	return writeJSON(w, http.StatusAccepted, s.toAPIJob(j))
 }
 
 func toAPIImportResult(rep backup.Report) api.ImportResult {
@@ -235,14 +276,13 @@ func (s *server) previewExport(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, api.BackupExportPreview{
+	return writeJSON(w, http.StatusOK, api.BackupExportPreview{
 		Skipped:          estimate.Skipped,
 		SkippedTitles:    estimate.SkippedTitles,
 		Truncated:        estimate.Skipped > len(estimate.SkippedTitles),
 		WorksOmitted:     estimate.WorksOmitted,
 		WorkMarksOmitted: estimate.WorkMarksOmitted,
 	})
-	return nil
 }
 
 func (s *server) encodeExport(ctx context.Context, uid model.UserID) (_ *os.File, _ int64, _ int, err error) {
@@ -286,8 +326,7 @@ func (s *server) listJobs(w http.ResponseWriter, r *http.Request) error {
 	for i, j := range js {
 		out[i] = s.toAPIJob(j)
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 func (s *server) getJob(w http.ResponseWriter, r *http.Request) error {
@@ -295,8 +334,7 @@ func (s *server) getJob(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, s.toAPIJob(j))
-	return nil
+	return writeJSON(w, http.StatusOK, s.toAPIJob(j))
 }
 
 func (s *server) toAPIJob(j jobs.Job) api.Job {

@@ -130,12 +130,14 @@ func (db *DB) Downloads(ctx context.Context, states ...DownloadState) ([]Downloa
 
 // Download returns the download of a chapter.
 func (db *DB) Download(ctx context.Context, id model.ChapterID) (Download, error) {
-	d, err := scanDownload(db.r.QueryRowContext(ctx, `SELECT `+downloadColumns+downloadFrom+` WHERE d.chapter_id = ?`, id))
+	d, err := scanDownload(db.downloadStmt.QueryRowContext(ctx, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return d, fmt.Errorf("%w: no download of chapter %d", model.ErrNotFound, id)
 	}
 	return d, err
 }
+
+const downloadByChapter = `SELECT ` + downloadColumns + downloadFrom + ` WHERE d.chapter_id = ?`
 
 // setDownload changes a download that is in state from; it reports false
 // when the row is gone or in another state, such as after a cancel, and
@@ -234,8 +236,7 @@ func (db *DB) DeleteDownloads(ctx context.Context, ids []model.ChapterID) (remov
 			return err
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT m.id,
-			(SELECT count(*) FROM chapter c JOIN download d ON d.chapter_id = c.id
-			 WHERE c.manga_id = m.id AND c.missing_since IS NULL AND d.state = 'done')
+			`+downloadedCount+`
 			FROM manga m WHERE m.id IN (SELECT value FROM json_each(?)) ORDER BY m.id`, string(list))
 		if err != nil {
 			return err
