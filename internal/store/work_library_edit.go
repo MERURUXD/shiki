@@ -168,8 +168,9 @@ func editLibraryCard(ctx context.Context, tx *sql.Tx, uid model.UserID, w Work, 
 	return dirty, nil
 }
 
-// Keep the earliest date and only the categories that would otherwise leave
-// the card. Prefer an existing favorite, falling back to the new primary.
+// Keep the card in the library with only the categories that would otherwise
+// leave it. Prefer an existing favorite, which keeps its date, falling back to
+// the new primary, which joins the library now.
 // Detached editions keep their own entries. Deleting the grouping entirely
 // or undoing a link simply exposes the individual entries again.
 func preserveWorkLibrary(ctx context.Context, tx *sql.Tx, uid model.UserID, before, after Work) error {
@@ -178,18 +179,19 @@ func preserveWorkLibrary(ctx context.Context, tx *sql.Tx, uid model.UserID, befo
 	}
 	old, _ := json.Marshal(before.MangaIDs)
 	next, _ := json.Marshal(after.MangaIDs)
-	var earliest sql.NullInt64
+	var inLibrary bool
 	var keeper model.MangaID
-	err := tx.QueryRowContext(ctx, `SELECT min(added_at),coalesce((
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM library_entry
+			WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?2))),coalesce((
 			SELECT manga_id FROM library_entry WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?3))
-			ORDER BY added_at,manga_id LIMIT 1),?4)
-			FROM library_entry WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?2))`, uid, string(old), string(next), after.PrimaryMangaID).Scan(&earliest, &keeper)
-	if err != nil || !earliest.Valid {
+			ORDER BY added_at,manga_id LIMIT 1),?4)`, uid, string(old), string(next), after.PrimaryMangaID).Scan(&inLibrary, &keeper)
+	if err != nil || !inLibrary {
 		return err
 	}
+	// A keeper that joins the library now must not list its old chapters as
+	// updates, and an existing entry keeps its own time.
 	if _, err := tx.ExecContext(ctx, `INSERT INTO library_entry(user_id,manga_id,added_at)
-			VALUES (?,?,?) ON CONFLICT(user_id,manga_id) DO UPDATE SET added_at=excluded.added_at
-			WHERE excluded.added_at<library_entry.added_at`, uid, keeper, earliest.Int64); err != nil {
+			VALUES (?,?,?) ON CONFLICT(user_id,manga_id) DO NOTHING`, uid, keeper, now()); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO category_manga(user_id,manga_id,category_id)

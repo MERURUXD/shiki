@@ -202,9 +202,14 @@ func saveLinkMarks(ctx context.Context, tx *sql.Tx, uid model.UserID, before, af
 	if len(added) == 0 {
 		return nil
 	}
-	// A member's old allow cannot clear inheritance for the existing work.
+	// As in MergeWorks, a hidden member hides the work, but a member's old
+	// allow cannot clear inheritance for the existing work.
 	for feature, value := range fuseLegacyWorkMarks(added, meta) {
-		if _, set := previous[feature]; !set && !(feature == "nsfw" && value == "0") {
+		if feature == "nsfw" {
+			if value == "1" {
+				previous[feature] = value
+			}
+		} else if _, set := previous[feature]; !set {
 			previous[feature] = value
 		}
 	}
