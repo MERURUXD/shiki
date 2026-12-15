@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -355,11 +356,11 @@ func containsManga(items []LibraryItem, id model.MangaID) bool {
 func TestInstallConflictsAndUninstall(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)
-	repo, err := f.db.AddRepo(ctx, "https://repo.test/index.json", "官方", []byte("key"), nil)
+	repo, err := f.db.AddRepo(ctx, "https://repo.test/index.json", "官方", []byte("key"), nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.db.AddRepo(ctx, repo.URL, "", []byte("k2"), nil); !errors.Is(err, model.ErrConflict) {
+	if _, err := f.db.AddRepo(ctx, repo.URL, "", []byte("k2"), nil, 0); !errors.Is(err, model.ErrConflict) {
 		t.Fatalf("duplicate repo: %v", err)
 	}
 	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", RepoID: repo.ID, Version: "1.0.0"},
@@ -449,5 +450,112 @@ func TestInstallConflictsAndUninstall(t *testing.T) {
 	}
 	if err := f.db.DeleteRepo(ctx, repo.ID); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestRepoIndexSequence: a repository's index is replaced by one of an equal
+// or higher sequence only; a lower one, or none after one with a sequence,
+// is refused and the stored index kept. A repository that never served a
+// sequence takes indexes without one.
+func TestRepoIndexSequence(t *testing.T) {
+	ctx := t.Context()
+	f := newFixture(t)
+	key := []byte("key")
+	repo, err := f.db.AddRepo(ctx, "https://repo.test/index.json", "r", key, []byte("legacy"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := func(index string, seq int64) error {
+		return f.db.SetRepoIndex(ctx, repo.ID, key, "r", []byte(index), seq)
+	}
+	for _, step := range []struct {
+		index string
+		seq   int64
+		ok    bool
+	}{
+		{"legacy again", 0, true},
+		{"three", 3, true},
+		{"three again", 3, true},
+		{"four", 4, true},
+		{"two", 2, false},
+		{"none", 0, false},
+	} {
+		err := set(step.index, step.seq)
+		if step.ok != (err == nil) || (!step.ok && !errors.Is(err, model.ErrInvalid)) {
+			t.Fatalf("%s (sequence %d): %v", step.index, step.seq, err)
+		}
+	}
+	got, err := f.db.Repo(ctx, repo.ID)
+	if err != nil || string(got.Index) != "four" || got.IndexSequence != 4 {
+		t.Fatalf("after refusals = %+v, %v", got, err)
+	}
+	// A key mismatch is still a conflict, whatever the sequence.
+	if err := f.db.SetRepoIndex(ctx, repo.ID, []byte("other"), "r", []byte("x"), 9); !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("other key = %v", err)
+	}
+	if err := f.db.SetRepoIndex(ctx, repo.ID+1, key, "r", []byte("x"), 9); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("unknown repository = %v", err)
+	}
+	if _, err := f.db.AddRepo(ctx, "https://new.test/index.json", "n", key, []byte("x"), 8); err != nil {
+		t.Fatal(err)
+	}
+	if rs, err := f.db.Repos(ctx); err != nil || len(rs) != 2 || rs[1].IndexSequence != 8 {
+		t.Fatalf("repos = %+v, %v", rs, err)
+	}
+}
+
+// TestRepoKeySequence: a new key starts the sequence afresh, so an index
+// signed with a leaked key at a sequence beyond reach does not lock out
+// the publisher's indexes once an admin trusts their new key. Keeping the
+// key keeps the sequence.
+func TestRepoKeySequence(t *testing.T) {
+	ctx := t.Context()
+	f := newFixture(t)
+	repo, err := f.db.AddRepo(ctx, "https://repo.test/index.json", "r", []byte("old"), []byte("forged"), math.MaxInt64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.SetRepoKey(ctx, repo.ID, []byte("old"), []byte("old"), "r", []byte("x"), 5); !errors.Is(err, model.ErrInvalid) {
+		t.Fatalf("same key, lower sequence = %v", err)
+	}
+	got, err := f.db.SetRepoKey(ctx, repo.ID, []byte("old"), []byte("new"), "r", []byte("five"), 5)
+	if err != nil || string(got.PublicKey) != "new" || string(got.Index) != "five" || got.IndexSequence != 5 {
+		t.Fatalf("new key = %+v, %v", got, err)
+	}
+	if err := f.db.SetRepoIndex(ctx, repo.ID, []byte("new"), "r", []byte("four"), 4); !errors.Is(err, model.ErrInvalid) {
+		t.Fatalf("new key, lower sequence = %v", err)
+	}
+	if err := f.db.SetRepoIndex(ctx, repo.ID, []byte("new"), "r", []byte("six"), 6); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRepoIndexSequenceMigration: repositories added before sequences start
+// at 0, so their indexes, which have none, keep being accepted.
+func TestRepoIndexSequenceMigration(t *testing.T) {
+	ctx := t.Context()
+	ms, err := loadMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := slices.IndexFunc(ms, func(m migration) bool { return m.name == "0032_plugin_repo_index_sequence.sql" })
+	if before < 0 {
+		t.Fatal("no index sequence migration")
+	}
+	db := upgradeFrom(t, before,
+		`INSERT INTO plugin_repo (id, url, name, public_key, index_json, fetched_at, added_at)
+			VALUES (1, 'https://repo.test/index.json', 'r', x'6b6579', x'7b7d', 0, 0)`)
+	r, err := db.Repo(ctx, 1)
+	if err != nil || r.IndexSequence != 0 || string(r.Index) != "{}" {
+		t.Fatalf("repository after the migration = %+v, %v", r, err)
+	}
+	if err := db.SetRepoIndex(ctx, 1, []byte("key"), "r", []byte("{}"), 0); err != nil {
+		t.Fatalf("legacy index after the migration: %v", err)
+	}
+	if err := db.SetRepoIndex(ctx, 1, []byte("key"), "r", []byte("{}"), 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.w.ExecContext(ctx, `UPDATE plugin_repo SET index_sequence = -1`); err == nil {
+		t.Fatal("stored a negative sequence")
 	}
 }

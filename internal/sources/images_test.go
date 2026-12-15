@@ -55,6 +55,12 @@ type imageSite struct {
 	dropped atomic.Int32
 	// pageSize pads pages to that many bytes, for benchmarks.
 	pageSize int
+	// latency, when set, delays each image response by what it returns
+	// for the file, as a remote host would.
+	latency func(file string) time.Duration
+	// inImage counts image requests in flight; maxInImage is the most
+	// seen at once.
+	inImage, maxInImage atomic.Int32
 }
 
 func (s *imageSite) handler() http.Handler {
@@ -109,6 +115,13 @@ func (s *imageSite) handler() http.Handler {
 		s.hits[f]++
 		s.headers[f] = r.Header.Clone()
 		s.mu.Unlock()
+		n := s.inImage.Add(1)
+		defer s.inImage.Add(-1)
+		for m := s.maxInImage.Load(); n > m && !s.maxInImage.CompareAndSwap(m, n); m = s.maxInImage.Load() {
+		}
+		if s.latency != nil {
+			time.Sleep(s.latency(f))
+		}
 		if s.gated.Load() {
 			select {
 			case <-s.gate:

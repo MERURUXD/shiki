@@ -1,10 +1,12 @@
 package sources_test
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"errors"
 	"maps"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -205,7 +207,7 @@ func TestRepoKeyRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.db.SetRepoIndex(e.ctx, repo.ID, oldPub, "stale", before.Index); !errors.Is(err, model.ErrConflict) {
+	if err := e.db.SetRepoIndex(e.ctx, repo.ID, oldPub, "stale", before.Index, 0); !errors.Is(err, model.ErrConflict) {
 		t.Fatalf("storing a stale index = %v", err)
 	}
 }
@@ -231,5 +233,79 @@ func TestRepoKeyRotationOverHTTP(t *testing.T) {
 	}
 	if _, err := e.m.TrustRepoKey(e.ctx, repo.ID, r.pub, old); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestRepoIndexSequence: once a repository served an index with a
+// sequence, an older one, though validly signed, is refused, and so is one
+// without a sequence; the stored index stays, and nothing older installs.
+func TestRepoIndexSequence(t *testing.T) {
+	e := newEnv(t)
+	v1 := plugintest.Fiction(t, nil)
+	v2 := plugintest.Fiction(t, map[string]string{"version": "1.1.0"})
+	r := newRepo(t)
+	r.publish(e.rt, v1) // from before sequences
+	repo, _, err := e.m.AddRepo(e.ctx, r.url(), r.pub)
+	if err != nil || repo.IndexSequence != 0 {
+		t.Fatalf("add legacy repository = %+v, %v", repo, err)
+	}
+	if _, _, err := e.m.RefreshRepo(e.ctx, repo.ID); err != nil {
+		t.Fatalf("refresh of a repository that never served a sequence: %v", err)
+	}
+	refresh := func(seq int64, builds ...[]byte) error {
+		t.Helper()
+		r.seq = seq
+		r.publish(e.rt, builds...)
+		_, _, err := e.m.RefreshRepo(e.ctx, repo.ID)
+		return err
+	}
+	if err := refresh(5, v1); err != nil {
+		t.Fatalf("first index with a sequence: %v", err)
+	}
+	old := r.file // signed, sequence 5, lists 1.0.0
+	if err := refresh(7, v2); err != nil {
+		t.Fatalf("increasing sequence: %v", err)
+	}
+	if err := refresh(7, v2); err != nil {
+		t.Fatalf("the same sequence again: %v", err)
+	}
+	stored, err := e.db.Repo(e.ctx, repo.ID)
+	if err != nil || stored.IndexSequence != 7 {
+		t.Fatalf("stored = %+v, %v", stored, err)
+	}
+
+	r.mu.Lock()
+	r.file = old
+	r.mu.Unlock()
+	_, _, err = e.m.RefreshRepo(e.ctx, repo.ID)
+	if !errors.Is(err, model.ErrInvalid) || !strings.Contains(err.Error(), "sequence 5 is older than 7") {
+		t.Fatalf("replayed older index = %v", err)
+	}
+	if _, err := e.m.InstallFromRepo(e.ctx, repo.ID, "fiction"); !errors.Is(err, model.ErrInvalid) {
+		t.Fatalf("install from a replayed index = %v", err)
+	}
+	if err := refresh(0, v1); !errors.Is(err, model.ErrInvalid) || !strings.Contains(err.Error(), "has none") {
+		t.Fatalf("index without a sequence after one with = %v", err)
+	}
+	after, err := e.db.Repo(e.ctx, repo.ID)
+	if err != nil || after.IndexSequence != 7 || string(after.Index) != string(stored.Index) {
+		t.Fatalf("a refused index changed the repository: %+v, %v", after, err)
+	}
+	if ix := sources.StoredIndex(after); len(ix.Plugins) != 1 || ix.Plugins[0].Version != "1.1.0" || ix.Sequence != 7 {
+		t.Fatalf("stored index = %+v", ix)
+	}
+
+	// The sequence is signed: changed after signing, the index is refused
+	// as a bad signature.
+	r.seq = 9
+	r.publish(e.rt, v2)
+	r.mu.Lock()
+	r.file["/repo/index.json"] = bytes.Replace(r.file["/repo/index.json"], []byte(`"sequence": 9`), []byte(`"sequence": 10`), 1)
+	r.mu.Unlock()
+	if _, _, err := e.m.RefreshRepo(e.ctx, repo.ID); !errors.Is(err, model.ErrInvalid) || !strings.Contains(err.Error(), "signature") {
+		t.Fatalf("index with its sequence changed = %v", err)
+	}
+	if err := refresh(-1, v2); !errors.Is(err, model.ErrInvalid) {
+		t.Fatalf("negative sequence = %v", err)
 	}
 }

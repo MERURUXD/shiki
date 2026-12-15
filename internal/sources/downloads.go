@@ -32,6 +32,8 @@ const (
 	// progressEvery spaces progress reports of one download.
 	progressEvery = 250 * time.Millisecond
 	retryAfter    = 10 * time.Second
+	// pagesAtOnce is how many pages of one chapter download at once.
+	pagesAtOnce = 2
 )
 
 // defaultDownloadRetries are the waits before a failed download tries
@@ -66,7 +68,8 @@ type downloads struct {
 	createTemp func(dir, pattern string) (*os.File, error)
 	wake       chan struct{}
 	// atOnce is how many chapters download at once, never two of one
-	// source: the queue is the only throttle on image requests.
+	// source: with pagesAtOnce, the queue is the only throttle on image
+	// requests, at most pagesAtOnce in flight per source.
 	atOnce atomic.Int64
 	// maxBytes stops new downloads once finished ones take that much; 0
 	// for no cap.
@@ -703,8 +706,34 @@ func (m *Manager) writeChapter(ctx context.Context, id model.ChapterID) (file st
 	}()
 	zw := zip.NewWriter(tmp)
 	last := time.Time{}
+	// Pages are fetched pagesAtOnce at a time and written in order. A
+	// page's slot frees once it is written, so no more than pagesAtOnce
+	// are held, and progress counts written pages only.
+	type result struct {
+		f   fetched
+		err error
+	}
+	fetchCtx, stop := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() {
+		stop()
+		wg.Wait()
+	}()
+	results := make([]chan result, n)
+	fetch := func(i int) {
+		results[i] = make(chan result, 1)
+		wg.Go(func() {
+			f, err := m.downloadPage(fetchCtx, c, i)
+			results[i] <- result{f, err}
+		})
+	}
+	for i := range min(pagesAtOnce, n) {
+		fetch(i)
+	}
 	for i := range n {
-		f, err := m.downloadPage(ctx, c, i)
+		r := <-results[i]
+		results[i] = nil
+		f, err := r.f, r.err
 		if err != nil {
 			return "", 0, 0, err
 		}
@@ -717,6 +746,9 @@ func (m *Manager) writeChapter(ctx context.Context, id model.ChapterID) (file st
 		}
 		if _, err := w.Write(f.data); err != nil {
 			return "", 0, 0, err
+		}
+		if next := i + pagesAtOnce; next < n {
+			fetch(next)
 		}
 		m.dl.mu.Lock()
 		m.dl.progress[id] = [2]int{i + 1, n}
