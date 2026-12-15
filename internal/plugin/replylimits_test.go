@@ -70,6 +70,8 @@ func TestReplyLimits(t *testing.T) {
 		{"null chapters", "chapters", `null`, true},
 		{"surrogate pairs at limit", "chapters", `[{"url":"/c/1","name":"` + emoji + `"}]`, true},
 		{"surrogate pairs over limit", "chapters", `[{"url":"/c/1","name":"` + emoji + `x"}]`, false},
+		{"invalid UTF-8 over limit", "details", `{"url":"/m/1","title":"甲","description":"` + strings.Repeat("\xff", maxReplyString/3+1) + `"}`, false},
+		{"valid UTF-8 at limit", "details", `{"url":"/m/1","title":"甲","description":"` + strings.Repeat("😀", maxReplyString/4) + `"}`, true},
 		{"lone surrogates over limit", "chapters", `[{"url":"/c/1","name":"` + lone + `"}]`, false},
 		{"chapters at limit with every field", "chapters", jsonList(maxReplyChapters, fullChapter), true},
 		{"repeated members", "pages", `[{"url":"https://img.test/1.jpg"` + repeated.String() + `}]`, false},

@@ -125,7 +125,8 @@ func isDelim(c byte) bool {
 
 // scanString returns the index of the closing quote of the string that
 // opens at b[i] and the bytes it decodes to. A surrogate pair decodes to
-// four bytes and a lone surrogate to U+FFFD, three.
+// four bytes; a lone surrogate, like each byte of invalid UTF-8, to
+// U+FFFD, three.
 func scanString(b []byte, i int) (end, n int) {
 	for j := i + 1; j < len(b); {
 		switch b[j] {
@@ -150,8 +151,20 @@ func scanString(b []byte, i int) (end, n int) {
 				j += 2
 			}
 		default:
-			n++
-			j++
+			if b[j] < utf8.RuneSelf {
+				n++
+				j++
+				break
+			}
+			// Invalid UTF-8 decodes to U+FFFD, three bytes for each
+			// byte it replaces.
+			r, size := utf8.DecodeRune(b[j:])
+			if r == utf8.RuneError && size == 1 {
+				n += 3
+			} else {
+				n += size
+			}
+			j += size
 		}
 	}
 	return len(b), n
