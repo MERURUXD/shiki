@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -500,6 +501,32 @@ func TestRepoIndexSequence(t *testing.T) {
 	}
 	if rs, err := f.db.Repos(ctx); err != nil || len(rs) != 2 || rs[1].IndexSequence != 8 {
 		t.Fatalf("repos = %+v, %v", rs, err)
+	}
+}
+
+// TestRepoKeySequence: a new key starts the sequence afresh, so an index
+// signed with a leaked key at a sequence beyond reach does not lock out
+// the publisher's indexes once an admin trusts their new key. Keeping the
+// key keeps the sequence.
+func TestRepoKeySequence(t *testing.T) {
+	ctx := t.Context()
+	f := newFixture(t)
+	repo, err := f.db.AddRepo(ctx, "https://repo.test/index.json", "r", []byte("old"), []byte("forged"), math.MaxInt64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.SetRepoKey(ctx, repo.ID, []byte("old"), []byte("old"), "r", []byte("x"), 5); !errors.Is(err, model.ErrInvalid) {
+		t.Fatalf("same key, lower sequence = %v", err)
+	}
+	got, err := f.db.SetRepoKey(ctx, repo.ID, []byte("old"), []byte("new"), "r", []byte("five"), 5)
+	if err != nil || string(got.PublicKey) != "new" || string(got.Index) != "five" || got.IndexSequence != 5 {
+		t.Fatalf("new key = %+v, %v", got, err)
+	}
+	if err := f.db.SetRepoIndex(ctx, repo.ID, []byte("new"), "r", []byte("four"), 4); !errors.Is(err, model.ErrInvalid) {
+		t.Fatalf("new key, lower sequence = %v", err)
+	}
+	if err := f.db.SetRepoIndex(ctx, repo.ID, []byte("new"), "r", []byte("six"), 6); err != nil {
+		t.Fatal(err)
 	}
 }
 

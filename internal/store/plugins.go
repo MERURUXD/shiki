@@ -515,10 +515,14 @@ func (db *DB) SetRepoIndex(ctx context.Context, id int64, key []byte, name strin
 // index whose sequence is lower than the repository's IndexSequence is
 // refused, and the stored one kept: it is an older index, which may list
 // plugin versions the repository has replaced. An equal one is the same
-// index fetched again.
+// index fetched again. A new key starts the sequence afresh from its
+// index: whoever held a key that leaked could have signed an index with
+// a sequence no later one reaches, and replacing a key is an admin's
+// act, with the new key's fingerprint checked by another channel.
 func (db *DB) SetRepoKey(ctx context.Context, id int64, old, next []byte, name string, index []byte, sequence int64) (Repo, error) {
 	r, err := scanRepo(db.w.QueryRowContext(ctx, `UPDATE plugin_repo SET name = ?, public_key = ?, index_json = ?, index_sequence = ?, fetched_at = ?
-		WHERE id = ? AND public_key = ? AND index_sequence <= ? RETURNING `+repoColumns, name, next, index, sequence, now(), id, old, sequence))
+		WHERE id = ? AND public_key = ? AND (? OR index_sequence <= ?) RETURNING `+repoColumns,
+		name, next, index, sequence, now(), id, old, !bytes.Equal(old, next), sequence))
 	if !errors.Is(err, model.ErrNotFound) {
 		return r, err
 	}
