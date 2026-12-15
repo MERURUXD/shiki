@@ -102,7 +102,7 @@ func FuzzMergeResidue(f *testing.F) {
 	f.Fuzz(func(t *testing.T, existing, incoming []byte, maxGrowth int) {
 		merged, err := mergeResidue(existing, incoming, maxGrowth, "fuzz")
 		if err != nil {
-			if errors.Is(err, ErrTooLarge) && maxGrowth >= len(incoming) {
+			if errors.Is(err, ErrTooLarge) && maxGrowth >= len(incoming) && !mayExceedScratch(existing, incoming) {
 				t.Fatalf("growth of at most %d bytes refused: %v", len(incoming), err)
 			}
 			return
@@ -117,11 +117,19 @@ func FuzzMergeResidue(f *testing.F) {
 		// be larger than either input, so the merge may now exceed its
 		// scratch budget, which is a refusal and not a change.
 		again, err := mergeResidue(merged, incoming, maxGrowth, "fuzz")
-		if errors.Is(err, ErrTooLarge) {
+		if errors.Is(err, ErrTooLarge) && mayExceedScratch(merged, incoming) {
 			return
 		}
 		if err != nil || !bytes.Equal(again, merged) {
 			t.Fatalf("merge is not idempotent: err %v", err)
 		}
 	})
+}
+
+// mayExceedScratch reports whether indexing the smaller blob could exceed
+// mergeResidue's 32 MiB scratch budget. Every field takes at least two
+// bytes and is charged 128 bytes plus its length, so a blob of n bytes
+// costs at most 65n.
+func mayExceedScratch(a, b []byte) bool {
+	return int64(min(len(a), len(b)))*65 > 32<<20
 }
