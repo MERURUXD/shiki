@@ -60,6 +60,17 @@ func Resident(p *Plugin) (compiled bool, live int) {
 	return p.compiled != nil, p.live
 }
 
+// DropIdle frees p's idle instances, so its next call starts one.
+func DropIdle(p *Plugin) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, in := range p.idle {
+		in.close()
+		p.live--
+	}
+	p.idle = nil
+}
+
 // WatchCompiles reports when each compile reaches wazero on started and
 // when wazero returns on finished, leaving the compile itself as it is.
 func WatchCompiles(started chan<- struct{}, finished chan<- error) (restore func()) {
