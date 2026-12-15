@@ -371,14 +371,16 @@ type exportState struct {
 	historyResidue []byte
 }
 
-func exportStates(ctx context.Context, q querier, uid model.UserID, manga model.MangaID) (map[model.ChapterID]exportState, error) {
-	rows, err := q.QueryContext(ctx, `SELECT s.chapter_id, s.read, s.bookmarked, s.last_page,
+const exportStatesQuery = `SELECT s.chapter_id, s.read, s.bookmarked, s.last_page,
 			nullif(max(coalesce(s.last_read_at, 0), coalesce((SELECT max(read_at) FROM read_event e
 				WHERE e.user_id = s.user_id AND e.chapter_id = s.chapter_id), 0)), 0),
 			s.updated_at, s.residue, s.history_residue,
 			(SELECT total(duration_ms) FROM counted_read_event e WHERE e.user_id = s.user_id AND e.chapter_id = s.chapter_id)
 		FROM chapter_state s JOIN chapter c ON c.id = s.chapter_id
-		WHERE s.user_id = ? AND c.manga_id = ?`, uid, manga)
+		WHERE s.user_id = ? AND c.manga_id = ?`
+
+func exportStates(ctx context.Context, q querier, uid model.UserID, manga model.MangaID) (map[model.ChapterID]exportState, error) {
+	rows, err := q.QueryContext(ctx, exportStatesQuery, uid, manga)
 	if err != nil {
 		return nil, err
 	}
