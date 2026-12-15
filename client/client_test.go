@@ -18,9 +18,20 @@ import (
 	"github.com/MERURUXD/shiki/internal/backup/mihon"
 )
 
+// pluginCache is shared by the package's plugin runtimes so each test
+// plugin compiles once.
+var pluginCache string
+
 func TestMain(m *testing.M) {
 	auth.Iterations = 1000
-	os.Exit(m.Run())
+	dir, err := os.MkdirTemp("", "shiki-client-test")
+	if err != nil {
+		panic(err)
+	}
+	pluginCache = dir
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
 }
 
 func newServer(t *testing.T, embedded bool) (*shiki.Server, string) {
