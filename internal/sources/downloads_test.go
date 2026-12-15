@@ -580,6 +580,12 @@ func TestPauseLeavesReadersFetch(t *testing.T) {
 	if err := <-read; !errors.Is(err, context.Canceled) {
 		t.Fatalf("reader: %v", err)
 	}
+	// Only the download wanted the next page: the pause dropped that one.
+	// Checked before the gate opens, since reading the page below may
+	// prefetch the next one.
+	waitFor(t, "only the download's own page dropped", func() bool {
+		return e.site.dropped.Load() == int32(e.site.hit("p1.png"))
+	})
 	close(e.site.gate)
 	waitFor(t, "the page in the cache", func() bool {
 		im, err := e.m.PageImage(e.ctx, e.chapter, 0)
@@ -591,10 +597,6 @@ func TestPauseLeavesReadersFetch(t *testing.T) {
 	if hits := e.site.hit("p0.png"); hits != 1 {
 		t.Fatalf("%d requests for the reader's page", hits)
 	}
-	// Only the download wanted the next page: the pause dropped that one.
-	waitFor(t, "only the download's own page dropped", func() bool {
-		return e.site.dropped.Load() == int32(e.site.hit("p1.png"))
-	})
 }
 
 // TestDownloadsSurviveRestart: the database is the truth. A download cut
