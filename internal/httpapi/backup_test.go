@@ -6,7 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -447,4 +449,53 @@ func TestOneExportPerUser(t *testing.T) {
 func TestEventsNeedAuth(t *testing.T) {
 	e := newEnv(t, nil)
 	e.want(401, "GET", "/api/v1/events", "", nil, nil)
+}
+
+// TestStalledBackupUploadFreesTheSlot: an upload that stops sending must not
+// keep the server's one backup slot, which every user's imports and exports
+// wait for.
+func TestStalledBackupUploadFreesTheSlot(t *testing.T) {
+	oldGrace := backupUploadGrace
+	backupUploadGrace = 200 * time.Millisecond
+	t.Cleanup(func() { backupUploadGrace = oldGrace })
+	e := newEnv(t, nil)
+	admin, reader := e.twoUsers()
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(e.url, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	file := fictionalBackup()
+	fmt.Fprintf(conn, "POST /api/v1/backup/validate HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\n"+
+		"Content-Length: %d\r\n\r\n%s", reader, len(file), file[:len(file)/2])
+	// Wait until the stalled upload holds the slot.
+	for i := 0; len(e.s.backupSlot) == 0; i++ {
+		if i == 500 {
+			t.Fatal("the stalled upload never took the backup slot")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "POST", e.url+"/api/v1/backup/validate", bytes.NewReader(file))
+	req.Header.Set("Authorization", "Bearer "+admin)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("another user's backup behind a stalled upload: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("validate: %d", resp.StatusCode)
+	}
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	stalled, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("no answer to the stalled upload: %v", err)
+	}
+	stalled.Body.Close()
+	if stalled.StatusCode != http.StatusRequestTimeout {
+		t.Fatalf("stalled upload: %d, want 408", stalled.StatusCode)
+	}
 }
