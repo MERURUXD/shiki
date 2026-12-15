@@ -177,6 +177,14 @@ func (db *DB) FailDownload(ctx context.Context, id model.ChapterID, msg string, 
 		`state = CASE WHEN ?1 IS NULL THEN 'failed' ELSE 'queued' END, retry_at = ?1, error = ?2`, at, msg)
 }
 
+// PostponeDownload puts a running download back in its place in the
+// queue to try again at retry, recording why, without counting the try
+// that failed.
+func (db *DB) PostponeDownload(ctx context.Context, id model.ChapterID, msg string, retry time.Time) (bool, error) {
+	return db.setDownload(ctx, id, DownloadDownloading,
+		`state = 'queued', tries = max(tries - 1, 0), retry_at = ?, error = ?`, nullMillis(retry), msg)
+}
+
 // RemoveDownloads deletes the downloads of chapters, finished ones only
 // when withDone is set, and returns what it deleted. Files are the
 // caller's to remove.
