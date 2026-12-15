@@ -118,7 +118,9 @@ func (db *DB) UpdateMangaDetails(ctx context.Context, id model.MangaID, m model.
 }
 
 func (db *DB) Manga(ctx context.Context, id model.MangaID) (model.Manga, error) {
-	return getManga(ctx, db.r, id)
+	var m model.Manga
+	err := scanManga(db.mangaStmt.QueryRowContext(ctx, id), &m)
+	return m, err
 }
 
 // querier is satisfied by *sql.DB and *sql.Tx.
@@ -165,9 +167,11 @@ func scanManga(row interface{ Scan(...any) error }, m *model.Manga, extra ...any
 
 func getManga(ctx context.Context, q querier, id model.MangaID) (model.Manga, error) {
 	var m model.Manga
-	err := scanManga(q.QueryRowContext(ctx, `SELECT `+mangaColumns+` FROM manga m WHERE m.id = ?`, id), &m)
+	err := scanManga(q.QueryRowContext(ctx, mangaByID, id), &m)
 	return m, err
 }
+
+const mangaByID = `SELECT ` + mangaColumns + ` FROM manga m WHERE m.id = ?`
 
 // SyncResult reports a chapter list refresh.
 type SyncResult struct {
@@ -464,7 +468,7 @@ func reconcile(ctx context.Context, tx *sql.Tx, listed []syncListing, gone []syn
 // Chapter returns one chapter.
 func (db *DB) Chapter(ctx context.Context, id model.ChapterID) (model.Chapter, error) {
 	var c model.Chapter
-	err := scanChapter(db.r.QueryRowContext(ctx, `SELECT `+chapterColumns+` FROM chapter c WHERE c.id = ?`, id), &c)
+	err := scanChapter(db.chapterStmt.QueryRowContext(ctx, id), &c)
 	if errors.Is(err, sql.ErrNoRows) {
 		return c, fmt.Errorf("%w: chapter %d", model.ErrNotFound, id)
 	}
@@ -475,6 +479,8 @@ func (db *DB) Chapter(ctx context.Context, id model.ChapterID) (model.Chapter, e
 func (db *DB) Chapters(ctx context.Context, manga model.MangaID) ([]model.Chapter, error) {
 	return listChapters(ctx, db.r, manga, true)
 }
+
+const chapterByID = `SELECT ` + chapterColumns + ` FROM chapter c WHERE c.id = ?`
 
 // chapterColumns are the columns scanChapter reads, for a query aliasing
 // chapter as c.

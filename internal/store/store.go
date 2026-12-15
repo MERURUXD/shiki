@@ -34,6 +34,9 @@ type DB struct {
 	w    *sql.DB
 	r    *sql.DB
 	path string
+	// Statements on r for the lookups made for every page served, where
+	// preparing a statement each time cost more than running it.
+	mangaStmt, chapterStmt, downloadStmt *sql.Stmt
 }
 
 // Open opens or creates the database at path and applies pending
@@ -66,11 +69,26 @@ func Open(ctx context.Context, path string) (*DB, error) {
 	}
 	r.SetMaxOpenConns(max(4, runtime.GOMAXPROCS(0)))
 	db.r = r
+	for _, s := range []struct {
+		dst **sql.Stmt
+		q   string
+	}{{&db.mangaStmt, mangaByID}, {&db.chapterStmt, chapterByID}, {&db.downloadStmt, downloadByChapter}} {
+		if *s.dst, err = r.PrepareContext(ctx, s.q); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("store: open %s: %w", path, err)
+		}
+	}
 	return db, nil
 }
 
 func (db *DB) Close() error {
-	return errors.Join(db.r.Close(), db.w.Close())
+	var errs []error
+	for _, s := range []*sql.Stmt{db.mangaStmt, db.chapterStmt, db.downloadStmt} {
+		if s != nil {
+			errs = append(errs, s.Close())
+		}
+	}
+	return errors.Join(append(errs, db.r.Close(), db.w.Close())...)
 }
 
 const busyTimeout = 10 * time.Second

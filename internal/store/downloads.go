@@ -130,12 +130,14 @@ func (db *DB) Downloads(ctx context.Context, states ...DownloadState) ([]Downloa
 
 // Download returns the download of a chapter.
 func (db *DB) Download(ctx context.Context, id model.ChapterID) (Download, error) {
-	d, err := scanDownload(db.r.QueryRowContext(ctx, `SELECT `+downloadColumns+downloadFrom+` WHERE d.chapter_id = ?`, id))
+	d, err := scanDownload(db.downloadStmt.QueryRowContext(ctx, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return d, fmt.Errorf("%w: no download of chapter %d", model.ErrNotFound, id)
 	}
 	return d, err
 }
+
+const downloadByChapter = `SELECT ` + downloadColumns + downloadFrom + ` WHERE d.chapter_id = ?`
 
 // setDownload changes a download that is in state from; it reports false
 // when the row is gone or in another state, such as after a cancel, and
