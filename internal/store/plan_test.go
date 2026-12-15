@@ -136,6 +136,21 @@ func TestHistoryWalksIndex(t *testing.T) {
 	}
 }
 
+// TestReadDownloadsFindWorkFollowersByIndex: the work followers of a read
+// chapter's manga are looked up by manga and then by work, not scanned.
+func TestReadDownloadsFindWorkFollowersByIndex(t *testing.T) {
+	plan := queryPlan(t, openTest(t), readDownloadsQuery, "[1]", "deleteAfterRead", 1)
+	for _, step := range []string{
+		"SEARCH wm USING INDEX work_member_manga (manga_id=?)",
+		"SEARCH wo USING COVERING INDEX work_member_work (user_id=? AND work_id=?)",
+		"SEARCH e USING PRIMARY KEY (user_id=? AND manga_id=?)",
+	} {
+		if !strings.Contains(plan, step) {
+			t.Errorf("plan lacks %q: %s", step, plan)
+		}
+	}
+}
+
 // TestStatsQueryPlans: the library is counted in one pass over the user's
 // entries in key order, without a second walk of their chapters or a sort,
 // and the period's events are materialized once, so the local sessions
@@ -166,6 +181,25 @@ func TestStatsQueryPlans(t *testing.T) {
 			!strings.Contains(plan, "SEARCH e USING COVERING INDEX "+index) ||
 			!strings.Contains(plan, "SEARCH local USING COVERING INDEX read_event_local") {
 			t.Errorf("%s: %s", name, plan)
+		}
+	}
+}
+
+// TestMangaAudienceUsesIndex: finding who has a manga in their library
+// searches library_entry by manga instead of scanning every user's
+// library, which took milliseconds per refreshed manga on a server of a
+// few users with a few thousand manga each.
+func TestMangaAudienceUsesIndex(t *testing.T) {
+	db := openTest(t)
+	for name, q := range map[string]string{
+		"Followers":            followersQuery,
+		"FollowedManga":        followedMangaQuery,
+		"CatalogMangaAudience": catalogMangaAudienceQuery,
+		"manga foreign key":    `DELETE FROM manga WHERE id = ?`,
+	} {
+		plan := queryPlan(t, db, q, `[1]`)
+		if strings.Contains(plan, "SCAN library_entry") || !strings.Contains(plan, "library_entry_manga") {
+			t.Errorf("%s does not search library_entry by manga: %s", name, plan)
 		}
 	}
 }
