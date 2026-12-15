@@ -277,7 +277,7 @@ const exportChaptersQuery = `WITH manga_ids(id) AS MATERIALIZED (` + exportedMan
 		CASE WHEN s.chapter_id IS NOT NULL THEN nullif(max(coalesce(s.last_read_at, 0), coalesce((SELECT max(read_at) FROM read_event e
 			WHERE e.user_id = s.user_id AND e.chapter_id = s.chapter_id), 0)), 0) END,
 		coalesce(s.updated_at, 0), s.residue, s.history_residue,
-		CASE WHEN s.chapter_id IS NOT NULL THEN (SELECT coalesce(sum(duration_ms), 0) FROM counted_read_event e
+		CASE WHEN s.chapter_id IS NOT NULL THEN (SELECT total(duration_ms) FROM counted_read_event e
 			WHERE e.user_id = s.user_id AND e.chapter_id = s.chapter_id) ELSE 0 END
 	FROM chapter c LEFT JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
 	WHERE c.manga_id IN (SELECT id FROM manga_ids)
@@ -372,14 +372,15 @@ func exportLibrary(ctx context.Context, tx *sql.Tx, uid model.UserID, meta map[m
 	for rows.Next() {
 		var c ExportChapter
 		var readAt sql.NullInt64
-		var updated, dur int64
+		var updated int64
+		var dur float64
 		if err := scanChapter(rows, &c.Chapter, &c.HasState, &c.State.Read, &c.State.Bookmarked, &c.State.LastPage,
 			&readAt, &updated, &c.Residue, &c.HistoryResidue, &dur); err != nil {
 			return nil, err
 		}
 		if c.HasState {
 			c.State.ChapterID, c.State.LastReadAt, c.State.UpdatedAt = c.ID, fromNullMillis(readAt), fromMillis(updated)
-			c.ReadDuration = time.Duration(dur) * time.Millisecond
+			c.ReadDuration = millisDuration(dur)
 		}
 		c.Meta = meta[metaTarget{model.MetaChapter, int64(c.ID)}]
 		m, err := cur.find(c.MangaID)

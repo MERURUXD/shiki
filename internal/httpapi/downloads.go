@@ -51,8 +51,7 @@ func (s *server) verifyDownloads(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusAccepted, s.toAPIJob(j))
-	return nil
+	return writeJSON(w, http.StatusAccepted, s.toAPIJob(j))
 }
 
 func (s *server) moveDownload(w http.ResponseWriter, r *http.Request) error {
@@ -76,8 +75,7 @@ func (s *server) downloaderState(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, downloaderState(m))
-	return nil
+	return writeJSON(w, http.StatusOK, downloaderState(m))
 }
 
 func (s *server) setDownloader(w http.ResponseWriter, r *http.Request) error {
@@ -101,8 +99,7 @@ func (s *server) setDownloader(w http.ResponseWriter, r *http.Request) error {
 	}
 	state := downloaderState(m)
 	s.bus.Broadcast(api.Event{Type: api.EventDownloader, Downloader: &state})
-	writeJSON(w, http.StatusOK, state)
-	return nil
+	return writeJSON(w, http.StatusOK, state)
 }
 
 func downloaderState(m *sources.Manager) api.Downloader {
@@ -140,8 +137,7 @@ func (s *server) downloadQueue(w http.ResponseWriter, r *http.Request) error {
 			MangaTitle: d.MangaTitle, ChapterName: d.ChapterName, State: string(d.State), Done: d.Done, Pages: d.Pages,
 			Tries: d.Tries, Error: d.Error, RetryAt: optTime(d.RetryAt), QueuedAt: d.QueuedAt}
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 func downloadIDs(w http.ResponseWriter, r *http.Request) ([]model.ChapterID, error) {
@@ -165,15 +161,13 @@ func (s *server) enqueueDownloads(w http.ResponseWriter, r *http.Request) error 
 		return err
 	}
 	if len(ids) == 0 {
-		writeJSON(w, http.StatusOK, api.DownloadEnqueued{})
-		return nil
+		return writeJSON(w, http.StatusOK, api.DownloadEnqueued{})
 	}
 	n, err := m.EnqueueDownloads(r.Context(), ids)
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, api.DownloadEnqueued{Queued: n})
-	return nil
+	return writeJSON(w, http.StatusOK, api.DownloadEnqueued{Queued: n})
 }
 
 func (s *server) cancelDownloads(w http.ResponseWriter, r *http.Request) error {
@@ -207,8 +201,7 @@ func (s *server) deleteDownloads(w http.ResponseWriter, r *http.Request) error {
 	}
 	out := api.DownloadsDeleted{Manga: []api.MangaDownloads{}}
 	if len(chapters) == 0 {
-		writeJSON(w, http.StatusOK, out)
-		return nil
+		return writeJSON(w, http.StatusOK, out)
 	}
 	manga, err := m.DeleteDownloads(r.Context(), chapters)
 	if err != nil {
@@ -218,8 +211,7 @@ func (s *server) deleteDownloads(w http.ResponseWriter, r *http.Request) error {
 		out.Manga = append(out.Manga, api.MangaDownloads{ID: int64(m.ID),
 			ChapterIDs: ids(m.Chapters), DownloadedCount: m.Downloaded})
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 // deleteReadDownloads deletes the downloads of chapters the user just

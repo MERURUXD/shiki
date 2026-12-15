@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -64,5 +65,56 @@ func TestReadingStats(t *testing.T) {
 	}
 	if s, _ := f.db.Stats(ctx, f.bob, StatsQuery{}); s.Duration != time.Minute || s.Library.Read != 0 {
 		t.Fatalf("bob = %+v", s)
+	}
+}
+
+func TestReadingDurationsSaturate(t *testing.T) {
+	ctx := t.Context()
+	f := newFixture(t)
+	manga, err := f.db.Manga(ctx, f.manga)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The largest per-chapter total a backup import accepts.
+	huge := time.Duration(math.MaxInt64/int64(time.Millisecond)) * time.Millisecond
+	at := time.Date(2025, 10, 1, 12, 0, 0, 0, time.UTC)
+	if _, err := f.db.ImportManga(ctx, f.alice, manga.SourceID, ImportManga{
+		Info: model.MangaInfo{URL: manga.URL, Title: manga.Title},
+		Chapters: []ImportChapter{
+			{Info: model.ChapterInfo{URL: "fiction/1"}, LastReadAt: at, ReadDuration: huge},
+			{Info: model.ChapterInfo{URL: "fiction/2"}, LastReadAt: at, ReadDuration: huge},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.RecordReading(ctx, f.alice, []ReadSession{{Chapter: f.chapters[0], StartedAt: at.Add(time.Hour), Duration: time.Minute}}); err != nil {
+		t.Fatal(err)
+	}
+	const most = time.Duration(math.MaxInt64)
+	s, err := f.db.Stats(ctx, f.alice, StatsQuery{Top: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Duration != most || len(s.Days) != 1 || s.Days[0].Duration != most ||
+		len(s.TopManga) != 1 || s.TopManga[0].Duration != most {
+		t.Fatalf("stats = %v, days %+v, top %+v; want saturated totals", s.Duration, s.Days, s.TopManga)
+	}
+	s, err = f.db.Stats(ctx, f.alice, StatsQuery{Top: 1, GroupByWork: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.TopWorks) != 1 || s.TopWorks[0].Duration != most {
+		t.Fatalf("top works = %+v", s.TopWorks)
+	}
+	exp, err := f.db.ExportUser(ctx, f.alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range exp.Manga {
+		for _, c := range m.Chapters {
+			if c.ReadDuration < huge {
+				t.Fatalf("exported chapter %s duration = %v, want at least %v", c.URL, c.ReadDuration, huge)
+			}
+		}
 	}
 }

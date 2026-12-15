@@ -32,8 +32,7 @@ func (s *server) trackers(w http.ResponseWriter, r *http.Request) error {
 	for _, st := range states {
 		out = append(out, toAPITracker(st))
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 func toAPITracker(st tracking.State) api.Tracker {
@@ -62,8 +61,7 @@ func (s *server) trackerLogin(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, toAPITracker(st))
-	return nil
+	return writeJSON(w, http.StatusOK, toAPITracker(st))
 }
 
 func (s *server) trackerLogout(w http.ResponseWriter, r *http.Request) error {
@@ -93,8 +91,7 @@ func (s *server) trackerSearch(w http.ResponseWriter, r *http.Request) error {
 			Summary: x.Summary, PublishingStatus: x.PublishingStatus, PublishingType: x.PublishingType,
 			StartDate: x.StartDate, URL: x.URL, TotalChapters: x.TotalChapters, Score: x.Score})
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 func toAPITrack(r tracking.Record) api.Track {
@@ -126,12 +123,12 @@ func parseDay(name string, s *string) (*time.Time, error) {
 	return &t, nil
 }
 
-func writeTracks(w http.ResponseWriter, recs []tracking.Record) {
+func writeTracks(w http.ResponseWriter, recs []tracking.Record) error {
 	out := api.Tracks{Tracks: make([]api.Track, 0, len(recs))}
 	for _, r := range recs {
 		out.Tracks = append(out.Tracks, toAPITrack(r))
 	}
-	writeJSON(w, http.StatusOK, out)
+	return writeJSON(w, http.StatusOK, out)
 }
 
 // tracks lists the caller's records, of the manga named by repeated
@@ -156,8 +153,7 @@ func (s *server) tracks(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeTracks(w, recs)
-	return nil
+	return writeTracks(w, recs)
 }
 
 func (s *server) bindTrack(w http.ResponseWriter, r *http.Request) error {
@@ -175,8 +171,7 @@ func (s *server) bindTrack(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	s.changed(uid, []model.MangaID{rec.MangaID}, api.EventManga)
-	writeJSON(w, http.StatusOK, toAPITrack(rec))
-	return nil
+	return writeJSON(w, http.StatusOK, toAPITrack(rec))
 }
 
 func (s *server) patchTrack(w http.ResponseWriter, r *http.Request) error {
@@ -201,8 +196,7 @@ func (s *server) patchTrack(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	s.changed(uid, []model.MangaID{rec.MangaID}, api.EventManga)
-	writeJSON(w, http.StatusOK, toAPITrack(rec))
-	return nil
+	return writeJSON(w, http.StatusOK, toAPITrack(rec))
 }
 
 func (s *server) refreshTrack(w http.ResponseWriter, r *http.Request) error {
@@ -216,8 +210,7 @@ func (s *server) refreshTrack(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	s.changed(uid, []model.MangaID{rec.MangaID}, api.EventManga)
-	writeJSON(w, http.StatusOK, toAPITrack(rec))
-	return nil
+	return writeJSON(w, http.StatusOK, toAPITrack(rec))
 }
 
 // unbindTrack forgets the record; ?remote=true also removes the entry from

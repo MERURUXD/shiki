@@ -394,3 +394,33 @@ func TestRestoreFromInsideTheDataDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestScheduleIgnoresFutureBackups: an automatic backup named after a
+// clock that ran ahead neither delays the schedule nor escapes pruning.
+func TestScheduleIgnoresFutureBackups(t *testing.T) {
+	s := newServer(t)
+	dir := filepath.Join(t.TempDir(), "backups")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	future := "shiki-auto-" + time.Now().UTC().AddDate(1, 0, 0).Format("20060102-150405.000") + ".zip"
+	if err := os.WriteFile(filepath.Join(dir, future), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, err := snapshot.New(snapshot.Config{Source: s.src, Dir: dir, Every: time.Hour, Keep: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		all, _ := m.List()
+		if len(all) == 1 && all[0].Name != future {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("backups = %+v, want one new scheduled backup in place of %s", all, future)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
