@@ -169,3 +169,22 @@ func TestStatsQueryPlans(t *testing.T) {
 		}
 	}
 }
+
+// TestMangaAudienceUsesIndex: finding who has a manga in their library
+// searches library_entry by manga instead of scanning every user's
+// library, which took milliseconds per refreshed manga on a server of a
+// few users with a few thousand manga each.
+func TestMangaAudienceUsesIndex(t *testing.T) {
+	db := openTest(t)
+	for name, q := range map[string]string{
+		"Followers":            followersQuery,
+		"FollowedManga":        followedMangaQuery,
+		"CatalogMangaAudience": catalogMangaAudienceQuery,
+		"manga foreign key":    `DELETE FROM manga WHERE id = ?`,
+	} {
+		plan := queryPlan(t, db, q, `[1]`)
+		if strings.Contains(plan, "SCAN library_entry") || !strings.Contains(plan, "library_entry_manga") {
+			t.Errorf("%s does not search library_entry by manga: %s", name, plan)
+		}
+	}
+}
