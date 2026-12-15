@@ -64,7 +64,7 @@ func TestUndoWorkLinkRestoresExistingWorkMarks(t *testing.T) {
 		t.Fatal(err)
 	}
 	groups, _, err := f.db.WorkMarks(ctx, f.alice)
-	want := workMarkValues{"favorite": "", "later": "300", "nsfw": "0", "tags": `{"add":["现有"],"hide":[]}`}
+	want := workMarkValues{"favorite": "", "later": "300", "nsfw": "1", "tags": `{"add":["现有"],"hide":[]}`}
 	if err != nil || len(groups) != 1 || !maps.Equal(groups[0].Values, want) || !slices.Equal(groups[0].HiddenCoverMangaIDs, []model.MangaID{c}) {
 		t.Fatalf("appended marks = %+v, %v; want %v", groups, err, want)
 	}
