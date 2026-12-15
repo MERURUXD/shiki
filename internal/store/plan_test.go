@@ -42,6 +42,23 @@ func TestChapterReferencesUseIndexes(t *testing.T) {
 	}
 }
 
+// TestDownloadedCountWalksChapters: a manga's finished downloads are counted
+// from its chapters. Driven by download_queue instead, a library listing
+// visits every finished download of the server for each manga, which took
+// seconds once a few thousand chapters were downloaded.
+func TestDownloadedCountWalksChapters(t *testing.T) {
+	db := openTest(t)
+	for name, q := range map[string]string{
+		"summary":   summaryQuery(``, `manga m`) + ` WHERE m.id = 1`,
+		"downloads": `SELECT ` + downloadedCount + ` FROM manga m WHERE m.id = 1`,
+	} {
+		plan := queryPlan(t, db, q, 1)
+		if strings.Contains(plan, "download_queue") || !strings.Contains(plan, "SEARCH d USING INTEGER PRIMARY KEY") {
+			t.Errorf("%s: downloads are not looked up by chapter: %s", name, plan)
+		}
+	}
+}
+
 // TestChapterReadEventsUseIndex: a chapter's reading events are found by
 // index whether or not the lookup filters on imported. Without one, an
 // export scans the user's whole history for every chapter it writes.

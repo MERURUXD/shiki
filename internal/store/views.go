@@ -75,6 +75,12 @@ const unreadCount = `(SELECT count(*) FROM chapter c
 	LEFT JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
 	WHERE c.manga_id = m.id AND c.missing_since IS NULL AND coalesce(s.read, 0) = 0)`
 
+// downloadedCount counts the finished downloads of manga m's available
+// chapters. The CROSS JOIN keeps SQLite walking the manga's chapters; left to
+// itself it walks every finished download of the server for every manga.
+const downloadedCount = `(SELECT count(*) FROM chapter c CROSS JOIN download d ON d.chapter_id = c.id
+	WHERE c.manga_id = m.id AND c.missing_since IS NULL AND d.state = 'done')`
+
 // summaryQuery selects mangaColumns, the MangaSummary fields and then cols
 // for manga m of user ?1, joined as from says. The CROSS JOIN keeps SQLite
 // walking one manga's chapters to find the last read one; left to itself it
@@ -85,8 +91,7 @@ func summaryQuery(cols, from string) string {
 		EXISTS (SELECT 1 FROM library_entry le WHERE le.user_id = ?1 AND le.manga_id = m.id),
 		(SELECT count(*) FROM chapter c WHERE c.manga_id = m.id AND c.missing_since IS NULL),
 		` + unreadCount + `,
-		(SELECT count(*) FROM chapter c JOIN download d ON d.chapter_id = c.id
-			WHERE c.manga_id = m.id AND c.missing_since IS NULL AND d.state = 'done'),
+		` + downloadedCount + `,
 		(SELECT max(s.last_read_at) FROM chapter c
 			JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
 			WHERE c.manga_id = m.id),
