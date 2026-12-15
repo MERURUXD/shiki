@@ -511,7 +511,7 @@ func TestRepoIndexSequenceMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	before := slices.IndexFunc(ms, func(m migration) bool { return m.name == "0031_plugin_repo_index_sequence.sql" })
+	before := slices.IndexFunc(ms, func(m migration) bool { return m.name == "0032_plugin_repo_index_sequence.sql" })
 	if before < 0 {
 		t.Fatal("no index sequence migration")
 	}
