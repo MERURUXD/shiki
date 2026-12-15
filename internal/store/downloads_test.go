@@ -518,3 +518,41 @@ func TestDeleteReadDownloads(t *testing.T) {
 		t.Fatalf("deleted %v, want the queued download of the chapter read", got)
 	}
 }
+
+// TestDeleteReadDownloadsCountsWorkFollowers: a user who follows a manga
+// only as an edition of a work in their library still needs its download.
+func TestDeleteReadDownloadsCountsWorkFollowers(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	c0 := f.chapters[0]
+	f.db.EnqueueDownloads(ctx, []model.ChapterID{c0})
+	f.db.StartDownload(ctx, c0)
+	f.db.FinishDownload(ctx, c0, "c0.cbz", 2, 20)
+	for _, u := range []model.UserID{f.alice, f.bob} {
+		if err := f.db.ReplaceUserSettings(ctx, u, map[string]string{"deleteAfterRead": "true"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{c0}, StatePatch{Read: ptr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	// Bob follows the manga through a work whose other edition is in his library.
+	other := addWorkManga(t, f.db, f.source, "/work-follower/other")
+	if err := f.db.AddToLibrary(ctx, f.bob, other); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.RemoveFromLibrary(ctx, f.bob, f.manga); err != nil {
+		t.Fatal(err)
+	}
+	createTestWork(t, f.db, f.bob, other, other, f.manga)
+	if gone, err := f.db.DeleteReadDownloads(ctx, f.alice, []model.ChapterID{c0}, "deleteAfterRead"); err != nil || len(gone) != 0 {
+		t.Fatalf("bob has not read it through his work, yet %+v went (%v)", gone, err)
+	}
+	// Out of his library, the work no longer keeps the download.
+	if err := f.db.RemoveFromLibrary(ctx, f.bob, other); err != nil {
+		t.Fatal(err)
+	}
+	if gone, err := f.db.DeleteReadDownloads(ctx, f.alice, []model.ChapterID{c0}, "deleteAfterRead"); err != nil || len(gone) != 1 {
+		t.Fatalf("deleted %+v (%v), want the chapter alice read", gone, err)
+	}
+}

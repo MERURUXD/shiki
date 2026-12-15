@@ -889,9 +889,9 @@ type UserSettings struct {
 	// caller finishes it in a reader: PATCH /chapters with read true and a
 	// readAt. Marking chapters read without readAt (by hand, in bulk, from
 	// a tracker) deletes nothing. Downloads are shared, so a download goes
-	// only when everyone who has the manga in their library has this on
-	// and has read the chapter, nobody bookmarked it, and the source still
-	// lists it.
+	// only when everyone who has the manga in their library, directly or
+	// as an edition of a work in their library, has this on and has read
+	// the chapter, nobody bookmarked it, and the source still lists it.
 	DeleteAfterRead bool `json:"deleteAfterRead"`
 }
 

@@ -135,3 +135,18 @@ func TestHistoryWalksIndex(t *testing.T) {
 		}
 	}
 }
+
+// TestReadDownloadsFindWorkFollowersByIndex: the work followers of a read
+// chapter's manga are looked up by manga and then by work, not scanned.
+func TestReadDownloadsFindWorkFollowersByIndex(t *testing.T) {
+	plan := queryPlan(t, openTest(t), readDownloadsQuery, "[1]", "deleteAfterRead", 1)
+	for _, step := range []string{
+		"SEARCH wm USING INDEX work_member_manga (manga_id=?)",
+		"SEARCH wo USING COVERING INDEX work_member_work (user_id=? AND work_id=?)",
+		"SEARCH e USING PRIMARY KEY (user_id=? AND manga_id=?)",
+	} {
+		if !strings.Contains(plan, step) {
+			t.Errorf("plan lacks %q: %s", step, plan)
+		}
+	}
+}
