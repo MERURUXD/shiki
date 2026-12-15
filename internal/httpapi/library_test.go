@@ -194,6 +194,10 @@ func TestChapterPatchErrors(t *testing.T) {
 	}
 	e.want(404, "PATCH", "/api/v1/chapters/state", tok, api.PatchChapters{ChapterIDs: []int64{ch[0], 999}, Read: ptr(true)}, nil)
 	e.want(400, "PATCH", "/api/v1/chapters/state", tok, api.PatchChapters{ChapterIDs: ch, LastPage: ptr(-1)}, nil)
+	// RFC 3339 allows a time that is past the year 9999 in UTC, which JSON
+	// cannot write back: stored, it would empty every answer carrying it.
+	far := fmt.Sprintf(`{"chapterIds":[%d],"read":true,"readAt":"9999-12-31T23:59:59-23:59"}`, ch[0])
+	e.want(400, "PATCH", "/api/v1/chapters/state", tok, far, nil)
 	e.want(404, "GET", "/api/v1/manga/999", tok, nil, nil)
 
 	// A failed batch changes nothing.
