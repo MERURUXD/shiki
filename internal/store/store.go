@@ -256,7 +256,16 @@ func (db *DB) tx(ctx context.Context, fn func(*sql.Tx) error) error {
 
 func now() int64 { return time.Now().UnixMilli() }
 
-func fromMillis(ms int64) time.Time { return time.UnixMilli(ms).UTC() }
+// Stored times are read clamped to the years 0 to 9999 in UTC, which JSON
+// and RFC 3339 can write. An RFC 3339 offset reaches past them, so a read
+// time stored before such times were refused, or a chapter date from a
+// source, would otherwise fail every answer that carries it.
+var (
+	minMillis = time.Date(0, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	maxMillis = time.Date(9999, 12, 31, 23, 59, 59, 999e6, time.UTC).UnixMilli()
+)
+
+func fromMillis(ms int64) time.Time { return time.UnixMilli(min(max(ms, minMillis), maxMillis)).UTC() }
 
 // nullMillis maps the zero time to NULL.
 func nullMillis(t time.Time) sql.NullInt64 {
