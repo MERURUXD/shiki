@@ -59,7 +59,13 @@ func (im *Image) Close() error {
 
 // FromBytes wraps image bytes that are already in memory.
 func FromBytes(contentType string, data []byte, at time.Time) *Image {
-	return &Image{ContentType: boundedContentType(contentType), ETag: ETag(data), ModTime: at, Size: int64(len(data)), Body: bytes.NewReader(data)}
+	return FromSum(contentType, data, sha256.Sum256(data), at)
+}
+
+// FromSum is FromBytes for bytes whose SHA-256 sum is already known, so
+// that serving them does not hash them again. sum must be that of data.
+func FromSum(contentType string, data []byte, sum [sha256.Size]byte, at time.Time) *Image {
+	return &Image{ContentType: boundedContentType(contentType), ETag: etagOf(sum), ModTime: at, Size: int64(len(data)), Body: bytes.NewReader(data)}
 }
 
 func boundedContentType(contentType string) string {
@@ -71,7 +77,10 @@ func boundedContentType(contentType string) string {
 
 // ETag is the strong entity tag of image bytes.
 func ETag(data []byte) string {
-	sum := sha256.Sum256(data)
+	return etagOf(sha256.Sum256(data))
+}
+
+func etagOf(sum [sha256.Size]byte) string {
 	return `"` + hex.EncodeToString(sum[:16]) + `"`
 }
 

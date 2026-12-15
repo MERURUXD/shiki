@@ -178,6 +178,93 @@ func TestDownloadedPageKeepsTypeWithoutKnownExtension(t *testing.T) {
 	}
 }
 
+// TestDownloadedPageETagFollowsBytes: a downloaded page's ETag, taken
+// from the sum its archive records, is that of the bytes served. A page
+// downloaded again with other bytes, or an archive whose entry another
+// tool rewrote, carrying the recorded sum over or not, gets a new one.
+func TestDownloadedPageETagFollowsBytes(t *testing.T) {
+	e := newImageEnv(t, 1, false)
+	etag := func() string {
+		t.Helper()
+		im, err := e.m.PageImage(e.ctx, e.chapter, 0)
+		readImageOK(t, im, err) // checks the ETag against the bytes
+		return im.ETag
+	}
+	if _, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil {
+		t.Fatal(err)
+	}
+	d := e.waitState(t, store.DownloadDone)
+	first := etag()
+
+	file := filepath.Join(e.cfg.Downloads, d.File)
+	rewrite := func(keepExtra bool, page []byte) {
+		t.Helper()
+		zr, err := zip.OpenReader(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fh := zr.File[0].FileHeader
+		zr.Close()
+		if len(fh.Extra) == 0 {
+			t.Fatal("the archive records no sum")
+		}
+		if !keepExtra {
+			fh.Extra = nil
+		}
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		w, err := zw.CreateHeader(&fh)
+		if err == nil {
+			_, err = w.Write(page)
+		}
+		if err == nil {
+			err = zw.Close()
+		}
+		if err == nil {
+			err = os.WriteFile(file, buf.Bytes(), 0o600)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	rewrite(true, png("other with the old sum"))
+	if got := etag(); got == first {
+		t.Fatal("a rewritten page kept its ETag")
+	}
+	rewrite(false, png("other without a sum"))
+	if got := etag(); got == first {
+		t.Fatal("a rewritten page kept its ETag")
+	}
+
+	if err := e.m.RemoveDownloads(e.ctx, []model.ChapterID{e.chapter}, true); err != nil {
+		t.Fatal(err)
+	}
+	e.site.pageSize = 100
+	if _, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil {
+		t.Fatal(err)
+	}
+	e.waitState(t, store.DownloadDone)
+	if got := etag(); got == first {
+		t.Fatal("a page downloaded again with other bytes kept its ETag")
+	}
+}
+
+// flipFirstPage damages the bytes of the first page of an archive.
+func flipFirstPage(t *testing.T, data []byte) {
+	t.Helper()
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, err := zr.File[0].DataOffset()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range zr.File[0].UncompressedSize64 {
+		data[start+int64(i)] ^= 0xff
+	}
+}
+
 // TestDamagedDownloadReadsFromSource: a download whose file cannot be
 // read serves its pages from the source, and the file and its download
 // are left as they are.
@@ -187,9 +274,7 @@ func TestDamagedDownloadReadsFromSource(t *testing.T) {
 		"truncated": func(b []byte) []byte { return b[:len(b)/2] },
 		"bad entry": func(b []byte) []byte {
 			b = slices.Clone(b)
-			for i := 60; i < 70; i++ { // inside the first page's data
-				b[i] ^= 0xff
-			}
+			flipFirstPage(t, b)
 			return b
 		},
 	}
@@ -232,11 +317,6 @@ func TestDamagedDownloadReadsFromSource(t *testing.T) {
 // ones alone, downloads a damaged one again in a new file, and keeps a
 // damaged one whose chapter the source no longer lists.
 func TestVerifyRequeuesDamagedDownloads(t *testing.T) {
-	flipFirstPage := func(data []byte) {
-		for i := 60; i < 70; i++ { // inside the first page's data
-			data[i] ^= 0xff
-		}
-	}
 	damageWith := func(t *testing.T, e *imageEnv, corrupt func([]byte)) store.Download {
 		t.Helper()
 		if _, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil {
@@ -256,7 +336,7 @@ func TestVerifyRequeuesDamagedDownloads(t *testing.T) {
 	}
 	damage := func(t *testing.T, e *imageEnv) store.Download {
 		t.Helper()
-		return damageWith(t, e, flipFirstPage)
+		return damageWith(t, e, func(data []byte) { flipFirstPage(t, data) })
 	}
 	verify := func(t *testing.T, e *imageEnv) sources.VerifyReport {
 		t.Helper()
