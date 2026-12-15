@@ -696,6 +696,15 @@ func (m *Manager) writeChapter(ctx context.Context, id model.ChapterID) (file st
 			m.report(DownloadProgress{ChapterID: id, State: store.DownloadDownloading, Done: i + 1, Total: n})
 		}
 	}
+	// A page fetch lists the chapter again when its image links expired,
+	// and the source may list other pages by then: the chapter is not done
+	// with the pages of a list the source no longer has.
+	if list, err = m.pageList(ctx, c, false, false); err != nil {
+		return "", 0, 0, err
+	}
+	if len(list.pages) != n {
+		return "", 0, 0, fmt.Errorf("the source listed %d pages of chapter %d and now lists %d", n, id, len(list.pages))
+	}
 	if err = zw.Close(); err != nil {
 		return "", 0, 0, err
 	}
