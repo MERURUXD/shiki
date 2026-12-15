@@ -463,3 +463,76 @@ func nilIfEmpty(b []byte) []byte {
 	}
 	return b
 }
+
+// BackupMangaRef names a backup entry by its Mihon source and manga URL.
+type BackupMangaRef struct {
+	MihonSource int64
+	URL         string
+}
+
+// ImportGlobalMeta stores a backup's global meta. A legacy personal mark
+// names its manga by the exporting server's manga ID, which on another
+// server is an unrelated manga or none, so it is kept only when that ID
+// resolves here to the manga of one of the backup's entries, by source and
+// URL; any other legacy mark is dropped.
+func (db *DB) ImportGlobalMeta(ctx context.Context, uid model.UserID, entries map[model.MetaKey]string, manga []BackupMangaRef) error {
+	for k := range entries {
+		if err := validMetaKey(k); err != nil {
+			return err
+		}
+	}
+	refs := make(map[BackupMangaRef]bool, len(manga))
+	for _, m := range manga {
+		refs[m] = true
+	}
+	return db.tx(ctx, func(tx *sql.Tx) error {
+		matches := map[model.MangaID]bool{}
+		for k, v := range entries {
+			if _, id, ok := parseLegacyWorkMarkKey(k.Key); ok && k.Scope == model.MetaGlobal {
+				match, known := matches[id]
+				if !known {
+					var err error
+					if match, err = backupHasManga(ctx, tx, id, refs); err != nil {
+						return err
+					}
+					matches[id] = match
+				}
+				if !match {
+					continue
+				}
+			}
+			_, err := tx.ExecContext(ctx, upsertMetaSQL, uid, k.Scope, k.TargetID, k.Key, v)
+			if isForeignKeyViolation(err) {
+				return fmt.Errorf("%w: user %d", model.ErrNotFound, uid)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// backupHasManga reports whether a backup entry resolves to manga id: a
+// Mihon id of its source and its URL.
+func backupHasManga(ctx context.Context, tx *sql.Tx, id model.MangaID, refs map[BackupMangaRef]bool) (bool, error) {
+	if len(refs) == 0 {
+		return false, nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT a.mihon_id, m.url FROM manga m
+		JOIN source_alias a ON a.source_id = m.source_id WHERE m.id = ?`, id)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ref BackupMangaRef
+		if err := rows.Scan(&ref.MihonSource, &ref.URL); err != nil {
+			return false, err
+		}
+		if refs[ref] {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
