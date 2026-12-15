@@ -5,9 +5,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"io/fs"
 	"maps"
@@ -680,7 +683,7 @@ func (m *Manager) writeChapter(ctx context.Context, id model.ChapterID) (file st
 		}
 		w, err := zw.CreateHeader(&zip.FileHeader{
 			Name: fmt.Sprintf("%04d%s", i+1, extension(f.contentType)), Comment: f.contentType,
-			Method: zip.Store, Modified: time.Now(),
+			Method: zip.Store, Modified: time.Now(), Extra: pageSumExtra(f.data),
 		})
 		if err != nil {
 			return "", 0, 0, err
@@ -809,7 +812,44 @@ func (m *Manager) downloadedPage(d store.Download, index int) (*images.Image, er
 	if ct == "" {
 		return nil, fmt.Errorf("page %d of chapter %d is not an image", index+1, d.ChapterID)
 	}
+	if sum, ok := pageSum(files[index]); ok {
+		return images.FromSum(ct, data, sum, d.CompletedAt), nil
+	}
 	return images.FromBytes(ct, data, d.CompletedAt), nil
+}
+
+// pageSumID tags the extra field in which an archive entry records the
+// SHA-256 sum of its bytes, so that serving a page does not hash it again.
+// The field holds the CRC-32 of the bytes the sum is of, then the sum;
+// readers that do not know the field skip it.
+const pageSumID = 0x6873 // "sh"
+
+func pageSumExtra(data []byte) []byte {
+	b := binary.LittleEndian.AppendUint16(nil, pageSumID)
+	b = binary.LittleEndian.AppendUint16(b, 4+sha256.Size)
+	b = binary.LittleEndian.AppendUint32(b, crc32.ChecksumIEEE(data))
+	sum := sha256.Sum256(data)
+	return append(b, sum[:]...)
+}
+
+// pageSum is the sum an entry records, if it records one for its bytes.
+// Its bytes, once read to the end, have the entry's CRC-32, so a sum
+// recorded for other bytes, carried over by a tool that rewrote the
+// entry, is not used.
+func pageSum(f *zip.File) (sum [sha256.Size]byte, ok bool) {
+	for b := f.Extra; len(b) >= 4; {
+		id, n := binary.LittleEndian.Uint16(b), int(binary.LittleEndian.Uint16(b[2:]))
+		b = b[4:]
+		if n > len(b) {
+			break
+		}
+		if id == pageSumID && n == 4+sha256.Size && binary.LittleEndian.Uint32(b) == f.CRC32 {
+			copy(sum[:], b[4:n])
+			return sum, true
+		}
+		b = b[n:]
+	}
+	return sum, false
 }
 
 // Some older archives used .img without saving the MIME type. Recognize
