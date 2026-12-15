@@ -36,6 +36,11 @@ type Plugin struct {
 }
 
 // Source is one site in one language.
+//
+// Shiki refuses a whole result, as an invalid result, that holds more
+// than 1,000 manga in a MangaPage, 20,000 chapters, 10,000 pages, 1,000
+// entries in any other list or map, such as Genres or Headers, or a
+// string, map keys included, longer than 64 KiB.
 type Source interface {
 	Info() SourceInfo
 	Popular(env *Env, page int) (MangaPage, error)

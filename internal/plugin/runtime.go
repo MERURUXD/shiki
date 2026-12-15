@@ -822,6 +822,11 @@ func (p *Plugin) do(ctx context.Context, c call, out any) error {
 		p.rt.log.Warn("plugin crashed", "plugin", p.man.ID, "method", c.Method, "err", err, "stderr", redactSecrets(in.stderr.String(), secrets))
 		return &Error{Plugin: p.man.ID, Code: "crashed", Message: c.Method + " crashed", Err: err}
 	}
+	return p.decodeReply(c.Method, raw, secrets, out)
+}
+
+// decodeReply decodes the guest's reply to a method call into out.
+func (p *Plugin) decodeReply(method string, raw []byte, secrets []string, out any) error {
 	var rep struct {
 		Result json.RawMessage `json:"result"`
 		Error  *callError      `json:"error"`
@@ -832,8 +837,13 @@ func (p *Plugin) do(ctx context.Context, c call, out any) error {
 	if rep.Error != nil {
 		return &Error{Plugin: p.man.ID, Code: rep.Error.Code, Message: redactURLs(redactSecrets(rep.Error.Message, secrets))}
 	}
+	if list, ok := replyLists[method]; ok {
+		if err := checkReply(rep.Result, list); err != nil {
+			return p.invalid(err.Error())
+		}
+	}
 	if err := json.Unmarshal(rep.Result, out); err != nil {
-		return fmt.Errorf("plugin %s: bad %s result: %w", p.man.ID, c.Method, err)
+		return fmt.Errorf("plugin %s: bad %s result: %w", p.man.ID, method, err)
 	}
 	return nil
 }
