@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MERURUXD/shiki/internal/plugin/plugintest"
 	"github.com/MERURUXD/shiki/internal/sources"
@@ -110,6 +111,7 @@ func TestBuildUpdatesRepositoryUnderReadOnlyParent(t *testing.T) {
 	if err := os.WriteFile(mod, plugintest.Fiction(t, nil), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	var last int64
 	for _, name := range []string{"Fiction", "Updated"} {
 		stdout.Reset()
 		if err := build(t.Context(), key, name, dist, []string{mod}, &stdout); err != nil {
@@ -131,8 +133,38 @@ func TestBuildUpdatesRepositoryUnderReadOnlyParent(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ix, err := sources.VerifyIndex(pub, data, sig); err != nil || ix.Name != name {
-			t.Fatalf("signed index = %+v, %v", ix, err)
+		ix, err := sources.VerifyIndex(pub, data, sig)
+		if err != nil || ix.Name != name || ix.Sequence <= last {
+			t.Fatalf("signed index = %+v after sequence %d, %v", ix, last, err)
+		}
+		last = ix.Sequence
+	}
+}
+
+// TestNextSequence: an index is signed with its build time, kept above the
+// sequence of the index it replaces.
+func TestNextSequence(t *testing.T) {
+	dir := t.TempDir()
+	at := time.Unix(1_800_000_000, 0)
+	for _, tc := range []struct {
+		previous string // "" for no index
+		want     int64
+	}{
+		{"", 1_800_000_000},
+		{`{"format":1,"plugins":[]}`, 1_800_000_000},
+		{`{"format":1,"sequence":1700000000}`, 1_800_000_000},
+		{`{"format":1,"sequence":1800000000}`, 1_800_000_001},
+		{`{"format":1,"sequence":1900000000}`, 1_900_000_001},
+		{`not json`, 1_800_000_000},
+	} {
+		os.Remove(filepath.Join(dir, "index.json"))
+		if tc.previous != "" {
+			if err := os.WriteFile(filepath.Join(dir, "index.json"), []byte(tc.previous), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got, err := nextSequence(dir, at); err != nil || got != tc.want {
+			t.Errorf("after %q: %d, %v, want %d", tc.previous, got, err, tc.want)
 		}
 	}
 }

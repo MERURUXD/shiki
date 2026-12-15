@@ -8,6 +8,10 @@
 // listing exactly them and publishes the public key as repo.pub; serve DIR
 // over HTTPS and give admins DIR's index.json URL. Admins who want to check
 // what they trust also need the key's fingerprint, by another channel.
+//
+// Each index is signed with a sequence, the Unix time it was built at, or
+// one more than the sequence of the index already in DIR if that is not
+// lower: servers refuse an index older than one they have accepted.
 package main
 
 import (
@@ -16,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -23,6 +28,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/MERURUXD/shiki/internal/datadir"
 	"github.com/MERURUXD/shiki/internal/fsutil"
@@ -187,6 +193,9 @@ func build(ctx context.Context, keyPath, name, out string, modules []string, std
 		ix.Plugins = append(ix.Plugins, e)
 		fmt.Fprintf(&built, "%s %s (%d sources)\n", m.ID, m.Version, len(m.Sources))
 	}
+	if ix.Sequence, err = nextSequence(out, time.Now()); err != nil {
+		return err
+	}
 	data, sig, err := sources.SignIndex(key, ix)
 	if err != nil {
 		return err
@@ -201,6 +210,26 @@ func build(ctx context.Context, keyPath, name, out string, modules []string, std
 	fmt.Fprintln(stdout, "public key:", sources.FormatPublicKey(pub))
 	fmt.Fprintln(stdout, "fingerprint:", sources.Fingerprint(pub))
 	return nil
+}
+
+// nextSequence is the sequence of an index built at now into out: its Unix
+// time, or one more than the sequence of the index out holds, so that it
+// stays above it even if the clock went back or two builds share a second.
+// An index out holds that does not parse was never accepted by a server.
+func nextSequence(out string, now time.Time) (int64, error) {
+	seq := now.Unix()
+	b, err := os.ReadFile(filepath.Join(out, "index.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return seq, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	var prev sources.Index
+	if json.Unmarshal(b, &prev) == nil && prev.Sequence >= seq {
+		seq = prev.Sequence + 1
+	}
+	return seq, nil
 }
 
 func publishIndex(out, stage string, assets []sources.IndexFile, data, sig, publicKey []byte) (err error) {

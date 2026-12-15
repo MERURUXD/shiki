@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -442,24 +443,26 @@ func (db *DB) plugins(ctx context.Context, query string) ([]PluginRecord, error)
 }
 
 // Repo is a plugin repository. Index is the last index whose signature
-// verified against PublicKey.
+// verified against PublicKey, and IndexSequence the highest sequence an
+// index of the repository has had: 0 until one has a sequence.
 type Repo struct {
-	ID        int64
-	URL       string
-	Name      string
-	PublicKey []byte
-	Index     []byte
-	FetchedAt time.Time
-	AddedAt   time.Time
+	ID            int64
+	URL           string
+	Name          string
+	PublicKey     []byte
+	Index         []byte
+	IndexSequence int64
+	FetchedAt     time.Time
+	AddedAt       time.Time
 }
 
-const repoColumns = `id, url, name, public_key, index_json, fetched_at, added_at`
+const repoColumns = `id, url, name, public_key, index_json, index_sequence, fetched_at, added_at`
 
 func scanRepo(row interface{ Scan(...any) error }) (Repo, error) {
 	var r Repo
 	var fetched sql.NullInt64
 	var added int64
-	err := row.Scan(&r.ID, &r.URL, &r.Name, &r.PublicKey, &r.Index, &fetched, &added)
+	err := row.Scan(&r.ID, &r.URL, &r.Name, &r.PublicKey, &r.Index, &r.IndexSequence, &fetched, &added)
 	if errors.Is(err, sql.ErrNoRows) {
 		return r, model.ErrNotFound
 	}
@@ -467,10 +470,11 @@ func scanRepo(row interface{ Scan(...any) error }) (Repo, error) {
 	return r, err
 }
 
-func (db *DB) AddRepo(ctx context.Context, url, name string, publicKey, index []byte) (Repo, error) {
+// AddRepo adds a repository with its first index, of the given sequence.
+func (db *DB) AddRepo(ctx context.Context, url, name string, publicKey, index []byte, sequence int64) (Repo, error) {
 	t := now()
-	r, err := scanRepo(db.w.QueryRowContext(ctx, `INSERT INTO plugin_repo (url, name, public_key, index_json, fetched_at, added_at)
-		VALUES (?1, ?2, ?3, ?4, ?5, ?5) RETURNING `+repoColumns, url, name, publicKey, index, t))
+	r, err := scanRepo(db.w.QueryRowContext(ctx, `INSERT INTO plugin_repo (url, name, public_key, index_json, index_sequence, fetched_at, added_at)
+		VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) RETURNING `+repoColumns, url, name, publicKey, index, sequence, t))
 	if isUniqueViolation(err) {
 		return r, fmt.Errorf("%w: repository %s already added", model.ErrConflict, url)
 	}
@@ -499,28 +503,45 @@ func (db *DB) Repos(ctx context.Context) ([]Repo, error) {
 }
 
 // SetRepoIndex stores an index verified against key, unless the pinned key
-// is no longer that one.
-func (db *DB) SetRepoIndex(ctx context.Context, id int64, key []byte, name string, index []byte) error {
-	_, err := db.SetRepoKey(ctx, id, key, key, name, index)
+// is no longer that one or the index is older than one already stored.
+func (db *DB) SetRepoIndex(ctx context.Context, id int64, key []byte, name string, index []byte, sequence int64) error {
+	_, err := db.SetRepoKey(ctx, id, key, key, name, index, sequence)
 	return err
 }
 
 // SetRepoKey pins next in place of old together with the index verified
 // against it. It conflicts if the repository is no longer pinned to old, so
-// that an index never sits beside a key it does not verify against.
-func (db *DB) SetRepoKey(ctx context.Context, id int64, old, next []byte, name string, index []byte) (Repo, error) {
-	r, err := scanRepo(db.w.QueryRowContext(ctx, `UPDATE plugin_repo SET name = ?, public_key = ?, index_json = ?, fetched_at = ?
-		WHERE id = ? AND public_key = ? RETURNING `+repoColumns, name, next, index, now(), id, old))
+// that an index never sits beside a key it does not verify against. An
+// index whose sequence is lower than the repository's IndexSequence is
+// refused, and the stored one kept: it is an older index, which may list
+// plugin versions the repository has replaced. An equal one is the same
+// index fetched again. A new key starts the sequence afresh from its
+// index: whoever held a key that leaked could have signed an index with
+// a sequence no later one reaches, and replacing a key is an admin's
+// act, with the new key's fingerprint checked by another channel.
+func (db *DB) SetRepoKey(ctx context.Context, id int64, old, next []byte, name string, index []byte, sequence int64) (Repo, error) {
+	r, err := scanRepo(db.w.QueryRowContext(ctx, `UPDATE plugin_repo SET name = ?, public_key = ?, index_json = ?, index_sequence = ?, fetched_at = ?
+		WHERE id = ? AND public_key = ? AND (? OR index_sequence <= ?) RETURNING `+repoColumns,
+		name, next, index, sequence, now(), id, old, !bytes.Equal(old, next), sequence))
 	if !errors.Is(err, model.ErrNotFound) {
 		return r, err
 	}
-	if _, err := db.Repo(ctx, id); err != nil {
+	cur, err := db.Repo(ctx, id)
+	if err != nil {
 		if errors.Is(err, model.ErrNotFound) {
 			err = fmt.Errorf("%w: repository %d", model.ErrNotFound, id)
 		}
 		return Repo{}, err
 	}
-	return Repo{}, fmt.Errorf("%w: repository %d is pinned to another key", model.ErrConflict, id)
+	if !bytes.Equal(cur.PublicKey, old) {
+		return Repo{}, fmt.Errorf("%w: repository %d is pinned to another key", model.ErrConflict, id)
+	}
+	if sequence == 0 {
+		return Repo{}, fmt.Errorf("%w: repository %d served an index with sequence %d, and this one has none; the stored index was kept",
+			model.ErrInvalid, id, cur.IndexSequence)
+	}
+	return Repo{}, fmt.Errorf("%w: repository index sequence %d is older than %d, which repository %d already served; the stored index was kept",
+		model.ErrInvalid, sequence, cur.IndexSequence, id)
 }
 
 // DeleteRepo removes a repository that no installed plugin came from.
