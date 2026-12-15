@@ -138,16 +138,22 @@ func TestHistoryWalksIndex(t *testing.T) {
 
 // TestReadDownloadsFindWorkFollowersByIndex: the work followers of a read
 // chapter's manga are looked up by manga and then by work, not scanned.
+// Whether a follower has the work's primary manga in their library is one
+// lookup by user and manga, through the primary key or library_entry_manga,
+// which hold both.
 func TestReadDownloadsFindWorkFollowersByIndex(t *testing.T) {
 	plan := queryPlan(t, openTest(t), readDownloadsQuery, "[1]", "deleteAfterRead", 1)
 	for _, step := range []string{
 		"SEARCH wm USING INDEX work_member_manga (manga_id=?)",
 		"SEARCH wo USING COVERING INDEX work_member_work (user_id=? AND work_id=?)",
-		"SEARCH e USING PRIMARY KEY (user_id=? AND manga_id=?)",
 	} {
 		if !strings.Contains(plan, step) {
 			t.Errorf("plan lacks %q: %s", step, plan)
 		}
+	}
+	if !strings.Contains(plan, "SEARCH e USING PRIMARY KEY (user_id=? AND manga_id=?)") &&
+		!strings.Contains(plan, "SEARCH e USING COVERING INDEX library_entry_manga (manga_id=? AND user_id=?)") {
+		t.Errorf("library entries are not looked up by user and manga: %s", plan)
 	}
 }
 
