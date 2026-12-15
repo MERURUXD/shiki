@@ -65,8 +65,7 @@ func (s *server) library(w http.ResponseWriter, r *http.Request) error {
 			Categories:   ids(it.Categories),
 		}
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 // mangaSummaries summarizes manga by id, in the order asked; unknown ids are
@@ -87,8 +86,7 @@ func (s *server) mangaSummaries(w http.ResponseWriter, r *http.Request) error {
 	for i, sum := range sums {
 		out[i] = toAPISummary(sum)
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 // resolveManga maps manga named as on a Mihon-family server to Shiki ids,
@@ -117,8 +115,7 @@ func (s *server) resolveManga(w http.ResponseWriter, r *http.Request) error {
 	for i, id := range ids {
 		out.IDs[i] = int64(id)
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 func toAPISummary(sum store.MangaSummary) api.MangaSummary {
@@ -259,8 +256,7 @@ func (s *server) chaptersOf(w http.ResponseWriter, r *http.Request) error {
 	for i, c := range chs {
 		out[i] = toAPIChapter(c, states[c.ID])
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 func (s *server) categories(w http.ResponseWriter, r *http.Request) error {
@@ -268,8 +264,7 @@ func (s *server) categories(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, toAPICategories(cats))
-	return nil
+	return writeJSON(w, http.StatusOK, toAPICategories(cats))
 }
 
 func (s *server) createCategory(w http.ResponseWriter, r *http.Request) error {
@@ -283,8 +278,7 @@ func (s *server) createCategory(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	s.changed(uid, nil, api.EventLibrary)
-	writeJSON(w, http.StatusCreated, toAPICategory(c))
-	return nil
+	return writeJSON(w, http.StatusCreated, toAPICategory(c))
 }
 
 func (s *server) updateCategory(w http.ResponseWriter, r *http.Request) error {
@@ -304,8 +298,7 @@ func (s *server) updateCategory(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	s.changed(uid, nil, api.EventLibrary)
-	writeJSON(w, http.StatusOK, toAPICategory(c))
-	return nil
+	return writeJSON(w, http.StatusOK, toAPICategory(c))
 }
 
 func (s *server) deleteCategory(w http.ResponseWriter, r *http.Request) error {
@@ -363,8 +356,7 @@ func (s *server) writeMangaDetail(w http.ResponseWriter, r *http.Request, id mod
 		out.Chapters[i] = toAPIChapter(c, v.States[c.ID])
 		out.Chapters[i].Meta = v.ChapterMeta[c.ID]
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 func (s *server) patchChapters(w http.ResponseWriter, r *http.Request) error {
@@ -403,8 +395,7 @@ func (s *server) patchChapters(w http.ResponseWriter, r *http.Request) error {
 	if len(manga) > 0 {
 		s.changed(uid, manga, api.EventManga)
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 const (
@@ -474,8 +465,7 @@ func (s *server) history(w http.ResponseWriter, r *http.Request) error {
 		out.Entries[i].Chapter.Meta = e.Meta
 	}
 	out.Next = cursor(next.ReadAt, int64(next.Chapter))
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 func (s *server) deleteHistory(w http.ResponseWriter, r *http.Request) error {
@@ -484,8 +474,7 @@ func (s *server) deleteHistory(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if !req.All && req.ChapterIDs != nil && req.MangaIDs != nil && len(req.ChapterIDs) == 0 && len(req.MangaIDs) == 0 {
-		writeJSON(w, http.StatusOK, api.HistoryDeleted{})
-		return nil
+		return writeJSON(w, http.StatusOK, api.HistoryDeleted{})
 	}
 	var c store.HistoryClear
 	picked := 0
@@ -517,8 +506,7 @@ func (s *server) deleteHistory(w http.ResponseWriter, r *http.Request) error {
 	default:
 		s.changed(uid, c.Manga, api.EventManga)
 	}
-	writeJSON(w, http.StatusOK, api.HistoryDeleted{Cleared: n})
-	return nil
+	return writeJSON(w, http.StatusOK, api.HistoryDeleted{Cleared: n})
 }
 
 func (s *server) listMeta(w http.ResponseWriter, r *http.Request) error {
@@ -556,8 +544,7 @@ func (s *server) listMeta(w http.ResponseWriter, r *http.Request) error {
 		out.Entries = append(out.Entries, api.MetaEntry{MetaKey: toAPIMetaKey(k), Value: v})
 	}
 	sortMeta(out.Entries)
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return writeJSON(w, http.StatusOK, out)
 }
 
 func (s *server) setMeta(w http.ResponseWriter, r *http.Request) error {

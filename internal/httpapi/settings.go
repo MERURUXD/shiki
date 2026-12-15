@@ -16,8 +16,7 @@ func (s *server) settingsRoutes(user, admin route) {
 }
 
 func (s *server) serverSettings(w http.ResponseWriter, _ *http.Request) error {
-	writeJSON(w, http.StatusOK, toAPIServerSettings(s.Settings.Server()))
-	return nil
+	return writeJSON(w, http.StatusOK, toAPIServerSettings(s.Settings.Server()))
 }
 
 func (s *server) patchServerSettings(w http.ResponseWriter, r *http.Request) error {
@@ -39,8 +38,7 @@ func (s *server) patchServerSettings(w http.ResponseWriter, r *http.Request) err
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, toAPIServerSettings(out))
-	return nil
+	return writeJSON(w, http.StatusOK, toAPIServerSettings(out))
 }
 
 func (s *server) userSettings(w http.ResponseWriter, r *http.Request) error {
@@ -48,8 +46,7 @@ func (s *server) userSettings(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, toAPIUserSettings(u))
-	return nil
+	return writeJSON(w, http.StatusOK, toAPIUserSettings(u))
 }
 
 func (s *server) patchUserSettings(w http.ResponseWriter, r *http.Request) error {
@@ -74,8 +71,7 @@ func (s *server) patchUserSettings(w http.ResponseWriter, r *http.Request) error
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, toAPIUserSettings(out))
-	return nil
+	return writeJSON(w, http.StatusOK, toAPIUserSettings(out))
 }
 
 func set[T any](dst *T, v *T) {
