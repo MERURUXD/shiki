@@ -25,7 +25,10 @@ func (r *SyncRound) concurrent(b *mihon.Backup) map[string]bool {
 		dirty["m"+key] = r.sent["m"+key].Value != r.mangaValue(m)
 		for _, c := range m.Chapters {
 			k := "c" + childKey(key, c.URL)
-			dirty[k] = r.sent[k].Value != chapterValue(c)
+			prev, known := r.sent[k]
+			// A catalog refresh can introduce a row with no personal edit.
+			_, modified, _ := mihon.SyncVersion(c.Unknown, "chapter")
+			dirty[k] = (known || modified != 0) && prev.Value != chapterValue(c)
 		}
 		for _, h := range m.History {
 			k := "h" + childKey(key, h.URL)
@@ -56,6 +59,29 @@ func (r *SyncRound) categories(ctx context.Context, s SyncTx, local, remote *mih
 			byUID[stamp.UID] = id
 		}
 		byName[c.Name] = id
+	}
+	// Resolve by UID before falling back to names. Vacate names inside
+	// this transaction so swaps and reuse of a deleted name are atomic.
+	final := map[int64]string{}
+	for _, c := range remote.Categories {
+		_, _, uid := mihon.SyncVersion(c.Unknown, "category")
+		if id := byUID[uid]; id != 0 {
+			final[id] = c.Name
+		}
+	}
+	for _, c := range local.Categories {
+		id := c.Order
+		name, matched := final[id]
+		if !matched && !r.sent["k"+ids[id]].Deleted {
+			continue
+		}
+		delete(byName, c.Name)
+		if name == c.Name {
+			continue
+		}
+		if _, err = s.tx.ExecContext(ctx, `UPDATE category SET name=hex(randomblob(24)) WHERE user_id=? AND id=?`, s.userID, id); err != nil {
+			return err
+		}
 	}
 	order := map[int64]int64{}
 	live := map[int64]bool{}

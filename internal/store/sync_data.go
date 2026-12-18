@@ -320,6 +320,22 @@ func (s SyncTx) canonicalSyncKeys(ctx context.Context, b *mihon.SyncBackup) erro
 			return fmt.Errorf("ambiguous sync identity")
 		}
 		seen[k] = true
+		// Each kind has its own key space. Distinct wire paths may
+		// normalize to the same local chapter through an import alias.
+		urls := make(map[string]bool, len(m.Chapters))
+		for _, c := range m.Chapters {
+			if urls[c.URL] {
+				return fmt.Errorf("ambiguous sync chapter")
+			}
+			urls[c.URL] = true
+		}
+		clear(urls)
+		for _, h := range m.History {
+			if urls[h.URL] {
+				return fmt.Errorf("ambiguous sync history")
+			}
+			urls[h.URL] = true
+		}
 	}
 	for i, d := range b.Deletions {
 		if d.Kind != "manga" && d.Kind != "chapter" && d.Kind != "history" {

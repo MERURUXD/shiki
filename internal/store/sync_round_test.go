@@ -2,10 +2,12 @@ package store
 
 import (
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/backup/mihon"
+	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/syncyomi"
 )
 
@@ -141,5 +143,90 @@ func TestSyncQueueAndAtomicCursor(t *testing.T) {
 	next, err := f.db.PrepareSync(ctx, f.alice, scope)
 	if err != nil || next.Request.Cursor != 0 || !next.Request.Full || len(next.Request.Deletions) != 0 {
 		t.Fatal("cross-library state", err)
+	}
+}
+
+func TestSyncRenameCycle(t *testing.T) {
+	f, prepare := syncFixture(t)
+	ctx := t.Context()
+	a, err := f.db.CreateCategory(ctx, f.alice, "A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := f.db.CreateCategory(ctx, f.alice, "B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := prepare()
+	cats := slices.Clone(r.Request.Backup.Categories)
+	cats[0].Name, cats[1].Name = "B", "A"
+	reply := &mihon.SyncBackup{}
+	reply.Categories = cats
+	if err = f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 3, Backup: reply}); err != nil {
+		t.Fatal(err)
+	}
+	local, err := f.db.Categories(ctx, f.alice)
+	if err != nil || len(local) != 2 || local[0].ID != a.ID || local[0].Name != "B" || local[1].ID != b.ID || local[1].Name != "A" {
+		t.Fatal("rename swapped identities", err)
+	}
+	r = prepare()
+	_, _, uid := mihon.SyncVersion(cats[1].Unknown, "category")
+	reply.Categories = cats[:1]
+	reply.Categories[0].Name = "A"
+	reply.Deletions = []mihon.Deletion{{Kind: "category", Key: "uid:" + uid}}
+	if err = f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 4, Backup: reply}); err != nil {
+		t.Fatal(err)
+	}
+	local, err = f.db.Categories(ctx, f.alice)
+	if err != nil || len(local) != 1 || local[0].ID != a.ID || local[0].Name != "A" {
+		t.Fatal("name of deleted category not reclaimed", err)
+	}
+}
+
+func TestSyncRefreshWhileMerging(t *testing.T) {
+	f, prepare := syncFixture(t)
+	ctx := t.Context()
+	r := prepare()
+	added, err := f.db.SyncChaptersByURL(ctx, f.manga, []model.ChapterInfo{{URL: "fiction/1"}, {URL: "fiction/2"}, {URL: "fiction/3"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := &mihon.SyncBackup{}
+	reply.Manga = []mihon.Manga{{Source: 9, URL: "/comic/fiction", Favorite: true, Chapters: []mihon.Chapter{{URL: "fiction/3", LastPageRead: 12, Bookmark: true}}}}
+	if err = f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 3, Backup: reply}); err != nil {
+		t.Fatal(err)
+	}
+	states, err := f.db.ChapterStates(ctx, f.alice, f.manga)
+	if err != nil || states[added.IDs[2]].LastPage != 12 || !states[added.IDs[2]].Bookmarked {
+		t.Fatal("catalog refresh discarded remote state", err)
+	}
+	if len(prepare().Request.Backup.Manga) != 0 {
+		t.Fatal("echoed catalog defaults")
+	}
+}
+
+func TestSyncAliasCollision(t *testing.T) {
+	const url = "fiction/chapter/0f8e9a6c-1b2d-4c3e-8f4a-5b6c7d8e9f00"
+	for _, kind := range []string{"chapter", "history"} {
+		t.Run(kind, func(t *testing.T) {
+			f, prepare := syncFixture(t)
+			r := prepare()
+			m := mihon.Manga{Source: 3, URL: "/comic/fiction"}
+			for _, u := range []string{url, "/comic/" + url} {
+				if kind == "chapter" {
+					m.Chapters = append(m.Chapters, mihon.Chapter{URL: u})
+				} else {
+					m.History = append(m.History, mihon.History{URL: u, LastRead: 1000})
+				}
+			}
+			reply := &mihon.SyncBackup{}
+			reply.Manga = []mihon.Manga{m}
+			if err := f.db.CommitSync(t.Context(), r, syncyomi.Response{Cursor: 9, Backup: reply}); err == nil {
+				t.Fatal("accepted duplicate identities")
+			}
+			if !prepare().Request.Full {
+				t.Fatal("acknowledged ambiguous merge")
+			}
+		})
 	}
 }
