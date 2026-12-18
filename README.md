@@ -35,6 +35,34 @@ shiki restore -data ./data ./server-backup.zip
 
 Shiki validates the archive before replacing the directory and moves any previous data directory next to it with a `.before-restore-` suffix. A running server and a restore cannot hold the same data directory at once.
 
+## Sync an embedded library
+
+A Go host running with `Embedded: true` can call `PreviewSyncYomi(ctx)` locally, then
+`SyncYomi(ctx, config, progress)`. The host stores the API key securely and decides
+when to run. On `ErrSyncYomiConsent`, show the destination and ask permission
+before retrying with `Confirm: true`. Cancel the context to stop. Use HTTPS except
+on loopback. Shiki requires SyncYomi v2 with known-fields support, tested with
+[1.9.1](https://github.com/SyncYomi/SyncYomi/releases/tag/v1.9.1).
+
+The selected server receives source IDs, manga and chapter metadata including
+URLs, favorites, categories, chapter bookmarks, zero-based pages, read flags and
+history. It can change these records locally. Images, downloads, credentials for
+sources, preferences, trackers and Shiki-specific records stay local. Only use a
+trusted server. Changing the server or key requires fresh consent to merge the
+current library. Restoring a Shiki snapshot starts a new device.
+
+Matching uses the Mihon source ID and stored manga and chapter URLs. For example,
+Zaimanhua (plugin 1.3.1, source 524579092615598717) uses keys like `42` and
+`42/73`. A missing export ID skips the manga. Different Android extensions can
+use incompatible keys or add pages. Ambiguous category orders or aliases can
+prevent a merge. A manga removal retains local chapter data unless the server
+also deletes those records. A retry after an interrupted upload requests a full
+exchange. Sync does not replace backups.
+
+Android handoff still needs device testing. TachiyomiSY 1.13.2 uses the legacy
+v1 endpoint, so a successful desktop exchange does not establish v2 compatibility
+with that build. Shiki has no v1 fallback.
+
 ## Verify a checkout
 
 ```sh

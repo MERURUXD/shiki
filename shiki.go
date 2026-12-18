@@ -1,9 +1,8 @@
 // Package shiki is the embeddable entry point of the Shiki manga server.
 //
 // The standalone binary (cmd/shiki) and an embedding host such as Sukimi
-// Desktop both construct the same Server; the HTTP API returned by Handler is
-// the only contract between Shiki and its clients, so embedded and remote
-// deployments behave identically.
+// Desktop both construct the same Server; clients use the same HTTP API. SyncYomi is
+// controlled directly by the embedding host.
 package shiki
 
 import (
@@ -79,6 +78,7 @@ type Options struct {
 
 // Server owns all state of one Shiki instance.
 type Server struct {
+	syncHost syncYomiHost
 	dataLock *datadir.Lock
 	db       *store.DB
 	log      *slog.Logger
@@ -171,6 +171,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 			return fail(err)
 		}
 		cfg.LocalUser = &u
+		s.syncHost.user = u.ID
 	} else {
 		if cfg.SetupToken, err = prepareSetup(ctx, db, opts.DataDir, log); err != nil {
 			return fail(err)
@@ -254,6 +255,9 @@ func (s *Server) enter() bool {
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.gate.Lock()
 	s.draining = true
+	if s.syncHost.cancel != nil {
+		s.syncHost.cancel()
+	}
 	s.gate.Unlock()
 	s.CloseStreams()
 	idle := make(chan struct{})

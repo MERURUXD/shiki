@@ -58,9 +58,9 @@ func TestHandshakeTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
 	held := make(chan net.Conn, 4)
 	go func() {
+		defer close(held)
 		for {
 			c, err := ln.Accept()
 			if err != nil {
@@ -70,7 +70,7 @@ func TestHandshakeTimeout(t *testing.T) {
 		}
 	}()
 	defer func() {
-		close(held)
+		ln.Close()
 		for c := range held {
 			c.Close()
 		}

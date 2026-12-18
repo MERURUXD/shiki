@@ -63,3 +63,8 @@ func (s *server) chaptersChanged(ctx context.Context, uid model.UserID, chapters
 	}
 	return byManga, err
 }
+
+// SyncApplied invalidates embedded views only after a committed merge.
+func (h *Handler) SyncApplied(uid model.UserID) {
+	h.s.changed(uid, nil, api.EventLibrary, api.EventManga, api.EventMeta)
+}
