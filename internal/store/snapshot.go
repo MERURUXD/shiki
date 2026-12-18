@@ -58,6 +58,10 @@ func (db *DB) Snapshot(ctx context.Context, path string) error {
 	if err == nil {
 		_, err = c.ExecContext(ctx, `DELETE FROM tracker_login`)
 	}
+	// Restoring onto another machine must not clone a device or its consent.
+	if err == nil {
+		_, err = c.ExecContext(ctx, `DELETE FROM syncyomi_removal; DELETE FROM syncyomi`)
+	}
 	if err == nil {
 		_, err = c.ExecContext(ctx, `VACUUM`)
 	}

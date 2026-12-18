@@ -1,0 +1,264 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/MERURUXD/shiki/internal/backup/mihon"
+	"github.com/MERURUXD/shiki/internal/syncyomi"
+)
+
+var errSyncConflict = errors.New("syncyomi: library changed during sync, retry required")
+
+// Compare with the preflight projection, not the last acknowledged cursor.
+// A concurrent edit retains its local value and inherits the winning remote
+// version, so the next delta can supersede it.
+func (r *SyncRound) concurrent(b *mihon.Backup) map[string]bool {
+	dirty := map[string]bool{}
+	for _, m := range b.Manga {
+		key := mangaKey(m)
+		dirty["m"+key] = r.sent["m"+key].Value != r.mangaValue(m)
+		for _, c := range m.Chapters {
+			k := "c" + childKey(key, c.URL)
+			dirty[k] = r.sent[k].Value != chapterValue(c)
+		}
+		for _, h := range m.History {
+			k := "h" + childKey(key, h.URL)
+			dirty[k] = r.sent[k].Value != strconv.FormatInt(h.LastRead, 10)
+		}
+	}
+	return dirty
+}
+
+func (r *SyncRound) categories(ctx context.Context, s SyncTx, local, remote *mihon.Backup) error {
+	ids, err := s.categoryIDs(ctx)
+	if err != nil {
+		return err
+	}
+	r.ids = ids
+	byUID, byName := map[string]int64{}, map[string]int64{}
+	if len(local.Categories) != len(r.Request.Backup.Categories) {
+		return errSyncConflict
+	}
+	for i, c := range local.Categories {
+		id := c.Order
+		c.Order = int64(i)
+		stamp := r.sent["k"+ids[id]]
+		if stamp.Value != categoryValue(c) {
+			return errSyncConflict
+		}
+		if stamp.UID != "" {
+			byUID[stamp.UID] = id
+		}
+		byName[c.Name] = id
+	}
+	order := map[int64]int64{}
+	live := map[int64]bool{}
+	for i, c := range remote.Categories {
+		v, t, uid := mihon.SyncVersion(c.Unknown, "category")
+		if strings.TrimSpace(c.Name) == "" || order[c.Order] != 0 {
+			return errors.New("invalid or ambiguous category")
+		}
+		id := byUID[uid]
+		if id == 0 {
+			id = byName[c.Name]
+		}
+		if id == 0 {
+			var stable string
+			err = s.tx.QueryRowContext(ctx, `INSERT INTO category(user_id,name,sort,flags,sync_id)
+ VALUES(?,?,?,?,random()) RETURNING id,sync_id`, s.userID, c.Name, i, c.Flags).Scan(&id, &stable)
+			if err != nil {
+				return err
+			}
+			ids[id] = stable
+		} else {
+			if live[id] {
+				return errors.New("duplicate category")
+			}
+			if _, err = s.tx.ExecContext(ctx, `UPDATE category SET name=?,sort=?,flags=? WHERE user_id=? AND id=?`, c.Name, i, c.Flags, s.userID, id); err != nil {
+				return err
+			}
+		}
+		order[c.Order] = id
+		live[id] = true
+		c.Order = int64(i)
+
+		r.sent["k"+ids[id]] = syncStamp{Value: categoryValue(c), Version: v, Modified: t, UID: uid, Name: c.Name, Order: remote.Categories[i].Order}
+	}
+	for _, c := range local.Categories {
+		if live[c.Order] {
+			continue
+		}
+		// Only remove a category for a positive tombstone. A truncated or
+		// restored library must not erase local categories by omission.
+		st := r.sent["k"+ids[c.Order]]
+		if !st.Deleted {
+			st.Replaced = ""
+			r.sent["k"+ids[c.Order]] = st
+			continue
+		}
+		if _, err = s.tx.ExecContext(ctx, "DELETE FROM category WHERE user_id=? AND id=?", s.userID, c.Order); err != nil {
+			return err
+		}
+		if _, err = s.tx.ExecContext(ctx, "DELETE FROM user_meta WHERE user_id=? AND scope='category' AND target_id=?", s.userID, c.Order); err != nil {
+			return err
+		}
+		delete(r.sent, "k"+ids[c.Order])
+	}
+	for _, m := range remote.Manga {
+		for i, n := range m.Categories {
+			if order[n] == 0 {
+				return errors.New("unknown category")
+			}
+			m.Categories[i] = order[n]
+		}
+	}
+	return nil
+}
+
+func (r *SyncRound) accept(b *mihon.Backup, dirty map[string]bool) map[string]bool {
+	skip := map[string]bool{}
+	for i := range b.Manga {
+		m := &b.Manga[i]
+		key := mangaKey(*m)
+		skip[key] = dirty["m"+key]
+		v, t, _ := mihon.SyncVersion(m.Unknown, "manga")
+		r.sent["m"+key] = syncStamp{Value: r.mangaValue(*m), Version: v, Modified: t}
+		m.Chapters = slices.DeleteFunc(m.Chapters, func(c mihon.Chapter) bool {
+			k := "c" + childKey(key, c.URL)
+			v, t, _ := mihon.SyncVersion(c.Unknown, "chapter")
+			r.sent[k] = syncStamp{Value: chapterValue(c), Version: v, Modified: t}
+			return dirty[k]
+		})
+		m.History = slices.DeleteFunc(m.History, func(h mihon.History) bool {
+			k := "h" + childKey(key, h.URL)
+			r.sent[k] = syncStamp{Value: strconv.FormatInt(h.LastRead, 10), Modified: h.LastRead / 1000}
+			return dirty[k]
+		})
+	}
+	return skip
+}
+
+// Tombstones clear only the embedded user's synchronized fields. Never
+// delete catalog rows, other users' progress, residues or local sessions.
+func (r *SyncRound) remove(ctx context.Context, s SyncTx, d mihon.Deletion, dirty map[string]bool) error {
+	if d.Kind == "category" {
+		for k, st := range r.sent {
+			if k[0] == 'k' && d.Key == st.categoryKey() {
+				st.Deleted = true
+				r.sent[k] = st
+			}
+		}
+		return nil
+	}
+	if d.Kind != "chapter" && d.Kind != "history" && d.Kind != "manga" {
+		return nil
+	}
+	key, url, child := strings.Cut(d.Key, "\x1f")
+	src, title, ok := strings.Cut(key, "|")
+	source, err := strconv.ParseInt(src, 10, 64)
+	if !ok || err != nil || title == "" || child != (d.Kind != "manga") {
+		return errors.New("invalid deletion")
+	}
+	var mid int64
+	err = s.tx.QueryRowContext(ctx, `SELECT m.id FROM manga m JOIN source_alias a ON a.source_id=m.source_id
+ WHERE a.mihon_id=? AND m.url=?`, source, title).Scan(&mid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !child {
+		if dirty["m"+key] {
+			return errSyncConflict
+		}
+		for k, changed := range dirty {
+			if changed && strings.HasPrefix(k[1:], key+"\x1f") {
+				return errSyncConflict
+			}
+		}
+		if _, err = s.tx.ExecContext(ctx, "DELETE FROM library_entry WHERE user_id=? AND manga_id=?", s.userID, mid); err != nil {
+			return err
+		}
+		st := r.sent["m"+key]
+		st.Deleted = true
+		st.Value = r.mangaValue(mihon.Manga{})
+		r.sent["m"+key] = st
+		return nil
+	}
+	if d.Kind != "history" && !dirty["c"+d.Key] {
+		_, err = s.tx.ExecContext(ctx, `UPDATE chapter_state SET read=0,bookmarked=0,last_page=0,updated_at=?
+ WHERE user_id=? AND chapter_id IN (SELECT id FROM chapter WHERE manga_id=? AND url=?)`, now(), s.userID, mid, url)
+		if err != nil {
+			return err
+		}
+		k := "c" + d.Key
+		st := r.sent[k]
+		st.Deleted = true
+		st.Value = chapterValue(mihon.Chapter{})
+		r.sent[k] = st
+	}
+	if d.Kind != "chapter" && !dirty["h"+d.Key] {
+		_, err = s.tx.ExecContext(ctx, `UPDATE chapter_state SET last_read_at=NULL,updated_at=?
+ WHERE user_id=? AND chapter_id IN (SELECT id FROM chapter WHERE manga_id=? AND url=?)`, now(), s.userID, mid, url)
+		if err != nil {
+			return err
+		}
+		delete(r.sent, "h"+d.Key)
+	}
+	return nil
+}
+
+func (db *DB) CommitSync(ctx context.Context, r *SyncRound, res syncyomi.Response) error {
+	return db.tx(ctx, func(tx *sql.Tx) error {
+		s := SyncTx{tx, r.user}
+		// Suppress the removal journal only within this writer transaction.
+		var active int
+		if err := tx.QueryRowContext(ctx, "UPDATE syncyomi SET active=0 WHERE user_id=? AND scope=? AND active RETURNING pending", r.user, r.scope).Scan(&active); err != nil {
+			return err
+		}
+		local, _, err := s.Snapshot(ctx)
+		if err != nil {
+			return err
+		}
+		dirty := r.concurrent(local)
+		var removed bool
+		if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM syncyomi_removal WHERE user_id=? AND scope=? AND id>?)", r.user, r.scope, r.high).Scan(&removed); err != nil {
+			return err
+		}
+		if removed {
+			return errSyncConflict
+		}
+		if err = s.canonicalSyncKeys(ctx, res.Backup); err != nil {
+			return err
+		}
+		for _, d := range res.Backup.Deletions {
+			if err = r.remove(ctx, s, d, dirty); err != nil {
+				return err
+			}
+		}
+		b := &res.Backup.Backup
+		if err = r.categories(ctx, s, local, b); err != nil {
+			return err
+		}
+		skip := r.accept(b, dirty)
+		if err = s.applySync(ctx, b, skip); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, "DELETE FROM syncyomi_removal WHERE user_id=? AND scope=? AND id<=?", r.user, r.scope, r.high); err != nil {
+			return err
+		}
+		data, err := json.Marshal(r.sent)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, "UPDATE syncyomi SET active=1,state=?,cursor=?,pending=0 WHERE user_id=? AND scope=?", data, res.Cursor, r.user, r.scope)
+		return err
+	})
+}
