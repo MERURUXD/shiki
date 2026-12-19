@@ -1,0 +1,25 @@
+package client
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/MERURUXD/shiki/api"
+)
+
+// Shelves returns all definitions and their evaluated library membership.
+func (c *Client) Shelves(ctx context.Context) ([]api.ShelfResult, error) {
+	var v []api.ShelfResult
+	return v, c.get(ctx, "/api/v1/shelves", &v)
+}
+func (c *Client) CreateShelf(ctx context.Context, req api.SaveShelf) (api.Shelf, error) {
+	var v api.Shelf
+	return v, c.call(ctx, "POST", "/api/v1/shelves", jsonBody(req), &v)
+}
+func (c *Client) ReplaceShelf(ctx context.Context, id int64, req api.SaveShelf) (api.Shelf, error) {
+	var v api.Shelf
+	return v, c.call(ctx, "PUT", fmt.Sprintf("/api/v1/shelves/%d", id), jsonBody(req), &v)
+}
+func (c *Client) DeleteShelf(ctx context.Context, id, revision int64) error {
+	return c.call(ctx, "DELETE", fmt.Sprintf("/api/v1/shelves/%d?revision=%d", id, revision), body{}, nil)
+}

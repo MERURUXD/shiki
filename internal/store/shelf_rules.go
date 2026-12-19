@@ -1,0 +1,197 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/MERURUXD/shiki/internal/model"
+)
+
+func validateShelf(s Shelf) error {
+	if strings.TrimSpace(s.Name) == "" || len(s.Name) > 256 || s.Position < 0 || s.Position > 1_000_000 || (s.Match != "all" && s.Match != "any") || len(s.Rules) < 1 || len(s.Rules) > 32 {
+		return fmt.Errorf("%w: invalid shelf name, position, match or rule count", model.ErrInvalid)
+	}
+	for i, r := range s.Rules {
+		if !validShelfRule(r) {
+			return fmt.Errorf("%w: invalid shelf rule %d", model.ErrInvalid, i)
+		}
+	}
+	return nil
+}
+
+func validShelfRule(r ShelfRule) bool {
+	membership := r.Op == "is" || r.Op == "isNot"
+	switch r.Field {
+	case "source", "category":
+		return membership && r.Number > 0 && r.Text == ""
+	case "genre", "tag", "author":
+		return membership && r.Number == 0 && strings.TrimSpace(r.Text) != "" && len(r.Text) <= 256
+	case "started", "favorite", "later":
+		return membership && r.Number == 0 && r.Text == ""
+	case "unread", "downloaded", "downloadedUnread", "lastReadDays", "updatedDays", "estimatedMinutes":
+		return (r.Op == "gte" || r.Op == "lte" || r.Op == "eq") && r.Number >= 0 && r.Number <= 1_000_000 && r.Text == ""
+	}
+	return false
+}
+
+// A single unsupported condition disables the whole background selector,
+// even when another branch of an "any" shelf would match.
+func (s Shelf) BackgroundBlock() string {
+	if s.InvalidCategory {
+		return "missingCategory"
+	}
+	if validateShelf(s) != nil {
+		return "invalidRule"
+	}
+	block := ""
+	for _, r := range s.Rules {
+		switch r.Field {
+		case "estimatedMinutes":
+			return "clientOnly"
+		case "downloaded", "downloadedUnread":
+			block = "downloadDependent"
+		}
+	}
+	return block
+}
+
+type shelfMatch uint8
+
+const (
+	shelfUnknown shelfMatch = iota
+	shelfNo
+	shelfYes
+)
+
+func (s Shelf) matches(f *shelfFacts, at time.Time) shelfMatch {
+	if s.InvalidCategory {
+		return shelfUnknown
+	}
+	all := s.Match == "all"
+	result := shelfNo
+	if all {
+		result = shelfYes
+	}
+	for _, r := range s.Rules {
+		m := r.test(f, at)
+		if m == shelfUnknown {
+			result = shelfUnknown
+			continue
+		}
+		if (m == shelfYes) != all {
+			return m
+		}
+	}
+	return result
+}
+
+func (r ShelfRule) test(f *shelfFacts, at time.Time) shelfMatch {
+	var yes bool
+	switch r.Field {
+	case "category":
+		yes = slices.Contains(f.Categories, model.CategoryID(r.Number))
+	case "source":
+		yes = slices.Contains(f.Sources, model.SourceID(r.Number))
+	case "author", "tag", "genre":
+		values := f.Authors
+		if r.Field == "tag" {
+			values = f.Tags
+		}
+		if r.Field == "genre" {
+			values = f.Genres
+		}
+		yes = slices.ContainsFunc(values, func(v string) bool { return strings.EqualFold(strings.TrimSpace(v), strings.TrimSpace(r.Text)) })
+	case "started":
+		if !f.Started && !f.Complete {
+			return shelfUnknown
+		}
+		yes = f.Started
+	case "favorite":
+		yes = f.Favorite
+	case "later":
+		yes = f.Later
+	default:
+		var n int64
+		switch r.Field {
+		case "lastReadDays", "updatedDays":
+			t := f.LastRead
+			if r.Field == "updatedDays" {
+				t = f.Updated
+			}
+			if t.IsZero() {
+				return shelfUnknown
+			}
+			n = max(0, int64(at.Sub(t)/(24*time.Hour)))
+		case "unread", "downloaded", "downloadedUnread":
+			if !f.Complete {
+				return shelfUnknown
+			}
+			n = int64(f.Unread)
+			if r.Field == "downloaded" {
+				n = int64(f.Downloaded)
+			}
+			if r.Field == "downloadedUnread" {
+				n = int64(f.DownloadedUnread)
+			}
+		default:
+			return shelfUnknown
+		}
+		yes = (r.Op == "eq" && n == r.Number) || (r.Op == "gte" && n >= r.Number) || (r.Op == "lte" && n <= r.Number)
+	}
+	if r.Op == "isNot" {
+		yes = !yes
+	}
+	if yes {
+		return shelfYes
+	}
+	return shelfNo
+}
+
+type ShelfResult struct {
+	Shelf
+	Matched, Unknown []model.MangaID
+}
+
+// Shelves evaluates all rules against one account snapshot. A primary manga
+// identifies a card even when that card has no work ID.
+func (db *DB) Shelves(ctx context.Context, uid model.UserID) ([]ShelfResult, error) {
+	var out []ShelfResult
+	err := db.readTx(ctx, func(tx *sql.Tx) error {
+		shelves, err := listShelves(ctx, tx, uid)
+		if err != nil || len(shelves) == 0 {
+			return err
+		}
+		facts, err := loadShelfFacts(ctx, tx, uid)
+		if err != nil {
+			return err
+		}
+		at := time.Now()
+		for _, s := range shelves {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			result := ShelfResult{Shelf: s}
+			invalid := validateShelf(s) != nil
+			for i := range facts {
+				f := &facts[i]
+				if invalid {
+					result.Unknown = append(result.Unknown, f.Primary)
+					continue
+				}
+				switch s.matches(f, at) {
+				case shelfYes:
+					result.Matched = append(result.Matched, f.Primary)
+				case shelfUnknown:
+					result.Unknown = append(result.Unknown, f.Primary)
+				}
+			}
+			out = append(out, result)
+		}
+		return nil
+	})
+	return out, err
+}

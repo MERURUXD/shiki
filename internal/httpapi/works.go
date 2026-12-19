@@ -10,6 +10,10 @@ import (
 )
 
 func (s *server) workRoutes(user route) {
+	user("GET /api/v1/shelves", s.shelves)
+	user("POST /api/v1/shelves", s.saveShelf)
+	user("PUT /api/v1/shelves/{id}", s.saveShelf)
+	user("DELETE /api/v1/shelves/{id}", s.deleteShelf)
 	user("GET /api/v1/library/works", s.libraryWorks)
 	user("POST /api/v1/library/works", s.editWorkLibrary)
 	user("GET /api/v1/works", s.workForManga)

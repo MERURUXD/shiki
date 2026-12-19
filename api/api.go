@@ -95,7 +95,8 @@ const (
 //	12: work-level tracking under /works/{id}/tracks
 //	13: batch reading samples via POST /reading/samples
 //	14: cross-manga page bookmarks via GET /page-bookmarks
-const Level = 14
+//	15: account smart shelves under /shelves
+const Level = 15
 
 type ServerInfo struct {
 	Name    string `json:"name"`
