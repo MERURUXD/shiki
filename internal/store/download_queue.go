@@ -28,12 +28,12 @@ const (
 // EnqueueDownloads appends available chapters and retries failed ones.
 // Unknown chapters roll back the batch. Promotions do not count as new jobs.
 func (db *DB) EnqueueDownloads(ctx context.Context, ids []model.ChapterID) (int, error) {
-	return db.enqueue(ctx, exactDownloads(ids), ordinaryDownload, 0)
+	return db.enqueue(ctx, exactDownloads(ids), ordinaryDownload, 0, nil)
 }
 
 // EnqueueKeptDownloads also protects existing downloads from delete-after-read.
 func (db *DB) EnqueueKeptDownloads(ctx context.Context, ids []model.ChapterID) (int, error) {
-	return db.enqueue(ctx, exactDownloads(ids), keptDownload, 0)
+	return db.enqueue(ctx, exactDownloads(ids), keptDownload, 0, nil)
 }
 
 func exactDownloads(ids []model.ChapterID) []DownloadChoice {
@@ -46,15 +46,20 @@ func exactDownloads(ids []model.ChapterID) []DownloadChoice {
 
 // EnqueueAutomatic shares files and active jobs across versions.
 func (db *DB) EnqueueAutomatic(ctx context.Context, choices []DownloadChoice) (int, error) {
-	return db.enqueue(ctx, choices, ordinaryDownload, 0)
+	return db.enqueue(ctx, choices, ordinaryDownload, 0, nil)
 }
 
 // SetDownloadAhead replaces one user's window. An empty window releases it.
-func (db *DB) SetDownloadAhead(ctx context.Context, uid model.UserID, choices []DownloadChoice) (int, error) {
-	return db.enqueue(ctx, choices, aheadOnly, uid)
+func (db *DB) SetDownloadAhead(ctx context.Context, uid model.UserID, choices []DownloadChoice) (int, []model.ChapterID, error) {
+	selected := make([]model.ChapterID, len(choices))
+	n, err := db.enqueue(ctx, choices, aheadOnly, uid, selected)
+	if err != nil {
+		return 0, nil, err
+	}
+	return n, selected, nil
 }
 
-func (db *DB) enqueue(ctx context.Context, choices []DownloadChoice, retention downloadRetention, uid model.UserID) (int, error) {
+func (db *DB) enqueue(ctx context.Context, choices []DownloadChoice, retention downloadRetention, uid model.UserID, selected []model.ChapterID) (int, error) {
 	n := 0
 	err := db.tx(ctx, func(tx *sql.Tx) error {
 		var pos int64
@@ -63,7 +68,7 @@ func (db *DB) enqueue(ctx context.Context, choices []DownloadChoice, retention d
 		}
 		at := now()
 		window := []model.ChapterID{}
-		for _, choice := range choices {
+		for i, choice := range choices {
 			id, queued, err := queueChoice(ctx, tx, choice, retention, pos+1, at)
 			if err != nil {
 				return err
@@ -72,7 +77,11 @@ func (db *DB) enqueue(ctx context.Context, choices []DownloadChoice, retention d
 				n++
 				pos++
 			}
-			if retention == aheadOnly && id != 0 {
+			if retention == aheadOnly {
+				selected[i] = id
+				if id == 0 {
+					continue
+				}
 				window = append(window, id)
 				if _, err := tx.ExecContext(ctx, `INSERT INTO download_ahead (user_id, chapter_id)
 					VALUES (?, ?) ON CONFLICT DO NOTHING`, uid, id); err != nil {

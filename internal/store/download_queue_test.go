@@ -11,7 +11,7 @@ import (
 
 func setAhead(t *testing.T, db *DB, uid model.UserID, want int, choices ...DownloadChoice) {
 	t.Helper()
-	if n, err := db.SetDownloadAhead(t.Context(), uid, choices); err != nil || n != want {
+	if n, _, err := db.SetDownloadAhead(t.Context(), uid, choices); err != nil || n != want {
 		t.Fatalf("ahead = %d, %v, want %d", n, err, want)
 	}
 }
@@ -25,7 +25,7 @@ func TestDownloadAheadSharedWindow(t *testing.T) {
 	setAhead(t, f.db, f.alice, 1, first, first)
 	setAhead(t, f.db, f.bob, 0, DownloadChoice{Chapter: b, Alternatives: []model.ChapterID{a}})
 	setAhead(t, f.db, f.alice, 1, second)
-	if n, err := f.db.SetDownloadAhead(ctx, f.alice, []DownloadChoice{first, {Chapter: 999}}); n != 0 || !errors.Is(err, model.ErrNotFound) {
+	if n, _, err := f.db.SetDownloadAhead(ctx, f.alice, []DownloadChoice{first, {Chapter: 999}}); n != 0 || !errors.Is(err, model.ErrNotFound) {
 		t.Fatalf("invalid window = %d, %v", n, err)
 	}
 	if got := downloadStates(t, f.db); len(got) != 2 || got[a] != DownloadQueued || got[b] != DownloadQueued {
@@ -201,7 +201,9 @@ func TestDownloadAheadPrefersFile(t *testing.T) {
 		t.Fatal(ok, err)
 	}
 	choice := DownloadChoice{Chapter: a, Alternatives: []model.ChapterID{b}}
-	setAhead(t, f.db, f.bob, 0, choice)
+	if n, selected, err := f.db.SetDownloadAhead(ctx, f.bob, []DownloadChoice{choice}); err != nil || n != 0 || len(selected) != 1 || selected[0] != b {
+		t.Fatalf("expected readable alternative %d, got %v (%d queued): %v", b, selected, n, err)
+	}
 	if n, err := f.db.EnqueueAutomatic(ctx, []DownloadChoice{choice}); n != 0 || err != nil {
 		t.Fatal(n, err)
 	}

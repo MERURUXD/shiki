@@ -34,14 +34,14 @@ func TestDownloadWindowOverAPI(t *testing.T) {
 		t.Fatalf("missing anchor: %v", err)
 	}
 	for _, want := range []int{1, 0} {
-		if n := must[int](t)(reader.SetDownloadAhead(ctx, first, second)); n != want {
-			t.Fatalf("queued %d, want %d", n, want)
+		if n := must[api.DownloadWindow](t)(reader.SetDownloadAhead(ctx, first, second)); n.Queued != want || len(n.ChapterIDs) != 1 || n.ChapterIDs[0] != second {
+			t.Fatalf("window %+v, want %d", n, want)
 		}
 	}
 	if n := must[int](t)(admin.EnqueueKeptDownloads(ctx, second)); n != 0 {
 		t.Fatal(n)
 	}
-	must[int](t)(reader.SetDownloadAhead(ctx, 0))
+	must[api.DownloadWindow](t)(reader.SetDownloadAhead(ctx, 0))
 	if q := must[[]api.Download](t)(reader.Downloads(ctx)); len(q) != 1 || q[0].ChapterID != second {
 		t.Fatalf("lost retained download: %+v", q)
 	}

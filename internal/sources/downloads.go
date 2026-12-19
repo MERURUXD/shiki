@@ -967,14 +967,14 @@ func (m *Manager) EnqueueKeptDownloads(ctx context.Context, ids []model.ChapterI
 	return n, err
 }
 
-func (m *Manager) SetDownloadAhead(ctx context.Context, uid model.UserID, choices []store.DownloadChoice) (int, error) {
+func (m *Manager) SetDownloadAhead(ctx context.Context, uid model.UserID, choices []store.DownloadChoice) (int, []model.ChapterID, error) {
 	if err := m.downloadsEnabled(); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	n, err := m.cfg.DB.SetDownloadAhead(ctx, uid, choices)
+	n, selected, err := m.cfg.DB.SetDownloadAhead(ctx, uid, choices)
 	// A replacement may remove pending work without adding a chapter.
 	if err == nil {
 		m.queueChanged()
 	}
-	return n, err
+	return n, selected, err
 }

@@ -64,9 +64,9 @@ func (c *Client) EnqueueKeptDownloads(ctx context.Context, chapters ...int64) (i
 }
 
 // SetDownloadAhead replaces the caller's current read-ahead window.
-// Send no chapters to release it. The result counts newly queued chapters.
-func (c *Client) SetDownloadAhead(ctx context.Context, anchor int64, chapters ...int64) (int, error) {
-	var v api.DownloadEnqueued
+// Send no chapters to release it. Open the returned IDs to use reused editions.
+func (c *Client) SetDownloadAhead(ctx context.Context, anchor int64, chapters ...int64) (api.DownloadWindow, error) {
+	var v api.DownloadWindow
 	err := c.call(ctx, "PUT", "/api/v1/downloads/ahead", jsonBody(api.DownloadAhead{Anchor: anchor, ChapterIDs: chapters}), &v)
-	return v.Queued, err
+	return v, err
 }

@@ -1342,6 +1342,14 @@ type TrackPatch struct {
 	Private    *bool   `json:"private,omitempty"`
 }
 
+// DownloadWindow identifies the concrete edition to open for each requested
+// chapter in order. Zero means unavailable. An excluded window returns no IDs.
+// Check download state before offline use. Queued counts only new jobs.
+type DownloadWindow struct {
+	Queued     int     `json:"queued"`
+	ChapterIDs []int64 `json:"chapterIds"`
+}
+
 // DownloadAhead replaces the caller's current window. Supply up to 50
 // reliable successors of Anchor in reading order. Empty clears the window.
 type DownloadAhead struct {

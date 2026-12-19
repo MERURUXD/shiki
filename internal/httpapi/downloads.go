@@ -288,9 +288,9 @@ func (s *server) downloadAhead(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 	}
-	n, err := m.SetDownloadAhead(r.Context(), uid, choices)
+	n, selected, err := m.SetDownloadAhead(r.Context(), uid, choices)
 	if err != nil {
 		return err
 	}
-	return writeJSON(w, http.StatusOK, api.DownloadEnqueued{Queued: n})
+	return writeJSON(w, http.StatusOK, api.DownloadWindow{Queued: n, ChapterIDs: ids(selected)})
 }
