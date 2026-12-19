@@ -1,0 +1,76 @@
+package httpapi
+
+import (
+	"net/http"
+
+	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/store"
+)
+
+func toAPIShelf(s store.Shelf) api.Shelf {
+	req := api.SaveShelf{Name: s.Name, Revision: s.Revision, Position: s.Position, Match: s.Match, Rules: make([]api.ShelfRule, len(s.Rules))}
+	for i, r := range s.Rules {
+		req.Rules[i] = api.ShelfRule{Field: r.Field, Op: r.Op, Number: r.Number, Text: r.Text}
+	}
+	return api.Shelf{SaveShelf: req, ID: s.ID, BackgroundBlock: s.BackgroundBlock()}
+}
+
+func (s *server) shelves(w http.ResponseWriter, r *http.Request) error {
+	entries, err := s.DB.Shelves(r.Context(), currentUser(r).ID)
+	if err != nil {
+		return err
+	}
+	out := make([]api.ShelfResult, len(entries))
+	for i, e := range entries {
+		out[i] = api.ShelfResult{Shelf: toAPIShelf(e.Shelf), Matched: ids(e.Matched), Unknown: ids(e.Unknown)}
+	}
+	return writeJSON(w, http.StatusOK, out)
+}
+
+func (s *server) saveShelf(w http.ResponseWriter, r *http.Request) error {
+	var req api.SaveShelf
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	def := store.Shelf{Name: req.Name, Revision: req.Revision, Position: req.Position, Match: req.Match}
+	if r.Method == http.MethodPut {
+		id, err := pathID(r, "id")
+		if err != nil {
+			return err
+		}
+		def.ID = id
+		if req.Revision <= 0 {
+			return badRequest("revision must be positive")
+		}
+	} else if req.Revision != 0 {
+		return badRequest("omit revision when creating a shelf")
+	}
+	for _, rule := range req.Rules {
+		def.Rules = append(def.Rules, store.ShelfRule{Field: rule.Field, Op: rule.Op, Number: rule.Number, Text: rule.Text})
+	}
+	uid := currentUser(r).ID
+	saved, err := s.DB.SaveShelf(r.Context(), uid, def)
+	if err != nil {
+		return err
+	}
+	s.changed(uid, nil, api.EventLibrary)
+	return writeJSON(w, http.StatusOK, toAPIShelf(saved))
+}
+
+func (s *server) deleteShelf(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	rev, err := optionalPositiveID(r.URL.Query(), "revision")
+	if err != nil || rev == 0 {
+		return badRequest("revision must be positive")
+	}
+	uid := currentUser(r).ID
+	if err := s.DB.DeleteShelf(r.Context(), uid, id, rev); err != nil {
+		return err
+	}
+	s.changed(uid, nil, api.EventLibrary)
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}

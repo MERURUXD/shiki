@@ -1,0 +1,67 @@
+package client_test
+
+import (
+	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/client"
+	"testing"
+)
+
+func TestShelvesOverAPI(t *testing.T) {
+	ctx := t.Context()
+	srv, _ := newServer(t, true)
+	c := client.NewInProcess(srv.Handler())
+	if info := must[api.ServerInfo](t)(c.Info(ctx)); info.APILevel < 15 {
+		t.Fatal(info.APILevel)
+	}
+	if job := waitJob(t, c, must[api.Job](t)(c.ImportBackup(ctx, fictionalBackup(t)))); job.State != api.JobSucceeded {
+		t.Fatal(job.State)
+	}
+	lib := must[api.Library](t)(c.Library(ctx))
+	cat := lib.Categories[0]
+	req := api.SaveShelf{Name: "Catch up", Match: "all", Rules: []api.ShelfRule{{Field: "unread", Op: "gte", Number: 2}, {Field: "category", Op: "is", Number: cat.ID}}}
+	s := must[api.Shelf](t)(c.CreateShelf(ctx, req))
+	list := func() api.ShelfResult {
+		t.Helper()
+		shelves := must[[]api.ShelfResult](t)(c.Shelves(ctx))
+		if len(shelves) != 1 || shelves[0].ID != s.ID {
+			t.Fatalf("shelves = %+v", shelves)
+		}
+		return shelves[0]
+	}
+	initial := list()
+	if len(initial.Matched) != 1 || len(initial.Unknown) != 0 || initial.BackgroundBlock != "" {
+		t.Fatalf("initial = %+v", initial)
+	}
+	m := must[api.MangaDetail](t)(c.Manga(ctx, initial.Matched[0]))
+	for _, ch := range m.Chapters {
+		if !ch.State.Read {
+			must[[]api.MangaUnread](t)(c.PatchChapters(ctx, api.PatchChapters{ChapterIDs: []int64{ch.ID}, Read: new(true)}))
+			break
+		}
+	}
+	if got := list(); len(got.Matched) != 0 || len(got.Unknown) != 0 {
+		t.Fatalf("after reading = %+v", got)
+	}
+	if err := c.DeleteCategory(ctx, cat.ID); err != nil {
+		t.Fatal(err)
+	}
+	invalid := list()
+	if invalid.BackgroundBlock != "missingCategory" || len(invalid.Matched) != 0 || invalid.Revision <= s.Revision {
+		t.Fatalf("after category deletion = %+v", invalid)
+	}
+	if err := c.DeleteShelf(ctx, s.ID, s.Revision); !client.IsCode(err, api.CodeConflict) {
+		t.Fatalf("stale delete: %v", err)
+	}
+	req.Revision = invalid.Revision
+	req.Rules = []api.ShelfRule{{Field: "estimatedMinutes", Op: "lte", Number: 10}}
+	updated := must[api.Shelf](t)(c.ReplaceShelf(ctx, s.ID, req))
+	if got := list(); got.BackgroundBlock != "clientOnly" || len(got.Unknown) != 2 {
+		t.Fatalf("client-only rule = %+v", got)
+	}
+	if err := c.DeleteShelf(ctx, updated.ID, updated.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if got := must[api.Library](t)(c.Library(ctx)); len(got.Entries) != 2 {
+		t.Fatal("shelf deletion changed favorites")
+	}
+}
