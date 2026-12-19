@@ -10,8 +10,8 @@
 // takes an empty list as a no-op.
 //
 // Limits: a JSON request body is at most 1 MiB, and a batch lists at most
-// MaxBatch items, except that one chapter listing (POST /chapters/of)
-// covers at most MaxChaptersOf manga. Feeds (history, updates) take a
+// MaxBatch items, except chapter listings (MaxChaptersOf manga)
+// and reading samples (MaxSampleManga manga). Feeds (history, updates) take a
 // limit of 1 to 500, 50 by default; stats rank 0 to 100 entries, 10 by
 // default. Other bounds are on the type they apply to. A value out of
 // bounds is CodeInvalid, a body too large CodeTooLarge.
@@ -23,8 +23,9 @@ import (
 )
 
 const (
-	MaxBatch      = 10_000
-	MaxChaptersOf = 1000
+	MaxBatch       = 10_000
+	MaxChaptersOf  = 1000
+	MaxSampleManga = 100
 )
 
 // Error is the body of every non-2xx response, except a 304.
@@ -92,7 +93,8 @@ const (
 //	    CodeKeyChanged and PUT /repos/{id}/key
 //	11: atomic work library edits (POST /library/works)
 //	12: work-level tracking under /works/{id}/tracks
-const Level = 12
+//	13: batch reading samples via POST /reading/samples
+const Level = 13
 
 type ServerInfo struct {
 	Name    string `json:"name"`
@@ -472,8 +474,8 @@ type ResolvedManga struct {
 	IDs []int64 `json:"ids"`
 }
 
-// MangaIDs names manga for a batch: library removal (up to MaxBatch) or
-// listing available chapters (up to MaxChaptersOf).
+// MangaIDs names manga for a batch: library removal (up to MaxBatch), listing
+// available chapters (MaxChaptersOf), or reading samples (MaxSampleManga).
 type MangaIDs struct {
 	IDs []int64 `json:"ids"`
 }
@@ -645,6 +647,22 @@ type ReadingEntry struct {
 	ReadingSession
 	MangaID  int64 `json:"mangaId"`
 	SourceID int64 `json:"sourceId"`
+}
+
+// ReadingSample pairs active time with the number of distinct observed
+// pages in one session. Sessions without page observations are omitted,
+// but an explicitly empty set yields zero. PageCount is the optional
+// chapter size at the time of reading. SessionID can link local reader
+// preferences to a visit; the server does not infer reading mode.
+type ReadingSample struct {
+	MangaID       int64     `json:"mangaId"`
+	SourceID      int64     `json:"sourceId"`
+	ChapterID     int64     `json:"chapterId"`
+	SessionID     string    `json:"sessionId"`
+	StartedAt     time.Time `json:"startedAt"`
+	DurationMs    int64     `json:"durationMs"`
+	ObservedPages int       `json:"observedPages"`
+	PageCount     *int      `json:"pageCount,omitempty"`
 }
 
 // ReadingPage lists the caller's reported sessions newest first. Imported
