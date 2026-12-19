@@ -98,7 +98,8 @@ const (
 //	15: account smart shelves under /shelves
 //	16: download scope, explicit retention and read-ahead windows
 //	17: administrator-managed local comic roots and local sources
-const Level = 17
+//	18: update history, per-source forecasts and optional smart checks
+const Level = 18
 
 type ServerInfo struct {
 	Name    string `json:"name"`
@@ -885,6 +886,9 @@ type UserSettings struct {
 	// default to true, as in Mihon.
 	UpdateSkipCompleted bool `json:"updateSkipCompleted"`
 	UpdateSkipUnread    bool `json:"updateSkipUnread"`
+	// SmartUpdates defers eligible scheduled checks outside predicted release windows.
+	// Manual refresh and existing category and skip rules are unchanged.
+	SmartUpdates        bool `json:"smartUpdates"`
 	UpdateSkipUnstarted bool `json:"updateSkipUnstarted"`
 
 	// AutoDownload (default false) queues the new chapters any refresh
@@ -926,6 +930,7 @@ type UserSettingsPatch struct {
 	UpdateDefaultCategory       *string `json:"updateDefaultCategory,omitempty"`
 	UpdateSkipCompleted         *bool   `json:"updateSkipCompleted,omitempty"`
 	UpdateSkipUnread            *bool   `json:"updateSkipUnread,omitempty"`
+	SmartUpdates                *bool   `json:"smartUpdates,omitempty"`
 	UpdateSkipUnstarted         *bool   `json:"updateSkipUnstarted,omitempty"`
 	AutoDownload                *bool   `json:"autoDownload,omitempty"`
 	DownloadDefaultCategory     *string `json:"downloadDefaultCategory,omitempty"`

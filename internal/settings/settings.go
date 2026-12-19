@@ -110,6 +110,9 @@ type User struct {
 	// update restrictions do.
 	UpdateSkipCompleted bool `json:"updateSkipCompleted"`
 	UpdateSkipUnread    bool `json:"updateSkipUnread"`
+	// SmartUpdates defers eligible scheduled checks outside predicted release windows.
+	// Manual refresh and existing category and skip rules are unchanged.
+	SmartUpdates        bool `json:"smartUpdates"`
 	UpdateSkipUnstarted bool `json:"updateSkipUnstarted"`
 
 	// AutoDownload downloads the new chapters a refresh finds in manga of
