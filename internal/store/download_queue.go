@@ -116,12 +116,15 @@ func queueChoice(ctx context.Context, tx *sql.Tx, choice DownloadChoice, retenti
 	var available bool
 	var state DownloadState
 	var current downloadRetention
+	// Local originals are never plugin downloads. Enforce this for manual,
+	// retained, speculative and automatic jobs, including alternate editions.
 	err = tx.QueryRowContext(ctx, `SELECT c.id, c.missing_since IS NULL, coalesce(d.state, ''), coalesce(d.retention, 0)
-		FROM chapter c LEFT JOIN download d ON d.chapter_id = c.id
-		WHERE c.id IN (SELECT value FROM json_each(?1))
+		FROM chapter c JOIN manga m ON m.id = c.manga_id JOIN source s ON s.id = m.source_id
+		LEFT JOIN download d ON d.chapter_id = c.id
+		WHERE c.id IN (SELECT value FROM json_each(?1)) AND s.key <> ?3
 		AND (c.id = ?2 OR d.state IN ('done','downloading','queued'))
 		ORDER BY CASE d.state WHEN 'done' THEN 0 WHEN 'downloading' THEN 1 WHEN 'queued' THEN 2 ELSE 3 END,
-			c.id = ?2 DESC, d.position, c.id LIMIT 1`, string(versions), choice.Chapter).Scan(&id, &available, &state, &current)
+			c.id = ?2 DESC, d.position, c.id LIMIT 1`, string(versions), choice.Chapter, model.LocalSourceKey).Scan(&id, &available, &state, &current)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, fmt.Errorf("%w: chapter %d", model.ErrNotFound, choice.Chapter)
 	}

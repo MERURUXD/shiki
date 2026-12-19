@@ -2,6 +2,7 @@ package client_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"image"
 	"image/png"
@@ -104,6 +105,17 @@ func TestLocalComicsOverAPI(t *testing.T) {
 			}
 			cover.Body.Close()
 			if other != nil {
+				for _, queue := range []func(context.Context, ...int64) (int, error){other.EnqueueDownloads, other.EnqueueKeptDownloads} {
+					if _, err := queue(ctx, ch); !client.IsCode(err, api.CodeNotFound) {
+						t.Errorf("local download %v", err)
+					}
+				}
+				if _, err := other.SetDownloadAhead(ctx, ch, ch); !client.IsCode(err, api.CodeNotFound) {
+					t.Errorf("local ahead %v", err)
+				}
+				if q := must[[]api.Download](t)(other.Downloads(ctx)); len(q) != 0 {
+					t.Errorf("local queue entries %d", len(q))
+				}
 				now := time.Now()
 				if _, err := other.PatchChapters(ctx, api.PatchChapters{ChapterIDs: []int64{ch}, ReadAt: &now}); !client.IsCode(err, api.CodeNotFound) {
 					t.Errorf("other state %v", err)
@@ -161,7 +173,19 @@ func TestLocalComicsOverAPI(t *testing.T) {
 				t.Fatalf("image: %v", err)
 			}
 			must[[]api.MangaUnread](t)(c.PatchChapters(ctx, api.PatchChapters{ChapterIDs: []int64{ch}, Read: new(true)}))
+			eventCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			events := must[<-chan api.Event](t)(c.Events(eventCtx))
+			if err := os.WriteFile(filepath.Join(folder, "2.png"), data.Bytes(), 0600); err != nil {
+				t.Fatal(err)
+			}
 			scan()
+			for _, want := range []string{api.EventLibrary, api.EventManga} {
+				if got := nextChange(t, events); got.Type != want {
+					t.Fatalf("change %v want %s", got, want)
+				}
+			}
+			cancel()
 			again := must[api.MangaDetail](t)(c.Manga(ctx, mid))
 			if len(again.Chapters) != 1 || again.Chapters[0].ID != ch || !again.Chapters[0].State.Read {
 				t.Fatal("rescan lost identity or progress")

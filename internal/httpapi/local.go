@@ -46,7 +46,7 @@ func (s *server) removeLocalRoot(w http.ResponseWriter, r *http.Request) error {
 	if err := s.LocalComics.Remove(r.PathValue("root")); err != nil {
 		return err
 	}
-	s.changed(currentUser(r).ID, nil, api.EventLibrary)
+	s.sharedMangaChanged(nil)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -58,7 +58,9 @@ func (s *server) scanLocalRoot(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return nil, err
 		}
-		s.changed(uid, nil, api.EventLibrary)
+		// A root scan can change many shared books. Invalidate library and detail
+		// subscribers without publishing local IDs to ordinary accounts.
+		s.sharedMangaChanged(nil)
 		return api.LocalScanResult{Books: books, Failed: failed}, nil
 	})
 	if err != nil {
