@@ -231,6 +231,7 @@ func TestMergeCoversEveryReference(t *testing.T) {
 	handled := map[string][]string{
 		"syncyomi":          {"syncyomi_removal"},
 		"chapter":           {"chapter_state", "read_event", "download"},
+		"download":          {"download_ahead"},
 		"manga":             {"chapter", "library_entry", "manga_residue", "mihon_orphan_history", "track", "work_member"},
 		"library_entry":     {"category_manga"},
 		"source":            {"manga", "source_alias", "source_setting"},

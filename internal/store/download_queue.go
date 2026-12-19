@@ -1,0 +1,137 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/MERURUXD/shiki/internal/model"
+)
+
+// DownloadChoice names the preferred chapter and confirmed other versions
+// of the same episode. Only the preferred chapter may start a new download.
+type DownloadChoice struct {
+	Chapter      model.ChapterID
+	Alternatives []model.ChapterID
+}
+
+type downloadRetention int
+
+const (
+	aheadOnly downloadRetention = iota
+	ordinaryDownload
+	keptDownload
+)
+
+// EnqueueDownloads appends available chapters and retries failed ones.
+// Unknown chapters roll back the batch. Promotions do not count as new jobs.
+func (db *DB) EnqueueDownloads(ctx context.Context, ids []model.ChapterID) (int, error) {
+	return db.enqueue(ctx, exactDownloads(ids), ordinaryDownload, 0)
+}
+
+// EnqueueKeptDownloads also protects existing downloads from delete-after-read.
+func (db *DB) EnqueueKeptDownloads(ctx context.Context, ids []model.ChapterID) (int, error) {
+	return db.enqueue(ctx, exactDownloads(ids), keptDownload, 0)
+}
+
+func exactDownloads(ids []model.ChapterID) []DownloadChoice {
+	choices := make([]DownloadChoice, len(ids))
+	for i, id := range ids {
+		choices[i].Chapter = id
+	}
+	return choices
+}
+
+// EnqueueAutomatic shares files and active jobs across versions.
+func (db *DB) EnqueueAutomatic(ctx context.Context, choices []DownloadChoice) (int, error) {
+	return db.enqueue(ctx, choices, ordinaryDownload, 0)
+}
+
+// SetDownloadAhead replaces one user's window. An empty window releases it.
+func (db *DB) SetDownloadAhead(ctx context.Context, uid model.UserID, choices []DownloadChoice) (int, error) {
+	return db.enqueue(ctx, choices, aheadOnly, uid)
+}
+
+func (db *DB) enqueue(ctx context.Context, choices []DownloadChoice, retention downloadRetention, uid model.UserID) (int, error) {
+	n := 0
+	err := db.tx(ctx, func(tx *sql.Tx) error {
+		var pos int64
+		if err := tx.QueryRowContext(ctx, `SELECT coalesce(max(position), 0) FROM download`).Scan(&pos); err != nil {
+			return err
+		}
+		at := now()
+		window := []model.ChapterID{}
+		for _, choice := range choices {
+			id, queued, err := queueChoice(ctx, tx, choice, retention, pos+1, at)
+			if err != nil {
+				return err
+			}
+			if queued {
+				n++
+				pos++
+			}
+			if retention == aheadOnly && id != 0 {
+				window = append(window, id)
+				if _, err := tx.ExecContext(ctx, `INSERT INTO download_ahead (user_id, chapter_id)
+					VALUES (?, ?) ON CONFLICT DO NOTHING`, uid, id); err != nil {
+					return err
+				}
+			}
+		}
+		if retention != aheadOnly {
+			return nil
+		}
+		// Release only after claiming replacements so overlapping jobs keep their position and retry time.
+		ids, err := json.Marshal(window)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `DELETE FROM download_ahead WHERE user_id = ?
+			AND chapter_id NOT IN (SELECT value FROM json_each(?))`, uid, string(ids))
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+func queueChoice(ctx context.Context, tx *sql.Tx, choice DownloadChoice, retention downloadRetention, pos, at int64) (model.ChapterID, bool, error) {
+	versions, err := json.Marshal(append([]model.ChapterID{choice.Chapter}, choice.Alternatives...))
+	if err != nil {
+		return 0, false, err
+	}
+	var id model.ChapterID
+	var available bool
+	var state DownloadState
+	var current downloadRetention
+	err = tx.QueryRowContext(ctx, `SELECT c.id, c.missing_since IS NULL, coalesce(d.state, ''), coalesce(d.retention, 0)
+		FROM chapter c LEFT JOIN download d ON d.chapter_id = c.id
+		WHERE c.id IN (SELECT value FROM json_each(?1))
+		AND (c.id = ?2 OR d.state IN ('done','downloading','queued'))
+		ORDER BY CASE d.state WHEN 'done' THEN 0 WHEN 'downloading' THEN 1 WHEN 'queued' THEN 2 ELSE 3 END,
+			c.id = ?2 DESC, d.position, c.id LIMIT 1`, string(versions), choice.Chapter).Scan(&id, &available, &state, &current)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, fmt.Errorf("%w: chapter %d", model.ErrNotFound, choice.Chapter)
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	if state != "" && retention > current {
+		if _, err := tx.ExecContext(ctx, `UPDATE download SET retention = ? WHERE chapter_id = ?`, retention, id); err != nil {
+			return 0, false, err
+		}
+	}
+	if state != "" && state != DownloadFailed {
+		return id, false, nil
+	}
+	if !available {
+		return 0, false, nil
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO download (chapter_id, state, position, queued_at, retention) VALUES (?, 'queued', ?, ?, ?)
+		ON CONFLICT (chapter_id) DO UPDATE SET state = 'queued', position = excluded.position, queued_at = excluded.queued_at,
+			error = '', tries = 0, retry_at = NULL`, id, pos, at, retention)
+	return id, err == nil, err
+}

@@ -36,10 +36,20 @@ const shelfMembers = `WITH cards AS (
 		FROM cards c LEFT JOIN work_member wm ON wm.user_id = ?1 AND wm.work_id = c.work_id
 ) `
 
+type shelfQuery struct {
+	members  string
+	args     []any
+	download *DownloadWork
+}
+
 func loadShelfFacts(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]shelfFacts, error) {
-	rows, err := tx.QueryContext(ctx, shelfMembers+`
+	return (shelfQuery{members: shelfMembers, args: []any{uid}}).load(ctx, tx, uid)
+}
+
+func (q shelfQuery) load(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]shelfFacts, error) {
+	rows, err := tx.QueryContext(ctx, q.members+`
 		SELECT b.work_id, b.mid, b.preferred, m.source_id, m.title, m.author, m.genres
-		FROM members b JOIN manga m ON m.id = b.mid ORDER BY b.work_id, b.mid`, uid)
+		FROM members b JOIN manga m ON m.id = b.mid ORDER BY b.work_id, b.mid`, q.args...)
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +96,7 @@ func loadShelfFacts(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]shelfF
 		return nil, err
 	}
 
-	links, err := tx.QueryContext(ctx, `SELECT manga_id, category_id FROM category_manga WHERE user_id = ? ORDER BY category_id`, uid)
+	links, err := tx.QueryContext(ctx, q.members+`SELECT manga_id, category_id FROM category_manga WHERE user_id = ?1 AND manga_id IN (SELECT mid FROM members) ORDER BY category_id`, q.args...)
 	if err != nil {
 		return nil, err
 	}
@@ -107,14 +117,19 @@ func loadShelfFacts(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]shelfF
 	if err := links.Err(); err != nil {
 		return nil, err
 	}
-	meta, err := globalMarks(ctx, tx, uid)
+	var meta map[string]string
+	if q.download != nil {
+		meta, err = downloadMarks(ctx, tx, uid, facts[0])
+	} else {
+		meta, err = globalMarks(ctx, tx, uid)
+	}
 	if err != nil {
 		return nil, err
 	}
 	if err := applyShelfMarks(facts, byMember, meta); err != nil {
 		return nil, err
 	}
-	if err := loadShelfChapters(ctx, tx, uid, facts, byMember, titles); err != nil {
+	if err := q.loadShelfChapters(ctx, tx, facts, byMember, titles); err != nil {
 		return nil, err
 	}
 	return facts, nil
@@ -174,14 +189,14 @@ func applyShelfMarks(facts []shelfFacts, byMember map[model.MangaID]int, meta ma
 type shelfVersion struct{ read, downloaded bool }
 
 // Keep only one work's versions in memory, in oldest-first order for Unify.
-func loadShelfChapters(ctx context.Context, tx *sql.Tx, uid model.UserID, facts []shelfFacts, byMember map[model.MangaID]int, titles map[model.MangaID]string) error {
-	rows, err := tx.QueryContext(ctx, shelfMembers+`
-		SELECT b.mid, c.id, c.name, c.scanlator, c.fetched_at, c.missing_since IS NOT NULL,
+func (q shelfQuery) loadShelfChapters(ctx context.Context, tx *sql.Tx, facts []shelfFacts, byMember map[model.MangaID]int, titles map[model.MangaID]string) error {
+	rows, err := tx.QueryContext(ctx, q.members+`
+		SELECT b.mid, c.id, c.name, c.scanlator, c.number, c.fetched_at, c.missing_since IS NOT NULL,
 		coalesce(s.read, 0), coalesce(s.last_page, 0), s.last_read_at, d.chapter_id IS NOT NULL
 		FROM members b JOIN chapter c ON c.manga_id = b.mid
 		LEFT JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
 		LEFT JOIN download d ON d.chapter_id = c.id AND d.state = 'done'
-		ORDER BY b.work_id, b.mid, c.source_order DESC, c.id DESC`, uid)
+		ORDER BY b.work_id, b.mid, c.source_order DESC, c.id DESC`, q.args...)
 	if err != nil {
 		return err
 	}
@@ -192,24 +207,28 @@ func loadShelfChapters(ctx context.Context, tx *sql.Tx, uid model.UserID, facts 
 	for rows.Next() {
 		var mid model.MangaID
 		var ch workch.Chapter
+		var number float64
 		var fetched int64
 		var missing bool
 		var page int
 		var last sql.NullInt64
 		var v shelfVersion
-		if err := rows.Scan(&mid, &ch.ID, &ch.Name, &ch.Scanlator, &fetched, &missing, &v.read, &page, &last, &v.downloaded); err != nil {
+		if err := rows.Scan(&mid, &ch.ID, &ch.Name, &ch.Scanlator, &number, &fetched, &missing, &v.read, &page, &last, &v.downloaded); err != nil {
 			return err
 		}
 		f := &facts[byMember[mid]]
 		if current != f {
 			if current != nil {
-				current.countChapters(sources, versions)
+				current.countChapters(sources, versions, q.download)
 			}
 			current, sources, versions = f, nil, map[int]shelfVersion{}
 		}
 		f.Started = f.Started || v.read || page > 0 || last.Valid
 		if t := fromNullMillis(last); t.After(f.LastRead) {
 			f.LastRead = t
+			if q.download != nil {
+				q.download.Reading = mid
+			}
 		}
 		if missing {
 			continue
@@ -223,21 +242,29 @@ func loadShelfChapters(ctx context.Context, tx *sql.Tx, uid model.UserID, facts 
 		src := &sources[len(sources)-1]
 		src.Chapters = append(src.Chapters, ch)
 		versions[ch.ID] = v
+		if q.download != nil {
+			id := model.ChapterID(ch.ID)
+			q.download.Numbers[id] = number
+			q.download.Read[id] = v.read
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
 	if current != nil {
-		current.countChapters(sources, versions)
+		current.countChapters(sources, versions, q.download)
 	}
 	return nil
 }
 
-func (f *shelfFacts) countChapters(sources []workch.Source, versions map[int]shelfVersion) {
+func (f *shelfFacts) countChapters(sources []workch.Source, versions map[int]shelfVersion, w *DownloadWork) {
+	u := workch.Unify(int(f.Primary), sources, nil)
+	if w != nil {
+		w.Unified = u
+	}
 	if len(sources) != len(f.Members) {
 		return
 	}
-	u := workch.Unify(int(f.Primary), sources, nil)
 	if len(u.Sequences) != 1 {
 		return
 	}

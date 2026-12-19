@@ -490,6 +490,16 @@ func TestDeleteReadDownloads(t *testing.T) {
 		t.Fatalf("bob bookmarked it, yet %v went", got)
 	}
 	f.db.PatchChapterStates(ctx, f.bob, []model.ChapterID{c0}, StatePatch{Bookmarked: ptr(false)})
+	key := model.MetaKey{Scope: model.MetaChapter, TargetID: int64(c0), Key: testBookmarkKey}
+	if err := f.db.SetMeta(ctx, f.bob, map[model.MetaKey]string{key: "2"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := deleted(f.alice, f.alice, f.bob); got != nil {
+		t.Fatalf("page bookmark lost its download: %v", got)
+	}
+	if err := f.db.DeleteMeta(ctx, f.bob, key); err != nil {
+		t.Fatal(err)
+	}
 	if got := deleted(f.alice, f.alice, f.bob); !slices.Equal(got, []model.ChapterID{c0}) {
 		t.Fatalf("deleted %v, want only the chapter both read", got)
 	}

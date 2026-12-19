@@ -64,6 +64,8 @@ func (s *server) patchUserSettings(w http.ResponseWriter, r *http.Request) error
 		set(&c.AutoDownload, p.AutoDownload)
 		set(&c.DownloadDefaultCategory, (*model.Inclusion)(p.DownloadDefaultCategory))
 		set(&c.AutoDownloadSkipUnread, p.AutoDownloadSkipUnread)
+		set(&c.AutoDownloadShelfID, p.AutoDownloadShelfID)
+		set(&c.AutoDownloadFavorites, p.AutoDownloadFavorites)
 		set(&c.AutoDownloadLimit, p.AutoDownloadLimit)
 		set(&c.AutoDownloadIgnoreReuploads, p.AutoDownloadIgnoreReuploads)
 		set(&c.DeleteAfterRead, p.DeleteAfterRead)
@@ -101,9 +103,10 @@ func toAPIUserSettings(u settings.User) api.UserSettings {
 		UpdateSkipUnread:      u.UpdateSkipUnread,
 		UpdateSkipUnstarted:   u.UpdateSkipUnstarted,
 
-		AutoDownload:                u.AutoDownload,
-		DownloadDefaultCategory:     string(u.DownloadDefaultCategory),
-		AutoDownloadSkipUnread:      u.AutoDownloadSkipUnread,
+		AutoDownload:            u.AutoDownload,
+		DownloadDefaultCategory: string(u.DownloadDefaultCategory),
+		AutoDownloadSkipUnread:  u.AutoDownloadSkipUnread,
+		AutoDownloadFavorites:   u.AutoDownloadFavorites, AutoDownloadShelfID: u.AutoDownloadShelfID,
 		AutoDownloadLimit:           u.AutoDownloadLimit,
 		AutoDownloadIgnoreReuploads: u.AutoDownloadIgnoreReuploads,
 

@@ -96,7 +96,8 @@ const (
 //	13: batch reading samples via POST /reading/samples
 //	14: cross-manga page bookmarks via GET /page-bookmarks
 //	15: account smart shelves under /shelves
-const Level = 15
+//	16: download scope, explicit retention and read-ahead windows
+const Level = 16
 
 type ServerInfo struct {
 	Name    string `json:"name"`
@@ -897,6 +898,10 @@ type UserSettings struct {
 	// AutoDownloadSkipUnread (default true) downloads nothing for a manga
 	// with unread chapters besides the new ones.
 	AutoDownloadSkipUnread bool `json:"autoDownloadSkipUnread"`
+	// Favorites and a server-evaluable shelf extend category inclusion.
+	// Explicit category exclusions take precedence. Zero disables the shelf.
+	AutoDownloadFavorites bool  `json:"autoDownloadFavorites"`
+	AutoDownloadShelfID   int64 `json:"autoDownloadShelfId"`
 	// AutoDownloadLimit caps how many chapter numbers download per
 	// refresh, oldest first, 0 (the default) to 1000 with 0 for no cap.
 	// Chapters sharing a number (one per scanlator) download together.
@@ -924,6 +929,8 @@ type UserSettingsPatch struct {
 	AutoDownload                *bool   `json:"autoDownload,omitempty"`
 	DownloadDefaultCategory     *string `json:"downloadDefaultCategory,omitempty"`
 	AutoDownloadSkipUnread      *bool   `json:"autoDownloadSkipUnread,omitempty"`
+	AutoDownloadFavorites       *bool   `json:"autoDownloadFavorites,omitempty"`
+	AutoDownloadShelfID         *int64  `json:"autoDownloadShelfId,omitempty"`
 	AutoDownloadLimit           *int    `json:"autoDownloadLimit,omitempty"`
 	AutoDownloadIgnoreReuploads *bool   `json:"autoDownloadIgnoreReuploads,omitempty"`
 	DeleteAfterRead             *bool   `json:"deleteAfterRead,omitempty"`
@@ -1333,4 +1340,11 @@ type TrackPatch struct {
 	StartDate  *string `json:"startDate,omitempty"`
 	FinishDate *string `json:"finishDate,omitempty"`
 	Private    *bool   `json:"private,omitempty"`
+}
+
+// DownloadAhead replaces the caller's current window. Supply up to 50
+// reliable successors of Anchor in reading order. Empty clears the window.
+type DownloadAhead struct {
+	Anchor     int64   `json:"anchor"`
+	ChapterIDs []int64 `json:"chapterIds"`
 }

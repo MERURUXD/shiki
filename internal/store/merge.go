@@ -52,13 +52,21 @@ func mergeChapter(ctx context.Context, tx *sql.Tx, from, to int64) error {
 			WHERE f.chapter_id = ?1 AND f.state = 'done' AND f.file <> '' AND f.file <> t.file
 				AND NOT EXISTS (SELECT 1 FROM download o WHERE o.chapter_id <> ?1 AND o.file = f.file)
 			ON CONFLICT (file) DO NOTHING`,
-		// A download moves along unless the destination has one, a finished
-		// one winning over one that is not; a dropped download's file is
-		// swept at the next start. A running download is queued again under
+		// When both downloads exist either row can win. Combine their claims
+		// before deleting either one. A lone row takes its claims via CASCADE.
+		`UPDATE download SET retention = (SELECT max(retention) FROM download WHERE chapter_id IN (?1, ?2))
+			WHERE chapter_id IN (?1, ?2)`,
+		`INSERT OR IGNORE INTO download_ahead (user_id, chapter_id)
+			SELECT a.user_id, d.chapter_id FROM download_ahead a JOIN download d
+				ON d.chapter_id IN (?1, ?2) AND d.chapter_id <> a.chapter_id
+			WHERE a.chapter_id IN (?1, ?2)`,
+		// Prefer finished over active over failed, keeping the destination
+		// on ties. A dropped file is swept at the next start. A running download is queued again under
 		// its new chapter, as if it had not started: the worker still holds
 		// the old id and lets go.
 		`DELETE FROM download WHERE chapter_id = ?2 AND state != 'done'
-			AND EXISTS (SELECT 1 FROM download WHERE chapter_id = ?1 AND state = 'done')`,
+			AND EXISTS (SELECT 1 FROM download f WHERE f.chapter_id = ?1
+				AND (f.state = 'done' OR (download.state = 'failed' AND f.state != 'failed')))`,
 		`UPDATE OR IGNORE download SET chapter_id = ?2,
 			state = CASE state WHEN 'downloading' THEN 'queued' ELSE state END,
 			tries = CASE state WHEN 'downloading' THEN max(tries - 1, 0) ELSE tries END
