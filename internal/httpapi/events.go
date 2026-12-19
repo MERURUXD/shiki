@@ -14,9 +14,10 @@ import (
 
 const (
 	heartbeat              = 25 * time.Second
-	eventWriteTimeout      = 5 * time.Second
 	maxEventStreamsPerUser = 8
 )
+
+var eventWriteTimeout = 5 * time.Second
 
 type eventStream struct {
 	session string
@@ -141,7 +142,8 @@ func (s *server) events(w http.ResponseWriter, r *http.Request) error {
 
 func sendEvent(w http.ResponseWriter, rc *http.ResponseController, msg string) bool {
 	deadlineErr := rc.SetWriteDeadline(time.Now().Add(eventWriteTimeout))
-	// The in-process pipe closes when the stream context ends.
+	// Some synthetic ResponseWriters (such as httptest.ResponseRecorder) do not
+	// implement SetWriteDeadline.
 	if deadlineErr != nil && !errors.Is(deadlineErr, http.ErrNotSupported) {
 		return false
 	}
