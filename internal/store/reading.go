@@ -13,7 +13,7 @@ import (
 
 // StatePatch changes selected fields of chapter states; nil fields are left
 // as they are. A non-zero ReadAt records a read at that time; a read
-// older than the stored one keeps the stored time and page.
+// older than the stored one keeps the stored read state, page, and time.
 type StatePatch struct {
 	Read       *bool
 	Bookmarked *bool
@@ -68,16 +68,19 @@ func (db *DB) patchChapterStates(ctx context.Context, uid model.UserID, chapters
 		return nil
 	}
 	set := []string{"updated_at = excluded.updated_at"}
-	if p.Read != nil {
-		set = append(set, "read = excluded.read")
-	}
 	if p.Bookmarked != nil {
 		set = append(set, "bookmarked = excluded.bookmarked")
 	}
 	// Devices upload reads late and out of order. A read older than the
-	// one stored neither moves the chapter back in history nor rewinds
-	// its page; patches without a read time, such as marking unread,
-	// apply as they are. SET sees the stored row, before this update.
+	// one stored keeps the stored read state, page, and read time; patches
+	// without a read time, such as explicit mark read/unread, apply as
+	// they are. SET sees the stored row, before this update.
+	switch {
+	case p.Read != nil && !p.ReadAt.IsZero():
+		set = append(set, "read = CASE WHEN last_read_at > excluded.last_read_at THEN read ELSE excluded.read END")
+	case p.Read != nil:
+		set = append(set, "read = excluded.read")
+	}
 	switch {
 	case p.LastPage != nil && !p.ReadAt.IsZero():
 		set = append(set, "last_page = CASE WHEN last_read_at > excluded.last_read_at THEN last_page ELSE excluded.last_page END")
