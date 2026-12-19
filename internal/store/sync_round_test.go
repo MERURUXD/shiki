@@ -230,3 +230,369 @@ func TestSyncAliasCollision(t *testing.T) {
 		})
 	}
 }
+
+func syncStatus(t *testing.T, db *DB, user model.UserID) (cursor int64, pending bool) {
+	t.Helper()
+	if err := db.r.QueryRow("SELECT cursor, pending FROM syncyomi WHERE user_id=? AND active=1", user).Scan(&cursor, &pending); err != nil {
+		t.Fatal(err)
+	}
+	return cursor, pending
+}
+
+func TestSyncCategoryDuplicateNamesConvergence(t *testing.T) {
+	ctx := t.Context()
+	f, prepare := syncFixture(t)
+	localCat, err := f.db.CreateCategory(ctx, f.alice, "Reading")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetMangaCategories(ctx, f.alice, f.manga, []model.CategoryID{localCat.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	r := prepare()
+	if len(r.Request.Backup.Categories) != 1 {
+		t.Fatalf("expected 1 local category, got %d", len(r.Request.Backup.Categories))
+	}
+	localWire := r.Request.Backup.Categories[0]
+	_, _, localUID := mihon.SyncVersion(localWire.Unknown, "category")
+	if localUID == "" {
+		t.Fatal("expected local category to have UID")
+	}
+
+	remoteOrder := localWire.Order + 100
+	const remoteUID = "900001"
+	remoteCat := mihon.Category{
+		Name:    "Reading",
+		Order:   remoteOrder,
+		Flags:   2,
+		Unknown: mihon.SetSyncVersion(nil, "category", 3, 1700000100, remoteUID),
+	}
+	reply := &mihon.SyncBackup{}
+	reply.Sources = []mihon.Source{{SourceID: 9, Name: "Fiction"}}
+	reply.Categories = []mihon.Category{localWire, remoteCat}
+	reply.Manga = []mihon.Manga{
+		{Source: 9, URL: "/comic/fiction", Title: "Fiction One", Favorite: true, Categories: []int64{localWire.Order}},
+		{Source: 9, URL: "/comic/fiction-2", Title: "Fiction Two", Favorite: true, Categories: []int64{remoteOrder}},
+	}
+
+	if err := f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 5, Backup: reply}); err != nil {
+		t.Fatalf("CommitSync failed on duplicate category names: %v", err)
+	}
+
+	cursor, pending := syncStatus(t, f.db, f.alice)
+	if cursor != 5 || pending {
+		t.Fatalf("unexpected sync status: cursor=%d pending=%v", cursor, pending)
+	}
+
+	cats, err := f.db.Categories(ctx, f.alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cats) != 2 {
+		t.Fatalf("expected 2 preserved categories, got %d: %+v", len(cats), cats)
+	}
+	if cats[0].ID != localCat.ID || cats[0].Name != "Reading" || cats[1].Name != "Reading (2)" {
+		t.Fatalf("unexpected categories after disambiguation: %+v", cats)
+	}
+
+	lib, err := f.db.Library(ctx, f.alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lib) != 2 {
+		t.Fatalf("expected 2 library entries, got %d", len(lib))
+	}
+	catByManga := map[model.MangaID][]model.CategoryID{}
+	for _, entry := range lib {
+		catByManga[entry.MangaID] = entry.Categories
+	}
+	if !slices.Equal(catByManga[f.manga], []model.CategoryID{cats[0].ID}) {
+		t.Fatalf("local manga category association lost: got %v, want [%d]", catByManga[f.manga], cats[0].ID)
+	}
+	var secondManga model.MangaID
+	for _, entry := range lib {
+		if entry.MangaID != f.manga {
+			secondManga = entry.MangaID
+		}
+	}
+	if !slices.Equal(catByManga[secondManga], []model.CategoryID{cats[1].ID}) {
+		t.Fatalf("remote manga category association lost: got %v, want [%d]", catByManga[secondManga], cats[1].ID)
+	}
+
+	next := prepare()
+	if next.Request.Full || next.Request.Cursor != 5 {
+		t.Fatalf("expected incremental converged sync, got Full=%v Cursor=%d", next.Request.Full, next.Request.Cursor)
+	}
+	if len(next.Request.Backup.Categories) != 2 {
+		t.Fatalf("expected 2 categories in next sync, got %d", len(next.Request.Backup.Categories))
+	}
+	v0, _, u0 := mihon.SyncVersion(next.Request.Backup.Categories[0].Unknown, "category")
+	v1, _, u1 := mihon.SyncVersion(next.Request.Backup.Categories[1].Unknown, "category")
+	wantV0, _, _ := mihon.SyncVersion(localWire.Unknown, "category")
+	if u0 != localUID || v0 != wantV0 || u1 != remoteUID || v1 != 3 {
+		t.Fatalf("spurious category dirty/version bump: (%s,v=%d) (%s,v=%d)", u0, v0, u1, v1)
+	}
+}
+
+func TestSyncCategoryReplayIdempotency(t *testing.T) {
+	ctx := t.Context()
+	f, prepare := syncFixture(t)
+	if _, err := f.db.CreateCategory(ctx, f.alice, "Reading"); err != nil {
+		t.Fatal(err)
+	}
+
+	r := prepare()
+	localWire := r.Request.Backup.Categories[0]
+	const remoteUID = "900002"
+	remoteWire := mihon.Category{
+		Name:    "Reading",
+		Order:   localWire.Order + 200,
+		Unknown: mihon.SetSyncVersion(nil, "category", 4, 1700000200, remoteUID),
+	}
+	fullPayload := func() *mihon.SyncBackup {
+		b := &mihon.SyncBackup{}
+		b.Categories = []mihon.Category{localWire, remoteWire}
+		return b
+	}
+
+	if err := f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 10, Backup: fullPayload()}); err != nil {
+		t.Fatal(err)
+	}
+	firstCats, err := f.db.Categories(ctx, f.alice)
+	if err != nil || len(firstCats) != 2 {
+		t.Fatalf("unexpected initial categories: %+v, err=%v", firstCats, err)
+	}
+
+	// Replay identical full payload.
+	r = prepare()
+	if err := f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 11, Backup: fullPayload()}); err != nil {
+		t.Fatal(err)
+	}
+	afterFull, err := f.db.Categories(ctx, f.alice)
+	if err != nil || !slices.Equal(afterFull, firstCats) {
+		t.Fatalf("full replay drifted: got %+v, want %+v, err=%v", afterFull, firstCats, err)
+	}
+	next := prepare()
+	v1, _, u1 := mihon.SyncVersion(next.Request.Backup.Categories[1].Unknown, "category")
+	if u1 != remoteUID || v1 != 4 {
+		t.Fatalf("full replay caused version bump: uid=%s v=%d", u1, v1)
+	}
+
+	// Replay delta containing only the disambiguated remote category.
+	delta := &mihon.SyncBackup{}
+	delta.Categories = []mihon.Category{remoteWire}
+	if err := f.db.CommitSync(ctx, next, syncyomi.Response{Cursor: 12, Backup: delta}); err != nil {
+		t.Fatal(err)
+	}
+	afterDelta, err := f.db.Categories(ctx, f.alice)
+	if err != nil || len(afterDelta) != 2 {
+		t.Fatalf("delta replay changed category count: %+v, err=%v", afterDelta, err)
+	}
+	if afterDelta[0].ID != firstCats[0].ID || afterDelta[0].Name != "Reading" ||
+		afterDelta[1].ID != firstCats[1].ID || afterDelta[1].Name != "Reading (2)" {
+		t.Fatalf("delta replay drifted names/ids: got %+v, want %+v", afterDelta, firstCats)
+	}
+}
+
+func TestSyncCategoryRenameCollisionAndSwap(t *testing.T) {
+	ctx := t.Context()
+	f, prepare := syncFixture(t)
+	action, err := f.db.CreateCategory(ctx, f.alice, "Action")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scifi, err := f.db.CreateCategory(ctx, f.alice, "Sci-Fi")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := prepare()
+	actionWire := r.Request.Backup.Categories[0]
+	scifiWire := r.Request.Backup.Categories[1]
+	_, _, actionUID := mihon.SyncVersion(actionWire.Unknown, "category")
+	_, _, scifiUID := mihon.SyncVersion(scifiWire.Unknown, "category")
+
+	// Remote delta renames Sci-Fi -> Action while Action is omitted without tombstone.
+	renamedSciFi := scifiWire
+	renamedSciFi.Name = "Action"
+	renamedSciFi.Unknown = mihon.SetSyncVersion(nil, "category", 2, 1700000300, scifiUID)
+	reply := &mihon.SyncBackup{}
+	reply.Categories = []mihon.Category{renamedSciFi}
+	if err := f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 3, Backup: reply}); err != nil {
+		t.Fatalf("remote rename colliding with unclaimed local category failed: %v", err)
+	}
+
+	cats, err := f.db.Categories(ctx, f.alice)
+	if err != nil || len(cats) != 2 {
+		t.Fatalf("expected both Action and renamed Sci-Fi to survive, got %+v, err=%v", cats, err)
+	}
+	byID := map[model.CategoryID]string{}
+	for _, c := range cats {
+		byID[c.ID] = c.Name
+	}
+	if byID[action.ID] != "Action" || byID[scifi.ID] != "Action (2)" {
+		t.Fatalf("unexpected names after rename collision: %+v", byID)
+	}
+
+	// Remote introduces a third distinct UID also named "Action" while omitting existing locals.
+	r = prepare()
+	third := &mihon.SyncBackup{}
+	third.Categories = []mihon.Category{{
+		Name:    "Action",
+		Order:   999,
+		Unknown: mihon.SetSyncVersion(nil, "category", 1, 1700000400, "900003"),
+	}}
+	if err := f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 4, Backup: third}); err != nil {
+		t.Fatalf("distinct UID colliding with non-tombstoned locals failed: %v", err)
+	}
+	cats, err = f.db.Categories(ctx, f.alice)
+	if err != nil || len(cats) != 3 {
+		t.Fatalf("expected 3 categories (no merge by name), got %+v, err=%v", cats, err)
+	}
+
+	// Swap names between actionUID and scifiUID while third category stays untouched.
+	r = prepare()
+	swap := &mihon.SyncBackup{}
+	swap.Categories = []mihon.Category{
+		{Name: "Sci-Fi", Order: actionWire.Order, Unknown: mihon.SetSyncVersion(nil, "category", 5, 1700000500, actionUID)},
+		{Name: "Action", Order: scifiWire.Order, Unknown: mihon.SetSyncVersion(nil, "category", 5, 1700000500, scifiUID)},
+	}
+	if err := f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 5, Backup: swap}); err != nil {
+		t.Fatalf("swap with unclaimed third category failed: %v", err)
+	}
+	cats, err = f.db.Categories(ctx, f.alice)
+	if err != nil || len(cats) != 3 {
+		t.Fatalf("expected 3 categories after swap, got %+v, err=%v", cats, err)
+	}
+	byID = map[model.CategoryID]string{}
+	for _, c := range cats {
+		byID[c.ID] = c.Name
+	}
+	if byID[action.ID] != "Sci-Fi" || byID[scifi.ID] != "Action" {
+		t.Fatalf("unexpected swapped names: %+v", byID)
+	}
+}
+
+func TestSyncCategoryTombstonesAndLegacy(t *testing.T) {
+	ctx := t.Context()
+	f, prepare := syncFixture(t)
+	keep, err := f.db.CreateCategory(ctx, f.alice, "Reading")
+	if err != nil {
+		t.Fatal(err)
+	}
+	drop, err := f.db.CreateCategory(ctx, f.alice, "Archive")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := prepare()
+	keepWire := r.Request.Backup.Categories[0]
+	dropWire := r.Request.Backup.Categories[1]
+	_, _, dropUID := mihon.SyncVersion(dropWire.Unknown, "category")
+
+	// Omission without tombstone must not delete local categories.
+	if err := f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 2, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatal(err)
+	}
+	if cats, err := f.db.Categories(ctx, f.alice); err != nil || len(cats) != 2 {
+		t.Fatalf("omission deleted local category: %+v, err=%v", cats, err)
+	}
+
+	// Explicit tombstone deletes dropUID, and a legacy UID-less "Reading" coexists with keepUID.
+	r = prepare()
+	legacyWire := mihon.Category{Name: "Reading", Order: keepWire.Order + 50}
+	reply := &mihon.SyncBackup{
+		Deletions: []mihon.Deletion{{Kind: "category", Key: "uid:" + dropUID}},
+	}
+	reply.Categories = []mihon.Category{keepWire, legacyWire}
+	if err := f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 3, Backup: reply}); err != nil {
+		t.Fatal(err)
+	}
+	cats, err := f.db.Categories(ctx, f.alice)
+	if err != nil || len(cats) != 2 {
+		t.Fatalf("expected keep + legacy Reading, got %+v, err=%v", cats, err)
+	}
+	if cats[0].ID != keep.ID || cats[0].Name != "Reading" || cats[1].ID == drop.ID || cats[1].Name != "Reading (2)" {
+		t.Fatalf("unexpected categories after tombstone + legacy insert: %+v", cats)
+	}
+
+	// Legacy name tombstone deletes only the legacy UID-less category, keeping keepUID intact.
+	r = prepare()
+	delLegacy := &mihon.SyncBackup{
+		Deletions: []mihon.Deletion{{Kind: "category", Key: "name:Reading"}},
+	}
+	delLegacy.Categories = []mihon.Category{keepWire}
+	if err := f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 4, Backup: delLegacy}); err != nil {
+		t.Fatal(err)
+	}
+	cats, err = f.db.Categories(ctx, f.alice)
+	if err != nil || len(cats) != 1 || cats[0].ID != keep.ID || cats[0].Name != "Reading" {
+		t.Fatalf("legacy tombstone did not cleanly delete only legacy category: %+v, err=%v", cats, err)
+	}
+}
+
+func TestSyncCategoryPendingRecoveryAndAccountIsolation(t *testing.T) {
+	ctx := t.Context()
+	f, prepare := syncFixture(t)
+	aliceCat, err := f.db.CreateCategory(ctx, f.alice, "Reading")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobCat, err := f.db.CreateCategory(ctx, f.bob, "Reading")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a failed transaction leaving Alice wedged at cursor=0, pending=1.
+	r := prepare()
+	aliceWire := r.Request.Backup.Categories[0]
+	bad := &mihon.SyncBackup{}
+	bad.Categories = []mihon.Category{aliceWire, {Name: "   ", Order: aliceWire.Order + 1}}
+	if err := f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 9, Backup: bad}); err == nil {
+		t.Fatal("expected CommitSync to fail on blank category name")
+	}
+	cursor, pending := syncStatus(t, f.db, f.alice)
+	if cursor != 0 || !pending {
+		t.Fatalf("failed commit must keep cursor=0 pending=true, got cursor=%d pending=%v", cursor, pending)
+	}
+
+	// Retry from wedged pending=1 state: PrepareSync must request Full=true, Cursor=0.
+	r = prepare()
+	if !r.Request.Full || r.Request.Cursor != 0 {
+		t.Fatalf("expected full retry from pending=1, got Full=%v Cursor=%d", r.Request.Full, r.Request.Cursor)
+	}
+	// Remote sends duplicate-named category BEFORE Alice's existing UID to also exercise vacate-before-insert.
+	recovery := &mihon.SyncBackup{}
+	recovery.Categories = []mihon.Category{
+		{Name: "Reading", Order: aliceWire.Order + 300, Unknown: mihon.SetSyncVersion(nil, "category", 2, 1700000600, "900004")},
+		aliceWire,
+	}
+	if err := f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 42, Backup: recovery}); err != nil {
+		t.Fatalf("recovery CommitSync failed: %v", err)
+	}
+	cursor, pending = syncStatus(t, f.db, f.alice)
+	if cursor != 42 || pending {
+		t.Fatalf("expected cursor=42 pending=false after recovery, got cursor=%d pending=%v", cursor, pending)
+	}
+
+	aliceCats, err := f.db.Categories(ctx, f.alice)
+	if err != nil || len(aliceCats) != 2 {
+		t.Fatalf("expected 2 categories for alice after recovery, got %+v, err=%v", aliceCats, err)
+	}
+	if aliceCats[0].Name != "Reading" || aliceCats[1].ID != aliceCat.ID || aliceCats[1].Name != "Reading (2)" {
+		t.Fatalf("unexpected alice categories after recovery: %+v", aliceCats)
+	}
+
+	// Next PrepareSync must converge incrementally with no spurious changes.
+	next := prepare()
+	if next.Request.Full || next.Request.Cursor != 42 {
+		t.Fatalf("expected converged incremental sync after recovery, got Full=%v Cursor=%d", next.Request.Full, next.Request.Cursor)
+	}
+
+	// Bob's identically named category must remain completely isolated.
+	bobCats, err := f.db.Categories(ctx, f.bob)
+	if err != nil || len(bobCats) != 1 || bobCats[0].ID != bobCat.ID || bobCats[0].Name != "Reading" {
+		t.Fatalf("bob's category was affected by alice's sync: %+v, err=%v", bobCats, err)
+	}
+}

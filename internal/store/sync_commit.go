@@ -38,16 +38,40 @@ func (r *SyncRound) concurrent(b *mihon.Backup) map[string]bool {
 	return dirty
 }
 
+func disambiguateCategoryName(base string, used map[string]bool) string {
+	if !used[base] {
+		return base
+	}
+	for n := 2; ; n++ {
+		candidate := base + " (" + strconv.Itoa(n) + ")"
+		if !used[candidate] {
+			return candidate
+		}
+	}
+}
+
 func (r *SyncRound) categories(ctx context.Context, s SyncTx, local, remote *mihon.Backup) error {
 	ids, err := s.categoryIDs(ctx)
 	if err != nil {
 		return err
 	}
 	r.ids = ids
-	byUID, byName := map[string]int64{}, map[string]int64{}
 	if len(local.Categories) != len(r.Request.Backup.Categories) {
 		return errSyncConflict
 	}
+
+	type localCat struct {
+		id      int64
+		name    string
+		uid     string
+		deleted bool
+	}
+	locals := make([]localCat, len(local.Categories))
+	byUID := make(map[string]int64, len(local.Categories))
+	byName := make(map[string]int64, len(local.Categories))
+	byLegacyName := make(map[string][]int64)
+	localHasUID := make(map[int64]bool, len(local.Categories))
+
 	for i, c := range local.Categories {
 		id := c.Order
 		c.Order = int64(i)
@@ -55,66 +79,141 @@ func (r *SyncRound) categories(ctx context.Context, s SyncTx, local, remote *mih
 		if stamp.Value != categoryValue(c) {
 			return errSyncConflict
 		}
+		locals[i] = localCat{id: id, name: c.Name, uid: stamp.UID, deleted: stamp.Deleted}
 		if stamp.UID != "" {
 			byUID[stamp.UID] = id
+			localHasUID[id] = true
+		} else if !stamp.Deleted && stamp.Name != "" {
+			byLegacyName[stamp.Name] = append(byLegacyName[stamp.Name], id)
 		}
-		byName[c.Name] = id
-	}
-	// Resolve by UID before falling back to names. Vacate names inside
-	// this transaction so swaps and reuse of a deleted name are atomic.
-	final := map[int64]string{}
-	for _, c := range remote.Categories {
-		_, _, uid := mihon.SyncVersion(c.Unknown, "category")
-		if id := byUID[uid]; id != 0 {
-			final[id] = c.Name
+		if !stamp.Deleted {
+			byName[c.Name] = id
 		}
 	}
-	for _, c := range local.Categories {
-		id := c.Order
-		name, matched := final[id]
-		if !matched && !r.sent["k"+ids[id]].Deleted {
+
+	// Plan all category identities and resolved names in memory before touching
+	// SQLite. Resolve by UID before falling back to names, never merging two
+	// distinct non-empty UIDs, and disambiguate colliding names deterministically.
+	type remotePlan struct {
+		version      int64
+		modified     int64
+		uid          string
+		targetID     int64
+		resolvedName string
+	}
+	plans := make([]remotePlan, len(remote.Categories))
+	seenOrder := make(map[int64]bool, len(remote.Categories))
+	seenUID := make(map[string]bool, len(remote.Categories))
+	claimed := make(map[int64]bool, len(remote.Categories))
+
+	for i, c := range remote.Categories {
+		if strings.TrimSpace(c.Name) == "" || seenOrder[c.Order] {
+			return errors.New("invalid or ambiguous category")
+		}
+		seenOrder[c.Order] = true
+		v, t, uid := mihon.SyncVersion(c.Unknown, "category")
+		if uid != "" {
+			if seenUID[uid] {
+				return errors.New("duplicate category")
+			}
+			seenUID[uid] = true
+		}
+		plans[i] = remotePlan{version: v, modified: t, uid: uid}
+		if uid != "" {
+			if id := byUID[uid]; id != 0 {
+				if claimed[id] {
+					return errors.New("duplicate category")
+				}
+				plans[i].targetID = id
+				claimed[id] = true
+			}
+		}
+	}
+
+	for i, c := range remote.Categories {
+		if plans[i].targetID != 0 {
 			continue
 		}
-		delete(byName, c.Name)
-		if name == c.Name {
+		var id int64
+		for _, candidate := range byLegacyName[c.Name] {
+			if !claimed[candidate] {
+				id = candidate
+				break
+			}
+		}
+		if id == 0 {
+			if candidate := byName[c.Name]; candidate != 0 && !claimed[candidate] {
+				// Never merge a remote UID onto a local category that already has a different UID.
+				if plans[i].uid == "" || !localHasUID[candidate] {
+					id = candidate
+				}
+			}
+		}
+		if id != 0 {
+			plans[i].targetID = id
+			claimed[id] = true
+		}
+	}
+
+	// Unclaimed, non-deleted local categories keep their current names.
+	usedNames := make(map[string]bool, len(local.Categories)+len(remote.Categories))
+	for _, lc := range locals {
+		if !claimed[lc.id] && !lc.deleted {
+			usedNames[lc.name] = true
+		}
+	}
+
+	finalName := make(map[int64]string, len(remote.Categories))
+	for i, c := range remote.Categories {
+		resolved := disambiguateCategoryName(c.Name, usedNames)
+		usedNames[resolved] = true
+		plans[i].resolvedName = resolved
+		if plans[i].targetID != 0 {
+			finalName[plans[i].targetID] = resolved
+		}
+	}
+
+	// Vacate deleted rows and any claimed row whose name changes so swaps,
+	// chain renames, disambiguation, and deleted-name reuse are atomic.
+	for _, lc := range locals {
+		name, matched := finalName[lc.id]
+		if !matched && !lc.deleted {
 			continue
 		}
-		if _, err = s.tx.ExecContext(ctx, `UPDATE category SET name=hex(randomblob(24)) WHERE user_id=? AND id=?`, s.userID, id); err != nil {
+		if matched && name == lc.name {
+			continue
+		}
+		if _, err = s.tx.ExecContext(ctx, `UPDATE category SET name=hex(randomblob(24)) WHERE user_id=? AND id=?`, s.userID, lc.id); err != nil {
 			return err
 		}
 	}
-	order := map[int64]int64{}
-	live := map[int64]bool{}
+
+	order := make(map[int64]int64, len(remote.Categories))
+	live := make(map[int64]bool, len(remote.Categories))
 	for i, c := range remote.Categories {
-		v, t, uid := mihon.SyncVersion(c.Unknown, "category")
-		if strings.TrimSpace(c.Name) == "" || order[c.Order] != 0 {
-			return errors.New("invalid or ambiguous category")
-		}
-		id := byUID[uid]
-		if id == 0 {
-			id = byName[c.Name]
-		}
+		p := plans[i]
+		id := p.targetID
 		if id == 0 {
 			var stable string
 			err = s.tx.QueryRowContext(ctx, `INSERT INTO category(user_id,name,sort,flags,sync_id)
- VALUES(?,?,?,?,random()) RETURNING id,sync_id`, s.userID, c.Name, i, c.Flags).Scan(&id, &stable)
+ VALUES(?,?,?,?,random()) RETURNING id,sync_id`, s.userID, p.resolvedName, i, c.Flags).Scan(&id, &stable)
 			if err != nil {
 				return err
 			}
 			ids[id] = stable
 		} else {
-			if live[id] {
-				return errors.New("duplicate category")
-			}
-			if _, err = s.tx.ExecContext(ctx, `UPDATE category SET name=?,sort=?,flags=? WHERE user_id=? AND id=?`, c.Name, i, c.Flags, s.userID, id); err != nil {
+			if _, err = s.tx.ExecContext(ctx, `UPDATE category SET name=?,sort=?,flags=? WHERE user_id=? AND id=?`, p.resolvedName, i, c.Flags, s.userID, id); err != nil {
 				return err
 			}
 		}
 		order[c.Order] = id
 		live[id] = true
+		origName := c.Name
+		origOrder := c.Order
+		c.Name = p.resolvedName
 		c.Order = int64(i)
 
-		r.sent["k"+ids[id]] = syncStamp{Value: categoryValue(c), Version: v, Modified: t, UID: uid, Name: c.Name, Order: remote.Categories[i].Order}
+		r.sent["k"+ids[id]] = syncStamp{Value: categoryValue(c), Version: p.version, Modified: p.modified, UID: p.uid, Name: origName, Order: origOrder}
 	}
 	for _, c := range local.Categories {
 		if live[c.Order] {
