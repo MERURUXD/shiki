@@ -2,7 +2,10 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -171,14 +174,18 @@ func TestStatsQueryPlans(t *testing.T) {
 		!strings.Contains(plan, "SEARCH d USING INTEGER PRIMARY KEY") {
 		t.Errorf("library: %s", plan)
 	}
-	for name, q := range map[string]string{
-		"days":         readingDaysQuery(""),
-		"top manga":    rankQuery("", false),
-		"top works":    rankQuery("", true),
-		"chapter days": readingDaysQuery(" AND chapter_id = ?5"),
-		"chapter top":  rankQuery(" AND chapter_id = ?5", false),
+	for name, tc := range map[string]struct {
+		q    string
+		args []any
+	}{
+		"days":              {readingDaysQuery(""), []any{1, 0, 1 << 62, 0}},
+		"days+top manga":    {readingDaysAndRankQuery("", false, 5), []any{1, 0, 1 << 62, 0, 5}},
+		"days+top works":    {readingDaysAndRankQuery("", true, 5), []any{1, 0, 1 << 62, 0, 5}},
+		"chapter days":      {readingDaysQuery(" AND chapter_id = ?5"), []any{1, 0, 1 << 62, 0, 3}},
+		"chapter days+top":  {readingDaysAndRankQuery(" AND chapter_id = ?5", false, 6), []any{1, 0, 1 << 62, 0, 3, 5}},
+		"chapter days+work": {readingDaysAndRankQuery(" AND chapter_id = ?5", true, 6), []any{1, 0, 1 << 62, 0, 3, 5}},
 	} {
-		plan := queryPlan(t, db, q, 1, 0, 1<<62, 5, 3)
+		plan := queryPlan(t, db, tc.q, tc.args...)
 		index := "read_event_span (user_id=? AND read_at>? AND read_at<?)"
 		if strings.HasPrefix(name, "chapter") {
 			index = "read_event_chapter (user_id=? AND chapter_id=? AND read_at>? AND read_at<?)"
@@ -188,6 +195,127 @@ func TestStatsQueryPlans(t *testing.T) {
 			!strings.Contains(plan, "SEARCH local USING COVERING INDEX read_event_local") {
 			t.Errorf("%s: %s", name, plan)
 		}
+	}
+}
+
+type querySpyConnector struct {
+	drv     driver.Driver
+	dsn     string
+	mu      sync.Mutex
+	queries []string
+}
+
+func (c *querySpyConnector) Connect(context.Context) (driver.Conn, error) {
+	conn, err := c.drv.Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	return &querySpyConn{Conn: conn, spy: c}, nil
+}
+
+func (c *querySpyConnector) Driver() driver.Driver { return c.drv }
+
+func (c *querySpyConnector) record(q string) {
+	c.mu.Lock()
+	c.queries = append(c.queries, q)
+	c.mu.Unlock()
+}
+
+func (c *querySpyConnector) reset() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := c.queries
+	c.queries = nil
+	return out
+}
+
+type querySpyConn struct {
+	driver.Conn
+	spy *querySpyConnector
+}
+
+func (c *querySpyConn) Prepare(query string) (driver.Stmt, error) {
+	c.spy.record(query)
+	return c.Conn.Prepare(query)
+}
+
+func (c *querySpyConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	c.spy.record(query)
+	if pc, ok := c.Conn.(driver.ConnPrepareContext); ok {
+		return pc.PrepareContext(ctx, query)
+	}
+	return c.Conn.Prepare(query)
+}
+
+func (c *querySpyConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.spy.record(query)
+	if qc, ok := c.Conn.(driver.QueryerContext); ok {
+		return qc.QueryContext(ctx, query, args)
+	}
+	return nil, driver.ErrSkip
+}
+
+func (c *querySpyConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if bt, ok := c.Conn.(driver.ConnBeginTx); ok {
+		return bt.BeginTx(ctx, opts)
+	}
+	return c.Conn.Begin()
+}
+
+// TestReadingStatsMaterializesCountedEventsOnce: readingStats evaluates
+// counted_read_event in a single query with one MATERIALIZE ev even when
+// StatsQuery.Top > 0, and skips ranking/hydration when StatsQuery.Top <= 0.
+func TestReadingStatsMaterializesCountedEventsOnce(t *testing.T) {
+	ctx := t.Context()
+	f := newFixture(t)
+	at := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	if _, err := f.db.RecordReading(ctx, f.alice, []ReadSession{
+		{Chapter: f.chapters[0], StartedAt: at, Duration: 5 * time.Minute},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	spy := &querySpyConnector{drv: f.db.r.Driver(), dsn: dsn(f.db.path, true)}
+	spyDB := sql.OpenDB(spy)
+	t.Cleanup(func() { _ = spyDB.Close() })
+
+	for _, tc := range []struct {
+		name        string
+		q           StatsQuery
+		wantHydrate bool
+	}{
+		{"top0", StatsQuery{Top: 0}, false},
+		{"top10", StatsQuery{Top: 10}, true},
+		{"top10-work", StatsQuery{Top: 10, GroupByWork: true}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spy.reset()
+			tx, err := spyDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = readingStats(ctx, tx, f.alice, tc.q)
+			_ = tx.Rollback()
+			if err != nil {
+				t.Fatal(err)
+			}
+			queries := spy.reset()
+			counted := 0
+			hydrated := false
+			for _, q := range queries {
+				if strings.Contains(q, "counted_read_event") {
+					counted++
+				}
+				if strings.Contains(q, "FROM manga m WHERE m.id IN") {
+					hydrated = true
+				}
+			}
+			if counted != 1 {
+				t.Fatalf("counted_read_event queries = %d, want 1", counted)
+			}
+			if hydrated != tc.wantHydrate {
+				t.Fatalf("manga hydration = %v, want %v", hydrated, tc.wantHydrate)
+			}
+		})
 	}
 }
 
