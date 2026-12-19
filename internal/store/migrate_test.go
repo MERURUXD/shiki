@@ -31,6 +31,7 @@ func TestMigrateManga(t *testing.T) {
 	f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{
 		{Scope: model.MetaManga, TargetID: int64(f.manga), Key: "reader.mode"}: "webtoon",
 		{Scope: model.MetaChapter, TargetID: int64(c1), Key: "pageBookmarks"}:  "[3]",
+		{Scope: model.MetaChapter, TargetID: int64(c1), Key: testBookmarkKey}:  "4, 1",
 	})
 	cat, _ := f.db.CreateCategory(ctx, f.alice, "追更")
 	f.db.SetMangaCategories(ctx, f.alice, f.manga, []model.CategoryID{cat.ID})
@@ -91,6 +92,8 @@ func TestMigrateManga(t *testing.T) {
 		}
 	}
 	chs := chaptersByURL(t, f.db, to)
+	checkBookmarkRows(t, f.db, f.alice, int64(chs["o/1"].ID), "4, 1", "1,4")
+	checkBookmarkRows(t, f.db, f.alice, int64(c1), "4, 1", "1,4")
 	st, _ := f.db.ChapterStates(ctx, f.alice, to)
 	if s := st[chs["o/1"].ID]; !s.Read || !s.Bookmarked || !s.LastReadAt.Equal(at) {
 		t.Fatalf("o/1 = %+v", s)

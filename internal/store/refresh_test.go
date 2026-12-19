@@ -266,6 +266,7 @@ func TestMergeCoversEveryReference(t *testing.T) {
 	unlinked := map[string]string{
 		"category.sync_id":              "stable category identity independent of its reusable row id",
 		"read_event.session_id":         "the user's client-assigned session identity",
+		"page_bookmark.chapter_id":      "mirrors chapter meta, including missing chapters; mergeChapter moves it",
 		"user_meta.target_id":           "a manga, chapter or category by scope; merge.go moves chapter meta",
 		"source_alias.mihon_id":         "a Mihon source, not a row",
 		"mihon_source_residue.mihon_id": "a Mihon source, not a row",

@@ -33,13 +33,17 @@ func (db *DB) SetMeta(ctx context.Context, uid model.UserID, entries map[model.M
 	}
 	return db.tx(ctx, func(tx *sql.Tx) error {
 		for k, v := range entries {
-			_, err := tx.ExecContext(ctx, `INSERT INTO user_meta (user_id, scope, target_id, key, value) VALUES (?, ?, ?, ?, ?)
-				ON CONFLICT DO UPDATE SET value = excluded.value`, uid, k.Scope, k.TargetID, k.Key, v)
+			_, err := tx.ExecContext(ctx, upsertMetaSQL, uid, k.Scope, k.TargetID, k.Key, v)
 			if isForeignKeyViolation(err) {
 				return fmt.Errorf("%w: user %d", model.ErrNotFound, uid)
 			}
 			if err != nil {
 				return err
+			}
+			if k.Scope == model.MetaChapter && k.Key == pageBookmarkMetaKey {
+				if err := replaceBookmarkPages(ctx, tx, uid, k.TargetID, v); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -55,6 +59,11 @@ func (db *DB) DeleteMeta(ctx context.Context, uid model.UserID, keys ...model.Me
 			if _, err := tx.ExecContext(ctx, `DELETE FROM user_meta WHERE user_id = ? AND scope = ? AND target_id = ? AND key = ?`,
 				uid, k.Scope, k.TargetID, k.Key); err != nil {
 				return err
+			}
+			if k.Scope == model.MetaChapter && k.Key == pageBookmarkMetaKey {
+				if err := replaceBookmarkPages(ctx, tx, uid, k.TargetID, ""); err != nil {
+					return err
+				}
 			}
 		}
 		return nil

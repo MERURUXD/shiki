@@ -94,7 +94,8 @@ const (
 //	11: atomic work library edits (POST /library/works)
 //	12: work-level tracking under /works/{id}/tracks
 //	13: batch reading samples via POST /reading/samples
-const Level = 13
+//	14: cross-manga page bookmarks via GET /page-bookmarks
+const Level = 14
 
 type ServerInfo struct {
 	Name    string `json:"name"`
