@@ -17,6 +17,9 @@ import (
 // TestMergeCoversEveryReference fails when a migration adds one.
 
 func mergeChapter(ctx context.Context, tx *sql.Tx, from, to int64) error {
+	if err := copyBookmarkPages(ctx, tx, nil, from, to); err != nil {
+		return err
+	}
 	for _, q := range []string{
 		// The merged chapter was known since the earlier of the two, so a
 		// changed URL does not show as a new chapter.
@@ -35,6 +38,7 @@ func mergeChapter(ctx context.Context, tx *sql.Tx, from, to int64) error {
 				updated_at = max(updated_at, excluded.updated_at),
 				residue = coalesce(residue, excluded.residue),
 				history_residue = coalesce(history_residue, excluded.history_residue)`,
+		`DELETE FROM page_bookmark WHERE chapter_id = ?1`,
 		`DELETE FROM chapter_state WHERE chapter_id = ?1`,
 		`UPDATE OR IGNORE user_meta SET target_id = ?2 WHERE scope = 'chapter' AND target_id = ?1`,
 		`DELETE FROM user_meta WHERE scope = 'chapter' AND target_id = ?1`,

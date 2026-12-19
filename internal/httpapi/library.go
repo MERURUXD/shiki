@@ -39,6 +39,7 @@ func (s *server) libraryRoutes(user route) {
 	user("POST /api/v1/manga/resolve", s.resolveManga)
 	user("PATCH /api/v1/chapters/state", s.patchChapters)
 	user("POST /api/v1/chapters/of", s.chaptersOf)
+	user("GET /api/v1/page-bookmarks", s.pageBookmarks)
 	user("GET /api/v1/history", s.history)
 	user("POST /api/v1/history/delete", s.deleteHistory)
 
@@ -405,7 +406,11 @@ const (
 
 // pageQuery reads the limit and cursor of a feed paged newest first by
 // (time, id).
-func pageQuery(r *http.Request) (limit int, at time.Time, id int64, err error) {
+func pageQuery(r *http.Request) (int, time.Time, int64, error) {
+	return pageQueryFrom(r, 1)
+}
+
+func pageQueryFrom(r *http.Request, minMillis int64) (limit int, at time.Time, id int64, err error) {
 	q := r.URL.Query()
 	limit = defaultHistoryLimit
 	if v := q.Get("limit"); v != "" {
@@ -422,7 +427,7 @@ func pageQuery(r *http.Request) (limit int, at time.Time, id int64, err error) {
 	ms, idText, ok := strings.Cut(v, ".")
 	t, err1 := strconv.ParseInt(ms, 10, 64)
 	c, err2 := strconv.ParseInt(idText, 10, 64)
-	if !ok || err1 != nil || err2 != nil || t <= 0 {
+	if !ok || err1 != nil || err2 != nil || t < minMillis {
 		return 0, at, 0, badRequest("bad cursor")
 	}
 	return limit, time.UnixMilli(t), c, nil
@@ -595,4 +600,37 @@ func (s *server) deleteMeta(w http.ResponseWriter, r *http.Request) error {
 	s.changed(uid, nil, api.EventMeta)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
+}
+
+func (s *server) pageBookmarks(w http.ResponseWriter, r *http.Request) error {
+	limit, at, id, err := pageQueryFrom(r, 0)
+	if err != nil {
+		return err
+	}
+	if !at.IsZero() && id <= 0 {
+		return badRequest("bad cursor")
+	}
+	work, err := optionalPositiveID(r.URL.Query(), "workId")
+	if err != nil {
+		return err
+	}
+	manga, err := optionalPositiveID(r.URL.Query(), "mangaId")
+	if err != nil {
+		return err
+	}
+	entries, next, err := s.DB.PageBookmarks(r.Context(), currentUser(r).ID, store.BookmarkQuery{
+		Work: model.WorkID(work), Manga: model.MangaID(manga), Limit: limit, Before: store.BookmarkCursor{At: at, ID: id},
+	})
+	if err != nil {
+		return err
+	}
+	out := api.PageBookmarkPage{Entries: make([]api.PageBookmark, len(entries)), Next: cursor(next.At, next.ID)}
+	for i, e := range entries {
+		b := api.PageBookmark{WorkID: int64(e.Work), MangaID: int64(e.Manga), Title: e.Title, ChapterID: int64(e.Chapter), ChapterName: e.ChapterName, ChapterMissing: e.Missing, SourceID: int64(e.Source), SourceName: e.SourceName, SourceAvailable: e.SourceAvailable, Page: e.Page}
+		if e.At.UnixMilli() != 0 {
+			b.CreatedAt = optTime(e.At)
+		}
+		out.Entries[i] = b
+	}
+	return writeJSON(w, http.StatusOK, out)
 }
