@@ -327,9 +327,9 @@ func localsOf(chs []chapter) []local {
 	return ls
 }
 
-// mixedLayouts flags groups where distinct scanlator labels have unequal sorted part lists with one or more common indices.
+// A whole chapter overlaps every part, even under the same scanlator label.
+// Different split layouts conflict when they share at least one part.
 // The overlapping indices are not interchangeable versions; every part in the group stays ambiguous, as with conflicting splits across sources.
-// Disjoint part lists do not trigger this rule because their parts could not be treated as alternate versions.
 func mixedLayouts(ls []local) map[group]bool {
 	layouts := map[group]map[string][]int8{}
 	for _, l := range ls {
@@ -343,16 +343,20 @@ func mixedLayouts(ls []local) map[group]bool {
 			layouts[l.group][c.scan] = append(layouts[l.group][c.scan], l.part)
 		}
 	}
-	var mixed map[group]bool
+	mixed := make(map[group]bool)
 	for g, byScan := range layouts {
 		var seen [][]int8
+		var whole, split bool
 		for _, parts := range byScan {
 			slices.Sort(parts)
+			whole = whole || slices.Contains(parts, 0)
+			split = split || slices.ContainsFunc(parts, func(p int8) bool { return p != 0 })
+			if whole && split {
+				mixed[g] = true
+				break
+			}
 			for _, o := range seen {
 				if !slices.Equal(o, parts) && slices.ContainsFunc(o, func(x int8) bool { return slices.Contains(parts, x) }) {
-					if mixed == nil {
-						mixed = map[group]bool{}
-					}
 					mixed[g] = true
 				}
 			}

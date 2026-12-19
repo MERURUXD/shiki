@@ -836,3 +836,18 @@ func TestIndexOf(t *testing.T) {
 		}
 	}
 }
+
+func TestWholeAndPartsInOneSourceConflict(t *testing.T) {
+	for _, scan := range []string{"A", "B"} {
+		s := source(1, "Test", "Ch.10|A", "Ch.10 Part 1|"+scan, "Ch.10 Part 2|"+scan, "Ch.11|A")
+		u := Unify(1, []Source{s}, nil)
+		if len(u.Sequences) != 1 || len(u.Sequences[0].Entries) != 4 {
+			t.Fatalf("unexpected rows: %+v", u)
+		}
+		for i, e := range u.Sequences[0].Entries {
+			if (e.Match == Ambiguous || e.Conflict != 0) != (i < 3) {
+				t.Fatalf("scan %s row %d: %+v", scan, i, e)
+			}
+		}
+	}
+}
