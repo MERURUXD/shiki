@@ -97,7 +97,8 @@ const (
 //	14: cross-manga page bookmarks via GET /page-bookmarks
 //	15: account smart shelves under /shelves
 //	16: download scope, explicit retention and read-ahead windows
-const Level = 16
+//	17: administrator-managed local comic roots and local sources
+const Level = 17
 
 type ServerInfo struct {
 	Name    string `json:"name"`
@@ -180,7 +181,7 @@ const (
 type Source struct {
 	ID            int64  `json:"id"`
 	Key           string `json:"key"`
-	Kind          string `json:"kind"` // "plugin" or "foreign"
+	Kind          string `json:"kind"` // "plugin", "foreign" or "local"
 	Name          string `json:"name"`
 	Lang          string `json:"lang"`
 	ContentRating string `json:"contentRating"`

@@ -67,6 +67,7 @@ type UnreadChapter struct {
 
 // LibraryItem is a library entry with what a library view shows of it.
 type LibraryItem struct {
+	Local bool
 	model.LibraryEntry
 	MangaSummary
 }
@@ -139,9 +140,9 @@ func scanSummary(row interface{ Scan(...any) error }, sum *MangaSummary, extra .
 func (db *DB) LibraryItems(ctx context.Context, uid model.UserID) ([]LibraryItem, error) {
 	var out []LibraryItem
 	err := db.readTx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, summaryQuery(`, e.added_at`,
+		rows, err := tx.QueryContext(ctx, summaryQuery(`, e.added_at, m.source_id IN (SELECT id FROM source WHERE key=?2)`,
 			`library_entry e JOIN manga m ON m.id = e.manga_id AND e.user_id = ?1`)+`
-			ORDER BY e.added_at DESC, e.manga_id`, uid)
+			ORDER BY e.added_at DESC, e.manga_id`, uid, model.LocalSourceKey)
 		if err != nil {
 			return err
 		}
@@ -150,7 +151,7 @@ func (db *DB) LibraryItems(ctx context.Context, uid model.UserID) ([]LibraryItem
 		for rows.Next() {
 			var it LibraryItem
 			var added int64
-			if err := scanSummary(rows, &it.MangaSummary, &added); err != nil {
+			if err := scanSummary(rows, &it.MangaSummary, &added, &it.Local); err != nil {
 				return err
 			}
 			it.MangaID, it.AddedAt = it.Manga.ID, fromMillis(added)

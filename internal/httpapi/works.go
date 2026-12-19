@@ -37,16 +37,19 @@ func (s *server) libraryWorks(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	out := api.WorkLibrary{Categories: toAPICategories(cats), Entries: make([]api.WorkLibraryEntry, len(items))}
-	for i, it := range items {
-		out.Entries[i] = api.WorkLibraryEntry{
+	out := api.WorkLibrary{Categories: toAPICategories(cats), Entries: make([]api.WorkLibraryEntry, 0, len(items))}
+	for _, it := range items {
+		if s.hiddenSource(r, it.MangaSummary.Manga.SourceID) {
+			continue
+		}
+		out.Entries = append(out.Entries, api.WorkLibraryEntry{
 			Work: toAPIWork(it.Work),
 			LibraryEntry: api.LibraryEntry{
 				MangaSummary: toAPISummary(it.MangaSummary),
 				AddedAt:      it.AddedAt,
 				Categories:   ids(it.Categories),
 			},
-		}
+		})
 	}
 	return writeJSON(w, http.StatusOK, out)
 }
@@ -99,6 +102,16 @@ func (s *server) saveWork(w http.ResponseWriter, r *http.Request, id model.WorkI
 		return badRequest("revision must be positive")
 	}
 	uid := currentUser(r).ID
+	if len(req.MangaIDs) > store.MaxWorkMembers {
+		return badRequest("too many members")
+	}
+	if currentUser(r).Role != model.RoleAdmin {
+		for _, mid := range req.MangaIDs {
+			if _, err := s.localMedia(r, model.MangaID(mid), 0); err != nil {
+				return err
+			}
+		}
+	}
 	work, changed, err := s.DB.SaveWork(r.Context(), uid, id, req.Revision, model.MangaID(req.PrimaryMangaID), typed[model.MangaID](req.MangaIDs))
 	if err != nil {
 		return err
@@ -150,6 +163,9 @@ func (s *server) workMarks(w http.ResponseWriter, r *http.Request) error {
 	}
 	out := api.WorkMarks{Works: make([]api.WorkMarkGroup, len(groups)), Values: values, SourceRatings: make(map[string]string, len(sources))}
 	for _, source := range sources {
+		if s.hiddenSource(r, source.ID) {
+			continue
+		}
 		rating := source.ContentRating
 		out.SourceRatings[strconv.FormatInt(int64(source.ID), 10)] = rating
 		if rating == model.RatingAdult {
@@ -244,6 +260,11 @@ func (s *server) editWorkLibrary(w http.ResponseWriter, r *http.Request) error {
 		Remove:     typed[model.CategoryID](req.Remove),
 	}
 	for i, target := range req.Targets {
+		if target.MangaID > 0 && currentUser(r).Role != model.RoleAdmin {
+			if _, err := s.localMedia(r, model.MangaID(target.MangaID), 0); err != nil {
+				return err
+			}
+		}
 		edit.Targets[i] = store.WorkLibraryTarget{
 			MangaID:  model.MangaID(target.MangaID),
 			WorkID:   model.WorkID(target.WorkID),
