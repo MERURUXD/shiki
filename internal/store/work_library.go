@@ -17,24 +17,28 @@ type WorkLibraryItem struct {
 	Categories []model.CategoryID
 }
 
+var libraryWorksQuery = summaryQuery(`cards AS (
+		SELECT coalesce(wm.work_id, 0) AS work_id,
+			CASE WHEN wm.work_id IS NULL THEN e.manga_id ELSE 0 END AS singleton,
+			min(e.added_at) AS added_at
+		FROM library_entry e
+		LEFT JOIN work_member wm ON wm.user_id = e.user_id AND wm.manga_id = e.manga_id
+		WHERE e.user_id = ?1 GROUP BY 1, 2
+	)`,
+	`SELECT coalesce(p.manga_id, cards.singleton) AS manga_id,
+		cards.work_id, coalesce(w.revision, 0) AS revision, cards.added_at, cards.singleton
+	FROM cards
+	LEFT JOIN work w ON w.user_id = ?1 AND w.id = cards.work_id
+	LEFT JOIN work_member p ON p.user_id = ?1 AND p.work_id = cards.work_id AND p.is_primary = 1`,
+	`, t.work_id, t.revision, t.added_at`,
+	` ORDER BY t.added_at DESC, t.work_id, t.singleton`)
+
 // LibraryWorks projects the user's favorites into work cards. Read the
 // display manga first so summaryQuery only counts chapters once per card.
 func (db *DB) LibraryWorks(ctx context.Context, uid model.UserID) ([]WorkLibraryItem, error) {
 	var out []WorkLibraryItem
 	err := db.readTx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `WITH cards AS (
-			SELECT coalesce(wm.work_id, 0) AS work_id,
-				CASE WHEN wm.work_id IS NULL THEN e.manga_id ELSE 0 END AS singleton,
-				min(e.added_at) AS added_at
-			FROM library_entry e
-			LEFT JOIN work_member wm ON wm.user_id = e.user_id AND wm.manga_id = e.manga_id
-			WHERE e.user_id = ?1 GROUP BY 1, 2
-		) `+summaryQuery(`, cards.work_id, coalesce(w.revision, 0), cards.added_at`,
-			`cards
-			LEFT JOIN work w ON w.user_id = ?1 AND w.id = cards.work_id
-			LEFT JOIN work_member p ON p.user_id = ?1 AND p.work_id = cards.work_id AND p.is_primary = 1
-			CROSS JOIN manga m ON m.id = coalesce(p.manga_id, cards.singleton)`)+`
-			ORDER BY cards.added_at DESC, cards.work_id, cards.singleton`, uid)
+		rows, err := tx.QueryContext(ctx, libraryWorksQuery, uid)
 		if err != nil {
 			return err
 		}

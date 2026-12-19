@@ -82,35 +82,70 @@ const unreadCount = `(SELECT count(*) FROM chapter c
 const downloadedCount = `(SELECT count(*) FROM chapter c CROSS JOIN download d ON d.chapter_id = c.id
 	WHERE c.manga_id = m.id AND c.missing_since IS NULL AND d.state = 'done')`
 
-// summaryQuery selects mangaColumns, the MangaSummary fields and then cols
-// for manga m of user ?1, joined as from says. The CROSS JOIN keeps SQLite
-// walking one manga's chapters to find the last read one; left to itself it
-// walks the user's whole reading history by time for every manga. The first
-// unread chapter follows listChapters' order backwards.
-func summaryQuery(cols, from string) string {
-	return `SELECT ` + mangaColumns + `,
-		EXISTS (SELECT 1 FROM library_entry le WHERE le.user_id = ?1 AND le.manga_id = m.id),
-		(SELECT count(*) FROM chapter c WHERE c.manga_id = m.id AND c.missing_since IS NULL),
-		` + unreadCount + `,
-		` + downloadedCount + `,
-		(SELECT max(s.last_read_at) FROM chapter c
-			JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
-			WHERE c.manga_id = m.id),
-		lc.id, lc.name, lc.number,
-		fu.id, fu.name, fu.number, coalesce(fu.page_count, 0), coalesce(fs.bookmarked, 0), coalesce(fs.last_page, 0), fs.last_read_at,
-		(SELECT max(c.fetched_at) FROM chapter c WHERE c.manga_id = m.id AND c.missing_since IS NULL),
-		(SELECT max(c.uploaded_at) FROM chapter c WHERE c.manga_id = m.id AND c.missing_since IS NULL)` + cols + `
-		FROM ` + from + `
-		LEFT JOIN chapter lc ON lc.id = (SELECT c.id FROM chapter c
-			CROSS JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
-			WHERE c.manga_id = m.id AND c.missing_since IS NULL AND s.last_read_at IS NOT NULL
-			ORDER BY s.last_read_at DESC, c.id DESC LIMIT 1)
-		LEFT JOIN chapter fu ON fu.id = (SELECT c.id FROM chapter c
+// summaryQuery builds a single-pass summary query for user ?1. If with is
+// non-empty it provides leading CTE definitions (without the WITH keyword).
+// targetSQL defines the materialized targets CTE and must select manga_id
+// along with any extra columns referenced by cols or orderBy via alias t.
+func summaryQuery(with, targetSQL, cols, orderBy string) string {
+	cte := `WITH `
+	if with != "" {
+		cte += with + `, `
+	}
+	return cte + `targets AS MATERIALIZED (` + targetSQL + `),
+		chapter_agg AS (
+			SELECT m.id AS manga_id,
+				count(c.id) FILTER (WHERE c.missing_since IS NULL) AS chapter_count,
+				count(c.id) FILTER (WHERE c.missing_since IS NULL AND coalesce(s.read, 0) = 0) AS unread_count,
+				count(d.chapter_id) FILTER (WHERE c.missing_since IS NULL) AS downloaded_count,
+				max(s.last_read_at) AS last_read_at,
+				max(c.fetched_at) FILTER (WHERE c.missing_since IS NULL) AS latest_fetched_at,
+				max(c.uploaded_at) FILTER (WHERE c.missing_since IS NULL) AS latest_uploaded_at,
+				max(CASE WHEN c.id IS NOT NULL AND c.missing_since IS NULL AND s.last_read_at IS NOT NULL THEN
+					CASE WHEN s.last_read_at >= 0
+						THEN '1' || printf('%019d:%020d', s.last_read_at, c.id)
+						ELSE '0' || printf('%019d:%020d', s.last_read_at + 9223372036854775807, c.id)
+					END
+				END) AS lc_key,
+				max(CASE WHEN c.id IS NOT NULL AND c.missing_since IS NULL AND coalesce(s.read, 0) = 0 THEN
+					CASE WHEN c.source_order >= 0
+						THEN '1' || printf('%019d:%020d', c.source_order, c.id)
+						ELSE '0' || printf('%019d:%020d', c.source_order + 9223372036854775807, c.id)
+					END
+				END) AS fu_key
+			FROM manga m
+			LEFT JOIN chapter c ON c.manga_id = m.id
 			LEFT JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
-			WHERE c.manga_id = m.id AND c.missing_since IS NULL AND coalesce(s.read, 0) = 0
-			ORDER BY c.source_order DESC, c.id DESC LIMIT 1)
-		LEFT JOIN chapter_state fs ON fs.user_id = ?1 AND fs.chapter_id = fu.id`
+			LEFT JOIN download d ON d.chapter_id = c.id AND d.state = 'done'
+			WHERE m.id IN (SELECT manga_id FROM targets)
+			GROUP BY m.id
+		)
+		SELECT ` + mangaColumns + `,
+			EXISTS (SELECT 1 FROM library_entry le WHERE le.user_id = ?1 AND le.manga_id = m.id),
+			coalesce(agg.chapter_count, 0),
+			coalesce(agg.unread_count, 0),
+			coalesce(agg.downloaded_count, 0),
+			agg.last_read_at,
+			lc.id, lc.name, lc.number,
+			fu.id, fu.name, fu.number, coalesce(fu.page_count, 0), coalesce(fs.bookmarked, 0), coalesce(fs.last_page, 0), fs.last_read_at,
+			agg.latest_fetched_at,
+			agg.latest_uploaded_at` + cols + `
+		FROM targets t
+		JOIN manga m ON m.id = t.manga_id
+		LEFT JOIN chapter_agg agg ON agg.manga_id = m.id
+		LEFT JOIN chapter lc ON lc.id = CAST(substr(agg.lc_key, 22) AS INTEGER)
+		LEFT JOIN chapter fu ON fu.id = CAST(substr(agg.fu_key, 22) AS INTEGER)
+		LEFT JOIN chapter_state fs ON fs.user_id = ?1 AND fs.chapter_id = fu.id` + orderBy
 }
+
+var libraryItemsQuery = summaryQuery(``,
+	`SELECT e.manga_id, e.added_at FROM library_entry e WHERE e.user_id = ?1`,
+	`, t.added_at, m.source_id IN (SELECT id FROM source WHERE key=?2)`,
+	` ORDER BY t.added_at DESC, t.manga_id`)
+
+var mangaSummariesQuery = summaryQuery(``,
+	`SELECT m.id AS manga_id, w.key AS pos FROM json_each(?2) w JOIN manga m ON m.id = w.value`,
+	`, t.pos`,
+	` ORDER BY t.pos`)
 
 func scanSummary(row interface{ Scan(...any) error }, sum *MangaSummary, extra ...any) error {
 	var lastRead, fetched, uploaded, lastID, firstID, firstReadAt sql.NullInt64
@@ -140,9 +175,7 @@ func scanSummary(row interface{ Scan(...any) error }, sum *MangaSummary, extra .
 func (db *DB) LibraryItems(ctx context.Context, uid model.UserID) ([]LibraryItem, error) {
 	var out []LibraryItem
 	err := db.readTx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, summaryQuery(`, e.added_at, m.source_id IN (SELECT id FROM source WHERE key=?2)`,
-			`library_entry e JOIN manga m ON m.id = e.manga_id AND e.user_id = ?1`)+`
-			ORDER BY e.added_at DESC, e.manga_id`, uid, model.LocalSourceKey)
+		rows, err := tx.QueryContext(ctx, libraryItemsQuery, uid, model.LocalSourceKey)
 		if err != nil {
 			return err
 		}
@@ -193,9 +226,7 @@ func (db *DB) MangaSummaries(ctx context.Context, uid model.UserID, ids []model.
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.r.QueryContext(ctx, summaryQuery(`, w.key`,
-		`json_each(?2) w JOIN manga m ON m.id = w.value`)+`
-		ORDER BY w.key`, uid, string(list))
+	rows, err := db.r.QueryContext(ctx, mangaSummariesQuery, uid, string(list))
 	if err != nil {
 		return nil, err
 	}
