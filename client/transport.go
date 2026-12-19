@@ -2,11 +2,14 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"sync"
+	"time"
 )
 
 // InProcess returns a RoundTripper that serves requests by calling h
@@ -60,6 +63,7 @@ func (t inProcess) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 			pw.Close()
 		}()
+		defer w.closeDeadline()
 		t.h.ServeHTTP(w, sreq)
 	}()
 
@@ -118,6 +122,12 @@ type pipeResponse struct {
 	// declared is the Content-Length the handler set, or -1.
 	declared, written int64
 	head              bool
+
+	deadlineMu      sync.Mutex
+	deadlineTimer   *time.Timer
+	deadlineGen     uint64
+	deadlineExpired bool
+	deadlineClosed  bool
 }
 
 func (w *pipeResponse) Header() http.Header { return w.header }
@@ -152,8 +162,14 @@ func (w *pipeResponse) Write(b []byte) (int, error) {
 	if w.declared >= 0 && w.written+int64(len(b)) > w.declared {
 		return 0, http.ErrContentLength
 	}
+	if w.isDeadlineExpired() {
+		return 0, os.ErrDeadlineExceeded
+	}
 	n, err := w.body.Write(b)
 	w.written += int64(n)
+	if errors.Is(err, io.ErrClosedPipe) && w.isDeadlineExpired() {
+		return n, os.ErrDeadlineExceeded
+	}
 	return n, err
 }
 
@@ -169,4 +185,72 @@ func (w *pipeResponse) Flush() { w.start(http.StatusOK) }
 // stream ends independently of the request. Preserve request cancellation errors.
 func (w *pipeResponse) CloseOnContextDone(ctx context.Context) func() bool {
 	return context.AfterFunc(ctx, func() { w.body.CloseWithError(w.request.Err()) })
+}
+
+// SetWriteDeadline implements http.ResponseController's write deadline hook.
+// When the deadline expires, any blocked or subsequent Write fails with
+// os.ErrDeadlineExceeded and the pipe closes so the client observes the break.
+// A zero deadline clears any pending timer so idle streams stay open.
+func (w *pipeResponse) SetWriteDeadline(deadline time.Time) error {
+	w.deadlineMu.Lock()
+	w.deadlineGen++
+	gen := w.deadlineGen
+	if w.deadlineTimer != nil {
+		w.deadlineTimer.Stop()
+		w.deadlineTimer = nil
+	}
+	if w.deadlineClosed || w.deadlineExpired || deadline.IsZero() {
+		w.deadlineMu.Unlock()
+		return nil
+	}
+	d := time.Until(deadline)
+	if d <= 0 {
+		err := w.request.Err()
+		if err == nil {
+			w.deadlineExpired = true
+			err = os.ErrDeadlineExceeded
+		}
+		w.deadlineMu.Unlock()
+		w.body.CloseWithError(err)
+		return nil
+	}
+	w.deadlineTimer = time.AfterFunc(d, func() {
+		w.onWriteDeadline(gen)
+	})
+	w.deadlineMu.Unlock()
+	return nil
+}
+
+func (w *pipeResponse) onWriteDeadline(gen uint64) {
+	w.deadlineMu.Lock()
+	if w.deadlineClosed || w.deadlineGen != gen {
+		w.deadlineMu.Unlock()
+		return
+	}
+	w.deadlineTimer = nil
+	err := w.request.Err()
+	if err == nil {
+		w.deadlineExpired = true
+		err = os.ErrDeadlineExceeded
+	}
+	w.deadlineMu.Unlock()
+	w.body.CloseWithError(err)
+}
+
+func (w *pipeResponse) closeDeadline() {
+	w.deadlineMu.Lock()
+	w.deadlineClosed = true
+	w.deadlineGen++
+	if w.deadlineTimer != nil {
+		w.deadlineTimer.Stop()
+		w.deadlineTimer = nil
+	}
+	w.deadlineMu.Unlock()
+}
+
+func (w *pipeResponse) isDeadlineExpired() bool {
+	w.deadlineMu.Lock()
+	expired := w.deadlineExpired
+	w.deadlineMu.Unlock()
+	return expired
 }

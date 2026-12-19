@@ -2,10 +2,12 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -258,5 +260,249 @@ func TestEventsWriteDeadline(t *testing.T) {
 	}
 	if w.cleared == 0 {
 		t.Fatal("successful frame did not clear its write deadline")
+	}
+}
+
+func setEventWriteTimeout(t *testing.T, d time.Duration) {
+	t.Helper()
+	prev := eventWriteTimeout
+	eventWriteTimeout = d
+	t.Cleanup(func() { eventWriteTimeout = prev })
+}
+
+func TestEventsInProcessSlowSubscriberReclaimsSlots(t *testing.T) {
+	setEventWriteTimeout(t, 120*time.Millisecond)
+	s := &server{bus: events.NewBus(), stopping: make(chan struct{})}
+	h := s.handle(s.events)
+
+	type stream struct {
+		resp   *http.Response
+		cancel context.CancelFunc
+		done   <-chan struct{}
+	}
+	open := func(user model.UserID) stream {
+		t.Helper()
+		done := make(chan struct{})
+		transport := client.InProcess(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(done)
+			h.ServeHTTP(w, r)
+		}))
+		ctx, cancel := context.WithTimeout(withUser(t.Context(), model.User{ID: user}), 15*time.Second)
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://shiki.in-process/api/v1/events", nil)
+		resp, err := transport.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			cancel()
+			resp.Body.Close()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+			}
+		})
+		return stream{resp, cancel, done}
+	}
+
+	const greeting = ": ok\n\n"
+	streams := make([]stream, 0, maxEventStreamsPerUser)
+	for range maxEventStreamsPerUser {
+		sub := open(1)
+		if sub.resp.StatusCode != http.StatusOK {
+			t.Fatalf("stream status = %d, want 200", sub.resp.StatusCode)
+		}
+		buf := make([]byte, len(greeting))
+		if _, err := io.ReadFull(sub.resp.Body, buf); err != nil || string(buf) != greeting {
+			t.Fatalf("opening frame = %q, err = %v", buf, err)
+		}
+		streams = append(streams, sub)
+	}
+
+	// While all 8 streams are open, a 9th must be rejected with 429.
+	rejected := open(1)
+	if rejected.resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("ninth stream before cutoff = %d, want 429", rejected.resp.StatusCode)
+	}
+	rejected.resp.Body.Close()
+
+	// Stop reading all 8 streams and publish more than the 64-event bus buffer.
+	for range 70 {
+		s.bus.Publish(1, api.Event{Type: "burst"})
+	}
+
+	// All 8 slow subscribers must time out, exit their handlers, and release slots.
+	deadline := time.After(eventWriteTimeout + 2*time.Second)
+	for i, sub := range streams {
+		select {
+		case <-sub.done:
+		case <-deadline:
+			t.Fatalf("slow subscriber %d handler did not exit within bounded write timeout", i)
+		}
+		if _, err := io.ReadAll(sub.resp.Body); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("slow subscriber %d read err = %v, want os.ErrDeadlineExceeded", i, err)
+		}
+	}
+
+	// A new subscription must now succeed with 200 OK.
+	fresh := open(1)
+	if fresh.resp.StatusCode != http.StatusOK {
+		t.Fatalf("new stream after slow subscribers timed out = %d, want 200", fresh.resp.StatusCode)
+	}
+	buf := make([]byte, len(greeting))
+	if _, err := io.ReadFull(fresh.resp.Body, buf); err != nil || string(buf) != greeting {
+		t.Fatalf("fresh stream opening frame = %q, err = %v", buf, err)
+	}
+	fresh.cancel()
+	select {
+	case <-fresh.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fresh stream handler did not exit after cancel")
+	}
+}
+
+func TestEventsInProcessIdleStreamSurvivesWriteDeadline(t *testing.T) {
+	setEventWriteTimeout(t, 80*time.Millisecond)
+	s := &server{bus: events.NewBus(), stopping: make(chan struct{})}
+	h := s.handle(s.events)
+	done := make(chan struct{})
+	transport := client.InProcess(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		h.ServeHTTP(w, r)
+	}))
+	ctx, cancel := context.WithTimeout(withUser(t.Context(), model.User{ID: 1}), 5*time.Second)
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://shiki.in-process/api/v1/events", nil)
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("stream status = %d, want 200", resp.StatusCode)
+	}
+
+	const greeting = ": ok\n\n"
+	buf := make([]byte, len(greeting))
+	if _, err := io.ReadFull(resp.Body, buf); err != nil || string(buf) != greeting {
+		t.Fatalf("opening frame = %q, err = %v", buf, err)
+	}
+
+	// Stay idle well past eventWriteTimeout across multiple frames to verify
+	// that successful writes clear/stop the write deadline timer.
+	for i := range 2 {
+		time.Sleep(200 * time.Millisecond)
+		s.bus.Publish(1, api.Event{Type: "idle-check"})
+		const wantPrefix = "event: idle-check\ndata: "
+		prefix := make([]byte, len(wantPrefix))
+		if _, err := io.ReadFull(resp.Body, prefix); err != nil || string(prefix) != wantPrefix {
+			t.Fatalf("frame %d prefix = %q, err = %v", i, prefix, err)
+		}
+		// Drain the rest of the frame up to "\n\n".
+		var tail []byte
+		b := make([]byte, 1)
+		for len(tail) < 2 || string(tail[len(tail)-2:]) != "\n\n" {
+			if _, err := io.ReadFull(resp.Body, b); err != nil {
+				t.Fatalf("frame %d tail read err = %v", i, err)
+			}
+			tail = append(tail, b[0])
+		}
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("idle stream handler did not exit after cancel")
+	}
+}
+
+func TestEventsInProcessDeadlineCancellationConcurrency(t *testing.T) {
+	setEventWriteTimeout(t, 15*time.Millisecond)
+	s := &server{bus: events.NewBus(), stopping: make(chan struct{})}
+	h := s.handle(s.events)
+
+	const numUsers = 4
+	const streamsPerUser = 4
+	type sub struct {
+		user   model.UserID
+		resp   *http.Response
+		cancel context.CancelFunc
+		done   <-chan struct{}
+	}
+
+	var subs []sub
+	for u := range numUsers {
+		uid := model.UserID(u + 1)
+		for range streamsPerUser {
+			done := make(chan struct{})
+			transport := client.InProcess(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				h.ServeHTTP(w, r)
+			}))
+			ctx, cancel := context.WithTimeout(withUser(t.Context(), model.User{ID: uid}), 5*time.Second)
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://shiki.in-process/api/v1/events", nil)
+			resp, err := transport.RoundTrip(req)
+			if err != nil {
+				cancel()
+				t.Fatal(err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				cancel()
+				resp.Body.Close()
+				t.Fatalf("stream status = %d, want 200", resp.StatusCode)
+			}
+			subs = append(subs, sub{user: uid, resp: resp, cancel: cancel, done: done})
+		}
+	}
+
+	// Concurrently trigger:
+	// - bus publishes (blocking unread writers against SetWriteDeadline)
+	// - session revocation (CloseOnContextDone via stopUserEventStreams)
+	// - request cancellation
+	// - server shutdown (CloseStreams)
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		for u := range numUsers {
+			for range 10 {
+				s.bus.Publish(model.UserID(u+1), api.Event{Type: "race"})
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		time.Sleep(10 * time.Millisecond)
+		s.stopUserEventStreams(1, "")
+		s.stopUserEventStreams(2, "")
+	}()
+	go func() {
+		defer wg.Done()
+		time.Sleep(12 * time.Millisecond)
+		for _, sub := range subs {
+			if sub.user == 3 {
+				sub.cancel()
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		time.Sleep(15 * time.Millisecond)
+		(&Handler{s: s}).CloseStreams()
+	}()
+	wg.Wait()
+
+	for i, sub := range subs {
+		select {
+		case <-sub.done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("stream %d (user %d) handler did not exit", i, sub.user)
+		}
+		_, err := io.ReadAll(sub.resp.Body)
+		sub.resp.Body.Close()
+		sub.cancel()
+		if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) && !errors.Is(err, context.Canceled) {
+			t.Fatalf("stream %d unexpected read err = %v", i, err)
+		}
 	}
 }
