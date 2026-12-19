@@ -804,6 +804,8 @@ func (p *Plugin) do(ctx context.Context, c call, out any) error {
 	if err != nil {
 		return err
 	}
+	healthy := false
+	defer func() { p.release(in, healthy) }()
 	// The deadline covers the call, not compiling or instantiating, which
 	// after idling can take a second and is bounded separately.
 	caller := ctx
@@ -811,7 +813,6 @@ func (p *Plugin) do(ctx context.Context, c call, out any) error {
 	defer cancel()
 	in.stderr.reset()
 	raw, err := in.invoke(context.WithValue(ctx, stateKey{}, st), mustJSON(c), maxGuestReply)
-	p.release(in, err == nil)
 	if err != nil {
 		if err := caller.Err(); err != nil {
 			return err
@@ -822,7 +823,22 @@ func (p *Plugin) do(ctx context.Context, c call, out any) error {
 		p.rt.log.Warn("plugin crashed", "plugin", p.man.ID, "method", c.Method, "err", err, "stderr", redactSecrets(in.stderr.String(), secrets))
 		return &Error{Plugin: p.man.ID, Code: "crashed", Message: c.Method + " crashed", Err: err}
 	}
-	return p.decodeReply(c.Method, raw, secrets, out)
+	err = p.decodeReply(c.Method, raw, secrets, out)
+	healthy = replyHealthy(err)
+	return err
+}
+
+// replyHealthy reports whether an instance whose call ended with decodeReply
+// result err can safely be returned to the idle pool. A nil error or a
+// non-panic *Error came from a well-formed protocol reply; a "panic" *Error
+// means guest Go code unwound through recover with possibly corrupted state
+// or held locks, and any other error means the guest spoke malformed JSON.
+func replyHealthy(err error) bool {
+	if err == nil {
+		return true
+	}
+	var pe *Error
+	return errors.As(err, &pe) && pe.Code != "panic"
 }
 
 // decodeReply decodes the guest's reply to a method call into out.
