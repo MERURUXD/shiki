@@ -144,6 +144,188 @@ func TestFirstUnreadChapter(t *testing.T) {
 	}
 }
 
+// TestSummaryQueryEdgeCases verifies tie-breaking by c.id DESC for equal
+// last_read_at and equal source_order, negative and zero source_order handling,
+// dropped chapters setting LastReadAt without LastReadChapter, and zero-chapter
+// manga across MangaSummaries, LibraryItems, and LibraryWorks.
+func TestSummaryQueryEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	day := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+
+	ms, err := f.db.AddBrowsedManga(ctx, f.source, []model.MangaInfo{
+		{URL: "/comic/edge-ties", Title: "Ties"},
+		{URL: "/comic/edge-neg", Title: "NegativeOrder"},
+		{URL: "/comic/edge-dropped-only", Title: "DroppedOnly"},
+		{URL: "/comic/edge-empty", Title: "ZeroChapters"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mTies, mNeg, mDroppedOnly, mEmpty := ms[0].ID, ms[1].ID, ms[2].ID, ms[3].ID
+	for _, mid := range []model.MangaID{mTies, mNeg, mDroppedOnly, mEmpty} {
+		if err := f.db.AddToLibrary(ctx, f.alice, mid); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Tie-breaking on equal last_read_at and equal source_order (c.id DESC).
+	tieSync, err := f.db.SyncChapters(ctx, mTies, []model.ChapterInfo{
+		{URL: "ties/1", Name: "T1", Number: 1, SourceOrder: 5},
+		{URL: "ties/2", Name: "T2", Number: 2, SourceOrder: 5},
+		{URL: "ties/3", Name: "T3", Number: 3, SourceOrder: 5},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1, t2, t3 := tieSync.IDs[0], tieSync.IDs[1], tieSync.IDs[2]
+	if !(t1 < t2 && t2 < t3) {
+		t.Fatalf("expected ascending chapter IDs, got %v", tieSync.IDs)
+	}
+	// Read t1 and t2 at the exact same timestamp; t2 (higher ID) must win LastReadChapter.
+	// Leave t2 unread? No, mark t1 and t2 read at same time, t3 unread -> Wait: also test
+	// tie-breaking for FirstUnreadChapter among t2 and t3 by marking only t1 read, and
+	// setting last_read_at on both t1 and t2 to the same timestamp.
+	if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{t1}, StatePatch{Read: ptr(true), ReadAt: day}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{t2}, StatePatch{Read: ptr(false), LastPage: ptr(2), ReadAt: day}); err != nil {
+		t.Fatal(err)
+	}
+	// Now t1 (read, ReadAt=day) and t2 (unread, ReadAt=day) tie on last_read_at -> t2 wins LastReadChapter (t2 > t1).
+	// Unread chapters are t2 and t3, both with SourceOrder=5 -> t3 wins FirstUnreadChapter (t3 > t2).
+
+	// 2. Negative and zero source_order ordering and tie-breaking.
+	negSync, err := f.db.SyncChapters(ctx, mNeg, []model.ChapterInfo{
+		{URL: "neg/a", Name: "Neg-10", Number: 1, SourceOrder: -10},
+		{URL: "neg/b", Name: "Neg-2a", Number: 2, SourceOrder: -2},
+		{URL: "neg/c", Name: "Neg-2b", Number: 3, SourceOrder: -2},
+		{URL: "neg/d", Name: "Zero", Number: 4, SourceOrder: 0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nNeg10, nNeg2a, nNeg2b, nZero := negSync.IDs[0], negSync.IDs[1], negSync.IDs[2], negSync.IDs[3]
+
+	// 3. Dropped-only read chapter: LastReadAt is set, LastReadChapter is nil.
+	dropSync, err := f.db.SyncChapters(ctx, mDroppedOnly, []model.ChapterInfo{
+		{URL: "drop/1", Name: "Keep", Number: 1, SourceOrder: 1},
+		{URL: "drop/2", Name: "Gone", Number: 2, SourceOrder: 0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dKeep, dGone := dropSync.IDs[0], dropSync.IDs[1]
+	dropReadAt := day.Add(2 * time.Hour)
+	if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{dGone}, StatePatch{Read: ptr(true), ReadAt: dropReadAt}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.SyncChapters(ctx, mDroppedOnly, []model.ChapterInfo{
+		{URL: "drop/1", Name: "Keep", Number: 1, SourceOrder: 0},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	checkAll := func(tag string, byID map[model.MangaID]MangaSummary) {
+		t.Helper()
+		// Ties manga
+		st := byID[mTies]
+		if st.ChapterCount != 3 || st.UnreadCount != 2 || st.DownloadedCount != 0 {
+			t.Errorf("%s ties counts = %+v", tag, st)
+		}
+		if !st.LastReadAt.Equal(day) || st.LastReadChapter == nil || st.LastReadChapter.ID != t2 {
+			t.Errorf("%s ties last read = %v %+v, want ID %d", tag, st.LastReadAt, st.LastReadChapter, t2)
+		}
+		if st.FirstUnreadChapter == nil || st.FirstUnreadChapter.ID != t3 {
+			t.Errorf("%s ties first unread = %+v, want ID %d", tag, st.FirstUnreadChapter, t3)
+		}
+
+		// Negative/zero source_order: 0 beats -2 and -10.
+		sn := byID[mNeg]
+		if sn.ChapterCount != 4 || sn.UnreadCount != 4 {
+			t.Errorf("%s neg counts = %+v", tag, sn)
+		}
+		if sn.FirstUnreadChapter == nil || sn.FirstUnreadChapter.ID != nZero {
+			t.Errorf("%s neg first unread (with 0) = %+v, want ID %d", tag, sn.FirstUnreadChapter, nZero)
+		}
+
+		// Dropped-only read chapter.
+		sd := byID[mDroppedOnly]
+		if sd.ChapterCount != 1 || sd.UnreadCount != 1 {
+			t.Errorf("%s dropped counts = %+v", tag, sd)
+		}
+		if !sd.LastReadAt.Equal(dropReadAt) || sd.LastReadChapter != nil {
+			t.Errorf("%s dropped last read = %v %+v, want time %v and nil chapter", tag, sd.LastReadAt, sd.LastReadChapter, dropReadAt)
+		}
+		if sd.FirstUnreadChapter == nil || sd.FirstUnreadChapter.ID != dKeep {
+			t.Errorf("%s dropped first unread = %+v, want ID %d", tag, sd.FirstUnreadChapter, dKeep)
+		}
+
+		// Zero-chapter manga.
+		se := byID[mEmpty]
+		if se.ChapterCount != 0 || se.UnreadCount != 0 || se.DownloadedCount != 0 ||
+			!se.LastReadAt.IsZero() || !se.LatestFetchedAt.IsZero() || !se.LatestUploadedAt.IsZero() ||
+			se.LastReadChapter != nil || se.FirstUnreadChapter != nil {
+			t.Errorf("%s zero-chapter summary = %+v", tag, se)
+		}
+	}
+
+	// Verify MangaSummaries, LibraryItems, and LibraryWorks all produce identical results.
+	sums, err := f.db.MangaSummaries(ctx, f.alice, []model.MangaID{mTies, mNeg, mDroppedOnly, mEmpty})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bySum := map[model.MangaID]MangaSummary{}
+	for _, s := range sums {
+		bySum[s.Manga.ID] = s
+	}
+	checkAll("MangaSummaries", bySum)
+
+	items, err := f.db.LibraryItems(ctx, f.alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byLib := map[model.MangaID]MangaSummary{}
+	for _, it := range items {
+		byLib[it.Manga.ID] = it.MangaSummary
+	}
+	checkAll("LibraryItems", byLib)
+
+	works, err := f.db.LibraryWorks(ctx, f.alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byWork := map[model.MangaID]MangaSummary{}
+	for _, w := range works {
+		byWork[w.Manga.ID] = w.MangaSummary
+	}
+	checkAll("LibraryWorks", byWork)
+
+	// Now mark Zero (source_order 0) read; -2 must beat -10, and tie-break by c.id DESC (nNeg2b > nNeg2a).
+	if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{nZero}, StatePatch{Read: ptr(true), ReadAt: day}); err != nil {
+		t.Fatal(err)
+	}
+	sums, err = f.db.MangaSummaries(ctx, f.alice, []model.MangaID{mNeg})
+	if err != nil || len(sums) != 1 {
+		t.Fatalf("summaries after reading zero = %+v, %v", sums, err)
+	}
+	if u := sums[0].FirstUnreadChapter; u == nil || u.ID != nNeg2b {
+		t.Fatalf("first unread among negative source_order = %+v, want ID %d (over %d and %d)", u, nNeg2b, nNeg2a, nNeg10)
+	}
+
+	// Mark both -2 chapters read; -10 must now be FirstUnreadChapter.
+	if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{nNeg2a, nNeg2b}, StatePatch{Read: ptr(true), ReadAt: day}); err != nil {
+		t.Fatal(err)
+	}
+	sums, err = f.db.MangaSummaries(ctx, f.alice, []model.MangaID{mNeg})
+	if err != nil || len(sums) != 1 {
+		t.Fatalf("summaries after reading -2 = %+v, %v", sums, err)
+	}
+	if u := sums[0].FirstUnreadChapter; u == nil || u.ID != nNeg10 {
+		t.Fatalf("first unread with only -10 left = %+v, want ID %d", u, nNeg10)
+	}
+}
+
 // TestHistoryPagesOneEntryPerManga: listing history by manga gives, page by
 // page and in history order, the last read chapter of each manga, also when
 // chapters of several manga share a read time, a manga was read in one long
