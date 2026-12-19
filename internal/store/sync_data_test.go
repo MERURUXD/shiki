@@ -1,6 +1,7 @@
 package store
 
 import (
+	"reflect"
 	"slices"
 	"testing"
 
@@ -162,5 +163,67 @@ func TestSyncDataForeignSourceAndCategoryOwnership(t *testing.T) {
 	b.Manga[0].Categories = []int64{int64(other.ID)}
 	if err := s.Apply(ctx, b); !isForeignKeyViolation(err) {
 		t.Fatalf("other user's category: %v", err)
+	}
+}
+
+func TestSyncDataSnapshotReadDurationAndOrder(t *testing.T) {
+	ctx := t.Context()
+	f := newFixture(t)
+	s := syncDataTx(t, f.db, f.alice)
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := s.tx.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	exec(`INSERT INTO source_alias(mihon_id, source_id) VALUES (42, ?)`, f.source)
+	// Add extra chapters with tied source_order values to verify (source_order, id) sorting.
+	exec(`UPDATE chapter SET source_order = 2 WHERE id = ?`, f.chapters[0])
+	exec(`UPDATE chapter SET source_order = 1 WHERE id = ?`, f.chapters[1])
+	exec(`INSERT INTO chapter (id, manga_id, url, name, number, source_order, fetched_at) VALUES
+		(9001, ?1, 'fiction/a', 'A', 3, 1, 1000),
+		(9002, ?1, 'fiction/b', 'B', 4, 2, 1000),
+		(9003, ?1, 'fiction/c', 'C', 5, 0, 1000)`, f.manga)
+
+	// f.chapters[0]: local before, at same read_at, and after imported => 200 + 300 + (800-500) + 400 = 1200.
+	// f.chapters[1]: chapter_state.last_read_at set, no read_event => ReadDuration 0.
+	// 9001: imported smaller than local before it => 600 + max(0, 400-600) + 100 = 700.
+	// 9002: chapter_state with NULL last_read_at + read_event => omitted from History.
+	// 9003: last_read_at set with zero-duration read_event => ReadDuration 0.
+	exec(`INSERT INTO chapter_state (user_id, chapter_id, read, bookmarked, last_page, last_read_at, updated_at) VALUES
+		(?1, ?2, 1, 0, 5, 1500, 2000),
+		(?1, ?3, 1, 0, 5, 2500, 2000),
+		(?1, 9001, 1, 0, 5, 3500, 2000),
+		(?1, 9002, 0, 1, 0, NULL, 2000),
+		(?1, 9003, 1, 0, 5, 4500, 2000)`, f.alice, f.chapters[0], f.chapters[1])
+	exec(`INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms, imported) VALUES
+		(?1, ?2, 1000, 200, 0),
+		(?1, ?2, 2000, 300, 0),
+		(?1, ?2, 2000, 800, 1),
+		(?1, ?2, 3000, 400, 0),
+		(?1, 9001, 1000, 600, 0),
+		(?1, 9001, 2000, 400, 1),
+		(?1, 9001, 3000, 100, 0),
+		(?1, 9002, 5000, 999, 0),
+		(?1, 9003, 4500, 0, 0)`, f.alice, f.chapters[0])
+
+	got := syncDataSnapshot(t, s, 0).Manga[0]
+	wantChapters := []string{"fiction/c", "fiction/2", "fiction/a", "fiction/1", "fiction/b"}
+	if len(got.Chapters) != len(wantChapters) {
+		t.Fatalf("got %d chapters, want %d: %+v", len(got.Chapters), len(wantChapters), got.Chapters)
+	}
+	for i, url := range wantChapters {
+		if got.Chapters[i].URL != url {
+			t.Errorf("chapter[%d].URL = %q, want %q", i, got.Chapters[i].URL, url)
+		}
+	}
+	wantHistory := []mihon.History{
+		{URL: "fiction/c", LastRead: 4500, ReadDuration: 0},
+		{URL: "fiction/2", LastRead: 2500, ReadDuration: 0},
+		{URL: "fiction/a", LastRead: 3500, ReadDuration: 700},
+		{URL: "fiction/1", LastRead: 1500, ReadDuration: 1200},
+	}
+	if !reflect.DeepEqual(got.History, wantHistory) {
+		t.Fatalf("History =\n %+v\nwant\n %+v", got.History, wantHistory)
 	}
 }

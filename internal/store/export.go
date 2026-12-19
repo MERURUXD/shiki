@@ -1,11 +1,13 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -269,19 +271,80 @@ const exportCategoriesQuery = `SELECT cm.manga_id, cm.category_id FROM category_
 
 const exportTracksQuery = `SELECT ` + trackColumns + `, backup FROM track WHERE user_id = ? ORDER BY manga_id, tracker`
 
+// userReadEventsQuery walks every read event of one user through the
+// read_event_chapter covering index in (chapter_id, read_at, imported) order,
+// so local sessions at or before an imported snapshot are always seen before
+// that snapshot.
+const userReadEventsQuery = `SELECT chapter_id, read_at, imported, duration_ms
+	FROM read_event WHERE user_id = ? ORDER BY chapter_id, read_at, imported`
+
+type chapterReadSummary struct {
+	maxReadAt  int64
+	durationMs float64
+}
+
+// userReadEvents pre-aggregates each chapter's max(read_at) and exact
+// counted_read_event duration for one user in a single covering-index pass.
+func userReadEvents(ctx context.Context, q querier, uid model.UserID) (map[model.ChapterID]chapterReadSummary, error) {
+	rows, err := q.QueryContext(ctx, userReadEventsQuery, uid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[model.ChapterID]chapterReadSummary{}
+	var cur model.ChapterID
+	var hasCur bool
+	var maxReadAt int64
+	var localTotal, importedExtra float64
+	flush := func() {
+		if hasCur {
+			out[cur] = chapterReadSummary{
+				maxReadAt:  maxReadAt,
+				durationMs: localTotal + importedExtra,
+			}
+		}
+	}
+	var (
+		cid        model.ChapterID
+		readAt     int64
+		durationMs int64
+		imported   int
+	)
+	for rows.Next() {
+		if err := rows.Scan(&cid, &readAt, &imported, &durationMs); err != nil {
+			return nil, err
+		}
+		if !hasCur || cid != cur {
+			flush()
+			cur = cid
+			hasCur = true
+			maxReadAt = readAt
+			localTotal = 0
+			importedExtra = 0
+		} else if readAt > maxReadAt {
+			maxReadAt = readAt
+		}
+		if imported == 0 {
+			localTotal += float64(durationMs)
+		} else if extra := float64(durationMs) - localTotal; extra > 0 {
+			importedExtra += extra
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	flush()
+	return out, nil
+}
+
 // exportChaptersQuery lists the chapters of every exported manga with the
-// user's state of each. The read time also counts read events newer than
-// the state, and the duration sums the counted reading sessions.
+// user's state of each. Reading event timestamps and durations are joined in
+// Go from userReadEvents, and each manga's chapters are sorted in Go.
 const exportChaptersQuery = `WITH manga_ids(id) AS MATERIALIZED (` + exportedMangaQuery + `)
 	SELECT ` + chapterColumns + `, s.chapter_id IS NOT NULL, coalesce(s.read, 0), coalesce(s.bookmarked, 0), coalesce(s.last_page, 0),
-		CASE WHEN s.chapter_id IS NOT NULL THEN nullif(max(coalesce(s.last_read_at, 0), coalesce((SELECT max(read_at) FROM read_event e
-			WHERE e.user_id = s.user_id AND e.chapter_id = s.chapter_id), 0)), 0) END,
-		coalesce(s.updated_at, 0), s.residue, s.history_residue,
-		CASE WHEN s.chapter_id IS NOT NULL THEN (SELECT total(duration_ms) FROM counted_read_event e
-			WHERE e.user_id = s.user_id AND e.chapter_id = s.chapter_id) ELSE 0 END
+		s.last_read_at, coalesce(s.updated_at, 0), s.residue, s.history_residue
 	FROM chapter c LEFT JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
-	WHERE c.manga_id IN (SELECT id FROM manga_ids)
-	ORDER BY c.manga_id, c.source_order, c.id`
+	WHERE c.manga_id IN (SELECT id FROM manga_ids)`
 
 // exportLibrary loads every manga the export covers, sorted by id.
 func exportLibrary(ctx context.Context, tx *sql.Tx, uid model.UserID, meta map[metaTarget]map[string]string,
@@ -363,33 +426,62 @@ func exportLibrary(ctx context.Context, tx *sql.Tx, uid model.UserID, meta map[m
 		return nil, err
 	}
 
-	cur = exportCursor{manga: out}
+	if len(out) == 0 {
+		return out, nil
+	}
+
+	readEvents, err := userReadEvents(ctx, tx, uid)
+	if err != nil {
+		return nil, err
+	}
+	mangaByID := make(map[model.MangaID]*ExportManga, len(out))
+	for i := range out {
+		mangaByID[out[i].ID] = &out[i]
+	}
+
 	rows, err = tx.QueryContext(ctx, exportChaptersQuery, uid)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	var readAt sql.NullInt64
+	var updated int64
 	for rows.Next() {
 		var c ExportChapter
-		var readAt sql.NullInt64
-		var updated int64
-		var dur float64
 		if err := scanChapter(rows, &c.Chapter, &c.HasState, &c.State.Read, &c.State.Bookmarked, &c.State.LastPage,
-			&readAt, &updated, &c.Residue, &c.HistoryResidue, &dur); err != nil {
+			&readAt, &updated, &c.Residue, &c.HistoryResidue); err != nil {
 			return nil, err
 		}
 		if c.HasState {
-			c.State.ChapterID, c.State.LastReadAt, c.State.UpdatedAt = c.ID, fromNullMillis(readAt), fromMillis(updated)
-			c.ReadDuration = millisDuration(dur)
+			var stateRead, eventRead int64
+			if readAt.Valid {
+				stateRead = readAt.Int64
+			}
+			if agg, ok := readEvents[c.ID]; ok {
+				eventRead = agg.maxReadAt
+				c.ReadDuration = millisDuration(agg.durationMs)
+			}
+			c.State.ChapterID, c.State.UpdatedAt = c.ID, fromMillis(updated)
+			if lastRead := max(stateRead, eventRead); lastRead != 0 {
+				c.State.LastReadAt = fromMillis(lastRead)
+			}
 		}
 		c.Meta = meta[metaTarget{model.MetaChapter, int64(c.ID)}]
-		m, err := cur.find(c.MangaID)
-		if err != nil {
-			return nil, err
+		m, ok := mangaByID[c.MangaID]
+		if !ok {
+			return nil, fmt.Errorf("export: manga %d is not in the exported set", c.MangaID)
 		}
 		m.Chapters = append(m.Chapters, c)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		slices.SortFunc(out[i].Chapters, func(a, b ExportChapter) int {
+			return cmp.Or(cmp.Compare(a.SourceOrder, b.SourceOrder), cmp.Compare(a.ID, b.ID))
+		})
+	}
+	return out, nil
 }
 
 // exportCursor walks the exported manga along rows sorted by manga id.

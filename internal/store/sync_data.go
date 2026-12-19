@@ -1,10 +1,12 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -25,6 +27,12 @@ const syncMangaIDs = `WITH personal(id) AS MATERIALIZED (
 		SELECT manga_id FROM library_entry WHERE user_id = ?1
 		UNION SELECT c.manga_id FROM chapter_state s JOIN chapter c ON c.id = s.chapter_id WHERE s.user_id = ?1
 ) `
+
+const syncChaptersQuery = syncMangaIDs + `SELECT c.id, c.manga_id, c.url, c.name, c.scanlator, c.number, c.source_order, c.fetched_at, coalesce(c.uploaded_at, 0),
+	coalesce(s.read, 0), coalesce(s.bookmarked, 0), coalesce(s.last_page, 0), s.updated_at, s.last_read_at
+	FROM personal p JOIN manga m ON m.id = p.id JOIN chapter c ON c.manga_id = p.id
+	LEFT JOIN chapter_state s ON s.chapter_id = c.id AND s.user_id = ?1
+	WHERE EXISTS (SELECT 1 FROM source_alias WHERE source_id = m.source_id AND chapter_url_rule = '')`
 
 func (s SyncTx) syncRows(ctx context.Context, query string, scan func(*sql.Rows) error) error {
 	rows, err := s.tx.QueryContext(ctx, query, s.userID)
@@ -109,38 +117,61 @@ func (s SyncTx) Snapshot(ctx context.Context) (*mihon.Backup, int, error) {
 		return nil, 0, err
 	}
 
-	err = s.syncRows(ctx, syncMangaIDs+`SELECT c.manga_id, c.url, c.name, c.scanlator, c.number, c.source_order, c.fetched_at, coalesce(c.uploaded_at, 0),
-		coalesce(s.read, 0), coalesce(s.bookmarked, 0), coalesce(s.last_page, 0), s.updated_at, s.last_read_at,
-		CASE WHEN s.last_read_at IS NOT NULL THEN (SELECT total(duration_ms) FROM counted_read_event e
-		WHERE e.user_id = ?1 AND e.chapter_id = c.id) ELSE 0 END
-		FROM personal p JOIN manga m ON m.id = p.id JOIN chapter c ON c.manga_id = p.id
-		LEFT JOIN chapter_state s ON s.chapter_id = c.id AND s.user_id = ?1
-		WHERE EXISTS (SELECT 1 FROM source_alias WHERE source_id = m.source_id AND chapter_url_rule = '')
-		ORDER BY c.manga_id, c.source_order, c.id`, func(rows *sql.Rows) error {
-		var mid int64
-		var updated, last sql.NullInt64
-		var duration float64
-		var c mihon.Chapter
-		if err := rows.Scan(&mid, &c.URL, &c.Name, &c.Scanlator, &c.ChapterNumber, &c.SourceOrder, &c.DateFetch, &c.DateUpload,
-			&c.Read, &c.Bookmark, &c.LastPageRead, &updated, &last, &duration); err != nil {
+	readEvents, err := userReadEvents(ctx, s.tx, s.userID)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	type syncChapterRow struct {
+		id      model.ChapterID
+		chapter mihon.Chapter
+		last    sql.NullInt64
+	}
+	chaptersByManga := make([][]syncChapterRow, len(b.Manga))
+	var (
+		cid           model.ChapterID
+		mid           int64
+		updated, last sql.NullInt64
+		c             mihon.Chapter
+	)
+	err = s.syncRows(ctx, syncChaptersQuery, func(rows *sql.Rows) error {
+		c = mihon.Chapter{}
+		if err := rows.Scan(&cid, &mid, &c.URL, &c.Name, &c.Scanlator, &c.ChapterNumber, &c.SourceOrder, &c.DateFetch, &c.DateUpload,
+			&c.Read, &c.Bookmark, &c.LastPageRead, &updated, &last); err != nil {
 			return err
 		}
 		i, ok := index[mid]
 		if !ok {
 			return nil
 		}
-		m := &b.Manga[i]
 		if updated.Valid {
 			c.Unknown = mihon.SetSyncVersion(nil, "chapter", 0, updated.Int64/1000, "")
 		}
-		m.Chapters = append(m.Chapters, c)
-		if last.Valid {
-			m.History = append(m.History, mihon.History{URL: c.URL, LastRead: last.Int64, ReadDuration: int64(duration)})
-		}
+		chaptersByManga[i] = append(chaptersByManga[i], syncChapterRow{id: cid, chapter: c, last: last})
 		return nil
 	})
 	if err != nil {
 		return nil, 0, err
+	}
+	for i, chs := range chaptersByManga {
+		if len(chs) == 0 {
+			continue
+		}
+		slices.SortFunc(chs, func(a, b syncChapterRow) int {
+			return cmp.Or(cmp.Compare(a.chapter.SourceOrder, b.chapter.SourceOrder), cmp.Compare(a.id, b.id))
+		})
+		m := &b.Manga[i]
+		m.Chapters = make([]mihon.Chapter, 0, len(chs))
+		for _, ch := range chs {
+			m.Chapters = append(m.Chapters, ch.chapter)
+			if ch.last.Valid {
+				m.History = append(m.History, mihon.History{
+					URL:          ch.chapter.URL,
+					LastRead:     ch.last.Int64,
+					ReadDuration: int64(readEvents[ch.id].durationMs),
+				})
+			}
+		}
 	}
 	return b, unmapped, nil
 }
