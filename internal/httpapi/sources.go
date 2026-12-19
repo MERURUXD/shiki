@@ -92,6 +92,13 @@ func (s *server) listSources(w http.ResponseWriter, r *http.Request) error {
 	out := make([]api.Source, 0, len(all))
 	for _, src := range all {
 		as := toAPISource(src)
+		if s.localSource(src.ID) {
+			if currentUser(r).Role != model.RoleAdmin {
+				continue
+			}
+			as.Kind = "local"
+			as.Available = true
+		}
 		for _, id := range mihon[src.ID] {
 			as.MihonIDs = append(as.MihonIDs, strconv.FormatInt(id, 10))
 		}
@@ -116,8 +123,20 @@ func (s *server) browse(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
 	}
-	list, more, err := m.Browse(r.Context(), model.SourceID(id), sources.BrowseRequest{
-		Listing: sources.Listing(req.Listing), Page: req.Page, Query: req.Query, Filters: req.Filters})
+	var list []model.Manga
+	var more bool
+	if s.localSource(model.SourceID(id)) {
+		if currentUser(r).Role != model.RoleAdmin {
+			return model.ErrNotFound
+		}
+		if (req.Listing != api.ListingPopular && req.Listing != api.ListingSearch) || len(req.Filters) != 0 {
+			return badRequest("unsupported local listing")
+		}
+		list, more, err = s.LocalComics.Browse(r.Context(), req.Query, req.Page)
+	} else {
+		list, more, err = m.Browse(r.Context(), model.SourceID(id), sources.BrowseRequest{
+			Listing: sources.Listing(req.Listing), Page: req.Page, Query: req.Query, Filters: req.Filters})
+	}
 	if err != nil {
 		return err
 	}
@@ -139,6 +158,11 @@ func (s *server) refreshManga(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	if local, err := s.localMedia(r, model.MangaID(id), 0); err != nil {
+		return err
+	} else if local {
+		return s.writeMangaDetail(w, r, model.MangaID(id))
+	}
 	if _, err := m.Refresh(r.Context(), model.MangaID(id)); err != nil {
 		return err
 	}
@@ -154,7 +178,19 @@ func (s *server) pages(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	n, err := m.PageCount(r.Context(), model.ChapterID(id))
+	local, err := s.localMedia(r, 0, model.ChapterID(id))
+	if err != nil {
+		return err
+	}
+	var n int
+	if local {
+		n, err = s.LocalComics.PageCount(r.Context(), model.ChapterID(id))
+		if err != nil {
+			return model.ErrUnavailable
+		}
+	} else {
+		n, err = m.PageCount(r.Context(), model.ChapterID(id))
+	}
 	if err != nil {
 		return err
 	}
@@ -178,6 +214,18 @@ func (s *server) pageImage(w http.ResponseWriter, r *http.Request) error {
 	if err != nil || index < 0 {
 		return badRequest("bad page index")
 	}
+	local, err := s.localMedia(r, 0, model.ChapterID(id))
+	if err != nil {
+		return err
+	}
+	if local {
+		im, err := s.LocalComics.PageImage(r.Context(), model.ChapterID(id), index)
+		if err != nil {
+			return model.ErrUnavailable
+		}
+		serveLocalImage(w, r, im)
+		return nil
+	}
 	im, err := m.PageImage(r.Context(), model.ChapterID(id), index)
 	if err != nil {
 		return err
@@ -194,6 +242,18 @@ func (s *server) cover(w http.ResponseWriter, r *http.Request) error {
 	id, err := pathID(r, "id")
 	if err != nil {
 		return err
+	}
+	local, err := s.localMedia(r, model.MangaID(id), 0)
+	if err != nil {
+		return err
+	}
+	if local {
+		im, err := s.LocalComics.Cover(r.Context(), model.MangaID(id))
+		if err != nil {
+			return model.ErrUnavailable
+		}
+		serveLocalImage(w, r, im)
+		return nil
 	}
 	im, err := m.Cover(r.Context(), model.MangaID(id))
 	if err != nil {
@@ -598,4 +658,12 @@ func upstreamError(err error) (status int, msg string, ok bool) {
 		return http.StatusBadGateway, err.Error(), true
 	}
 	return 0, "", false
+}
+
+func serveLocalImage(w http.ResponseWriter, r *http.Request, im *images.Image) {
+	defer im.Close()
+	w.Header().Set("Content-Type", im.ContentType)
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	serveContent(w, r, im.ModTime, im.Body)
 }

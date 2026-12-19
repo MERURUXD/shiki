@@ -1,0 +1,159 @@
+package client_test
+
+import (
+	"bytes"
+	"image"
+	"image/png"
+	"io"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/MERURUXD/shiki"
+	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/client"
+)
+
+func TestLocalComicsOverAPI(t *testing.T) {
+	for _, embedded := range []bool{true, false} {
+		name := "server"
+		if embedded {
+			name = "embedded"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			dir, root := t.TempDir(), t.TempDir()
+			folder := filepath.Join(root, "Fiction", "Ch.1")
+			if err := os.MkdirAll(folder, 0700); err != nil {
+				t.Fatal(err)
+			}
+			var data bytes.Buffer
+			if err := png.Encode(&data, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(folder, "1.png")
+			if err := os.WriteFile(file, data.Bytes(), 0600); err != nil {
+				t.Fatal(err)
+			}
+			srv, err := shiki.New(ctx, shiki.Options{DataDir: dir, Embedded: embedded, LocalRoots: []string{root}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer srv.Close()
+			c := client.NewInProcess(srv.Handler())
+			var other *client.Client
+			if !embedded {
+				tcp := httptest.NewServer(srv.Handler())
+				defer tcp.Close()
+				c = client.New(tcp.URL, nil)
+				token := must[[]byte](t)(os.ReadFile(filepath.Join(dir, shiki.SetupTokenFile)))
+				must[api.Session](t)(c.Setup(ctx, "admin", "admin-pass-1", strings.TrimSpace(string(token))))
+				must[api.User](t)(c.CreateUser(ctx, api.CreateUserRequest{Name: "other", Password: "other-pass-1", Role: "user"}))
+				other = client.New(tcp.URL, nil)
+				must[api.Session](t)(other.Login(ctx, "other", "other-pass-1"))
+				if _, err := other.LocalRoots(ctx); !client.IsCode(err, api.CodeForbidden) {
+					t.Fatalf("roots: %v", err)
+				}
+				if _, err := c.AddLocalRoot(ctx, t.TempDir()); err == nil {
+					t.Fatal("registered an unauthorized path")
+				}
+			}
+			r := must[api.LocalRoot](t)(c.AddLocalRoot(ctx, root))
+			scan := func() {
+				t.Helper()
+				j := waitJob(t, c, must[api.Job](t)(c.ScanLocalRoot(ctx, r.ID)))
+				if j.State != api.JobSucceeded {
+					t.Fatalf("scan = %+v", j)
+				}
+			}
+			scan()
+			var source int64
+			for _, src := range must[[]api.Source](t)(c.Sources(ctx)) {
+				if src.Kind == "local" && src.Available {
+					source = src.ID
+				}
+			}
+			if source == 0 {
+				t.Fatal("local source missing")
+			}
+			req := api.BrowseRequest{Listing: api.ListingPopular, Page: 1}
+			books := must[api.BrowsePage](t)(c.Browse(ctx, source, req))
+			if len(books.Manga) != 1 || strings.Contains(books.Manga[0].URL, root) {
+				t.Fatalf("books = %+v", books)
+			}
+			mid := books.Manga[0].ID
+			d := must[api.MangaDetail](t)(c.RefreshManga(ctx, mid))
+			if len(d.Chapters) != 1 {
+				t.Fatal(d.Chapters)
+			}
+			ch := d.Chapters[0].ID
+			pages := must[[]api.Page](t)(c.Pages(ctx, ch))
+			if len(pages) != 1 {
+				t.Fatal(pages)
+			}
+			if d.Manga.Cover == "" {
+				t.Fatal("missing cover")
+			}
+			cover, err := c.Open(ctx, d.Manga.Cover, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			cover.Body.Close()
+			if other != nil {
+				if got, err := other.MangaSummaries(ctx, mid); err != nil || len(got) != 0 {
+					t.Fatalf("other summaries %v %v", got, err)
+				}
+				if got, err := other.ChaptersOf(ctx, mid); err != nil || len(got) != 0 {
+					t.Fatalf("other chapters %v %v", got, err)
+				}
+				if err := other.AddToLibrary(ctx, mid); !client.IsCode(err, api.CodeNotFound) {
+					t.Fatalf("other add %v", err)
+				}
+				if err := other.EditWorkLibrary(ctx, api.WorkLibraryEdit{Action: "add", Targets: []api.WorkLibraryTarget{{MangaID: mid}}}); !client.IsCode(err, api.CodeNotFound) {
+					t.Fatalf("other work add %v", err)
+				}
+				if _, err := other.Open(ctx, d.Manga.Cover, ""); !client.IsCode(err, api.CodeNotFound) {
+					t.Fatalf("other cover: %v", err)
+				}
+				if _, err := other.Manga(ctx, mid); !client.IsCode(err, api.CodeNotFound) {
+					t.Fatalf("other detail: %v", err)
+				}
+				if _, err := other.Browse(ctx, source, req); !client.IsCode(err, api.CodeNotFound) {
+					t.Fatalf("other browse: %v", err)
+				}
+				if _, err := other.Pages(ctx, ch); !client.IsCode(err, api.CodeNotFound) {
+					t.Fatalf("other pages: %v", err)
+				}
+				if _, err := other.Open(ctx, pages[0].URL, ""); !client.IsCode(err, api.CodeNotFound) {
+					t.Fatalf("other image: %v", err)
+				}
+			}
+			resp, err := c.Open(ctx, pages[0].URL, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil || !bytes.Equal(body, data.Bytes()) {
+				t.Fatalf("image: %v", err)
+			}
+			must[[]api.MangaUnread](t)(c.PatchChapters(ctx, api.PatchChapters{ChapterIDs: []int64{ch}, Read: new(true)}))
+			scan()
+			again := must[api.MangaDetail](t)(c.Manga(ctx, mid))
+			if len(again.Chapters) != 1 || again.Chapters[0].ID != ch || !again.Chapters[0].State.Read {
+				t.Fatal("rescan lost identity or progress")
+			}
+			if err := c.RemoveLocalRoot(ctx, r.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Open(ctx, pages[0].URL, ""); err == nil {
+				t.Fatal("removed root still readable")
+			}
+			if b, err := os.ReadFile(file); err != nil || !bytes.Equal(b, data.Bytes()) {
+				t.Fatal("original changed")
+			}
+		})
+	}
+}

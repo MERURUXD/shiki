@@ -1,0 +1,383 @@
+package localcomic
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/store"
+)
+
+func managerDB(t *testing.T) (*store.DB, string) {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := store.Open(t.Context(), filepath.Join(dir, "fiction.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db, dir
+}
+
+func mustOpen(t *testing.T, db *store.DB, dir string, embedded bool, allowed ...string) *Manager {
+	t.Helper()
+	m, err := Open(db, dir, embedded, allowed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func TestManagerCatalog(t *testing.T) {
+	ctx := t.Context()
+	db, dir := managerDB(t)
+	path := t.TempDir()
+	png := fixturePNG(t)
+	putFixture(t, path, "Fiction/1/1.png", png)
+	putFixture(t, path, "Fiction/1/2.png", png)
+	m := mustOpen(t, db, dir, true)
+	if m.SourceID() != 0 {
+		t.Fatal("early source")
+	}
+	root, err := m.Add(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := db.Source(ctx, m.SourceID())
+	if err != nil || src.Key != SourceKey || src.Kind != model.SourceForeign || src.PluginID != "" {
+		t.Fatal(src, err)
+	}
+	scan := func() {
+		t.Helper()
+		var reported int
+		n, f, e := m.Rescan(ctx, root.ID, func(d, _ int) { reported = d })
+		if n != 1 || reported != 1 || f != 0 || e != nil {
+			t.Fatal(n, reported, f, e)
+		}
+	}
+	scan()
+	books, more, err := m.Browse(ctx, "fiCt", 1)
+	if err != nil || more || len(books) != 1 {
+		t.Fatal(books, more, err)
+	}
+	b := books[0]
+	chapters, err := db.Chapters(ctx, b.ID)
+	if err != nil || len(chapters) != 1 {
+		t.Fatal(chapters, err)
+	}
+	c := chapters[0]
+	if strings.Contains(b.URL+b.ThumbnailURL+c.URL, "Fiction") || c.PageCount != 2 {
+		t.Fatal(b, c)
+	}
+	u, err := db.EnsureLocalUser(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, mark := 1, true
+	if err = db.PatchChapterStates(ctx, u.ID, []model.ChapterID{c.ID}, store.StatePatch{LastPage: &page, Bookmarked: &mark}); err != nil {
+		t.Fatal(err)
+	}
+	scan()
+	putFixture(t, path, "Fiction/2.cbz", packFixture(t, map[string][]byte{"page.png": png}))
+	scan()
+	chapters, err = db.Chapters(ctx, b.ID)
+	if err != nil || len(chapters) != 2 || chapters[1].ID != c.ID {
+		t.Fatal(chapters, err)
+	}
+	m = mustOpen(t, db, dir, true)
+	if st, e := os.Stat(filepath.Join(dir, "localcomic.json")); e != nil || runtime.GOOS != "windows" && st.Mode().Perm() != 0600 {
+		t.Fatal(st, e)
+	}
+	if im, e := m.Cover(ctx, b.ID); e != nil || im.Size != int64(len(png)) {
+		t.Fatal(im, e)
+	}
+	if im, e := m.PageImage(ctx, chapters[0].ID, 0); e != nil || im.Size != int64(len(png)) {
+		t.Fatal(im, e)
+	}
+	for _, i := range []int{-1, 2} {
+		if _, e := m.PageImage(ctx, c.ID, i); e == nil {
+			t.Fatal("bad index accepted")
+		}
+	}
+	putFixture(t, path, "Fiction/1/2.png", []byte("damaged"))
+	putFixture(t, path, "Other/1.png", png)
+	if n, f, e := m.Rescan(ctx, root.ID, nil); n != 1 || f == 0 || e != nil {
+		t.Fatal(n, f, e)
+	}
+	if n, e := m.PageCount(ctx, c.ID); n != 2 || e != nil {
+		t.Fatal(n, e)
+	}
+	if err = m.Remove(root.ID); err != nil {
+		t.Fatal(err)
+	}
+	m = mustOpen(t, db, dir, true)
+	if _, err = m.PageImage(ctx, c.ID, 0); err == nil {
+		t.Fatal("removed grant read")
+	}
+	if _, err = os.Stat(filepath.Join(path, "Fiction/1/1.png")); err != nil {
+		t.Fatal(err)
+	}
+	putFixture(t, path, "Fiction/1/2.png", png)
+	again, err := m.Add(path)
+	if err != nil || again.ID != root.ID {
+		t.Fatal(again, err)
+	}
+	if n, f, e := m.Rescan(ctx, root.ID, nil); n != 2 || f != 0 || e != nil {
+		t.Fatal(n, f, e)
+	}
+	if _, err = m.PageImage(ctx, c.ID, 0); err != nil {
+		t.Fatal(err)
+	}
+	states, err := db.ChapterStates(ctx, u.ID, b.ID)
+	if err != nil || !states[c.ID].Bookmarked || states[c.ID].LastPage != page {
+		t.Fatal(states, err)
+	}
+}
+
+func TestManagerAuthorization(t *testing.T) {
+	ctx := t.Context()
+	db, dir := managerDB(t)
+	base := t.TempDir()
+	path := filepath.Join(base, "shelf")
+	putFixture(t, path, "Book/1.png", fixturePNG(t))
+	m := mustOpen(t, db, dir, false, path)
+	for _, p := range []string{base, filepath.Join(path, "Book"), path + "/."} {
+		if _, err := m.Add(p); err == nil {
+			t.Fatal("allowed non-exact path")
+		}
+	}
+	root, err := m.Add(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = m.Rescan(ctx, root.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	books, _, err := m.Browse(ctx, "", 1)
+	if err != nil || len(books) != 1 {
+		t.Fatal(books, err)
+	}
+	b := books[0]
+	chapters, err := db.Chapters(ctx, b.ID)
+	if err != nil || len(chapters) != 1 {
+		t.Fatal(chapters, err)
+	}
+	c := chapters[0]
+	foreign, err := db.UpsertSource(ctx, model.Source{Key: "other", Kind: model.SourceForeign, Name: "Other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied, err := db.AddBrowsedManga(ctx, foreign, []model.MangaInfo{b.MangaInfo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.SyncChaptersByURL(ctx, copied[0].ID, []model.ChapterInfo{c.ChapterInfo}); err != nil {
+		t.Fatal(err)
+	}
+	cc, err := db.Chapters(ctx, copied[0].ID)
+	if err != nil || len(cc) != 1 {
+		t.Fatal(cc, err)
+	}
+	if _, err = m.Cover(ctx, copied[0].ID); err == nil {
+		t.Fatal("foreign cover")
+	}
+	if _, err = m.PageImage(ctx, cc[0].ID, 0); err == nil {
+		t.Fatal("foreign page")
+	}
+	denied := mustOpen(t, db, dir, false, base)
+	if rows, _, e := denied.Browse(ctx, "", 1); e != nil || len(rows) != 0 || len(denied.Roots()) != 0 {
+		t.Fatal(rows, e)
+	}
+	if _, err = denied.PageCount(ctx, c.ID); err == nil {
+		t.Fatal("revoked by startup list")
+	}
+	saved := filepath.Join(base, "saved")
+	if err = os.Rename(path, saved); err != nil {
+		t.Fatal(err)
+	}
+	if roots := m.Roots(); len(roots) != 1 || !roots[0].Offline || roots[0].Books != 1 {
+		t.Fatal(roots)
+	}
+	if _, _, err = m.Rescan(ctx, root.ID, nil); !errors.Is(err, errRoot) {
+		t.Fatal(err)
+	}
+	if err = os.Symlink(saved, path); err == nil {
+		if _, err = m.Cover(ctx, b.ID); err == nil {
+			t.Fatal("symlink accepted")
+		}
+		if err = os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	putFixture(t, path, "Book/1.png", fixturePNG(t))
+	for _, mgr := range []*Manager{m, mustOpen(t, db, dir, true), mustOpen(t, db, dir, false, path)} {
+		if _, err = mgr.PageImage(ctx, c.ID, 0); err == nil {
+			t.Fatal("replacement read")
+		}
+		if _, err = mgr.Add(path); err == nil {
+			t.Fatal("replacement authorized")
+		}
+	}
+}
+
+func TestManagerOverlap(t *testing.T) {
+	db, dir := managerDB(t)
+	m := mustOpen(t, db, dir, true)
+	sub := filepath.Join(dir, "sub")
+	if err := os.Mkdir(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{dir, sub, filepath.Dir(dir)} {
+		if _, err := m.Add(p); err == nil {
+			t.Fatal("overlap accepted")
+		}
+	}
+}
+
+func TestManagerOfflineRestartAndRevocation(t *testing.T) {
+	db, dir := managerDB(t)
+	ctx := t.Context()
+	base := t.TempDir()
+	path := filepath.Join(base, "Shelf")
+	saved := filepath.Join(base, "Away")
+	putFixture(t, path, "Story/1.png", fixturePNG(t))
+	m := mustOpen(t, db, dir, false, path)
+	root, err := m.Add(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = m.Rescan(ctx, root.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Rename(path, saved); err != nil {
+		t.Fatal(err)
+	}
+	m = mustOpen(t, db, dir, false, path)
+	if roots := m.Roots(); len(roots) != 1 || !roots[0].Offline || roots[0].Books != 1 {
+		t.Fatal(roots)
+	}
+	if err = os.Rename(saved, path); err != nil {
+		t.Fatal(err)
+	}
+	books, _, err := m.Browse(ctx, "", 1)
+	if err != nil || len(books) != 1 {
+		t.Fatal(books, err)
+	}
+	if _, err = m.Cover(ctx, books[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	paused, resume := make(chan struct{}), make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		_, _, e := m.Rescan(ctx, root.ID, func(done, failed int) {
+			if done == 0 {
+				close(paused)
+				<-resume
+			}
+		})
+		result <- e
+	}()
+	select {
+	case <-paused:
+	case e := <-result:
+		t.Fatalf("scan ended early: %v", e)
+	}
+	err = m.Remove(root.ID)
+	close(resume)
+	if e := <-result; err != nil || e == nil {
+		t.Fatal(err, e)
+	}
+	if len(mustOpen(t, db, dir, false, path).Roots()) != 0 {
+		t.Fatal("scan resurrected removed grant")
+	}
+}
+
+func TestManagerPaginationAndDeletion(t *testing.T) {
+	db, dir := managerDB(t)
+	ctx := t.Context()
+	path := t.TempDir()
+	png := fixturePNG(t)
+	for i := 1; i <= 51; i++ {
+		putFixture(t, path, fmt.Sprintf("Series %d/1.png", i), png)
+	}
+	m := mustOpen(t, db, dir, true)
+	root, err := m.Add(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, f, e := m.Rescan(ctx, root.ID, nil); n != 51 || f != 0 || e != nil {
+		t.Fatal(n, f, e)
+	}
+	first, more, err := m.Browse(ctx, "series", 1)
+	if err != nil || !more || len(first) != 50 || first[1].Title != "Series 2" {
+		t.Fatal(len(first), more, err)
+	}
+	last, more, err := m.Browse(ctx, "series", 2)
+	if err != nil || more || len(last) != 1 || last[0].Title != "Series 51" {
+		t.Fatal(last, more, err)
+	}
+	if err = os.Remove(filepath.Join(path, "Series 51/1.png")); err != nil {
+		t.Fatal(err)
+	}
+	if n, f, e := m.Rescan(ctx, root.ID, nil); n != 50 || f != 0 || e != nil {
+		t.Fatal(n, f, e)
+	}
+	if rows, more, e := m.Browse(ctx, "series", 1); e != nil || more || len(rows) != 50 {
+		t.Fatal(len(rows), more, e)
+	}
+	if _, err = db.Manga(ctx, last[0].ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestManagerIncrementalAcrossRoots(t *testing.T) {
+	ctx := t.Context()
+	db, dir := managerDB(t)
+	m := mustOpen(t, db, dir, true)
+	a, b := t.TempDir(), t.TempDir()
+	png := fixturePNG(t)
+	var first Root
+	for _, path := range []string{a, b} {
+		putFixture(t, path, "Story/1.png", png)
+		r, err := m.Add(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if path == a {
+			first = r
+		}
+		if n, f, e := m.Rescan(ctx, r.ID, nil); n != 1 || f != 0 || e != nil {
+			t.Fatal(n, f, e)
+		}
+	}
+	books, _, err := m.Browse(ctx, "", 1)
+	if err != nil || len(books) != 2 || books[0].ID == books[1].ID || books[0].SourceID != books[1].SourceID {
+		t.Fatal(books, err)
+	}
+	for _, book := range books {
+		if err = db.UpdateMangaDetails(ctx, book.ID, model.MangaInfo{Title: "Edited"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m = mustOpen(t, db, dir, true)
+	if n, f, e := m.Rescan(ctx, first.ID, nil); n != 1 || f != 0 || e != nil {
+		t.Fatal(n, f, e)
+	}
+	for _, book := range books {
+		if row, e := db.Manga(ctx, book.ID); e != nil || row.Title != "Edited" {
+			t.Fatal("unchanged book rewritten", row, e)
+		}
+	}
+	putFixture(t, a, "Story/ComicInfo.xml", []byte("<ComicInfo><Series>New</Series></ComicInfo>"))
+	if n, f, e := m.Rescan(ctx, first.ID, nil); n != 1 || f != 0 || e != nil {
+		t.Fatal(n, f, e)
+	}
+	if rows, _, e := m.Browse(ctx, "New", 1); e != nil || len(rows) != 1 || rows[0].Title != "New" {
+		t.Fatal(rows, e)
+	}
+}

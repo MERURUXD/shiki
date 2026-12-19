@@ -66,9 +66,11 @@ func restore(args []string) error {
 func serve() error {
 	addr := flag.String("listen", "127.0.0.1:4580", "HTTP listen address")
 	dataDir := flag.String("data", "data", dataDirHelp)
+	var roots []string
+	flag.Func("local-root", "allow an absolute server directory for local comics (repeatable)", func(path string) error { roots = append(roots, path); return nil })
 	flag.Parse()
 
-	srv, err := shiki.New(context.Background(), shiki.Options{DataDir: *dataDir})
+	srv, err := shiki.New(context.Background(), shiki.Options{DataDir: *dataDir, LocalRoots: roots})
 	if err != nil {
 		return err
 	}
