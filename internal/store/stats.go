@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -132,30 +133,67 @@ func readingStats(ctx context.Context, tx *sql.Tx, uid model.UserID, q StatsQuer
 		}
 		return days[d]
 	}
-	rows, err := tx.QueryContext(ctx, readingDaysQuery(scope), args...)
-	if err != nil {
-		return s, err
-	}
-	for rows.Next() {
-		var d string
-		var ms float64
-		var n, reported int
-		if err := rows.Scan(&d, &ms, &n, &reported); err != nil {
-			rows.Close()
+	var ranked []rankedEntry
+	if q.Top <= 0 {
+		rows, err := tx.QueryContext(ctx, readingDaysQuery(scope), args...)
+		if err != nil {
 			return s, err
 		}
-		bucket := day(d)
-		bucket.Duration = millisDuration(ms)
-		bucket.Reading.ReportedSessions = reported
-		s.Duration = addDurations(s.Duration, bucket.Duration)
-		s.Sessions += n
-		s.Reading.ReportedSessions += reported
+		for rows.Next() {
+			var d string
+			var ms float64
+			var n, reported int
+			if err := rows.Scan(&d, &ms, &n, &reported); err != nil {
+				rows.Close()
+				return s, err
+			}
+			bucket := day(d)
+			bucket.Duration = millisDuration(ms)
+			bucket.Reading.ReportedSessions = reported
+			s.Duration = addDurations(s.Duration, bucket.Duration)
+			s.Sessions += n
+			s.Reading.ReportedSessions += reported
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return s, err
+		}
+	} else {
+		queryArgs := append(slices.Clone(args), q.Top)
+		rows, err := tx.QueryContext(ctx, readingDaysAndRankQuery(scope, q.GroupByWork, len(queryArgs)), queryArgs...)
+		if err != nil {
+			return s, err
+		}
+		for rows.Next() {
+			var kind int
+			var d string
+			var ms float64
+			var a, b int64
+			if err := rows.Scan(&kind, &d, &ms, &a, &b); err != nil {
+				rows.Close()
+				return s, err
+			}
+			if kind == 0 {
+				bucket := day(d)
+				bucket.Duration = millisDuration(ms)
+				bucket.Reading.ReportedSessions = int(b)
+				s.Duration = addDurations(s.Duration, bucket.Duration)
+				s.Sessions += int(a)
+				s.Reading.ReportedSessions += int(b)
+			} else {
+				ranked = append(ranked, rankedEntry{
+					mangaID: model.MangaID(a),
+					workID:  model.WorkID(b),
+					ms:      ms,
+				})
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return s, err
+		}
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return s, err
-	}
-	rows, err = tx.QueryContext(ctx, `SELECT date((last_read_at + ?4) / 1000.0, 'unixepoch') AS day, count(*)
+	rows, err := tx.QueryContext(ctx, `SELECT date((last_read_at + ?4) / 1000.0, 'unixepoch') AS day, count(*)
 		FROM chapter_state WHERE user_id = ?1 AND last_read_at >= ?2 AND last_read_at < ?3`+scope+` GROUP BY day`, args...)
 	if err != nil {
 		return s, err
@@ -210,9 +248,14 @@ func readingStats(ctx context.Context, tx *sql.Tx, uid model.UserID, q StatsQuer
 	if q.Top <= 0 {
 		return s, nil
 	}
-	args[3] = q.Top
-	err = s.rankReading(ctx, tx, scope, args, q.GroupByWork)
+	err = s.hydrateRanked(ctx, tx, ranked, q.GroupByWork)
 	return s, err
+}
+
+type rankedEntry struct {
+	mangaID model.MangaID
+	workID  model.WorkID
+	ms      float64
 }
 
 // countedEvents defines ev, the period's events with the reading time
@@ -225,7 +268,7 @@ func countedEvents(scope string) string {
 }
 
 // readingDaysQuery sums the reading time and sessions of each day; ?4 is the
-// offset from UTC in milliseconds.
+// offset from UTC in milliseconds. Used when StatsQuery.Top <= 0.
 func readingDaysQuery(scope string) string {
 	return `WITH ` + countedEvents(scope) + `
 		SELECT date((read_at + ?4) / 1000.0, 'unixepoch') AS day,
@@ -233,57 +276,103 @@ func readingDaysQuery(scope string) string {
 		FROM ev WHERE imported = 0 OR duration_ms > 0 GROUP BY day`
 }
 
-// rankQuery ranks manga, or works and standalone manga, by reading time;
-// ?4 is how many to return.
-func rankQuery(scope string, groupByWork bool) string {
+// readingDaysAndRankQuery computes both daily totals and the top-N ranked
+// manga or work IDs from one materialized ev CTE; ?4 is the offset from UTC
+// in milliseconds and ?<topParam> is how many ranked entries to return.
+func readingDaysAndRankQuery(scope string, groupByWork bool, topParam int) string {
 	byManga := `SELECT c.manga_id, total(e.duration_ms) AS ms FROM ev e JOIN chapter c ON c.id = e.chapter_id
 		GROUP BY c.manga_id`
-	query := `WITH ` + countedEvents(scope) + `
-		SELECT ` + mangaColumns + `, t.ms, 0 FROM (` + byManga + `
-		HAVING ms > 0 ORDER BY ms DESC, c.manga_id LIMIT ?4) t
-		JOIN manga m ON m.id = t.manga_id ORDER BY t.ms DESC, m.id`
-	if groupByWork {
-		// Keep work IDs and standalone manga IDs in separate grouping keys.
-		// Resolve primary manga only for entries that made the ranking.
-		query = `WITH ` + countedEvents(scope) + `, ranked AS (
-			SELECT wm.work_id, CASE WHEN wm.work_id IS NULL THEN t.manga_id END AS standalone_id, total(t.ms) AS ms
-			FROM (` + byManga + `) t
-			LEFT JOIN work_member wm ON wm.user_id = ?1 AND wm.manga_id = t.manga_id
-			GROUP BY wm.work_id, standalone_id HAVING total(t.ms) > 0
-			ORDER BY ms DESC, wm.work_id, standalone_id LIMIT ?4)
-		SELECT ` + mangaColumns + `, r.ms, coalesce(r.work_id, 0)
-		FROM ranked r
-		LEFT JOIN work_member p ON p.user_id = ?1 AND p.work_id = r.work_id AND p.is_primary = 1
-		JOIN manga m ON m.id = coalesce(p.manga_id, r.standalone_id)
-		ORDER BY r.ms DESC, r.work_id, r.standalone_id`
+	days := `SELECT 0, date((read_at + ?4) / 1000.0, 'unixepoch') AS day,
+		total(duration_ms), count(*), count(*) FILTER (WHERE imported = 0)
+		FROM ev WHERE imported = 0 OR duration_ms > 0 GROUP BY day`
+	if !groupByWork {
+		return fmt.Sprintf(`WITH `+countedEvents(scope)+`, ranked AS (
+			`+byManga+` HAVING ms > 0 ORDER BY ms DESC, c.manga_id LIMIT ?%d)
+		`+days+`
+		UNION ALL
+		SELECT 1, '', ms, manga_id, 0 FROM ranked`, topParam)
 	}
-	return query
+	// Keep work IDs and standalone manga IDs in separate grouping keys.
+	// Resolve primary manga only for entries that made the ranking.
+	return fmt.Sprintf(`WITH `+countedEvents(scope)+`, ranked AS (
+		SELECT wm.work_id, CASE WHEN wm.work_id IS NULL THEN t.manga_id END AS standalone_id, total(t.ms) AS ms
+		FROM (`+byManga+`) t
+		LEFT JOIN work_member wm ON wm.user_id = ?1 AND wm.manga_id = t.manga_id
+		GROUP BY wm.work_id, standalone_id HAVING total(t.ms) > 0
+		ORDER BY ms DESC, wm.work_id, standalone_id LIMIT ?%d)
+	`+days+`
+	UNION ALL
+	SELECT 1, '', r.ms, coalesce(p.manga_id, r.standalone_id), coalesce(r.work_id, 0)
+	FROM ranked r
+	LEFT JOIN work_member p ON p.user_id = ?1 AND p.work_id = r.work_id AND p.is_primary = 1
+	WHERE coalesce(p.manga_id, r.standalone_id) IS NOT NULL`, topParam)
 }
 
-func (s *Stats) rankReading(ctx context.Context, tx *sql.Tx, scope string, args []any, groupByWork bool) error {
-	rows, err := tx.QueryContext(ctx, rankQuery(scope, groupByWork), args...)
+func (s *Stats) hydrateRanked(ctx context.Context, tx *sql.Tx, ranked []rankedEntry, groupByWork bool) error {
+	if len(ranked) == 0 {
+		return nil
+	}
+	slices.SortFunc(ranked, func(a, b rankedEntry) int {
+		return cmp.Or(
+			cmp.Compare(b.ms, a.ms),
+			cmp.Compare(a.workID, b.workID),
+			cmp.Compare(a.mangaID, b.mangaID),
+		)
+	})
+	ids := make([]model.MangaID, len(ranked))
+	for i, r := range ranked {
+		ids[i] = r.mangaID
+	}
+	list, err := json.Marshal(ids)
+	if err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT `+mangaColumns+` FROM manga m WHERE m.id IN (SELECT value FROM json_each(?))`, string(list))
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
+	byID := make(map[model.MangaID]model.Manga, len(ranked))
 	for rows.Next() {
-		var rank WorkTime
-		var ms float64
-		sc := mangaScan{m: &rank.Manga}
-		if err := rows.Scan(append(sc.dest(), &ms, &rank.Work)...); err != nil {
+		var m model.Manga
+		sc := mangaScan{m: &m}
+		if err := rows.Scan(sc.dest()...); err != nil {
 			return err
 		}
 		if err := sc.finish(); err != nil {
 			return err
 		}
-		rank.Duration = millisDuration(ms)
-		if groupByWork {
-			s.TopWorks = append(s.TopWorks, rank)
-		} else {
-			s.TopManga = append(s.TopManga, rank.MangaTime)
-		}
+		byID[m.ID] = m
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(byID) == 0 {
+		return nil
+	}
+	if groupByWork {
+		s.TopWorks = make([]WorkTime, 0, len(ranked))
+		for _, r := range ranked {
+			m, ok := byID[r.mangaID]
+			if !ok {
+				continue
+			}
+			s.TopWorks = append(s.TopWorks, WorkTime{
+				Work:      r.workID,
+				MangaTime: MangaTime{Manga: m, Duration: millisDuration(r.ms)},
+			})
+		}
+		return nil
+	}
+	s.TopManga = make([]MangaTime, 0, len(ranked))
+	for _, r := range ranked {
+		m, ok := byID[r.mangaID]
+		if !ok {
+			continue
+		}
+		s.TopManga = append(s.TopManga, MangaTime{Manga: m, Duration: millisDuration(r.ms)})
+	}
+	return nil
 }
 
 // readingPagesQuery lists the period's sessions that recorded pages, one

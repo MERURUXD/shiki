@@ -2,8 +2,11 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"math"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -230,13 +233,198 @@ func TestStatsQueriesMatchReference(t *testing.T) {
 				if got, want := all(db, readingDaysQuery(scope), args...), all(db, refDays(scope), args...); got != want {
 					t.Errorf("seed %d user %d %+v days = %s, want %s", seed, uid, q, got, want)
 				}
-				args[3] = 5
+				rankArgs := append(append([]any{}, args[:3]...), 5)
+				rankArgs = append(rankArgs, args[4:]...)
+				combinedArgs := append(append([]any{}, args...), 5)
 				for _, byWork := range []bool{false, true} {
-					if got, want := all(db, rankQuery(scope, byWork), args...), all(db, refRank(scope, byWork), args...); got != want {
-						t.Errorf("seed %d user %d %+v by work %v: top = %s, want %s", seed, uid, q, byWork, got, want)
+					wantDays := all(db, refDays(scope), args...)
+					wantRank := all(db, refRank(scope, byWork), rankArgs...)
+					rows, err := db.r.QueryContext(ctx, readingDaysAndRankQuery(scope, byWork, len(combinedArgs)), combinedArgs...)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var gotDayRows []string
+					var ranked []rankedEntry
+					for rows.Next() {
+						var kind int
+						var d string
+						var ms float64
+						var a, b int64
+						if err := rows.Scan(&kind, &d, &ms, &a, &b); err != nil {
+							rows.Close()
+							t.Fatal(err)
+						}
+						if kind == 0 {
+							gotDayRows = append(gotDayRows, fmt.Sprint(d, ms, a, b))
+						} else {
+							ranked = append(ranked, rankedEntry{mangaID: model.MangaID(a), workID: model.WorkID(b), ms: ms})
+						}
+					}
+					rows.Close()
+					if err := rows.Err(); err != nil {
+						t.Fatal(err)
+					}
+					if gotDays := strings.Join(gotDayRows, "\n"); gotDays != wantDays {
+						t.Errorf("seed %d user %d %+v by work %v: combined days = %s, want %s", seed, uid, q, byWork, gotDays, wantDays)
+					}
+					var gotStats Stats
+					if err := db.readTx(ctx, func(tx *sql.Tx) error {
+						return gotStats.hydrateRanked(ctx, tx, ranked, byWork)
+					}); err != nil {
+						t.Fatal(err)
+					}
+					var wantTop []WorkTime
+					refRows, err := db.r.QueryContext(ctx, refRank(scope, byWork), rankArgs...)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for refRows.Next() {
+						var wt WorkTime
+						var ms float64
+						sc := mangaScan{m: &wt.Manga}
+						if err := refRows.Scan(append(sc.dest(), &ms, &wt.Work)...); err != nil {
+							refRows.Close()
+							t.Fatal(err)
+						}
+						if err := sc.finish(); err != nil {
+							refRows.Close()
+							t.Fatal(err)
+						}
+						wt.Duration = millisDuration(ms)
+						wantTop = append(wantTop, wt)
+					}
+					refRows.Close()
+					if err := refRows.Err(); err != nil {
+						t.Fatal(err)
+					}
+					if byWork {
+						if fmt.Sprint(gotStats.TopWorks) != fmt.Sprint(wantTop) {
+							t.Errorf("seed %d user %d %+v by work true: top = %+v, want %+v (raw ref: %s)", seed, uid, q, gotStats.TopWorks, wantTop, wantRank)
+						}
+					} else {
+						var wantManga []MangaTime
+						for _, wt := range wantTop {
+							wantManga = append(wantManga, wt.MangaTime)
+						}
+						if fmt.Sprint(gotStats.TopManga) != fmt.Sprint(wantManga) {
+							t.Errorf("seed %d user %d %+v by work false: top = %+v, want %+v (raw ref: %s)", seed, uid, q, gotStats.TopManga, wantManga, wantRank)
+						}
 					}
 				}
 			}
 		}
 	}
+}
+
+func BenchmarkReadingStats(b *testing.B) {
+	ctx := context.Background()
+	setup := func(b *testing.B, mangaCount, chaptersPerManga, readPerManga int, withWorks bool) (*DB, model.UserID) {
+		b.Helper()
+		db, err := Open(ctx, filepath.Join(b.TempDir(), "shiki.db"))
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Cleanup(func() { _ = db.Close() })
+		u, err := db.CreateUser(ctx, "alice", model.RoleUser, "")
+		if err != nil {
+			b.Fatal(err)
+		}
+		if mangaCount == 0 {
+			return db, u.ID
+		}
+		src, err := db.UpsertSource(ctx, model.Source{Key: "bench-src", Kind: "plugin", Name: "Bench"})
+		if err != nil {
+			b.Fatal(err)
+		}
+		base := time.UnixMilli(1_700_000_000_000).UTC()
+		mangaIDs := make([]model.MangaID, 0, mangaCount)
+		for i := range mangaCount {
+			mURL := "/comic/" + strconv.Itoa(i)
+			chs := make([]ImportChapter, chaptersPerManga)
+			for j := range chaptersPerManga {
+				ch := ImportChapter{
+					Info: model.ChapterInfo{
+						URL:         mURL + "/" + strconv.Itoa(j),
+						Name:        strconv.Itoa(j),
+						Number:      float64(j),
+						SourceOrder: chaptersPerManga - 1 - j,
+					},
+				}
+				if j < readPerManga {
+					ch.Read = true
+					ch.LastReadAt = base.Add(time.Duration(i*readPerManga+j) * time.Minute)
+					ch.ReadDuration = time.Duration(1+j%5) * time.Minute
+				}
+				chs[j] = ch
+			}
+			mid, err := db.ImportManga(ctx, u.ID, src, ImportManga{
+				Info:      model.MangaInfo{URL: mURL, Title: "M" + strconv.Itoa(i)},
+				InLibrary: true,
+				Chapters:  chs,
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			mangaIDs = append(mangaIDs, mid)
+		}
+		if withWorks {
+			for i := 0; i+1 < len(mangaIDs); i += 4 {
+				if _, _, err := db.SaveWork(ctx, u.ID, 0, 0, mangaIDs[i], []model.MangaID{mangaIDs[i], mangaIDs[i+1]}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+		return db, u.ID
+	}
+
+	b.Run("empty", func(b *testing.B) {
+		db, uid := setup(b, 0, 0, 0, false)
+		b.ResetTimer()
+		for range b.N {
+			if _, err := db.Stats(ctx, uid, StatsQuery{Top: 10}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("typical", func(b *testing.B) {
+		db, uid := setup(b, 50, 20, 10, true)
+		for _, tc := range []struct {
+			name string
+			q    StatsQuery
+		}{
+			{"top10", StatsQuery{Top: 10}},
+			{"top10-work", StatsQuery{Top: 10, GroupByWork: true}},
+			{"top0", StatsQuery{Top: 0}},
+		} {
+			b.Run(tc.name, func(b *testing.B) {
+				b.ResetTimer()
+				for range b.N {
+					if _, err := db.Stats(ctx, uid, tc.q); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	})
+
+	b.Run("stress", func(b *testing.B) {
+		db, uid := setup(b, 500, 100, 50, true)
+		for _, tc := range []struct {
+			name string
+			q    StatsQuery
+		}{
+			{"top10", StatsQuery{Top: 10}},
+			{"top10-work", StatsQuery{Top: 10, GroupByWork: true}},
+		} {
+			b.Run(tc.name, func(b *testing.B) {
+				b.ResetTimer()
+				for range b.N {
+					if _, err := db.Stats(ctx, uid, tc.q); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	})
 }
