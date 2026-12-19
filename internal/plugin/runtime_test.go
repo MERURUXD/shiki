@@ -267,6 +267,256 @@ func TestGuestFailures(t *testing.T) {
 	}
 }
 
+// TestPanicAndMalformedReplyDestroyInstance checks that a guest panic or a
+// malformed JSON reply destroys the WASI instance instead of returning it to
+// the idle pool, while ordinary business errors keep reusing the healthy
+// instance and all error/timeout/cancel paths keep live/idle counts clean.
+func TestPanicAndMalformedReplyDestroyInstance(t *testing.T) {
+	t.Run("panic after mutating package state", func(t *testing.T) {
+		rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), MaxInstances: 1})
+		p := load(t, rt, nil)
+		ctx := context.Background()
+
+		var pe *plugin.Error
+		if _, err := p.Search(ctx, "fiction", nil, plugin.SearchQuery{Query: "panic-state:"}); !errors.As(err, &pe) || pe.Code != "panic" {
+			t.Fatalf("panic-state = %v, want panic error", err)
+		}
+		if live, idle := plugin.PoolCounts(p); live != 0 || idle != 0 {
+			t.Fatalf("after panic-state: live=%d idle=%d, want 0/0", live, idle)
+		}
+		page, err := p.Search(ctx, "fiction", nil, plugin.SearchQuery{Query: "state:"})
+		if err != nil {
+			t.Fatalf("state after panic-state: %v", err)
+		}
+		if got := page.Manga[0].Title; got != "poisoned=false calls=1" {
+			t.Fatalf("state after panic-state = %q, want %q", got, "poisoned=false calls=1")
+		}
+		if live, idle := plugin.PoolCounts(p); live != 1 || idle != 1 {
+			t.Fatalf("after clean state call: live=%d idle=%d, want 1/1", live, idle)
+		}
+	})
+
+	t.Run("panic while holding mutex", func(t *testing.T) {
+		rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), MaxInstances: 1, CallTimeout: 500 * time.Millisecond})
+		p := load(t, rt, nil)
+		ctx := context.Background()
+
+		var pe *plugin.Error
+		if _, err := p.Search(ctx, "fiction", nil, plugin.SearchQuery{Query: "panic-lock:"}); !errors.As(err, &pe) || pe.Code != "panic" {
+			t.Fatalf("panic-lock = %v, want panic error", err)
+		}
+		if live, idle := plugin.PoolCounts(p); live != 0 || idle != 0 {
+			t.Fatalf("after panic-lock: live=%d idle=%d, want 0/0", live, idle)
+		}
+		page, err := p.Search(ctx, "fiction", nil, plugin.SearchQuery{Query: "lock:"})
+		if err != nil {
+			t.Fatalf("lock after panic-lock: %v", err)
+		}
+		if got := page.Manga[0].Title; got != "unlocked" {
+			t.Fatalf("lock after panic-lock = %q, want %q", got, "unlocked")
+		}
+		if live, idle := plugin.PoolCounts(p); live != 1 || idle != 1 {
+			t.Fatalf("after clean lock call: live=%d idle=%d, want 1/1", live, idle)
+		}
+	})
+
+	t.Run("malformed JSON reply", func(t *testing.T) {
+		wasm := buildMalformedReplyPlugin(t)
+		rt := newRuntime(t, plugin.Config{MaxInstances: 1})
+		p, err := rt.Load(context.Background(), wasm)
+		if err != nil {
+			t.Fatalf("load malformed-reply plugin: %v", err)
+		}
+		ctx := context.Background()
+
+		// Malformed JSON envelope.
+		if _, err := p.Search(ctx, "badjson", nil, plugin.SearchQuery{Query: "bad-envelope"}); err == nil {
+			t.Fatal("bad-envelope returned nil error")
+		}
+		if live, idle := plugin.PoolCounts(p); live != 0 || idle != 0 {
+			t.Fatalf("after bad-envelope: live=%d idle=%d, want 0/0", live, idle)
+		}
+
+		// Valid JSON envelope but unmarshalable result shape.
+		if _, err := p.Search(ctx, "badjson", nil, plugin.SearchQuery{Query: "bad-result"}); err == nil {
+			t.Fatal("bad-result returned nil error")
+		}
+		if live, idle := plugin.PoolCounts(p); live != 0 || idle != 0 {
+			t.Fatalf("after bad-result: live=%d idle=%d, want 0/0", live, idle)
+		}
+
+		// Subsequent valid call runs on a fresh instance and leaves it healthy.
+		page, err := p.Search(ctx, "badjson", nil, plugin.SearchQuery{Query: "ok"})
+		if err != nil {
+			t.Fatalf("ok after malformed reply: %v", err)
+		}
+		if got := page.Manga[0].Title; got != "calls=1" {
+			t.Fatalf("ok after malformed reply = %q, want %q (fresh instance)", got, "calls=1")
+		}
+		if live, idle := plugin.PoolCounts(p); live != 1 || idle != 1 {
+			t.Fatalf("after ok call: live=%d idle=%d, want 1/1", live, idle)
+		}
+	})
+
+	t.Run("business errors reuse healthy instance", func(t *testing.T) {
+		rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), MaxInstances: 1})
+		p := load(t, rt, nil)
+		ctx := context.Background()
+
+		// Warm up the instance and record calls=1.
+		page, err := p.Search(ctx, "fiction", nil, plugin.SearchQuery{Query: "state:"})
+		if err != nil || page.Manga[0].Title != "poisoned=false calls=1" {
+			t.Fatalf("initial state = %+v, %v", page, err)
+		}
+
+		// "failed" business error keeps the instance alive and idle.
+		var pe *plugin.Error
+		if _, err := p.Search(ctx, "fiction", nil, plugin.SearchQuery{Query: "fail:"}); !errors.As(err, &pe) || pe.Code != "failed" {
+			t.Fatalf("fail = %v, want failed error", err)
+		}
+		if live, idle := plugin.PoolCounts(p); live != 1 || idle != 1 {
+			t.Fatalf("after failed error: live=%d idle=%d, want 1/1", live, idle)
+		}
+
+		// "unsupported" business error keeps the instance alive and idle.
+		if _, err := p.Latest(ctx, "fiction", nil, 1); !errors.Is(err, plugin.ErrUnsupported) {
+			t.Fatalf("latest = %v, want ErrUnsupported", err)
+		}
+		if live, idle := plugin.PoolCounts(p); live != 1 || idle != 1 {
+			t.Fatalf("after unsupported error: live=%d idle=%d, want 1/1", live, idle)
+		}
+
+		// Next state call proves the exact same instance was reused (calls=2).
+		page, err = p.Search(ctx, "fiction", nil, plugin.SearchQuery{Query: "state:"})
+		if err != nil || page.Manga[0].Title != "poisoned=false calls=2" {
+			t.Fatalf("state after business errors = %+v, %v; want calls=2 on reused instance", page, err)
+		}
+	})
+
+	t.Run("instance counts clean across crash, timeout, and cancel", func(t *testing.T) {
+		rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), MaxInstances: 1, CallTimeout: 150 * time.Millisecond})
+		p := load(t, rt, nil)
+		ctx := context.Background()
+
+		// Guest crash (os.Exit).
+		if _, err := p.Search(ctx, "fiction", nil, plugin.SearchQuery{Query: "exit:"}); err == nil {
+			t.Fatal("exit returned nil error")
+		}
+		if live, idle := plugin.PoolCounts(p); live != 0 || idle != 0 {
+			t.Fatalf("after exit: live=%d idle=%d, want 0/0", live, idle)
+		}
+
+		// Call timeout (spin).
+		if _, err := p.Search(ctx, "fiction", nil, plugin.SearchQuery{Query: "spin:"}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("spin = %v, want DeadlineExceeded", err)
+		}
+		if live, idle := plugin.PoolCounts(p); live != 0 || idle != 0 {
+			t.Fatalf("after spin timeout: live=%d idle=%d, want 0/0", live, idle)
+		}
+
+		// Caller cancellation (sleep).
+		cctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		_, err := p.Search(cctx, "fiction", nil, plugin.SearchQuery{Query: "sleep:"})
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("cancelled sleep = %v, want DeadlineExceeded", err)
+		}
+		if live, idle := plugin.PoolCounts(p); live != 0 || idle != 0 {
+			t.Fatalf("after caller cancel: live=%d idle=%d, want 0/0", live, idle)
+		}
+
+		// Plugin remains usable and closes cleanly with 0 live / 0 idle.
+		if _, err := p.Popular(ctx, "fiction", nil, 1); err != nil {
+			t.Fatalf("popular after failures: %v", err)
+		}
+		if live, idle := plugin.PoolCounts(p); live != 1 || idle != 1 {
+			t.Fatalf("after recovery: live=%d idle=%d, want 1/1", live, idle)
+		}
+		p.Close()
+		if live, idle := plugin.PoolCounts(p); live != 0 || idle != 0 {
+			t.Fatalf("after Close: live=%d idle=%d, want 0/0", live, idle)
+		}
+	})
+}
+
+// buildMalformedReplyPlugin builds a minimal fictional WASI plugin that speaks
+// the Shiki ABI directly so tests can return malformed JSON replies without
+// modifying the sdk package.
+func buildMalformedReplyPlugin(t *testing.T) []byte {
+	t.Helper()
+	dir := t.TempDir()
+	const goMod = "module shiki.test/badjson\n\ngo 1.24\n"
+	const mainGo = `package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"unsafe"
+)
+
+var (
+	pinned = map[uint32][]byte{}
+	calls  int
+)
+
+//go:wasmexport shiki_abi
+func shikiABI() uint32 { return 1 }
+
+//go:wasmexport shiki_alloc
+func shikiAlloc(size uint32) uint32 { return pin(make([]byte, max(size, 1))) }
+
+//go:wasmexport shiki_free
+func shikiFree(p uint32) { delete(pinned, p) }
+
+//go:wasmexport shiki_call
+func shikiCall(p, n uint32) uint64 {
+	b := pinned[p]
+	if uint32(len(b)) < n {
+		b = nil
+	} else {
+		b = b[:n]
+	}
+	var req struct {
+		Method string ` + "`json:\"method\"`" + `
+		Search *struct {
+			Query string ` + "`json:\"query\"`" + `
+		} ` + "`json:\"search\"`" + `
+	}
+	_ = json.Unmarshal(b, &req)
+	var out []byte
+	switch {
+	case req.Method == "manifest":
+		out = []byte(` + "`{\"result\":{\"abi\":1,\"id\":\"badjson\",\"version\":\"1.0.0\",\"sources\":[{\"key\":\"badjson\",\"name\":\"畸形测试\",\"lang\":\"zh\"}]}}`" + `)
+	case req.Search != nil && req.Search.Query == "bad-envelope":
+		calls++
+		out = []byte("{not-json")
+	case req.Search != nil && req.Search.Query == "bad-result":
+		calls++
+		out = []byte(` + "`{\"result\":123}`" + `)
+	default:
+		calls++
+		out = []byte(fmt.Sprintf(` + "`{\"result\":{\"manga\":[{\"url\":\"/ok\",\"title\":\"calls=%d\"}]}}`" + `, calls))
+	}
+	return uint64(pin(out))<<32 | uint64(len(out))
+}
+
+func pin(b []byte) uint32 {
+	p := uint32(uintptr(unsafe.Pointer(unsafe.SliceData(b))))
+	pinned[p] = b
+	return p
+}
+
+func main() {}
+`
+	if err := os.WriteFile(dir+"/go.mod", []byte(goMod), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir+"/main.go", []byte(mainGo), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return plugintest.Build(t, dir, nil)
+}
+
 // TestCompileTimeout: compiling stops at the deadline. No compilation
 // cache, so the module really compiles.
 // TestCompileTimeout holds a compile past its deadline, as a module wazero
