@@ -60,6 +60,7 @@ func (s *server) patchUserSettings(w http.ResponseWriter, r *http.Request) error
 		}
 		set(&c.UpdateSkipCompleted, p.UpdateSkipCompleted)
 		set(&c.UpdateSkipUnread, p.UpdateSkipUnread)
+		set(&c.SmartUpdates, p.SmartUpdates)
 		set(&c.UpdateSkipUnstarted, p.UpdateSkipUnstarted)
 		set(&c.AutoDownload, p.AutoDownload)
 		set(&c.DownloadDefaultCategory, (*model.Inclusion)(p.DownloadDefaultCategory))
@@ -101,6 +102,7 @@ func toAPIUserSettings(u settings.User) api.UserSettings {
 		UpdateDefaultCategory: string(u.UpdateDefaultCategory),
 		UpdateSkipCompleted:   u.UpdateSkipCompleted,
 		UpdateSkipUnread:      u.UpdateSkipUnread,
+		SmartUpdates:          u.SmartUpdates,
 		UpdateSkipUnstarted:   u.UpdateSkipUnstarted,
 
 		AutoDownload:            u.AutoDownload,

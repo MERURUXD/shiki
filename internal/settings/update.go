@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/store"
@@ -97,7 +98,7 @@ func (s *Service) ScheduledUpdateTargets(ctx context.Context) ([]model.MangaID, 
 	seen := map[model.MangaID]bool{}
 	var out []model.MangaID
 	for _, uid := range users {
-		ids, _, err := s.LibraryUpdateTargets(ctx, uid, nil)
+		ids, err := s.scheduledFor(ctx, uid, time.Now())
 		if err != nil {
 			return nil, err
 		}
@@ -109,4 +110,116 @@ func (s *Service) ScheduledUpdateTargets(ctx context.Context) ([]model.MangaID, 
 		}
 	}
 	return out, nil
+}
+
+// A missing prediction never suppresses an ordinary check. Probe at least
+// every three days even for a long cadence. Once the window passes, increase
+// the delay between probes by a day at a time, up to the same bound.
+func checkAfter(p store.Prediction, last, at time.Time) time.Time {
+	if last.IsZero() || last.After(at) {
+		return time.Time{}
+	}
+	const day = 24 * time.Hour
+	if !p.OverdueSince.IsZero() && !last.Before(p.OverdueSince) {
+		days := min(3, 1+int(last.Sub(p.OverdueSince)/day))
+		return last.Add(time.Duration(days) * day)
+	}
+	if at.Before(p.Start) {
+		probe := last.Add(3 * day)
+		if p.Start.Before(probe) {
+			return p.Start
+		}
+		return probe
+	}
+	return time.Time{}
+}
+
+// Keep scheduler selection and the displayed next check on the same rules.
+func (s *Service) scheduledFor(ctx context.Context, uid model.UserID, at time.Time) ([]model.MangaID, error) {
+	ids, due, err := s.eligibleChecks(ctx, uid, nil, at)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(ids, func(id model.MangaID) bool { return due[id].After(at) }), nil
+}
+
+func (s *Service) eligibleChecks(ctx context.Context, uid model.UserID, forecasts []store.Forecast, at time.Time) ([]model.MangaID, map[model.MangaID]time.Time, error) {
+	u, err := s.User(ctx, uid)
+	if err != nil {
+		return nil, nil, err
+	}
+	cats, err := s.db.Categories(ctx, uid)
+	if err != nil {
+		return nil, nil, err
+	}
+	items, err := s.db.LibraryItems(ctx, uid)
+	if err != nil {
+		return nil, nil, err
+	}
+	ids, _ := u.UpdateTargets(items, cats, nil)
+	if !u.SmartUpdates || len(ids) == 0 {
+		return ids, nil, nil
+	}
+	if forecasts == nil {
+		forecasts, err = s.db.Forecasts(ctx, uid, 0, 0, at)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	last := make(map[model.MangaID]time.Time, len(items))
+	for _, it := range items {
+		last[it.MangaID] = it.Manga.FetchedAt
+	}
+	due := make(map[model.MangaID]time.Time)
+	for _, f := range forecasts {
+		for _, p := range f.Predictions {
+			due[p.Manga] = checkAfter(p, last[p.Manga], at)
+		}
+	}
+	return ids, due, nil
+}
+
+// ForecastChecks returns the next eligible scheduler tick for this account.
+// Another account or a manual refresh can check the shared source earlier.
+func (s *Service) ForecastChecks(ctx context.Context, uid model.UserID, forecasts []store.Forecast, at time.Time) (map[model.MangaID]time.Time, error) {
+	period := s.Server().LibraryUpdateInterval()
+	if period <= 0 || len(forecasts) == 0 {
+		return nil, nil
+	}
+	run, ok, err := s.db.TaskRun(ctx, "library.update")
+	if err != nil {
+		return nil, err
+	}
+	tick := at
+	if ok && run.Add(period).After(at) {
+		tick = run.Add(period)
+	}
+	ids, due, err := s.eligibleChecks(ctx, uid, forecasts, at)
+	if err != nil {
+		return nil, err
+	}
+	// A library tick cannot refresh local or uninstalled sources.
+	sources, err := s.db.Sources(ctx)
+	if err != nil {
+		return nil, err
+	}
+	installed := make(map[model.SourceID]bool, len(sources))
+	for _, src := range sources {
+		installed[src.ID] = src.PluginID != ""
+	}
+	next := make(map[model.MangaID]time.Time, len(ids))
+	for _, id := range ids {
+		next[id] = tick
+		if due[id].After(tick) {
+			next[id] = tick.Add(((due[id].Sub(tick)-1)/period + 1) * period)
+		}
+	}
+	for _, f := range forecasts {
+		for _, p := range f.Predictions {
+			if !installed[p.Source] {
+				delete(next, p.Manga)
+			}
+		}
+	}
+	return next, nil
 }

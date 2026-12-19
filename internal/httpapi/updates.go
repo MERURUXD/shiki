@@ -19,6 +19,7 @@ func (s *server) updateRoutes(user route) {
 	user("POST /api/v1/library/update", s.updateLibrary)
 	user("GET /api/v1/library/update", s.libraryUpdateStatus)
 	user("GET /api/v1/updates", s.updates)
+	user("GET /api/v1/updates/forecasts", s.updateForecasts)
 	user("POST /api/v1/manga/{id}/migrate", s.migrate)
 }
 
