@@ -132,14 +132,6 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 	if err := ctx.Err(); err != nil {
 		return done, failed, err
 	}
-	// Absence only implies deletion after a complete, successful listing.
-	if failed == 0 {
-		for url := range next.Books {
-			if !seen[url] {
-				delete(next.Books, url)
-			}
-		}
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.roots[id] != old {
@@ -149,7 +141,21 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 	if err != nil {
 		return done, failed, err
 	}
-	current.Close()
+	defer current.Close()
+	// Only a complete scan of the still-authorized root confirms absence.
+	// Keep the previous index on write failure so a later scan can retry.
+	if failed == 0 {
+		missing := make(map[string]model.MangaID)
+		for url, book := range next.Books {
+			if !seen[url] {
+				missing[url] = book.ID
+				delete(next.Books, url)
+			}
+		}
+		if err := m.db.MarkLocalBooksMissing(ctx, missing); err != nil {
+			return done, failed, err
+		}
+	}
 	if maps.EqualFunc(old.Books, next.Books, func(a, b indexedBook) bool { return a.ID == b.ID && a.Stamp == b.Stamp }) {
 		return done, failed, nil
 	}

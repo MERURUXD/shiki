@@ -409,6 +409,11 @@ func (s *server) patchChapters(w http.ResponseWriter, r *http.Request) error {
 		p.ReadAt = *req.ReadAt
 	}
 	uid, chapters := currentUser(r).ID, typed[model.ChapterID](req.ChapterIDs)
+	for _, cid := range chapters {
+		if err := s.checkLocalState(r, 0, cid); err != nil {
+			return err
+		}
+	}
 	counts, err := s.DB.PatchChapterStatesAndCount(r.Context(), uid, chapters, p)
 	if err != nil {
 		return err
@@ -494,10 +499,14 @@ func (s *server) history(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	out := api.HistoryPage{Entries: make([]api.HistoryEntry, len(entries))}
-	for i, e := range entries {
-		out.Entries[i] = api.HistoryEntry{Manga: toAPIManga(e.Manga), Chapter: toAPIChapter(e.Chapter, e.State)}
-		out.Entries[i].Chapter.Meta = e.Meta
+	out := api.HistoryPage{Entries: make([]api.HistoryEntry, 0, len(entries))}
+	for _, e := range entries {
+		if s.hiddenSource(r, e.Manga.SourceID) {
+			continue
+		}
+		entry := api.HistoryEntry{Manga: toAPIManga(e.Manga), Chapter: toAPIChapter(e.Chapter, e.State)}
+		entry.Chapter.Meta = e.Meta
+		out.Entries = append(out.Entries, entry)
 	}
 	out.Next = cursor(next.ReadAt, int64(next.Chapter))
 	return writeJSON(w, http.StatusOK, out)
@@ -596,7 +605,18 @@ func (s *server) setMeta(w http.ResponseWriter, r *http.Request) error {
 	}
 	m := make(map[model.MetaKey]string, len(req.Entries))
 	for _, e := range req.Entries {
-		m[fromAPIMetaKey(e.MetaKey)] = e.Value
+		key := fromAPIMetaKey(e.MetaKey)
+		switch key.Scope {
+		case model.MetaChapter:
+			if err := s.checkLocalState(r, 0, model.ChapterID(key.TargetID)); err != nil {
+				return err
+			}
+		case model.MetaManga:
+			if err := s.checkLocalState(r, model.MangaID(key.TargetID), 0); err != nil {
+				return err
+			}
+		}
+		m[key] = e.Value
 	}
 	uid := currentUser(r).ID
 	if err := s.DB.SetMeta(r.Context(), uid, m); err != nil {

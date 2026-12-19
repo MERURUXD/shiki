@@ -24,7 +24,7 @@ func (u User) UpdateTargets(items []store.LibraryItem, cats []model.Category, ca
 			continue
 		}
 		read := it.ChapterCount - it.UnreadCount
-		if u.UpdateSkipCompleted && it.Manga.Status == model.StatusCompleted ||
+		if it.Local || u.UpdateSkipCompleted && it.Manga.Status == model.StatusCompleted ||
 			u.UpdateSkipUnread && it.UnreadCount > 0 ||
 			u.UpdateSkipUnstarted && it.ChapterCount > 0 && read == 0 {
 			skipped++

@@ -170,9 +170,12 @@ func (s *server) updates(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	out := api.UpdatesPage{Entries: make([]api.UpdateEntry, len(entries)), Next: cursor(next.FetchedAt, int64(next.Chapter))}
-	for i, e := range entries {
-		out.Entries[i] = api.UpdateEntry{Manga: toAPIManga(e.Manga), Chapter: toAPIChapter(e.Chapter, e.State)}
+	out := api.UpdatesPage{Entries: make([]api.UpdateEntry, 0, len(entries)), Next: cursor(next.FetchedAt, int64(next.Chapter))}
+	for _, e := range entries {
+		if s.hiddenSource(r, e.Manga.SourceID) {
+			continue
+		}
+		out.Entries = append(out.Entries, api.UpdateEntry{Manga: toAPIManga(e.Manga), Chapter: toAPIChapter(e.Chapter, e.State)})
 	}
 	return writeJSON(w, http.StatusOK, out)
 }

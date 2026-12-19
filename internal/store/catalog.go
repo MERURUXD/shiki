@@ -573,3 +573,21 @@ func chapterManga(ctx context.Context, q querier, chapters []model.ChapterID) (m
 	}
 	return out, rows.Err()
 }
+
+// MarkLocalBooksMissing records confirmed absences from a complete local scan.
+// Check both opaque URL and database identity at write time. Online sources
+// still reject an empty response and existing missing dates remain unchanged.
+func (db *DB) MarkLocalBooksMissing(ctx context.Context, books map[string]model.MangaID) error {
+	if len(books) == 0 {
+		return nil
+	}
+	data, err := json.Marshal(books)
+	if err != nil {
+		return err
+	}
+	_, err = db.w.ExecContext(ctx, `UPDATE chapter SET missing_since = ?
+ WHERE missing_since IS NULL AND manga_id IN (
+ SELECT m.id FROM json_each(?) b JOIN manga m ON m.id=b.value AND m.url=b.key
+ JOIN source s ON s.id=m.source_id WHERE s.key=? AND s.kind=? AND s.plugin_id IS NULL)`, now(), string(data), model.LocalSourceKey, model.SourceForeign)
+	return err
+}

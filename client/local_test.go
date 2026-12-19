@@ -2,6 +2,7 @@ package client_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"image"
 	"image/png"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MERURUXD/shiki"
 	"github.com/MERURUXD/shiki/api"
@@ -102,6 +104,16 @@ func TestLocalComicsOverAPI(t *testing.T) {
 			}
 			cover.Body.Close()
 			if other != nil {
+				now := time.Now()
+				if _, err := other.PatchChapters(ctx, api.PatchChapters{ChapterIDs: []int64{ch}, ReadAt: &now}); !client.IsCode(err, api.CodeNotFound) {
+					t.Errorf("other state %v", err)
+				}
+				if _, err := other.RecordReading(ctx, api.ReadingSession{ChapterID: ch, StartedAt: now}); !client.IsCode(err, api.CodeNotFound) {
+					t.Errorf("other reading %v", err)
+				}
+				if history := must[api.HistoryPage](t)(other.History(ctx, "", 10)); len(history.Entries) > 0 {
+					t.Error("local history visible")
+				}
 				if got, err := other.MangaSummaries(ctx, mid); err != nil || len(got) != 0 {
 					t.Fatalf("other summaries %v %v", got, err)
 				}
@@ -129,6 +141,15 @@ func TestLocalComicsOverAPI(t *testing.T) {
 				if _, err := other.Open(ctx, pages[0].URL, ""); !client.IsCode(err, api.CodeNotFound) {
 					t.Fatalf("other image: %v", err)
 				}
+			}
+			if err := c.AddToLibrary(ctx, mid); err != nil {
+				t.Fatal(err)
+			}
+			must[api.UserSettings](t)(c.UpdateSettings(ctx, api.UserSettingsPatch{UpdateSkipUnread: new(false), UpdateSkipUnstarted: new(false)}))
+			job := waitJob(t, c, must[api.Job](t)(c.UpdateLibrary(ctx, api.LibraryUpdateRequest{})))
+			var result api.LibraryUpdateResult
+			if job.State != api.JobSucceeded || json.Unmarshal(job.Result, &result) != nil || result.Skipped != 1 || result.Unavailable != 0 || must[api.LibraryUpdateStatus](t)(c.LibraryUpdateStatus(ctx)).LastUpdatedAt == nil {
+				t.Errorf("bulk update %v %s", job.State, job.Result)
 			}
 			resp, err := c.Open(ctx, pages[0].URL, "")
 			if err != nil {

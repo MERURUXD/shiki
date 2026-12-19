@@ -9,9 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
-	"strings"
 	"sync"
 
 	"github.com/MERURUXD/shiki/internal/fsutil"
@@ -19,7 +17,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/store"
 )
 
-const SourceKey = "shiki:local"
+const SourceKey = model.LocalSourceKey
 
 type Root struct {
 	ID      string `json:"id"`
@@ -142,9 +140,7 @@ func (m *Manager) openRoot(p string) (*os.Root, string, error) {
 	if !filepath.IsAbs(p) || filepath.Clean(p) != p {
 		return nil, "", errRoot
 	}
-	// macOS exposes its system temporary directories through these aliases.
-	resolved, err := filepath.EvalSymlinks(p)
-	if err != nil || resolved != p && !(runtime.GOOS == "darwin" && (strings.HasPrefix(p, "/var/") || strings.HasPrefix(p, "/tmp/")) && resolved == "/private"+p) {
+	if !directDirectory(p) {
 		return nil, "", errRoot
 	}
 	info, err := os.Lstat(p)

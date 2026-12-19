@@ -381,3 +381,104 @@ func TestManagerIncrementalAcrossRoots(t *testing.T) {
 		t.Fatal(rows, e)
 	}
 }
+
+func TestManagerConfirmedRemoval(t *testing.T) {
+	for _, removed := range []string{"Story", "Story/1"} {
+		t.Run(removed, func(t *testing.T) {
+			ctx := t.Context()
+			db, dir := managerDB(t)
+			user, err := db.EnsureLocalUser(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := t.TempDir()
+			putFixture(t, path, "Story/1/1.png", fixturePNG(t))
+			m := mustOpen(t, db, dir, true)
+			root, err := m.Add(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			scan := func(want int) {
+				t.Helper()
+				if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != want || f != 0 {
+					t.Fatal(n, f, e)
+				}
+			}
+			scan(1)
+			rows, _, err := m.Browse(ctx, "", 1)
+			if err != nil || len(rows) != 1 {
+				t.Fatal(rows, err)
+			}
+			mid := rows[0].ID
+			if err = db.AddToLibrary(ctx, user.ID, mid); err != nil {
+				t.Fatal(err)
+			}
+			chapters, err := db.Chapters(ctx, mid)
+			if err != nil || len(chapters) != 1 {
+				t.Fatal(chapters, err)
+			}
+			cid := chapters[0].ID
+			mark := true
+			if err = db.PatchChapterStates(ctx, user.ID, []model.ChapterID{cid}, store.StatePatch{Read: &mark, Bookmarked: &mark}); err != nil {
+				t.Fatal(err)
+			}
+			check := func(missing bool) {
+				t.Helper()
+				c, e := db.Chapter(ctx, cid)
+				if e != nil || c.MangaID != mid || c.MissingSince.IsZero() == missing {
+					t.Fatalf("want missing=%v, chapter=%+v err=%v", missing, c, e)
+				}
+				v, e := db.MangaView(ctx, user.ID, mid)
+				if e != nil || !v.InLibrary || !v.States[cid].Read || !v.States[cid].Bookmarked {
+					t.Fatalf("lost library or state: %+v %v", v, e)
+				}
+			}
+			target := filepath.Join(path, removed)
+			saved := filepath.Join(t.TempDir(), "saved")
+			if err = os.Rename(target, saved); err != nil {
+				t.Fatal(err)
+			}
+			offline := filepath.Join(t.TempDir(), "offline")
+			if err = os.Rename(path, offline); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err = m.Rescan(ctx, root.ID, nil); !errors.Is(err, errRoot) {
+				t.Fatal(err)
+			}
+			check(false)
+			if err = os.Rename(offline, path); err != nil {
+				t.Fatal(err)
+			}
+			putFixture(t, path, "bad.cbz", []byte("broken"))
+			if _, f, e := m.Rescan(ctx, root.ID, nil); e != nil || f == 0 {
+				t.Fatal(f, e)
+			}
+			check(false)
+			if err = os.Remove(filepath.Join(path, "bad.cbz")); err != nil {
+				t.Fatal(err)
+			}
+			scan(0)
+			check(true)
+			if err = os.Rename(saved, target); err != nil {
+				t.Fatal(err)
+			}
+			scan(1)
+			check(false)
+			if _, err = m.PageImage(ctx, cid, 0); err != nil {
+				t.Fatal(err)
+			}
+			if err = os.Rename(target, saved); err != nil {
+				t.Fatal(err)
+			}
+			_, _, err = m.Rescan(ctx, root.ID, func(int, int) {
+				if e := m.Remove(root.ID); e != nil {
+					t.Fatal(e)
+				}
+			})
+			if !errors.Is(err, errRoot) {
+				t.Fatal(err)
+			}
+			check(false)
+		})
+	}
+}

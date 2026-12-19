@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
 	"github.com/MERURUXD/shiki/api"
@@ -71,6 +72,14 @@ func (s *server) localSource(id model.SourceID) bool {
 }
 
 func (s *server) localMedia(r *http.Request, mid model.MangaID, cid model.ChapterID) (bool, error) {
+	local, err := s.isLocalContent(r, mid, cid)
+	if local && currentUser(r).Role != model.RoleAdmin {
+		return false, model.ErrNotFound
+	}
+	return local, err
+}
+
+func (s *server) isLocalContent(r *http.Request, mid model.MangaID, cid model.ChapterID) (bool, error) {
 	if s.LocalComics == nil || s.LocalComics.SourceID() == 0 {
 		return false, nil
 	}
@@ -85,15 +94,25 @@ func (s *server) localMedia(r *http.Request, mid model.MangaID, cid model.Chapte
 	if err != nil {
 		return false, err
 	}
-	if !s.localSource(m.SourceID) {
-		return false, nil
-	}
-	if currentUser(r).Role != model.RoleAdmin {
-		return false, model.ErrNotFound
-	}
-	return true, nil
+	return s.localSource(m.SourceID), nil
 }
 
 func (s *server) hiddenSource(r *http.Request, id model.SourceID) bool {
 	return currentUser(r).Role != model.RoleAdmin && s.localSource(id)
+}
+
+// Preserve each endpoint's handling of unknown IDs (for example skipped
+// reading reports), but never create state for a hidden catalog entry.
+func (s *server) checkLocalState(r *http.Request, mid model.MangaID, cid model.ChapterID) error {
+	if currentUser(r).Role == model.RoleAdmin {
+		return nil
+	}
+	local, err := s.isLocalContent(r, mid, cid)
+	if errors.Is(err, model.ErrNotFound) {
+		return nil
+	}
+	if local {
+		return model.ErrNotFound
+	}
+	return err
 }
