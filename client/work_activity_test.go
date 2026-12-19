@@ -87,6 +87,32 @@ func TestWorkReadingOverAPI(t *testing.T) {
 		api.ReadingSession{ChapterID: solo.Chapters[0].ID, StartedAt: start, DurationMs: 100_000})); n != 0 {
 		t.Fatalf("skipped = %d", n)
 	}
+	t.Run("reading samples across batches and sources", func(t *testing.T) {
+		if info := must[api.ServerInfo](t)(c.Info(ctx)); info.APILevel < 13 {
+			t.Fatalf("reading samples level = %d", info.APILevel)
+		}
+		ids := []int64{left.Manga.ID, solo.Manga.ID}
+		for len(ids) < api.MaxSampleManga {
+			ids = append(ids, int64(10000+len(ids)))
+		}
+		ids = append(ids, right.Manga.ID, left.Manga.ID)
+		samples := must[[]api.ReadingSample](t)(c.ReadingSamples(ctx, ids...))
+		if len(samples) != 3 {
+			t.Fatalf("samples = %+v", samples)
+		}
+		if got := samples[0]; got.SessionID != "again" || got.PageCount != nil || got.ObservedPages != 2 || !got.StartedAt.Equal(reread.StartedAt) {
+			t.Errorf("reread = %+v", got)
+		}
+		if got := samples[1]; got.SessionID != "left" || got.MangaID != left.Manga.ID || got.ChapterID != leftChapter.ID || got.SourceID != left.Manga.SourceID || got.DurationMs != 40000 || got.ObservedPages != 4 || got.PageCount == nil || *got.PageCount != 20 {
+			t.Errorf("merged = %+v", got)
+		}
+		if got := samples[2]; got.SessionID != "right" || got.SourceID != right.Manga.SourceID || got.ObservedPages != 3 {
+			t.Errorf("second batch = %+v", got)
+		}
+		if _, err := c.ReadingSamples(ctx, 0); !client.IsCode(err, api.CodeInvalid) {
+			t.Errorf("invalid manga ID: %v", err)
+		}
+	})
 	readAt := start.Add(3 * time.Minute)
 	if _, err := c.PatchChapters(ctx, api.PatchChapters{
 		ChapterIDs: []int64{leftChapter.ID, leftExtra.ID, rightChapter.ID, solo.Chapters[0].ID},
@@ -267,11 +293,17 @@ func TestWorkActivityOwnershipOverAPI(t *testing.T) {
 	readerWork := must[api.Work](t)(reader.CreateWork(ctx, req))
 	chapter := must[api.MangaDetail](t)(owner.Manga(ctx, left)).Chapters[0].ID
 	start := time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
-	if n := must[int](t)(reader.RecordReading(ctx, api.ReadingSession{ChapterID: chapter, StartedAt: start, DurationMs: 42_000})); n != 0 {
+	if n := must[int](t)(reader.RecordReading(ctx, api.ReadingSession{SessionID: "reader", Pages: &[]api.PageRange{}, ChapterID: chapter, StartedAt: start, DurationMs: 42_000})); n != 0 {
 		t.Fatalf("reader skipped = %d", n)
 	}
 	if _, err := reader.PatchChapters(ctx, api.PatchChapters{ChapterIDs: []int64{chapter}, ReadAt: &start}); err != nil {
 		t.Fatal(err)
+	}
+	if got := must[[]api.ReadingSample](t)(owner.ReadingSamples(ctx, left)); len(got) != 0 {
+		t.Fatalf("cross-account samples = %+v", got)
+	}
+	if got := must[[]api.ReadingSample](t)(reader.ReadingSamples(ctx, left)); len(got) != 1 || got[0].ObservedPages != 0 {
+		t.Fatalf("known empty pages = %+v", got)
 	}
 	emptySince, emptyUntil := start.Add(time.Hour), start.Add(time.Minute)
 	for _, id := range []int64{work.ID, readerWork.ID + 1000} {
