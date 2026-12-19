@@ -399,3 +399,109 @@ func exportStatesPerManga(ctx context.Context, q querier, uid model.UserID, mang
 	}
 	return out, rows.Err()
 }
+
+func TestUserReadEventsAggregation(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	u, err := db.CreateUser(ctx, "alice", model.RoleUser, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.w.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	exec(`INSERT INTO source (id, key, kind, name) VALUES (1, 'one', 'plugin', 'One')`)
+	exec(`INSERT INTO source_alias (mihon_id, source_id, chapter_url_rule) VALUES (100, 1, '')`)
+	exec(`INSERT INTO manga (id, source_id, url, title, created_at) VALUES (10, 1, '/m/10', 'M10', 1000)`)
+	exec(`INSERT INTO library_entry (user_id, manga_id, added_at) VALUES (?, 10, 1000)`, u.ID)
+
+	// Chapters with tied source_order to exercise (source_order, id) sorting,
+	// plus varied reading event combinations.
+	for _, ch := range []struct {
+		id    model.ChapterID
+		order int
+	}{
+		{101, 2}, // local before, at exact same timestamp, and after imported
+		{102, 1}, // imported duration smaller than local sum before it
+		{103, 1}, // zero-duration read event
+		{104, 0}, // chapter_state with no read_event
+		{105, 0}, // read_event with no chapter_state
+		{106, 2}, // chapter_state with NULL last_read_at and read_event present
+	} {
+		exec(`INSERT INTO chapter (id, manga_id, url, name, number, source_order, fetched_at)
+			VALUES (?, 10, ?, ?, ?, ?, 1000)`, ch.id, "/c/"+strconv.Itoa(int(ch.id)), "C", float64(ch.id), ch.order)
+	}
+
+	exec(`INSERT INTO chapter_state (user_id, chapter_id, read, bookmarked, last_page, last_read_at, updated_at) VALUES
+		(?1, 101, 1, 0, 10, 1500, 2000),
+		(?1, 102, 1, 0, 10, 5000, 2000),
+		(?1, 103, 1, 0, 10, 1000, 2000),
+		(?1, 104, 1, 0, 10, 3000, 2000),
+		(?1, 106, 0, 1, 0, NULL, 2000)`, u.ID)
+
+	exec(`INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms, imported) VALUES
+		(?1, 101, 1000, 200, 0),
+		(?1, 101, 2000, 300, 0),
+		(?1, 101, 2000, 800, 1),
+		(?1, 101, 3000, 400, 0),
+		(?1, 102, 1000, 600, 0),
+		(?1, 102, 2000, 400, 1),
+		(?1, 102, 3000, 100, 0),
+		(?1, 103, 2500, 0, 0),
+		(?1, 105, 4000, 900, 0),
+		(?1, 106, 4500, 250, 0)`, u.ID)
+
+	got, err := db.ExportUser(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := db.exportUserPerManga(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ExportUser mismatch:\n got %+v\nwant %+v", got, want)
+	}
+
+	chs := got.Manga[0].Chapters
+	wantOrder := []model.ChapterID{104, 105, 102, 103, 101, 106}
+	for i, id := range wantOrder {
+		if chs[i].ID != id {
+			t.Fatalf("chapter[%d].ID = %d, want %d", i, chs[i].ID, id)
+		}
+	}
+	byID := map[model.ChapterID]ExportChapter{}
+	for _, c := range chs {
+		byID[c.ID] = c
+	}
+	if got := byID[101].ReadDuration; got != 1200*time.Millisecond {
+		t.Errorf("ch 101 ReadDuration = %v, want 1.2s", got)
+	}
+	if got := byID[101].State.LastReadAt; !got.Equal(fromMillis(3000)) {
+		t.Errorf("ch 101 LastReadAt = %v, want %v", got, fromMillis(3000))
+	}
+	if got := byID[102].ReadDuration; got != 700*time.Millisecond {
+		t.Errorf("ch 102 ReadDuration = %v, want 700ms", got)
+	}
+	if got := byID[102].State.LastReadAt; !got.Equal(fromMillis(5000)) {
+		t.Errorf("ch 102 LastReadAt = %v, want %v", got, fromMillis(5000))
+	}
+	if got := byID[103].ReadDuration; got != 0 {
+		t.Errorf("ch 103 ReadDuration = %v, want 0", got)
+	}
+	if got := byID[104].ReadDuration; got != 0 {
+		t.Errorf("ch 104 ReadDuration = %v, want 0", got)
+	}
+	if byID[105].HasState || byID[105].ReadDuration != 0 {
+		t.Errorf("ch 105 should have no state or duration: %+v", byID[105])
+	}
+	if got := byID[106].ReadDuration; got != 250*time.Millisecond {
+		t.Errorf("ch 106 ReadDuration = %v, want 250ms", got)
+	}
+	if got := byID[106].State.LastReadAt; !got.Equal(fromMillis(4500)) {
+		t.Errorf("ch 106 LastReadAt = %v, want %v", got, fromMillis(4500))
+	}
+}

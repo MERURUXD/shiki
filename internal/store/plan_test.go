@@ -100,10 +100,48 @@ func TestReadingTimeUsesIndexes(t *testing.T) {
 		strings.Contains(plan, "SEARCH local USING INDEX") {
 		t.Errorf("period sum visits event rows: %s", plan)
 	}
-	plan = queryPlan(t, db, exportChaptersQuery, 1)
-	if strings.Contains(plan, "read_event_span") || strings.Contains(plan, "USING INDEX read_event") {
-		t.Errorf("export reads a chapter's events through the wrong index: %s", plan)
+	plan = queryPlan(t, db, userReadEventsQuery, 1)
+	if !strings.Contains(plan, "COVERING INDEX read_event_chapter (user_id=?)") || strings.Contains(plan, "TEMP B-TREE") {
+		t.Errorf("user read events do not walk read_event_chapter as a covering index: %s", plan)
 	}
+	for name, q := range map[string]string{
+		"export": exportChaptersQuery,
+		"sync":   syncChaptersQuery,
+	} {
+		full := queryPlan(t, db, q, 1)
+		if strings.Contains(full, "read_event") {
+			t.Errorf("%s chapters query still references read_event: %s", name, full)
+		}
+		if top := topLevelQueryPlan(t, db, q, 1); strings.Contains(top, "TEMP B-TREE") {
+			t.Errorf("%s chapters query sorts in a temp B-tree: %s", name, top)
+		}
+	}
+}
+
+// topLevelQueryPlan returns the top-level (parent == 0) steps of SQLite's
+// query plan for q, excluding nested CTE materialization steps.
+func topLevelQueryPlan(t *testing.T, db *DB, q string, args ...any) string {
+	t.Helper()
+	rows, err := db.r.QueryContext(context.Background(), `EXPLAIN QUERY PLAN `+q, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		if parent == 0 {
+			plan = append(plan, detail)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(plan, "; ")
 }
 
 // TestWALSizeLimit: the writer cuts a WAL that a long read let grow back to
