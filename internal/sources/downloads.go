@@ -807,7 +807,7 @@ func (m *Manager) writeChapter(ctx context.Context, id model.ChapterID) (file st
 // what readers are using.
 func (m *Manager) downloadPage(ctx context.Context, c model.Chapter, index int) (fetched, error) {
 	key := m.chapterPageKey(ctx, c, index)
-	for recheck := true; ; recheck = false {
+	for {
 		if err := ctx.Err(); err != nil {
 			return fetched{}, err
 		}
@@ -825,27 +825,15 @@ func (m *Manager) downloadPage(ctx context.Context, c model.Chapter, index int) 
 		}
 		// Not kept: a pause or cancel stops the fetch unless a reader waits too.
 		// A concurrent reader or prefetch Flight may return a cache-hit sentinel
-		// (f.cached == true); re-read the cache once, and if it was evicted or
-		// unreadable fall back directly to fetchPage so we never loop or return
-		// an empty sentinel.
-		var (
-			f   fetched
-			err error
-		)
-		if recheck {
-			f, err = m.fetches.Do(ctx, key, false, func(ctx context.Context) (fetched, error) {
-				return m.fetchPage(ctx, c, index)
-			})
-		} else {
-			f, err = m.fetchPage(ctx, c, index)
-		}
+		// (f.cached == true); re-read the cache and, if evicted or unreadable,
+		// retry through the shared Flight so concurrent readers still share it.
+		f, err := m.fetches.Do(ctx, key, false, func(ctx context.Context) (fetched, error) {
+			return m.fetchPage(ctx, c, index)
+		})
 		if err != nil {
 			return fetched{}, err
 		}
 		if f.cached {
-			if !recheck {
-				return fetched{}, fmt.Errorf("page %d of chapter %d returned empty cache sentinel", index+1, c.ID)
-			}
 			continue
 		}
 		if len(f.data) == 0 || imageType(f.data, f.contentType) == "" {

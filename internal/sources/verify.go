@@ -129,16 +129,8 @@ func (m *Manager) checkArchive(d store.Download) error {
 		if err != nil {
 			return damaged(err)
 		}
-		var head [512]byte
-		hn, herr := io.ReadFull(rc, head[:])
-		if herr != nil && !errors.Is(herr, io.EOF) && !errors.Is(herr, io.ErrUnexpectedEOF) {
-			rc.Close()
-			return damaged(herr)
-		}
-		var rest int64
-		if herr == nil {
-			rest, err = io.Copy(io.Discard, io.LimitReader(rc, maxImage-int64(hn)+1))
-		}
+		var head headDiscard
+		total, err := io.Copy(&head, io.LimitReader(rc, maxImage+1))
 		closeErr := rc.Close()
 		if err != nil {
 			return damaged(err)
@@ -149,18 +141,35 @@ func (m *Manager) checkArchive(d store.Download) error {
 		if file.err != nil {
 			return file.err
 		}
-		total := int64(hn) + rest
 		if total == 0 {
 			return fmt.Errorf("%w: page %d is empty", errDamaged, i+1)
 		}
 		if total > maxImage {
 			return fmt.Errorf("%w: page %d is too large", errDamaged, i+1)
 		}
-		if archiveEntryImageType(e, head[:hn]) == "" {
+		if uint64(total) != e.UncompressedSize64 {
+			return fmt.Errorf("%w: page %d size mismatch (%d != %d)", errDamaged, i+1, total, e.UncompressedSize64)
+		}
+		if archiveEntryImageType(e, head.buf[:head.n]) == "" {
 			return fmt.Errorf("%w: page %d is not an image", errDamaged, i+1)
 		}
 	}
 	return nil
+}
+
+// headDiscard keeps up to the first 512 bytes written and discards the rest,
+// so checkArchive can sniff the image type while streaming the whole entry
+// through io.Copy without losing underlying zip truncation errors.
+type headDiscard struct {
+	buf [512]byte
+	n   int
+}
+
+func (w *headDiscard) Write(p []byte) (int, error) {
+	if w.n < len(w.buf) {
+		w.n += copy(w.buf[w.n:], p)
+	}
+	return len(p), nil
 }
 
 // readErrors keeps the first error reading the file gave, other than

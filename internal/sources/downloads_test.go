@@ -1054,7 +1054,7 @@ func TestDownloadPageFlightCachedSentinelProducesValidCBZ(t *testing.T) {
 
 // TestDownloadPageFlightCachedSentinelEvictionFallback verifies that if the
 // cache entry is evicted after a shared Flight returns fetched{cached: true},
-// downloadPage falls back to a direct remote fetch without looping forever
+// downloadPage retries through the shared Flight without looping forever
 // and without polluting the reader cache.
 func TestDownloadPageFlightCachedSentinelEvictionFallback(t *testing.T) {
 	e := newImageEnv(t, 2, true)
@@ -1265,5 +1265,63 @@ func TestVerifyRequeuesZeroByteAndNonImageEntries(t *testing.T) {
 	}
 	if rep.Checked != 1 || rep.Requeued != 0 || rep.Unreadable != 0 {
 		t.Fatalf("healthy legacy archive verify = %+v, want Requeued=0", rep)
+	}
+}
+
+// TestVerifyRequeuesTruncatedShortEntry verifies that a Store-method entry
+// declaring more uncompressed bytes than are actually present (while still
+// under 512 bytes and starting with a valid PNG header) is caught as damaged
+// and requeued, rather than mistaken for a normal short page.
+func TestVerifyRequeuesTruncatedShortEntry(t *testing.T) {
+	e := newImageEnv(t, 1, false)
+	if _, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil {
+		t.Fatal(err)
+	}
+	old := e.waitState(t, store.DownloadDone)
+
+	// Build a valid Store-method CBZ with a 14-byte PNG, then inflate the
+	// declared compressed/uncompressed sizes to 1000 bytes in both the local
+	// header and central directory so reading the entry hits unexpected EOF
+	// before 512 bytes.
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.CreateHeader(&zip.FileHeader{
+		Name:    "0001.png",
+		Comment: "image/png",
+		Method:  zip.Store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(png("p0.png")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw := buf.Bytes()
+	const declaredSize = 1000
+	binary.LittleEndian.PutUint32(raw[18:22], declaredSize) // local header compressed size
+	binary.LittleEndian.PutUint32(raw[22:26], declaredSize) // local header uncompressed size
+	cdOff := bytes.Index(raw, []byte{0x50, 0x4b, 0x01, 0x02})
+	if cdOff < 0 {
+		t.Fatal("central directory header not found")
+	}
+	binary.LittleEndian.PutUint32(raw[cdOff+20:cdOff+24], declaredSize) // central dir compressed size
+	binary.LittleEndian.PutUint32(raw[cdOff+24:cdOff+28], declaredSize) // central dir uncompressed size
+	if err := os.WriteFile(filepath.Join(e.cfg.Downloads, old.File), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := e.m.VerifyDownloads(e.ctx, func(int, int) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Checked != 1 || rep.Requeued != 1 || rep.Unreadable != 0 {
+		t.Fatalf("truncated short entry verify = %+v, want Requeued=1", rep)
+	}
+	repaired := e.waitState(t, store.DownloadDone)
+	if repaired.File == old.File {
+		t.Fatalf("truncated archive was not replaced: %+v", repaired)
 	}
 }
