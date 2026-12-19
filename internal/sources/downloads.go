@@ -736,8 +736,15 @@ func (m *Manager) writeChapter(ctx context.Context, id model.ChapterID) (file st
 		if err != nil {
 			return "", 0, 0, err
 		}
+		if f.cached || len(f.data) == 0 {
+			return "", 0, 0, fmt.Errorf("page %d of chapter %d is empty", i+1, id)
+		}
+		ct := imageType(f.data, f.contentType)
+		if ct == "" {
+			return "", 0, 0, fmt.Errorf("page %d of chapter %d is not an image", i+1, id)
+		}
 		w, err := zw.CreateHeader(&zip.FileHeader{
-			Name: fmt.Sprintf("%04d%s", i+1, extension(f.contentType)), Comment: f.contentType,
+			Name: fmt.Sprintf("%04d%s", i+1, extension(ct)), Comment: ct,
 			Method: zip.Store, Modified: time.Now(), Extra: pageSumExtra(f.data),
 		})
 		if err != nil {
@@ -800,15 +807,40 @@ func (m *Manager) writeChapter(ctx context.Context, id model.ChapterID) (file st
 // what readers are using.
 func (m *Manager) downloadPage(ctx context.Context, c model.Chapter, index int) (fetched, error) {
 	key := m.chapterPageKey(ctx, c, index)
-	if im := m.cached(key); im != nil {
-		defer im.Close()
-		data, err := io.ReadAll(im.Body)
-		if err == nil {
-			return fetched{contentType: im.ContentType, data: data, at: im.ModTime}, nil
+	for {
+		if err := ctx.Err(); err != nil {
+			return fetched{}, err
 		}
+		if im := m.cached(key); im != nil {
+			data, err := io.ReadAll(im.Body)
+			im.Close()
+			if err == nil && len(data) > 0 {
+				if ct := imageType(data, im.ContentType); ct != "" {
+					return fetched{contentType: ct, data: data, at: im.ModTime}, nil
+				}
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return fetched{}, err
+		}
+		// Not kept: a pause or cancel stops the fetch unless a reader waits too.
+		// A concurrent reader or prefetch Flight may return a cache-hit sentinel
+		// (f.cached == true); re-read the cache and, if evicted or unreadable,
+		// retry through the shared Flight so concurrent readers still share it.
+		f, err := m.fetches.Do(ctx, key, false, func(ctx context.Context) (fetched, error) {
+			return m.fetchPage(ctx, c, index)
+		})
+		if err != nil {
+			return fetched{}, err
+		}
+		if f.cached {
+			continue
+		}
+		if len(f.data) == 0 || imageType(f.data, f.contentType) == "" {
+			return fetched{}, fmt.Errorf("page %d of chapter %d is not an image", index+1, c.ID)
+		}
+		return f, nil
 	}
-	// Not kept: a pause or cancel stops the fetch unless a reader waits too.
-	return m.fetches.Do(ctx, key, false, func(ctx context.Context) (fetched, error) { return m.fetchPage(ctx, c, index) })
 }
 
 var imageExt = map[string]string{
@@ -869,21 +901,7 @@ func (m *Manager) downloadedPage(d store.Download, index int) (*images.Image, er
 	if len(data) > maxImage {
 		return nil, fmt.Errorf("page %d of chapter %d is too large", index+1, d.ChapterID)
 	}
-	// New archives record the type even for pages without a known extension.
-	// Older archives with known extensions carry the same information in the name.
-	declared := files[index].Comment
-	if declared == "" {
-		for t, ext := range imageExt {
-			if ext == path.Ext(files[index].Name) {
-				declared = t
-				break
-			}
-		}
-	}
-	ct := imageType(data, declared)
-	if ct == "" && declared == "" && path.Ext(files[index].Name) == ".img" && http.DetectContentType(data) == "application/octet-stream" {
-		ct = legacyArchiveImageType(data)
-	}
+	ct := archiveEntryImageType(files[index], data)
 	if ct == "" {
 		return nil, fmt.Errorf("page %d of chapter %d is not an image", index+1, d.ChapterID)
 	}
@@ -891,6 +909,31 @@ func (m *Manager) downloadedPage(d store.Download, index int) (*images.Image, er
 		return images.FromSum(ct, data, sum, d.CompletedAt), nil
 	}
 	return images.FromBytes(ct, data, d.CompletedAt), nil
+}
+
+// archiveEntryImageType returns the MIME type of a CBZ entry given its
+// header and leading bytes (at least 512 when available), or "" if the
+// entry is empty or not a recognized image.
+func archiveEntryImageType(e *zip.File, head []byte) string {
+	if len(head) == 0 {
+		return ""
+	}
+	// New archives record the type even for pages without a known extension.
+	// Older archives with known extensions carry the same information in the name.
+	declared := e.Comment
+	if declared == "" {
+		for t, ext := range imageExt {
+			if ext == path.Ext(e.Name) {
+				declared = t
+				break
+			}
+		}
+	}
+	ct := imageType(head, declared)
+	if ct == "" && declared == "" && path.Ext(e.Name) == ".img" && http.DetectContentType(head) == "application/octet-stream" {
+		ct = legacyArchiveImageType(head)
+	}
+	return ct
 }
 
 // pageSumID tags the extra field in which an archive entry records the
