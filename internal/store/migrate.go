@@ -185,6 +185,11 @@ func (db *DB) MigrateManga(ctx context.Context, uid model.UserID, from, to model
 // copyChapterData merges one user's data from the matching chapters into to.
 func copyChapterData(ctx context.Context, tx *sql.Tx, uid model.UserID, from, to int64, otherSources ...int64) error {
 	chapters := append([]int64{from}, otherSources...)
+	for _, chapter := range chapters {
+		if err := copyBookmarkPages(ctx, tx, &uid, chapter, to); err != nil {
+			return err
+		}
+	}
 	for _, q := range []string{
 		`INSERT INTO chapter_state (user_id, chapter_id, read, bookmarked, last_page, last_read_at, updated_at, residue, history_residue)
 			SELECT user_id, ?3, read, bookmarked, last_page, last_read_at, updated_at, residue, history_residue

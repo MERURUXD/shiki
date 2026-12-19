@@ -39,6 +39,7 @@ func (s *server) libraryRoutes(user route) {
 	user("POST /api/v1/manga/resolve", s.resolveManga)
 	user("PATCH /api/v1/chapters/state", s.patchChapters)
 	user("POST /api/v1/chapters/of", s.chaptersOf)
+	user("GET /api/v1/page-bookmarks", s.pageBookmarks)
 	user("GET /api/v1/history", s.history)
 	user("POST /api/v1/history/delete", s.deleteHistory)
 
@@ -57,13 +58,16 @@ func (s *server) library(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	out := api.Library{Categories: toAPICategories(cats), Entries: make([]api.LibraryEntry, len(items))}
-	for i, it := range items {
-		out.Entries[i] = api.LibraryEntry{
+	out := api.Library{Categories: toAPICategories(cats), Entries: make([]api.LibraryEntry, 0, len(items))}
+	for _, it := range items {
+		if s.hiddenSource(r, it.MangaSummary.Manga.SourceID) {
+			continue
+		}
+		out.Entries = append(out.Entries, api.LibraryEntry{
 			MangaSummary: toAPISummary(it.MangaSummary),
 			AddedAt:      it.AddedAt,
 			Categories:   ids(it.Categories),
-		}
+		})
 	}
 	return writeJSON(w, http.StatusOK, out)
 }
@@ -82,9 +86,11 @@ func (s *server) mangaSummaries(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	out := make([]api.MangaSummary, len(sums))
-	for i, sum := range sums {
-		out[i] = toAPISummary(sum)
+	out := make([]api.MangaSummary, 0, len(sums))
+	for _, sum := range sums {
+		if !s.hiddenSource(r, sum.Manga.SourceID) {
+			out = append(out, toAPISummary(sum))
+		}
 	}
 	return writeJSON(w, http.StatusOK, out)
 }
@@ -145,6 +151,9 @@ func (s *server) addToLibrary(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	uid := currentUser(r).ID
+	if _, err := s.localMedia(r, model.MangaID(id), 0); err != nil {
+		return err
+	}
 	if err := s.DB.AddToLibrary(r.Context(), uid, model.MangaID(id)); err != nil {
 		return err
 	}
@@ -248,7 +257,22 @@ func (s *server) chaptersOf(w http.ResponseWriter, r *http.Request) error {
 	if len(req.IDs) > maxChaptersOf {
 		return badRequest("ids must list at most %d manga", maxChaptersOf)
 	}
-	chs, states, err := s.DB.ChaptersOf(r.Context(), currentUser(r).ID, typed[model.MangaID](req.IDs))
+	manga := typed[model.MangaID](req.IDs)
+	if currentUser(r).Role != model.RoleAdmin && s.LocalComics != nil && s.LocalComics.SourceID() != 0 {
+		visible := manga[:0]
+		for _, id := range manga {
+			_, err := s.localMedia(r, id, 0)
+			if err == model.ErrNotFound {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			visible = append(visible, id)
+		}
+		manga = visible
+	}
+	chs, states, err := s.DB.ChaptersOf(r.Context(), currentUser(r).ID, manga)
 	if err != nil {
 		return err
 	}
@@ -352,6 +376,13 @@ func (s *server) writeMangaDetail(w http.ResponseWriter, r *http.Request, id mod
 		Categories: ids(v.Categories),
 		Chapters:   make([]api.Chapter, len(v.Chapters)),
 	}
+	if s.localSource(v.Manga.SourceID) {
+		if currentUser(r).Role != model.RoleAdmin {
+			return model.ErrNotFound
+		}
+		out.Source.Kind = "local"
+		out.Source.Available = true
+	}
 	for i, c := range v.Chapters {
 		out.Chapters[i] = toAPIChapter(c, v.States[c.ID])
 		out.Chapters[i].Meta = v.ChapterMeta[c.ID]
@@ -378,6 +409,11 @@ func (s *server) patchChapters(w http.ResponseWriter, r *http.Request) error {
 		p.ReadAt = *req.ReadAt
 	}
 	uid, chapters := currentUser(r).ID, typed[model.ChapterID](req.ChapterIDs)
+	for _, cid := range chapters {
+		if err := s.checkLocalState(r, 0, cid); err != nil {
+			return err
+		}
+	}
 	counts, err := s.DB.PatchChapterStatesAndCount(r.Context(), uid, chapters, p)
 	if err != nil {
 		return err
@@ -405,7 +441,11 @@ const (
 
 // pageQuery reads the limit and cursor of a feed paged newest first by
 // (time, id).
-func pageQuery(r *http.Request) (limit int, at time.Time, id int64, err error) {
+func pageQuery(r *http.Request) (int, time.Time, int64, error) {
+	return pageQueryFrom(r, 1)
+}
+
+func pageQueryFrom(r *http.Request, minMillis int64) (limit int, at time.Time, id int64, err error) {
 	q := r.URL.Query()
 	limit = defaultHistoryLimit
 	if v := q.Get("limit"); v != "" {
@@ -422,7 +462,7 @@ func pageQuery(r *http.Request) (limit int, at time.Time, id int64, err error) {
 	ms, idText, ok := strings.Cut(v, ".")
 	t, err1 := strconv.ParseInt(ms, 10, 64)
 	c, err2 := strconv.ParseInt(idText, 10, 64)
-	if !ok || err1 != nil || err2 != nil || t <= 0 {
+	if !ok || err1 != nil || err2 != nil || t < minMillis {
 		return 0, at, 0, badRequest("bad cursor")
 	}
 	return limit, time.UnixMilli(t), c, nil
@@ -459,10 +499,14 @@ func (s *server) history(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	out := api.HistoryPage{Entries: make([]api.HistoryEntry, len(entries))}
-	for i, e := range entries {
-		out.Entries[i] = api.HistoryEntry{Manga: toAPIManga(e.Manga), Chapter: toAPIChapter(e.Chapter, e.State)}
-		out.Entries[i].Chapter.Meta = e.Meta
+	out := api.HistoryPage{Entries: make([]api.HistoryEntry, 0, len(entries))}
+	for _, e := range entries {
+		if s.hiddenSource(r, e.Manga.SourceID) {
+			continue
+		}
+		entry := api.HistoryEntry{Manga: toAPIManga(e.Manga), Chapter: toAPIChapter(e.Chapter, e.State)}
+		entry.Chapter.Meta = e.Meta
+		out.Entries = append(out.Entries, entry)
 	}
 	out.Next = cursor(next.ReadAt, int64(next.Chapter))
 	return writeJSON(w, http.StatusOK, out)
@@ -561,7 +605,18 @@ func (s *server) setMeta(w http.ResponseWriter, r *http.Request) error {
 	}
 	m := make(map[model.MetaKey]string, len(req.Entries))
 	for _, e := range req.Entries {
-		m[fromAPIMetaKey(e.MetaKey)] = e.Value
+		key := fromAPIMetaKey(e.MetaKey)
+		switch key.Scope {
+		case model.MetaChapter:
+			if err := s.checkLocalState(r, 0, model.ChapterID(key.TargetID)); err != nil {
+				return err
+			}
+		case model.MetaManga:
+			if err := s.checkLocalState(r, model.MangaID(key.TargetID), 0); err != nil {
+				return err
+			}
+		}
+		m[key] = e.Value
 	}
 	uid := currentUser(r).ID
 	if err := s.DB.SetMeta(r.Context(), uid, m); err != nil {
@@ -595,4 +650,40 @@ func (s *server) deleteMeta(w http.ResponseWriter, r *http.Request) error {
 	s.changed(uid, nil, api.EventMeta)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
+}
+
+func (s *server) pageBookmarks(w http.ResponseWriter, r *http.Request) error {
+	limit, at, id, err := pageQueryFrom(r, 0)
+	if err != nil {
+		return err
+	}
+	if !at.IsZero() && id <= 0 {
+		return badRequest("bad cursor")
+	}
+	work, err := optionalPositiveID(r.URL.Query(), "workId")
+	if err != nil {
+		return err
+	}
+	manga, err := optionalPositiveID(r.URL.Query(), "mangaId")
+	if err != nil {
+		return err
+	}
+	entries, next, err := s.DB.PageBookmarks(r.Context(), currentUser(r).ID, store.BookmarkQuery{
+		Work: model.WorkID(work), Manga: model.MangaID(manga), Limit: limit, Before: store.BookmarkCursor{At: at, ID: id},
+	})
+	if err != nil {
+		return err
+	}
+	out := api.PageBookmarkPage{Entries: make([]api.PageBookmark, 0, len(entries)), Next: cursor(next.At, next.ID)}
+	for _, e := range entries {
+		if s.hiddenSource(r, e.Source) {
+			continue
+		}
+		b := api.PageBookmark{WorkID: int64(e.Work), MangaID: int64(e.Manga), Title: e.Title, ChapterID: int64(e.Chapter), ChapterName: e.ChapterName, ChapterMissing: e.Missing, SourceID: int64(e.Source), SourceName: e.SourceName, SourceAvailable: e.SourceAvailable || s.localSource(e.Source), Page: e.Page}
+		if e.At.UnixMilli() != 0 {
+			b.CreatedAt = optTime(e.At)
+		}
+		out.Entries = append(out.Entries, b)
+	}
+	return writeJSON(w, http.StatusOK, out)
 }

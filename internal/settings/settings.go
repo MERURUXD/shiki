@@ -123,6 +123,8 @@ type User struct {
 	AutoDownload                bool            `json:"autoDownload"`
 	DownloadDefaultCategory     model.Inclusion `json:"downloadDefaultCategory"`
 	AutoDownloadSkipUnread      bool            `json:"autoDownloadSkipUnread"`
+	AutoDownloadFavorites       bool            `json:"autoDownloadFavorites"`
+	AutoDownloadShelfID         int64           `json:"autoDownloadShelfId"`
 	AutoDownloadLimit           int             `json:"autoDownloadLimit"`
 	AutoDownloadIgnoreReuploads bool            `json:"autoDownloadIgnoreReuploads"`
 
@@ -152,6 +154,8 @@ func (u User) Validate() error {
 		return invalid("updateDefaultCategory must be unset, include or exclude")
 	case !u.DownloadDefaultCategory.Valid():
 		return invalid("downloadDefaultCategory must be unset, include or exclude")
+	case u.AutoDownloadShelfID < 0:
+		return invalid("autoDownloadShelfId must be nonnegative")
 	case u.AutoDownloadLimit < 0 || u.AutoDownloadLimit > MaxAutoDownloadLimit:
 		return invalid("autoDownloadLimit must be 0 (no limit) to %d", MaxAutoDownloadLimit)
 	}

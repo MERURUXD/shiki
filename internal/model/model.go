@@ -35,6 +35,9 @@ func (r Role) Valid() bool { return r == RoleAdmin || r == RoleUser }
 // known from imported data.
 type SourceKind string
 
+// LocalSourceKey identifies the host-managed catalog, refreshed only by scanning.
+const LocalSourceKey = "shiki:local"
+
 const (
 	SourcePlugin  SourceKind = "plugin"
 	SourceForeign SourceKind = "foreign"

@@ -11,6 +11,7 @@ import (
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/internal/events"
 	"github.com/MERURUXD/shiki/internal/jobs"
+	"github.com/MERURUXD/shiki/internal/localcomic"
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/settings"
 	"github.com/MERURUXD/shiki/internal/snapshot"
@@ -38,7 +39,8 @@ type Config struct {
 	SetupDone func()
 
 	// Sources serves source plugins; nil disables browsing and plugins.
-	Sources *sources.Manager
+	Sources     *sources.Manager
+	LocalComics *localcomic.Manager
 	// Backups makes full server backups; nil disables them.
 	Backups *snapshot.Manager
 	// Tracking talks to trackers; nil disables tracking.
@@ -177,6 +179,9 @@ func New(cfg Config) *Handler {
 	s.settingsRoutes(user, admin)
 	s.serverBackupRoutes(admin)
 	s.sourceRoutes(user, admin)
+	if s.LocalComics != nil {
+		s.localRoutes(admin)
+	}
 	s.downloadRoutes(user, admin)
 	if s.Tracking != nil {
 		s.trackingRoutes(user)

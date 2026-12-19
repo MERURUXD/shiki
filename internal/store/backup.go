@@ -295,7 +295,7 @@ func (db *DB) ImportManga(ctx context.Context, uid model.UserID, src model.Sourc
 		}
 		defer st.close()
 		for _, c := range m.Chapters {
-			if err := st.importChapter(ctx, uid, mid, c, stamp); err != nil {
+			if err := st.importChapter(ctx, tx, uid, mid, c, stamp); err != nil {
 				return fmt.Errorf("chapter %q: %w", c.Info.URL, err)
 			}
 		}
@@ -395,7 +395,7 @@ func (st *chapterImport) close() {
 	}
 }
 
-func (st *chapterImport) importChapter(ctx context.Context, uid model.UserID, mid model.MangaID, c ImportChapter, stamp int64) error {
+func (st *chapterImport) importChapter(ctx context.Context, tx *sql.Tx, uid model.UserID, mid model.MangaID, c ImportChapter, stamp int64) error {
 	if c.Info.URL == "" {
 		return fmt.Errorf("%w: chapter URL is required", model.ErrInvalid)
 	}
@@ -422,6 +422,12 @@ func (st *chapterImport) importChapter(ctx context.Context, uid model.UserID, mi
 	}
 	for k, v := range c.Meta {
 		if k == "" {
+			continue
+		}
+		if k == pageBookmarkMetaKey {
+			if err := restoreBookmarkPages(ctx, tx, uid, int64(cid), v); err != nil {
+				return err
+			}
 			continue
 		}
 		if _, err := st.meta.ExecContext(ctx, uid, model.MetaChapter, int64(cid), k, v); err != nil {
@@ -501,7 +507,12 @@ func (db *DB) ImportGlobalMeta(ctx context.Context, uid model.UserID, entries ma
 					continue
 				}
 			}
-			_, err := tx.ExecContext(ctx, upsertMetaSQL, uid, k.Scope, k.TargetID, k.Key, v)
+			var err error
+			if k.Scope == model.MetaChapter && k.Key == pageBookmarkMetaKey {
+				err = restoreBookmarkPages(ctx, tx, uid, k.TargetID, v)
+			} else {
+				_, err = tx.ExecContext(ctx, upsertMetaSQL, uid, k.Scope, k.TargetID, k.Key, v)
+			}
 			if isForeignKeyViolation(err) {
 				return fmt.Errorf("%w: user %d", model.ErrNotFound, uid)
 			}

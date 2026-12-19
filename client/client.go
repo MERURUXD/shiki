@@ -401,19 +401,22 @@ func (c *Client) ChangeCategories(ctx context.Context, ch api.ChangeCategories) 
 	return c.call(ctx, "POST", "/api/v1/library/categories", jsonBody(ch), nil)
 }
 
+func uniqueMangaIDs(manga []int64) []int64 {
+	seen := make(map[int64]bool, len(manga))
+	return slices.DeleteFunc(slices.Clone(manga), func(id int64) bool {
+		dup := seen[id]
+		seen[id] = true
+		return dup
+	})
+}
+
 // ChaptersOf lists the chapters of several manga with the caller's state,
 // without meta, manga by manga in the order given. Over api.MaxChaptersOf
 // manga take one request per that many, so the listing may span changes
 // made between them.
 func (c *Client) ChaptersOf(ctx context.Context, manga ...int64) ([]api.Chapter, error) {
-	seen := make(map[int64]bool, len(manga))
-	manga = slices.DeleteFunc(slices.Clone(manga), func(id int64) bool {
-		dup := seen[id]
-		seen[id] = true
-		return dup
-	})
 	out := []api.Chapter{}
-	for ids := range slices.Chunk(manga, api.MaxChaptersOf) {
+	for ids := range slices.Chunk(uniqueMangaIDs(manga), api.MaxChaptersOf) {
 		var v []api.Chapter
 		if err := c.call(ctx, "POST", "/api/v1/chapters/of", jsonBody(api.MangaIDs{IDs: ids}), &v); err != nil {
 			return nil, err
@@ -737,6 +740,22 @@ func (c *Client) ReadingSessions(ctx context.Context, q ReadingQuery) (api.Readi
 	}
 	var out api.ReadingPage
 	return out, c.get(ctx, "/api/v1/reading/sessions?"+v.Encode(), &out)
+}
+
+// ReadingSamples returns up to 20 recent sessions with known page sets
+// per manga, newest first within each manga. Pass the member manga IDs
+// of each work, including standalone manga. Duplicate IDs are ignored.
+// Each batch of api.MaxSampleManga distinct IDs is a separate snapshot.
+func (c *Client) ReadingSamples(ctx context.Context, manga ...int64) ([]api.ReadingSample, error) {
+	out := []api.ReadingSample{}
+	for ids := range slices.Chunk(uniqueMangaIDs(manga), api.MaxSampleManga) {
+		var batch []api.ReadingSample
+		if err := c.call(ctx, "POST", "/api/v1/reading/samples", jsonBody(api.MangaIDs{IDs: ids}), &batch); err != nil {
+			return nil, err
+		}
+		out = append(out, batch...)
+	}
+	return out, nil
 }
 
 // StatsQuery bounds Stats; zero values leave a bound open.

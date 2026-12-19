@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/MERURUXD/shiki/internal/model"
 )
 
 // queryPlan returns the details of SQLite's plan for q.
@@ -242,7 +244,7 @@ func TestSummaryQueryPlans(t *testing.T) {
 		q    string
 		args []any
 	}{
-		{"LibraryItems", libraryItemsQuery, []any{1}},
+		{"LibraryItems", libraryItemsQuery, []any{1, model.LocalSourceKey}},
 		{"LibraryWorks", libraryWorksQuery, []any{1}},
 		{"MangaSummaries", mangaSummariesQuery, []any{1, `[1,2]`}},
 	}

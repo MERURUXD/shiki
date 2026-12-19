@@ -10,8 +10,8 @@
 // takes an empty list as a no-op.
 //
 // Limits: a JSON request body is at most 1 MiB, and a batch lists at most
-// MaxBatch items, except that one chapter listing (POST /chapters/of)
-// covers at most MaxChaptersOf manga. Feeds (history, updates) take a
+// MaxBatch items, except chapter listings (MaxChaptersOf manga)
+// and reading samples (MaxSampleManga manga). Feeds (history, updates) take a
 // limit of 1 to 500, 50 by default; stats rank 0 to 100 entries, 10 by
 // default. Other bounds are on the type they apply to. A value out of
 // bounds is CodeInvalid, a body too large CodeTooLarge.
@@ -23,8 +23,9 @@ import (
 )
 
 const (
-	MaxBatch      = 10_000
-	MaxChaptersOf = 1000
+	MaxBatch       = 10_000
+	MaxChaptersOf  = 1000
+	MaxSampleManga = 100
 )
 
 // Error is the body of every non-2xx response, except a 304.
@@ -92,7 +93,12 @@ const (
 //	    CodeKeyChanged and PUT /repos/{id}/key
 //	11: atomic work library edits (POST /library/works)
 //	12: work-level tracking under /works/{id}/tracks
-const Level = 12
+//	13: batch reading samples via POST /reading/samples
+//	14: cross-manga page bookmarks via GET /page-bookmarks
+//	15: account smart shelves under /shelves
+//	16: download scope, explicit retention and read-ahead windows
+//	17: administrator-managed local comic roots and local sources
+const Level = 17
 
 type ServerInfo struct {
 	Name    string `json:"name"`
@@ -175,7 +181,7 @@ const (
 type Source struct {
 	ID            int64  `json:"id"`
 	Key           string `json:"key"`
-	Kind          string `json:"kind"` // "plugin" or "foreign"
+	Kind          string `json:"kind"` // "plugin", "foreign" or "local"
 	Name          string `json:"name"`
 	Lang          string `json:"lang"`
 	ContentRating string `json:"contentRating"`
@@ -472,8 +478,8 @@ type ResolvedManga struct {
 	IDs []int64 `json:"ids"`
 }
 
-// MangaIDs names manga for a batch: library removal (up to MaxBatch) or
-// listing available chapters (up to MaxChaptersOf).
+// MangaIDs names manga for a batch: library removal (up to MaxBatch), listing
+// available chapters (MaxChaptersOf), or reading samples (MaxSampleManga).
 type MangaIDs struct {
 	IDs []int64 `json:"ids"`
 }
@@ -645,6 +651,22 @@ type ReadingEntry struct {
 	ReadingSession
 	MangaID  int64 `json:"mangaId"`
 	SourceID int64 `json:"sourceId"`
+}
+
+// ReadingSample pairs active time with the number of distinct observed
+// pages in one session. Sessions without page observations are omitted,
+// but an explicitly empty set yields zero. PageCount is the optional
+// chapter size at the time of reading. SessionID can link local reader
+// preferences to a visit; the server does not infer reading mode.
+type ReadingSample struct {
+	MangaID       int64     `json:"mangaId"`
+	SourceID      int64     `json:"sourceId"`
+	ChapterID     int64     `json:"chapterId"`
+	SessionID     string    `json:"sessionId"`
+	StartedAt     time.Time `json:"startedAt"`
+	DurationMs    int64     `json:"durationMs"`
+	ObservedPages int       `json:"observedPages"`
+	PageCount     *int      `json:"pageCount,omitempty"`
 }
 
 // ReadingPage lists the caller's reported sessions newest first. Imported
@@ -877,6 +899,10 @@ type UserSettings struct {
 	// AutoDownloadSkipUnread (default true) downloads nothing for a manga
 	// with unread chapters besides the new ones.
 	AutoDownloadSkipUnread bool `json:"autoDownloadSkipUnread"`
+	// Favorites and a server-evaluable shelf extend category inclusion.
+	// Explicit category exclusions take precedence. Zero disables the shelf.
+	AutoDownloadFavorites bool  `json:"autoDownloadFavorites"`
+	AutoDownloadShelfID   int64 `json:"autoDownloadShelfId"`
 	// AutoDownloadLimit caps how many chapter numbers download per
 	// refresh, oldest first, 0 (the default) to 1000 with 0 for no cap.
 	// Chapters sharing a number (one per scanlator) download together.
@@ -904,6 +930,8 @@ type UserSettingsPatch struct {
 	AutoDownload                *bool   `json:"autoDownload,omitempty"`
 	DownloadDefaultCategory     *string `json:"downloadDefaultCategory,omitempty"`
 	AutoDownloadSkipUnread      *bool   `json:"autoDownloadSkipUnread,omitempty"`
+	AutoDownloadFavorites       *bool   `json:"autoDownloadFavorites,omitempty"`
+	AutoDownloadShelfID         *int64  `json:"autoDownloadShelfId,omitempty"`
 	AutoDownloadLimit           *int    `json:"autoDownloadLimit,omitempty"`
 	AutoDownloadIgnoreReuploads *bool   `json:"autoDownloadIgnoreReuploads,omitempty"`
 	DeleteAfterRead             *bool   `json:"deleteAfterRead,omitempty"`
@@ -1313,4 +1341,19 @@ type TrackPatch struct {
 	StartDate  *string `json:"startDate,omitempty"`
 	FinishDate *string `json:"finishDate,omitempty"`
 	Private    *bool   `json:"private,omitempty"`
+}
+
+// DownloadWindow identifies the concrete edition to open for each requested
+// chapter in order. Zero means unavailable. An excluded window returns no IDs.
+// Check download state before offline use. Queued counts only new jobs.
+type DownloadWindow struct {
+	Queued     int     `json:"queued"`
+	ChapterIDs []int64 `json:"chapterIds"`
+}
+
+// DownloadAhead replaces the caller's current window. Supply up to 50
+// reliable successors of Anchor in reading order. Empty clears the window.
+type DownloadAhead struct {
+	Anchor     int64   `json:"anchor"`
+	ChapterIDs []int64 `json:"chapterIds"`
 }

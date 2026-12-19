@@ -8,6 +8,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/settings"
 	"github.com/MERURUXD/shiki/internal/sources"
+	"github.com/MERURUXD/shiki/internal/store"
 )
 
 // Downloads are shared like the chapters, so any user may queue and cancel
@@ -16,6 +17,8 @@ import (
 func (s *server) downloadRoutes(user, admin route) {
 	user("GET /api/v1/downloads", s.downloadQueue)
 	user("POST /api/v1/downloads", s.enqueueDownloads)
+	user("POST /api/v1/downloads/keep", s.keepDownloads)
+	user("PUT /api/v1/downloads/ahead", s.downloadAhead)
 	user("POST /api/v1/downloads/cancel", s.cancelDownloads)
 	admin("POST /api/v1/downloads/delete", s.deleteDownloads)
 	admin("POST /api/v1/downloads/verify", s.verifyDownloads)
@@ -61,6 +64,9 @@ func (s *server) moveDownload(w http.ResponseWriter, r *http.Request) error {
 	}
 	var req api.DownloadMove
 	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	if err := s.checkLocalState(r, 0, model.ChapterID(req.ChapterID)); err != nil {
 		return err
 	}
 	if err := m.MoveDownload(r.Context(), model.ChapterID(req.ChapterID), req.To); err != nil {
@@ -131,16 +137,19 @@ func (s *server) downloadQueue(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	out := make([]api.Download, len(q))
-	for i, d := range q {
-		out[i] = api.Download{ChapterID: int64(d.ChapterID), MangaID: int64(d.MangaID), SourceID: int64(d.SourceID),
+	out := make([]api.Download, 0, len(q))
+	for _, d := range q {
+		if s.hiddenSource(r, d.SourceID) {
+			continue
+		}
+		out = append(out, api.Download{ChapterID: int64(d.ChapterID), MangaID: int64(d.MangaID), SourceID: int64(d.SourceID),
 			MangaTitle: d.MangaTitle, ChapterName: d.ChapterName, State: string(d.State), Done: d.Done, Pages: d.Pages,
-			Tries: d.Tries, Error: d.Error, RetryAt: optTime(d.RetryAt), QueuedAt: d.QueuedAt}
+			Tries: d.Tries, Error: d.Error, RetryAt: optTime(d.RetryAt), QueuedAt: d.QueuedAt})
 	}
 	return writeJSON(w, http.StatusOK, out)
 }
 
-func downloadIDs(w http.ResponseWriter, r *http.Request) ([]model.ChapterID, error) {
+func (s *server) downloadIDs(w http.ResponseWriter, r *http.Request) ([]model.ChapterID, error) {
 	var req api.DownloadRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		return nil, err
@@ -148,7 +157,13 @@ func downloadIDs(w http.ResponseWriter, r *http.Request) ([]model.ChapterID, err
 	if len(req.ChapterIDs) > maxBatch {
 		return nil, badRequest("chapterIds must list at most %d chapters", maxBatch)
 	}
-	return typed[model.ChapterID](req.ChapterIDs), nil
+	ids := typed[model.ChapterID](req.ChapterIDs)
+	for _, cid := range ids {
+		if err := s.checkLocalState(r, 0, cid); err != nil {
+			return nil, err
+		}
+	}
+	return ids, nil
 }
 
 func (s *server) enqueueDownloads(w http.ResponseWriter, r *http.Request) error {
@@ -156,7 +171,7 @@ func (s *server) enqueueDownloads(w http.ResponseWriter, r *http.Request) error 
 	if err != nil {
 		return err
 	}
-	ids, err := downloadIDs(w, r)
+	ids, err := s.downloadIDs(w, r)
 	if err != nil {
 		return err
 	}
@@ -175,7 +190,7 @@ func (s *server) cancelDownloads(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	ids, err := downloadIDs(w, r)
+	ids, err := s.downloadIDs(w, r)
 	if err != nil {
 		return err
 	}
@@ -195,7 +210,7 @@ func (s *server) deleteDownloads(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	chapters, err := downloadIDs(w, r)
+	chapters, err := s.downloadIDs(w, r)
 	if err != nil {
 		return err
 	}
@@ -247,4 +262,52 @@ func (s *server) deleteReadDownloads(ctx context.Context, uid model.UserID, chap
 			s.changed(other, ids, api.EventManga)
 		}
 	}
+}
+
+func (s *server) keepDownloads(w http.ResponseWriter, r *http.Request) error {
+	m, err := s.manager()
+	if err != nil {
+		return err
+	}
+	ids, err := s.downloadIDs(w, r)
+	if err != nil {
+		return err
+	}
+	n, err := m.EnqueueKeptDownloads(r.Context(), ids)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, http.StatusOK, api.DownloadEnqueued{Queued: n})
+}
+
+func (s *server) downloadAhead(w http.ResponseWriter, r *http.Request) error {
+	m, err := s.manager()
+	if err != nil {
+		return err
+	}
+	var req api.DownloadAhead
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	if len(req.ChapterIDs) > 50 || len(req.ChapterIDs) > 0 && req.Anchor <= 0 {
+		return badRequest("expected a current chapter and up to 50 successors")
+	}
+	uid := currentUser(r).ID
+	var choices []store.DownloadChoice
+	if len(req.ChapterIDs) > 0 {
+		for _, id := range append(req.ChapterIDs, req.Anchor) {
+			if err := s.checkLocalState(r, 0, model.ChapterID(id)); err != nil {
+				return err
+			}
+		}
+		choices, err = s.Settings.PlanAhead(r.Context(), uid, model.ChapterID(req.Anchor), typed[model.ChapterID](req.ChapterIDs))
+		if err != nil {
+			return err
+		}
+	}
+	n, selected, err := m.SetDownloadAhead(r.Context(), uid, choices)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, http.StatusOK, api.DownloadWindow{Queued: n, ChapterIDs: ids(selected)})
 }

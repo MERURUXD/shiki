@@ -27,6 +27,7 @@ var readingSessionID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 func (s *server) statsRoutes(user route) {
 	user("POST /api/v1/reading/sessions", s.recordReading)
 	user("GET /api/v1/reading/sessions", s.readingSessions)
+	user("POST /api/v1/reading/samples", s.readingSamples)
 	user("GET /api/v1/stats", s.stats)
 }
 
@@ -46,6 +47,9 @@ func (s *server) recordReading(w http.ResponseWriter, r *http.Request) error {
 	for i, rs := range req.Sessions {
 		record, err := readingReport(rs, i, latest)
 		if err != nil {
+			return err
+		}
+		if err := s.checkLocalState(r, 0, record.Chapter); err != nil {
 			return err
 		}
 		out[i] = record
@@ -192,6 +196,38 @@ func (s *server) readingSessions(w http.ResponseWriter, r *http.Request) error {
 			rs.Pages = &pages
 		}
 		out.Entries[i] = api.ReadingEntry{ReadingSession: rs, MangaID: int64(entry.Manga), SourceID: int64(entry.Source)}
+	}
+	return writeJSON(w, http.StatusOK, out)
+}
+
+func (s *server) readingSamples(w http.ResponseWriter, r *http.Request) error {
+	var req api.MangaIDs
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	if len(req.IDs) > api.MaxSampleManga {
+		return badRequest("ids must list at most %d manga", api.MaxSampleManga)
+	}
+	for _, id := range req.IDs {
+		if id <= 0 {
+			return badRequest("manga IDs must be positive")
+		}
+	}
+	entries, err := s.DB.ReadingSamples(r.Context(), currentUser(r).ID, req.IDs)
+	if err != nil {
+		return err
+	}
+	out := make([]api.ReadingSample, len(entries))
+	for i, e := range entries {
+		sample := api.ReadingSample{MangaID: int64(e.Manga), SourceID: int64(e.Source), ChapterID: int64(e.Chapter),
+			SessionID: e.SessionID, StartedAt: e.StartedAt.UTC(), DurationMs: e.Duration.Milliseconds()}
+		if e.PageCount != 0 {
+			sample.PageCount = new(e.PageCount)
+		}
+		for _, p := range e.Pages {
+			sample.ObservedPages += p.End - p.Start
+		}
+		out[i] = sample
 	}
 	return writeJSON(w, http.StatusOK, out)
 }

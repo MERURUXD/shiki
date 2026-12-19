@@ -23,6 +23,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/fsutil"
 	"github.com/MERURUXD/shiki/internal/httpapi"
 	"github.com/MERURUXD/shiki/internal/images"
+	"github.com/MERURUXD/shiki/internal/localcomic"
 	"github.com/MERURUXD/shiki/internal/netproxy"
 	"github.com/MERURUXD/shiki/internal/plugin"
 	"github.com/MERURUXD/shiki/internal/schedule"
@@ -72,6 +73,9 @@ type Options struct {
 	// login. The handler must then be reachable only in process (see
 	// package client); never serve it on a network listener.
 	Embedded bool
+
+	// LocalRoots lists the exact directories administrators may register on a standalone server.
+	LocalRoots []string
 
 	Log *slog.Logger
 }
@@ -150,7 +154,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	pluginDir := filepath.Join(opts.DataDir, "plugins")
 	s.sources, err = sources.New(sources.Config{DB: db, Runtime: s.plugins, Dir: pluginDir, Images: cache, HTTP: &http.Client{Transport: s.outbound, Timeout: 2 * time.Minute},
 		Downloads: filepath.Join(opts.DataDir, "downloads"), DownloadsAtOnce: set.DownloadsAtOnce, DownloadsMaxBytes: set.DownloadsMaxBytes(),
-		UpdateSourcesAtOnce: set.UpdateSourcesAtOnce, NewChapterDownloads: s.settings.NewChapterDownloads, Log: log})
+		UpdateSourcesAtOnce: set.UpdateSourcesAtOnce, NewChapterDownloads: s.settings.PlanNewDownloads, Log: log})
 	if err != nil {
 		return fail(err)
 	}
@@ -163,7 +167,11 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	if err != nil {
 		return fail(err)
 	}
-	cfg := httpapi.Config{DB: db, InstanceID: instance, Settings: s.settings, Version: Version, Log: log, Sources: s.sources, Backups: s.backups,
+	local, err := localcomic.Open(db, opts.DataDir, opts.Embedded, opts.LocalRoots)
+	if err != nil {
+		return fail(err)
+	}
+	cfg := httpapi.Config{LocalComics: local, DB: db, InstanceID: instance, Settings: s.settings, Version: Version, Log: log, Sources: s.sources, Backups: s.backups,
 		Tracking: tracking.New(db, log, trackers(&http.Client{Transport: s.outbound, Timeout: 30 * time.Second})...)}
 	if opts.Embedded {
 		u, err := db.EnsureLocalUser(ctx)

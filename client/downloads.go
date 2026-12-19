@@ -54,3 +54,19 @@ func (c *Client) DeleteDownloads(ctx context.Context, chapters ...int64) ([]api.
 	err := c.call(ctx, "POST", "/api/v1/downloads/delete", jsonBody(api.DownloadRequest{ChapterIDs: chapters}), &v)
 	return v.Manga, err
 }
+
+// EnqueueKeptDownloads protects shared downloads from automatic removal,
+// including chapters already queued or downloaded. Admin deletion still applies.
+func (c *Client) EnqueueKeptDownloads(ctx context.Context, chapters ...int64) (int, error) {
+	var v api.DownloadEnqueued
+	err := c.call(ctx, "POST", "/api/v1/downloads/keep", jsonBody(api.DownloadRequest{ChapterIDs: chapters}), &v)
+	return v.Queued, err
+}
+
+// SetDownloadAhead replaces the caller's current read-ahead window.
+// Send no chapters to release it. Open the returned IDs to use reused editions.
+func (c *Client) SetDownloadAhead(ctx context.Context, anchor int64, chapters ...int64) (api.DownloadWindow, error) {
+	var v api.DownloadWindow
+	err := c.call(ctx, "PUT", "/api/v1/downloads/ahead", jsonBody(api.DownloadAhead{Anchor: anchor, ChapterIDs: chapters}), &v)
+	return v, err
+}

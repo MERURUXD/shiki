@@ -67,6 +67,7 @@ type UnreadChapter struct {
 
 // LibraryItem is a library entry with what a library view shows of it.
 type LibraryItem struct {
+	Local bool
 	model.LibraryEntry
 	MangaSummary
 }
@@ -138,7 +139,7 @@ func summaryQuery(with, targetSQL, cols, orderBy string) string {
 
 var libraryItemsQuery = summaryQuery(``,
 	`SELECT e.manga_id, e.added_at FROM library_entry e WHERE e.user_id = ?1`,
-	`, t.added_at`,
+	`, t.added_at, m.source_id IN (SELECT id FROM source WHERE key=?2)`,
 	` ORDER BY t.added_at DESC, t.manga_id`)
 
 var mangaSummariesQuery = summaryQuery(``,
@@ -174,7 +175,7 @@ func scanSummary(row interface{ Scan(...any) error }, sum *MangaSummary, extra .
 func (db *DB) LibraryItems(ctx context.Context, uid model.UserID) ([]LibraryItem, error) {
 	var out []LibraryItem
 	err := db.readTx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, libraryItemsQuery, uid)
+		rows, err := tx.QueryContext(ctx, libraryItemsQuery, uid, model.LocalSourceKey)
 		if err != nil {
 			return err
 		}
@@ -183,7 +184,7 @@ func (db *DB) LibraryItems(ctx context.Context, uid model.UserID) ([]LibraryItem
 		for rows.Next() {
 			var it LibraryItem
 			var added int64
-			if err := scanSummary(rows, &it.MangaSummary, &added); err != nil {
+			if err := scanSummary(rows, &it.MangaSummary, &added, &it.Local); err != nil {
 				return err
 			}
 			it.MangaID, it.AddedAt = it.Manga.ID, fromMillis(added)

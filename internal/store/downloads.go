@@ -59,49 +59,6 @@ func scanDownload(row interface{ Scan(...any) error }) (Download, error) {
 	return d, err
 }
 
-// EnqueueDownloads queues chapters for download, after everything already
-// queued. Chapters already queued, downloading or done stay as they are;
-// failed ones are queued again with a fresh set of tries. Chapters no
-// longer listed by the source
-// are skipped. It returns how many were queued. An
-// unknown chapter fails the whole batch.
-func (db *DB) EnqueueDownloads(ctx context.Context, ids []model.ChapterID) (int, error) {
-	n := 0
-	err := db.tx(ctx, func(tx *sql.Tx) error {
-		var pos int64
-		if err := tx.QueryRowContext(ctx, `SELECT coalesce(max(position), 0) FROM download`).Scan(&pos); err != nil {
-			return err
-		}
-		at := now()
-		for _, id := range ids {
-			var available bool
-			err := tx.QueryRowContext(ctx, `SELECT missing_since IS NULL FROM chapter WHERE id = ?`, id).Scan(&available)
-			if errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("%w: chapter %d", model.ErrNotFound, id)
-			}
-			if err != nil {
-				return err
-			}
-			if !available {
-				continue
-			}
-			pos++
-			res, err := tx.ExecContext(ctx, `INSERT INTO download (chapter_id, state, position, queued_at) VALUES (?1, 'queued', ?2, ?3)
-				ON CONFLICT (chapter_id) DO UPDATE SET state = 'queued', position = ?2, queued_at = ?3, error = '',
-					tries = 0, retry_at = NULL
-				WHERE state = 'failed'`, id, pos, at)
-			if err != nil {
-				return err
-			}
-			if k, _ := res.RowsAffected(); k > 0 {
-				n++
-			}
-		}
-		return nil
-	})
-	return n, err
-}
-
 // Downloads lists downloads in the given states, or all, in queue order.
 func (db *DB) Downloads(ctx context.Context, states ...DownloadState) ([]Download, error) {
 	q := `SELECT ` + downloadColumns + downloadFrom
@@ -389,6 +346,9 @@ func (db *DB) ClearDownloadOrphan(ctx context.Context, file string) error {
 // a work in their library, can lose under setting ?2.
 const readDownloadsQuery = `SELECT d.chapter_id FROM download d JOIN chapter c ON c.id = d.chapter_id
 	WHERE d.chapter_id IN (SELECT value FROM json_each(?1)) AND c.missing_since IS NULL
+	AND d.retention < 2
+	AND NOT EXISTS (SELECT 1 FROM download_ahead a WHERE a.chapter_id = c.id AND a.user_id <> ?3)
+	AND NOT EXISTS (SELECT 1 FROM page_bookmark p WHERE p.chapter_id = c.id)
 	AND NOT EXISTS (SELECT 1 FROM chapter_state s WHERE s.chapter_id = c.id AND s.bookmarked)
 	AND NOT EXISTS (
 		SELECT 1 FROM (SELECT user_id FROM library_entry WHERE manga_id = c.manga_id
