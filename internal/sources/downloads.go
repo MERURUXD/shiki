@@ -307,8 +307,7 @@ func (m *Manager) EnqueueDownloads(ctx context.Context, ids []model.ChapterID) (
 	}
 	n, err := m.cfg.DB.EnqueueDownloads(ctx, ids)
 	if err == nil && n > 0 {
-		m.report(DownloadProgress{})
-		m.wakeDownloads()
+		m.queueChanged()
 	}
 	return n, err
 }
@@ -950,4 +949,32 @@ func legacyArchiveImageType(data []byte) string {
 		}
 	}
 	return ""
+}
+
+func (m *Manager) queueChanged() {
+	m.report(DownloadProgress{})
+	m.wakeDownloads()
+}
+
+func (m *Manager) EnqueueKeptDownloads(ctx context.Context, ids []model.ChapterID) (int, error) {
+	if err := m.downloadsEnabled(); err != nil {
+		return 0, err
+	}
+	n, err := m.cfg.DB.EnqueueKeptDownloads(ctx, ids)
+	if err == nil && n > 0 {
+		m.queueChanged()
+	}
+	return n, err
+}
+
+func (m *Manager) SetDownloadAhead(ctx context.Context, uid model.UserID, choices []store.DownloadChoice) (int, []model.ChapterID, error) {
+	if err := m.downloadsEnabled(); err != nil {
+		return 0, nil, err
+	}
+	n, selected, err := m.cfg.DB.SetDownloadAhead(ctx, uid, choices)
+	// A replacement may remove pending work without adding a chapter.
+	if err == nil {
+		m.queueChanged()
+	}
+	return n, selected, err
 }

@@ -61,7 +61,7 @@ type Config struct {
 	DiskFullRetry time.Duration
 	// NewChapterDownloads picks which of the chapters a refresh found
 	// (res.New) to download; nil downloads none.
-	NewChapterDownloads func(ctx context.Context, manga model.MangaID, res store.SyncResult) ([]model.ChapterID, error)
+	NewChapterDownloads func(ctx context.Context, manga model.MangaID, res store.SyncResult) ([]store.DownloadChoice, error)
 	Log                 *slog.Logger
 }
 
@@ -793,9 +793,13 @@ func (m *Manager) downloadNew(ctx context.Context, manga model.MangaID, res stor
 		return
 	}
 	ctx = context.WithoutCancel(ctx)
-	ids, err := m.cfg.NewChapterDownloads(ctx, manga, res)
-	if err == nil && len(ids) > 0 {
-		_, err = m.EnqueueDownloads(ctx, ids)
+	choices, err := m.cfg.NewChapterDownloads(ctx, manga, res)
+	if err == nil && len(choices) > 0 {
+		var n int
+		n, err = m.cfg.DB.EnqueueAutomatic(ctx, choices)
+		if err == nil && n > 0 {
+			m.queueChanged()
+		}
 	}
 	if err != nil {
 		m.log.Warn("queueing new chapters failed", "manga", manga, "err", err)

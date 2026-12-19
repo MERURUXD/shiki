@@ -715,7 +715,7 @@ func TestRefreshQueuesNewChapters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.cfg.NewChapterDownloads = set.NewChapterDownloads
+	e.cfg.NewChapterDownloads = set.PlanNewDownloads
 	e.restart(t)
 	local, err := e.db.EnsureLocalUser(e.ctx)
 	if err != nil {
@@ -878,7 +878,7 @@ func TestDownloadsStopAtCap(t *testing.T) {
 func TestQueueingNewChaptersLeavesTheSourceFree(t *testing.T) {
 	e := newImageEnv(t, 1, false)
 	entered, release := make(chan struct{}), make(chan struct{})
-	e.cfg.NewChapterDownloads = func(context.Context, model.MangaID, store.SyncResult) ([]model.ChapterID, error) {
+	e.cfg.NewChapterDownloads = func(context.Context, model.MangaID, store.SyncResult) ([]store.DownloadChoice, error) {
 		close(entered)
 		<-release
 		return nil, nil
