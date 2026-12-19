@@ -118,14 +118,46 @@ func (m *Manager) checkArchive(d store.Download) error {
 	if len(zr.File) != d.Pages {
 		return fmt.Errorf("%w: %d pages, %d recorded", errDamaged, len(zr.File), d.Pages)
 	}
-	for _, e := range zr.File {
-		rc, err := e.Open()
-		if err == nil {
-			_, err = io.Copy(io.Discard, rc)
-			rc.Close()
+	for i, e := range zr.File {
+		if e.UncompressedSize64 == 0 {
+			return fmt.Errorf("%w: page %d is empty", errDamaged, i+1)
 		}
+		if e.UncompressedSize64 > maxImage {
+			return fmt.Errorf("%w: page %d is too large", errDamaged, i+1)
+		}
+		rc, err := e.Open()
 		if err != nil {
 			return damaged(err)
+		}
+		var head [512]byte
+		hn, herr := io.ReadFull(rc, head[:])
+		if herr != nil && !errors.Is(herr, io.EOF) && !errors.Is(herr, io.ErrUnexpectedEOF) {
+			rc.Close()
+			return damaged(herr)
+		}
+		var rest int64
+		if herr == nil {
+			rest, err = io.Copy(io.Discard, io.LimitReader(rc, maxImage-int64(hn)+1))
+		}
+		closeErr := rc.Close()
+		if err != nil {
+			return damaged(err)
+		}
+		if closeErr != nil {
+			return damaged(closeErr)
+		}
+		if file.err != nil {
+			return file.err
+		}
+		total := int64(hn) + rest
+		if total == 0 {
+			return fmt.Errorf("%w: page %d is empty", errDamaged, i+1)
+		}
+		if total > maxImage {
+			return fmt.Errorf("%w: page %d is too large", errDamaged, i+1)
+		}
+		if archiveEntryImageType(e, head[:hn]) == "" {
+			return fmt.Errorf("%w: page %d is not an image", errDamaged, i+1)
 		}
 	}
 	return nil

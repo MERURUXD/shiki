@@ -966,3 +966,304 @@ func TestDownloadFollowsAChangedPageList(t *testing.T) {
 		t.Fatalf("page 3 = %q", body)
 	}
 }
+
+// TestDownloadPageFlightCachedSentinelProducesValidCBZ deterministically
+// reproduces a download joining an in-flight reader/prefetch Flight that
+// returns the cache-hit sentinel (fetched{cached: true}). The resulting CBZ
+// must contain valid non-empty images on every page, pass VerifyDownloads,
+// and serve all pages offline after the plugin is uninstalled.
+func TestDownloadPageFlightCachedSentinelProducesValidCBZ(t *testing.T) {
+	e := newImageEnv(t, 3, true)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unlock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unlock()
+
+	key, started, flightDone, err := sources.HoldCachedSentinelFlight(e.ctx, e.m, e.chapter, 0, release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	if _, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil {
+		t.Fatal(err)
+	}
+	// pagesAtOnce is 2, so pages 0 and 1 are dispatched concurrently. Once
+	// page 1 hits the fake site, page 0's downloadPage has missed the empty
+	// cache and is waiting on the held Flight.
+	waitFor(t, "sibling page 1 fetched while page 0 waits on flight", func() bool {
+		return e.site.hit("p1.png") >= 1
+	})
+
+	// Populate the cache just as the concurrent reader/prefetch did, then
+	// release the Flight so it returns fetched{cached: true}.
+	if err := e.cache.Put(key, "image/png", png("p0.png")); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	if err := <-flightDone; err != nil {
+		t.Fatalf("held flight: %v", err)
+	}
+
+	d := e.waitState(t, store.DownloadDone)
+	if d.Pages != 3 {
+		t.Fatalf("download pages = %d, want 3", d.Pages)
+	}
+
+	// Verify every entry in the CBZ is a non-empty PNG matching the source.
+	zr, err := zip.OpenReader(filepath.Join(e.cfg.Downloads, d.File))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+	if len(zr.File) != 3 {
+		t.Fatalf("cbz entries = %d, want 3", len(zr.File))
+	}
+	for i, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatalf("open entry %d (%s): %v", i, f.Name, err)
+		}
+		got, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil {
+			t.Fatalf("read entry %d (%s): %v", i, f.Name, err)
+		}
+		want := png(fmt.Sprintf("p%d.png", i))
+		if len(got) == 0 || !bytes.Equal(got, want) || f.Comment != "image/png" || !strings.HasSuffix(f.Name, ".png") {
+			t.Fatalf("entry %d = name=%q comment=%q len=%d, want .png image/png len=%d", i, f.Name, f.Comment, len(got), len(want))
+		}
+	}
+
+	rep, err := e.m.VerifyDownloads(e.ctx, func(int, int) {})
+	if err != nil || rep.Checked != 1 || rep.Requeued != 0 || rep.Unreadable != 0 {
+		t.Fatalf("verify = %+v, %v", rep, err)
+	}
+
+	// Offline read after removing the plugin must succeed for every page.
+	if err := e.m.Uninstall(e.ctx, "fiction"); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		body, ct := readImage(t)(e.m.PageImage(e.ctx, e.chapter, i))
+		if body != string(png(fmt.Sprintf("p%d.png", i))) || ct != "image/png" {
+			t.Fatalf("offline page %d = %q (%s)", i, body, ct)
+		}
+	}
+}
+
+// TestDownloadPageFlightCachedSentinelEvictionFallback verifies that if the
+// cache entry is evicted after a shared Flight returns fetched{cached: true},
+// downloadPage falls back to a direct remote fetch without looping forever
+// and without polluting the reader cache.
+func TestDownloadPageFlightCachedSentinelEvictionFallback(t *testing.T) {
+	e := newImageEnv(t, 2, true)
+	release := make(chan struct{})
+	_, started, flightDone, err := sources.HoldCachedSentinelFlight(e.ctx, e.m, e.chapter, 0, release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	type dlRes struct {
+		data   []byte
+		ct     string
+		cached bool
+		err    error
+	}
+	resCh := make(chan dlRes, 1)
+	go func() {
+		data, ct, cached, derr := sources.DownloadPageForTest(e.ctx, e.m, e.chapter, 0)
+		resCh <- dlRes{data, ct, cached, derr}
+	}()
+
+	// Wait briefly so downloadPage joins the held flight, then release WITHOUT
+	// populating the cache (simulating LRU eviction right before re-read).
+	waitFor(t, "page 0 not yet fetched directly", func() bool {
+		return e.site.hit("p0.png") == 0
+	})
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	if err := <-flightDone; err != nil {
+		t.Fatalf("held flight: %v", err)
+	}
+
+	select {
+	case res := <-resCh:
+		if res.err != nil {
+			t.Fatalf("downloadPage fallback failed: %v", res.err)
+		}
+		if res.cached || res.ct != "image/png" || !bytes.Equal(res.data, png("p0.png")) {
+			t.Fatalf("downloadPage = cached=%v ct=%q len=%d, want valid p0.png", res.cached, res.ct, len(res.data))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("downloadPage did not finish after cache eviction")
+	}
+
+	if e.site.hit("p0.png") != 1 {
+		t.Fatalf("site hits for p0.png = %d, want 1", e.site.hit("p0.png"))
+	}
+	if e.cache.Size() != 0 {
+		t.Fatalf("downloadPage fallback polluted reader cache: size=%d", e.cache.Size())
+	}
+}
+
+// TestDownloadPageContextCancellation verifies that cancelling ctx while
+// waiting on a shared Flight or before a cache-miss fetch returns
+// context.Canceled promptly.
+func TestDownloadPageContextCancellation(t *testing.T) {
+	e := newImageEnv(t, 1, true)
+	release := make(chan struct{})
+	defer close(release)
+	_, started, _, err := sources.HoldCachedSentinelFlight(e.ctx, e.m, e.chapter, 0, release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	dlCtx, cancel := context.WithCancel(e.ctx)
+	errCh := make(chan error, 1)
+	go func() {
+		_, _, _, derr := sources.DownloadPageForTest(dlCtx, e.m, e.chapter, 0)
+		errCh <- derr
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled downloadPage err = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("downloadPage did not return after context cancellation")
+	}
+
+	// Pre-cancelled context must also return immediately without fetching.
+	preCtx, preCancel := context.WithCancel(e.ctx)
+	preCancel()
+	if _, _, _, err := sources.DownloadPageForTest(preCtx, e.m, e.chapter, 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-cancelled downloadPage err = %v, want context.Canceled", err)
+	}
+	if e.site.hit("p0.png") != 0 {
+		t.Fatalf("cancelled downloadPage fetched remote page: hits=%d", e.site.hit("p0.png"))
+	}
+}
+
+// TestVerifyRequeuesZeroByteAndNonImageEntries verifies that VerifyDownloads
+// detects CBZ archives containing zero-byte .img entries (as produced by the
+// cached-sentinel bug) or non-image entries and requeues them, while keeping
+// healthy archives (including commentless legacy entries and custom formats).
+func TestVerifyRequeuesZeroByteAndNonImageEntries(t *testing.T) {
+	rewriteArchive := func(t *testing.T, path string, entries []struct {
+		name    string
+		comment string
+		data    []byte
+	}) {
+		t.Helper()
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		for _, ent := range entries {
+			w, err := zw.CreateHeader(&zip.FileHeader{
+				Name:    ent.name,
+				Comment: ent.comment,
+				Method:  zip.Store,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write(ent.data); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Zero-byte 0001.img entry (exact artifact of the cached-sentinel bug).
+	e := newImageEnv(t, 2, false)
+	if _, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil {
+		t.Fatal(err)
+	}
+	old := e.waitState(t, store.DownloadDone)
+	rewriteArchive(t, filepath.Join(e.cfg.Downloads, old.File), []struct {
+		name    string
+		comment string
+		data    []byte
+	}{
+		{name: "0001.img", comment: "", data: nil},
+		{name: "0002.png", comment: "image/png", data: png("p1.png")},
+	})
+
+	rep, err := e.m.VerifyDownloads(e.ctx, func(int, int) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Checked != 1 || rep.Requeued != 1 || rep.Unreadable != 0 {
+		t.Fatalf("zero-byte .img verify = %+v, want Requeued=1", rep)
+	}
+	repaired := e.waitState(t, store.DownloadDone)
+	if repaired.File == old.File {
+		t.Fatalf("damaged archive was not replaced: %+v", repaired)
+	}
+	if err := e.m.Uninstall(e.ctx, "fiction"); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		body, ct := readImage(t)(e.m.PageImage(e.ctx, e.chapter, i))
+		if body != string(png(fmt.Sprintf("p%d.png", i))) || ct != "image/png" {
+			t.Fatalf("repaired page %d = %q (%s)", i, body, ct)
+		}
+	}
+
+	// 2. Non-image HTML payload disguised as an image entry.
+	e = newImageEnv(t, 1, false)
+	if _, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil {
+		t.Fatal(err)
+	}
+	d := e.waitState(t, store.DownloadDone)
+	rewriteArchive(t, filepath.Join(e.cfg.Downloads, d.File), []struct {
+		name    string
+		comment string
+		data    []byte
+	}{
+		{name: "0001.img", comment: "", data: []byte("<html>error</html>")},
+	})
+	rep, err = e.m.VerifyDownloads(e.ctx, func(int, int) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Checked != 1 || rep.Requeued != 1 || rep.Unreadable != 0 {
+		t.Fatalf("non-image verify = %+v, want Requeued=1", rep)
+	}
+
+	// 3. Healthy legacy archives without Comment (PNG, legacy AVIF .img,
+	//    custom image/x-fictional-format with Comment) must NOT be requeued.
+	e = newImageEnv(t, 3, false)
+	if _, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil {
+		t.Fatal(err)
+	}
+	d = e.waitState(t, store.DownloadDone)
+	avifBytes := []byte("\x00\x00\x00\x1cftypavif\x00\x00\x00\x00mif1avif")
+	rewriteArchive(t, filepath.Join(e.cfg.Downloads, d.File), []struct {
+		name    string
+		comment string
+		data    []byte
+	}{
+		{name: "0001.png", comment: "", data: png("p0.png")},
+		{name: "0002.img", comment: "", data: avifBytes},
+		{name: "0003.img", comment: "image/x-fictional-format", data: []byte("\xff\x00B")},
+	})
+	rep, err = e.m.VerifyDownloads(e.ctx, func(int, int) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Checked != 1 || rep.Requeued != 0 || rep.Unreadable != 0 {
+		t.Fatalf("healthy legacy archive verify = %+v, want Requeued=0", rep)
+	}
+}
