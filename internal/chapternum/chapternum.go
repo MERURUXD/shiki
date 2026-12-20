@@ -25,7 +25,7 @@ var (
 	// before the number: a spaced "s 2" is too often the end of a word, as
 	// in "Mob's 100", so it bounds no filling.
 	volume = regexp.MustCompile(`\b(?:(?:vol(?:ume)?|season)[^a-z0-9]? *|[vs]\.?)[0-9]+(?:\.[0-9]+)?\b` +
-		`|第? *[0-9]+(?:\.[0-9]+)? *[卷季]`)
+		`|第? *[0-9]+(?:\.[0-9]+)? *[卷巻季]`)
 	part = regexp.MustCompile(`\bpart\.? *([0-9]+|i{1,3}|iv|vi{0,3}|ix|x)\b`)
 	// Mihon's tags to drop from a name with several numbers. volume has
 	// taken their plain forms already; this also catches "S 2" and "v 3",
@@ -40,6 +40,13 @@ var (
 	// A number after this is the chapter number even when every similar
 	// name shares it. Mihon's, and 第 for Chinese names.
 	chapterPrefix = regexp.MustCompile(`(?:\b(?:ch|chap|chapter|ep|episode)[.:,]? *|#|第 *)$`)
+	// Explicit chapter markers used when a name has multiple numbers.
+	// Unlike chapterPrefix, "#" requires a non-alphanumeric boundary so
+	// literal forms like "1#2" keep the leading number.
+	explicitChapter    = regexp.MustCompile(`(?:\b(?:ch|chap|chapter|ep|episode)[.:,]? *|(?:^|[^a-z0-9])# *|第 *)` + number)
+	leadingColonNumber = regexp.MustCompile(`^\s*` + number + `\s*[:：]`)
+	// No-space CJK chapter or volume suffix directly following a manga title.
+	cjkChapterSuffix = regexp.MustCompile(`^(?:第 *[0-9]+(?:\.[0-9]+)? *[话話章回卷巻季]|[0-9]+(?:\.[0-9]+)? *[话話章回])`)
 	// Mihon's words for bonus chapters and prologues, and Chinese ones.
 	// \b does not separate Chinese characters, so those go without.
 	bonus    = regexp.MustCompile(`\b(?:extra|bonus|omake|special|side ?story|afterword|interlude)|番外|特[别別]篇|后记|後記|附[录錄]|彩蛋|小[剧劇]场|小[剧劇]場`)
@@ -101,8 +108,9 @@ func clean(mangaTitle, name string) string {
 		if rest, ok := strings.CutPrefix(n, t); ok && rest != "" {
 			first, width := utf8.DecodeRuneInString(rest)
 			next, _ := utf8.DecodeRuneInString(rest[width:])
-			joinsNumbers := strings.ContainsRune(".,-", first) && unicode.IsDigit(next) && t[len(t)-1] >= '0' && t[len(t)-1] <= '9'
-			if !joinsNumbers && (unicode.IsSpace(first) || unicode.IsPunct(first)) {
+			endsWithDigit := t[len(t)-1] >= '0' && t[len(t)-1] <= '9'
+			joinsNumbers := endsWithDigit && ((strings.ContainsRune(".,-", first) && unicode.IsDigit(next)) || (first >= '0' && first <= '9'))
+			if !joinsNumbers && (unicode.IsSpace(first) || unicode.IsPunct(first) || cjkChapterSuffix.MatchString(rest)) {
 				n = rest
 			}
 		}
@@ -445,6 +453,11 @@ func parseNumber(n string) *recognized {
 		n = unwanted.ReplaceAllString(n, "")
 		if m := basic.FindStringSubmatch(n); m != nil {
 			return toRecognized(m[1:])
+		}
+		if !leadingColonNumber.MatchString(n) {
+			if m := explicitChapter.FindStringSubmatch(n); m != nil {
+				return toRecognized(m[1:])
+			}
 		}
 		if m := plain.FindStringSubmatch(n); m != nil {
 			return toRecognized(m[1:])

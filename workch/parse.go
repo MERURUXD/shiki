@@ -73,7 +73,7 @@ var (
 		"s", `(?:^|[^a-z])(s\.?`+arabicPat+`)`,
 	)
 	volumeRes = compile(
-		"卷册冊", `(第\s*`+numPat+`\s*[卷册冊])`,
+		"卷巻册冊", `(第\s*`+numPat+`\s*[卷巻册冊])`,
 		"v", `(?:^|[^a-z])(vol(?:ume)?\s*\.?\s*`+arabicPat+`)`,
 	)
 	// Try explicit chapter markers first: prefer the earliest match, using pattern order for ties. Fall back to bare numbers only if none match.
