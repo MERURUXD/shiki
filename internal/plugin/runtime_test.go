@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -927,5 +928,87 @@ func TestCloseStopsCompiles(t *testing.T) {
 	}
 	if err := <-loaded; !errors.Is(err, plugin.ErrClosed) {
 		t.Fatalf("load cut short by Close = %v, want ErrClosed", err)
+	}
+}
+
+// TestLoadFileIdleReapAndReload verifies that LoadFile drops raw wasm bytes
+// after compilation/reap, reloads on demand concurrently without races, and
+// that in-memory Load remains backward compatible.
+func TestLoadFileIdleReapAndReload(t *testing.T) {
+	ctx := context.Background()
+	wasm := plugintest.Fiction(t, map[string]string{"pluginID": "file-reap", "sourceKey": "file-reap"})
+	wasmPath := filepath.Join(t.TempDir(), "file-reap.wasm")
+	if err := os.WriteFile(wasmPath, wasm, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := newRuntime(t, plugin.Config{
+		IdleTimeout:  60 * time.Millisecond,
+		MaxInstances: 4,
+		Transport:    fictionSite(t, nil),
+	})
+
+	pFile, err := rt.LoadFile(ctx, wasmPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plugin.HasRawWasm(pFile) {
+		t.Fatal("LoadFile retained raw wasm bytes after initial load")
+	}
+
+	pMem, err := rt.Load(ctx, wasm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !plugin.HasRawWasm(pMem) {
+		t.Fatal("in-memory Load should retain raw wasm bytes for backward compatibility")
+	}
+
+	// Wait for the reaper to drop idle instances and compiled modules.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		fc, fl := plugin.Resident(pFile)
+		mc, ml := plugin.Resident(pMem)
+		if !fc && fl == 0 && !mc && ml == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("plugins not reaped in time: file=(%v,%d) mem=(%v,%d)", fc, fl, mc, ml)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if plugin.HasRawWasm(pFile) {
+		t.Fatal("LoadFile plugin still holds raw wasm after idle reap")
+	}
+
+	// Concurrent calls into the reaped file-backed plugin must reload safely.
+	var wg sync.WaitGroup
+	errs := make(chan error, 6)
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			page, err := pFile.Popular(ctx, "file-reap", nil, 1)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if len(page.Manga) == 0 {
+				errs <- errors.New("empty popular page after reload")
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if plugin.HasRawWasm(pFile) {
+		t.Fatal("LoadFile plugin retained raw wasm bytes after reload")
+	}
+
+	// In-memory plugin still reloads from its retained wasm slice.
+	if page, err := pMem.Popular(ctx, "file-reap", nil, 1); err != nil || len(page.Manga) == 0 {
+		t.Fatalf("in-memory plugin reload = %+v, %v", page, err)
 	}
 }

@@ -31,6 +31,7 @@ import (
 
 type pluginRuntime interface {
 	Load(context.Context, []byte) (*plugin.Plugin, error)
+	PruneCache(map[string]struct{}) error
 	ImageClient() *http.Client
 }
 
@@ -155,6 +156,7 @@ func New(cfg Config) (*Manager, error) {
 			return nil, fmt.Errorf("downloads: %w", err)
 		}
 	}
+	m.prunePluginCache(m.ctx)
 	m.background(m.backfillIcons)
 	return m, nil
 }
@@ -247,6 +249,47 @@ func (m *Manager) removePluginFile(id, sum string) {
 	}
 }
 
+func (m *Manager) readModule(id, sum string) ([]byte, error) {
+	// Windows cannot delete the module while ReadFile has it open.
+	m.filesMu.RLock()
+	b, err := os.ReadFile(m.modulePath(id, sum))
+	m.filesMu.RUnlock()
+	if err != nil {
+		// Its error, which names the file, goes to the log only.
+		m.log.Error("plugin module unreadable", "plugin", id, "err", err)
+		return nil, fmt.Errorf("%w: plugin %s: module file unreadable", model.ErrUnavailable, id)
+	}
+	if digest(b) != sum {
+		return nil, fmt.Errorf("%w: plugin %s: module file does not match the installed plugin", model.ErrUnavailable, id)
+	}
+	return b, nil
+}
+
+func (m *Manager) moduleLoader(id, sum string) func() ([]byte, error) {
+	return func() ([]byte, error) {
+		return m.readModule(id, sum)
+	}
+}
+
+func (m *Manager) prunePluginCache(ctx context.Context) {
+	recs, err := m.cfg.DB.Plugins(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			m.log.Warn("could not list installed plugins for cache pruning", "err", err)
+		}
+		return
+	}
+	active := make(map[string]struct{}, len(recs))
+	for _, rec := range recs {
+		if rec.SHA256 != "" {
+			active[rec.SHA256] = struct{}{}
+		}
+	}
+	if err := m.cfg.Runtime.PruneCache(active); err != nil {
+		m.log.Warn("could not prune plugin compilation cache", "err", err)
+	}
+}
+
 // pluginFor returns the loaded plugin, loading it from its file on first
 // use. A module that no longer matches its recorded hash is refused.
 func (m *Manager) pluginFor(ctx context.Context, id string) (*plugin.Plugin, error) {
@@ -310,17 +353,9 @@ func (m *Manager) loadPlugin(ctx context.Context, id string) (*plugin.Plugin, er
 	if err != nil {
 		return nil, err
 	}
-	// Windows cannot delete the module while ReadFile has it open.
-	m.filesMu.RLock()
-	b, err := os.ReadFile(m.modulePath(rec.ID, rec.SHA256))
-	m.filesMu.RUnlock()
+	b, err := m.readModule(rec.ID, rec.SHA256)
 	if err != nil {
-		// Its error, which names the file, goes to the log only.
-		m.log.Error("plugin module unreadable", "plugin", id, "err", err)
-		return nil, fmt.Errorf("%w: plugin %s: module file unreadable", model.ErrUnavailable, id)
-	}
-	if digest(b) != rec.SHA256 {
-		return nil, fmt.Errorf("%w: plugin %s: module file does not match the installed plugin", model.ErrUnavailable, id)
+		return nil, err
 	}
 	p, err := m.cfg.Runtime.Load(ctx, b)
 	if err != nil {
@@ -330,6 +365,7 @@ func (m *Manager) loadPlugin(ctx context.Context, id string) (*plugin.Plugin, er
 		p.Close()
 		return nil, fmt.Errorf("%w: plugin %s: module reports %s %s", model.ErrUnavailable, id, man.ID, man.Version)
 	}
+	p.SetLoader(m.moduleLoader(rec.ID, rec.SHA256))
 	return p, nil
 }
 
@@ -400,6 +436,7 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 	defer func() {
 		if !keep {
 			p.Close()
+			m.prunePluginCache(m.ctx)
 		}
 	}()
 	if want != nil && (man.ID != want.ID || man.Version != want.Version) {
@@ -458,6 +495,7 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 		return Installed{}, err
 	}
 	keep = true
+	p.SetLoader(m.moduleLoader(man.ID, sum))
 	m.mu.Lock()
 	prev := m.loaded[man.ID]
 	m.loaded[man.ID] = p
@@ -468,6 +506,7 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 	if old.SHA256 != "" && old.SHA256 != sum {
 		m.removePluginFile(old.ID, old.SHA256)
 	}
+	m.prunePluginCache(m.ctx)
 	m.log.Info("plugin installed", "plugin", man.ID, "version", man.Version, "moved_manga", res.MovedManga)
 	if res.MovedManga > 0 || res.MergedManga > 0 {
 		m.mangaChanged(nil)
@@ -497,6 +536,7 @@ func (m *Manager) Uninstall(ctx context.Context, id string) error {
 		p.Close()
 	}
 	m.removePluginFile(rec.ID, rec.SHA256)
+	m.prunePluginCache(m.ctx)
 	return nil
 }
 

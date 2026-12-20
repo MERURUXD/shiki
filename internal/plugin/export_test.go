@@ -60,6 +60,13 @@ func Resident(p *Plugin) (compiled bool, live int) {
 	return p.compiled != nil, p.live
 }
 
+// HasRawWasm reports whether p currently retains raw wasm bytecode in memory.
+func HasRawWasm(p *Plugin) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.wasm) > 0
+}
+
 // PoolCounts reports the number of live and idle instances held by p.
 func PoolCounts(p *Plugin) (live, idle int) {
 	p.mu.Lock()
