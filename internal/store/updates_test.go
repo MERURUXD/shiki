@@ -83,3 +83,89 @@ func TestUpdates(t *testing.T) {
 		t.Fatalf("updates after a chapter was withdrawn = %v, want [other/2]", u)
 	}
 }
+
+func TestUpdatesUnreadURLChange(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("single-source manga", func(t *testing.T) {
+		f := newFixture(t)
+		before, err := f.db.Chapter(ctx, f.chapters[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		tick()
+		res, err := f.db.SyncChapters(ctx, f.manga, []model.ChapterInfo{
+			{URL: "fiction/2", Name: "第2话", Number: 2, SourceOrder: 0},
+			{URL: "new/1", Name: "第1话", Number: 1, SourceOrder: 1},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.New) != 0 || res.Transferred != 0 {
+			t.Fatalf("unread URL change = %+v, want empty New and Transferred=0", res)
+		}
+		if u := updateURLs(t, f.db, f.alice); len(u) != 0 {
+			t.Fatalf("updates after unread URL change = %v, want empty", u)
+		}
+		moved, err := f.db.Chapter(ctx, res.IDs[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !moved.FetchedAt.Equal(before.FetchedAt) {
+			t.Fatalf("moved FetchedAt = %v, want predecessor %v", moved.FetchedAt, before.FetchedAt)
+		}
+	})
+
+	t.Run("work member source", func(t *testing.T) {
+		f := newFixture(t)
+		src2, err := f.db.UpsertSource(ctx, model.Source{Key: "fake-mirror", Kind: model.SourcePlugin, Name: "Fake Mirror", Lang: "zh"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ms, err := f.db.AddBrowsedManga(ctx, src2, []model.MangaInfo{{URL: "/comic/fiction-mirror", Title: "Fiction Mirror"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		member := ms[0].ID
+		initial, err := f.db.SyncChapters(ctx, member, []model.ChapterInfo{
+			{URL: "mirror/1", Name: "第1话", Number: 1, SourceOrder: 1},
+			{URL: "mirror/2", Name: "第2话", Number: 2, SourceOrder: 0},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.AddToLibrary(ctx, f.alice, member); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := f.db.SaveWork(ctx, f.alice, 0, 0, f.manga, []model.MangaID{f.manga, member}); err != nil {
+			t.Fatal(err)
+		}
+		before, err := f.db.Chapter(ctx, initial.IDs[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		tick()
+		res, err := f.db.SyncChapters(ctx, member, []model.ChapterInfo{
+			{URL: "mirror-v2/1", Name: "第1话", Number: 1, SourceOrder: 1},
+			{URL: "mirror/2", Name: "第2话", Number: 2, SourceOrder: 0},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.New) != 0 || res.Transferred != 0 {
+			t.Fatalf("work member unread URL change = %+v, want empty New and Transferred=0", res)
+		}
+		if u := updateURLs(t, f.db, f.alice); len(u) != 0 {
+			t.Fatalf("updates after work member unread URL change = %v, want empty", u)
+		}
+		moved, err := f.db.Chapter(ctx, res.IDs[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !moved.FetchedAt.Equal(before.FetchedAt) {
+			t.Fatalf("work member moved FetchedAt = %v, want predecessor %v", moved.FetchedAt, before.FetchedAt)
+		}
+	})
+}

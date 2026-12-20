@@ -16,17 +16,24 @@ import (
 // Every table that references a chapter or a manga must be handled here;
 // TestMergeCoversEveryReference fails when a migration adds one.
 
+func inheritChapterMetadata(ctx context.Context, tx *sql.Tx, from, to int64) error {
+	// The successor chapter was known since the earlier of the two, so a
+	// changed URL does not show as a new chapter.
+	_, err := tx.ExecContext(ctx, `UPDATE chapter SET
+			fetched_at = min(fetched_at, (SELECT fetched_at FROM chapter WHERE id = ?1)),
+			page_count = coalesce(nullif(page_count, 0), (SELECT page_count FROM chapter WHERE id = ?1))
+			WHERE id = ?2`, from, to)
+	return err
+}
+
 func mergeChapter(ctx context.Context, tx *sql.Tx, from, to int64) error {
+	if err := inheritChapterMetadata(ctx, tx, from, to); err != nil {
+		return err
+	}
 	if err := copyBookmarkPages(ctx, tx, nil, from, to); err != nil {
 		return err
 	}
 	for _, q := range []string{
-		// The merged chapter was known since the earlier of the two, so a
-		// changed URL does not show as a new chapter.
-		`UPDATE chapter SET
-			fetched_at = min(fetched_at, (SELECT fetched_at FROM chapter WHERE id = ?1)),
-			page_count = coalesce(nullif(page_count, 0), (SELECT page_count FROM chapter WHERE id = ?1))
-			WHERE id = ?2`,
 		`INSERT INTO chapter_state (user_id, chapter_id, read, bookmarked, last_page, last_read_at, updated_at, residue, history_residue)
 			SELECT user_id, ?2, read, bookmarked, last_page, last_read_at, updated_at, residue, history_residue
 			FROM chapter_state WHERE chapter_id = ?1
