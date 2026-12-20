@@ -425,6 +425,25 @@ func (db *DB) Plugins(ctx context.Context) ([]PluginRecord, error) {
 	return db.plugins(ctx, `SELECT `+pluginColumns+` FROM plugin ORDER BY id`)
 }
 
+// PluginHashes returns the SHA-256 digests of all installed plugins without
+// loading their manifests or icons.
+func (db *DB) PluginHashes(ctx context.Context) ([]string, error) {
+	rows, err := db.r.QueryContext(ctx, `SELECT sha256 FROM plugin WHERE sha256 != ''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var sum string
+		if err := rows.Scan(&sum); err != nil {
+			return nil, err
+		}
+		out = append(out, sum)
+	}
+	return out, rows.Err()
+}
+
 func (db *DB) plugins(ctx context.Context, query string) ([]PluginRecord, error) {
 	rows, err := db.r.QueryContext(ctx, query)
 	if err != nil {

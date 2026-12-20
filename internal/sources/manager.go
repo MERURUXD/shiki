@@ -272,18 +272,16 @@ func (m *Manager) moduleLoader(id, sum string) func() ([]byte, error) {
 }
 
 func (m *Manager) prunePluginCache(ctx context.Context) {
-	recs, err := m.cfg.DB.Plugins(ctx)
+	hashes, err := m.cfg.DB.PluginHashes(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
 			m.log.Warn("could not list installed plugins for cache pruning", "err", err)
 		}
 		return
 	}
-	active := make(map[string]struct{}, len(recs))
-	for _, rec := range recs {
-		if rec.SHA256 != "" {
-			active[rec.SHA256] = struct{}{}
-		}
+	active := make(map[string]struct{}, len(hashes))
+	for _, h := range hashes {
+		active[h] = struct{}{}
 	}
 	if err := m.cfg.Runtime.PruneCache(active); err != nil {
 		m.log.Warn("could not prune plugin compilation cache", "err", err)
