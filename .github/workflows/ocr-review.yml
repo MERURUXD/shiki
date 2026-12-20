@@ -32,3 +32,5 @@ jobs:
           incremental: 'true'
           upload_artifacts: 'true'
           language: Chinese
+
+# OCR integration test marker
