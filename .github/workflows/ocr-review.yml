@@ -20,6 +20,8 @@ name: OpenCodeReview OCR
 #   variable  OCR_LLM_EXTRA_BODY     optional JSON object added to every request
 #                                    body; unset sends no extra fields
 # Until the two secrets and the model are set, the review only leaves a warning.
+# Review focus for this repository is in .opencodereview/rule.json, which OCR
+# loads by itself.
 
 on:
   pull_request:
@@ -64,7 +66,7 @@ jobs:
         )
       )
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     permissions:
       contents: read
       pull-requests: write
@@ -104,7 +106,14 @@ jobs:
           language: Chinese
           background: ${{ github.event.pull_request.title }}
           effort: high
-          max_tokens_budget: '200000'
+          max_tokens_budget: '10000000'
           sticky_summary: 'true'
+          # Lines that already carry a comment are not commented on again.
           incremental: 'true'
+          # After a complete review, later pushes review only the new commits.
+          # Any doubt (base moved, settings or rules changed) falls back to the
+          # full range.
+          checkpoint_range: 'true'
+          # Low-severity findings go to the summary instead of inline threads.
+          route_severity_below: low
           upload_artifacts: 'true'
