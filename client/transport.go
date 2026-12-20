@@ -19,13 +19,16 @@ type inProcess struct{ h http.Handler }
 
 func (t inProcess) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err := req.Context().Err(); err != nil {
+		if req.Body != nil {
+			req.Body.Close()
+		}
 		return nil, err
-	}
-	if req.Body == nil {
-		req.Body = http.NoBody
 	}
 	ctx, cancel := context.WithCancel(req.Context())
 	sreq := req.Clone(ctx)
+	if sreq.Body == nil {
+		sreq.Body = http.NoBody
+	}
 	sreq.RequestURI = req.URL.RequestURI()
 	sreq.RemoteAddr = "in-process"
 	if sreq.Host == "" {
@@ -60,6 +63,7 @@ func (t inProcess) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 			pw.Close()
 		}()
+		defer sreq.Body.Close()
 		t.h.ServeHTTP(w, sreq)
 	}()
 
