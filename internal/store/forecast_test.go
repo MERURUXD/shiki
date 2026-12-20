@@ -103,7 +103,7 @@ func TestForecastExpiryAndSpecial(t *testing.T) {
 	if p.End != forecastEpoch.AddDate(0, 0, 35).Add(12*time.Hour) {
 		t.Fatal(p)
 	}
-	for day, reason := range map[int]string{37: "overdue", 60: "stale"} {
+	for day, reason := range map[int]string{37: "overdue", 50: "overdue", 60: "stale"} {
 		q := prediction(day)
 		if q.Reason != reason || q.OverdueSince != p.End || !q.Start.IsZero() || !q.End.IsZero() {
 			t.Fatal(q)
@@ -129,15 +129,10 @@ func TestForecastAbstains(t *testing.T) {
 		{"insufficient_samples", 0, []int{0, 7, 14}},
 		{"insufficient_samples", 0, []int{0, 0, 0, 0, 7, 7}},
 		{"irregular", 0, []int{0, 1, 8, 23}},
-		{"conflict", 0, []int{0, 7, 14, 21, 28, 35}},
 	} {
 		t.Run(tc.reason, func(t *testing.T) {
 			f := newFixture(t)
 			chs := forecastChapters(tc.days...)
-			if tc.reason == "conflict" {
-				chs[4].Name = "Ch.4 Part 1"
-				chs[5].Name = "Ch.4 Part 2"
-			}
 			forecastSync(t, f, f.manga, chs)
 			if err := f.db.UpdateMangaDetails(t.Context(), f.manga, model.MangaInfo{Title: "Fiction", Status: tc.status}); err != nil {
 				t.Fatal(err)
@@ -145,6 +140,9 @@ func TestForecastAbstains(t *testing.T) {
 			q := oneForecast(t, f, 0, 0, forecastEpoch.AddDate(0, 0, 36)).Predictions[0]
 			if q.Reason != tc.reason || !q.Start.IsZero() || !q.End.IsZero() || !q.OverdueSince.IsZero() {
 				t.Fatal(q)
+			}
+			if tc.reason == "irregular" && len(oneForecast(t, f, 0, 0, forecastEpoch.AddDate(0, 0, 36)).History) != len(chs) {
+				t.Fatal("irregular forecast lost release history")
 			}
 		})
 	}
@@ -177,20 +175,57 @@ func TestForecastBackfillAndDelay(t *testing.T) {
 
 func TestForecastReupload(t *testing.T) {
 	f := newFixture(t)
-	chs := forecastChapters(0, 7, 14, 21, 28, 30)
-	chs[5].Name = chs[4].Name
-	chs[5].Number = chs[4].Number
+	chs := forecastChapters(0, 7, 14, 21, 28, 35, 42, 49)
+	chs[1].Name = chs[0].Name
+	chs[1].Number = chs[0].Number
 	forecastSync(t, f, f.manga, chs)
-	got := oneForecast(t, f, 0, 0, forecastEpoch.AddDate(0, 0, 31))
-	if len(got.History) != 4 || got.Predictions[0].Reason != "conflict" {
+	got := oneForecast(t, f, 0, 0, forecastEpoch.AddDate(0, 0, 52))
+	if len(got.History) != 6 || got.Predictions[0].Reason != "" || got.Predictions[0].Samples != 5 {
 		t.Fatal(got)
 	}
 	// Distinct scanlator labels let Unify confirm both versions.
-	chs[4].Scanlator, chs[5].Scanlator = "A", "B"
+	chs[0].Scanlator, chs[1].Scanlator = "A", "B"
 	forecastSync(t, f, f.manga, chs)
-	got = oneForecast(t, f, 0, 0, forecastEpoch.AddDate(0, 0, 31))
-	if len(got.History) != 5 || got.History[4].At != chs[4].UploadedAt || got.Predictions[0].Samples != 4 {
+	got = oneForecast(t, f, 0, 0, forecastEpoch.AddDate(0, 0, 52))
+	if len(got.History) != 7 || got.Predictions[0].Samples != 6 {
 		t.Fatal(got)
+	}
+}
+
+func TestForecastSeparatesVolumesAndSpecials(t *testing.T) {
+	f := newFixture(t)
+	chs := forecastChapters(0, 7, 14, 21, 28, 35, 42, 49)
+	chs = append(chs,
+		model.ChapterInfo{Name: "第1卷", URL: "fiction/volume-1", Number: 1, UploadedAt: forecastEpoch.AddDate(0, 0, 10)},
+		model.ChapterInfo{Name: "第2卷", URL: "fiction/volume-2", Number: 2, UploadedAt: forecastEpoch.AddDate(0, 0, 20)},
+		model.ChapterInfo{Name: "番外", URL: "fiction/extra", UploadedAt: forecastEpoch.AddDate(0, 0, 30)},
+		model.ChapterInfo{Name: "公告", URL: "fiction/notice", UploadedAt: forecastEpoch.AddDate(0, 0, 40)},
+	)
+	forecastSync(t, f, f.manga, chs)
+	p := oneForecast(t, f, 0, 0, forecastEpoch.AddDate(0, 0, 56)).Predictions[0]
+	if p.Reason != "" || p.Samples != 7 || p.Start.IsZero() || p.End.IsZero() {
+		t.Fatal(p)
+	}
+}
+
+func TestForecastSourcesPredictIndependently(t *testing.T) {
+	f := newFixture(t)
+	volume := addWorkManga(t, f.db, f.source, "/volume")
+	regular := addWorkManga(t, f.db, f.source, "/regular")
+	forecastSync(t, f, volume, []model.ChapterInfo{
+		{Name: "第1卷", URL: "volume/1", UploadedAt: forecastEpoch},
+		{Name: "第2卷", URL: "volume/2", UploadedAt: forecastEpoch.AddDate(0, 0, 7)},
+		{Name: "第3卷", URL: "volume/3", UploadedAt: forecastEpoch.AddDate(0, 0, 14)},
+		{Name: "第4卷", URL: "volume/4", UploadedAt: forecastEpoch.AddDate(0, 0, 21)},
+		{Name: "第5卷", URL: "volume/5", UploadedAt: forecastEpoch.AddDate(0, 0, 28)},
+	})
+	forecastSync(t, f, regular, forecastChapters(0, 7, 14, 21, 28, 35, 42, 49))
+	createTestWork(t, f.db, f.alice, regular, volume, regular)
+	got := oneForecast(t, f, 0, 0, forecastEpoch.AddDate(0, 0, 56))
+	for _, p := range got.Predictions {
+		if p.Manga == regular && (p.Reason != "" || p.Start.IsZero()) {
+			t.Fatal("regular source was affected by volume source", p)
+		}
 	}
 }
 

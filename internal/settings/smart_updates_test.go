@@ -30,6 +30,9 @@ func TestSmartChecksFallback(t *testing.T) {
 	if got := checkAfter(store.Prediction{}, now, now); !got.IsZero() {
 		t.Fatal(got)
 	}
+	if got := checkAfter(store.Prediction{Reason: "irregular"}, now, now); !got.IsZero() {
+		t.Fatal("irregular forecast should use the ordinary scheduler", got)
+	}
 }
 
 func TestSmartChecksSharedLibrary(t *testing.T) {
