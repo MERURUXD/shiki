@@ -152,65 +152,82 @@ type forecastCard struct {
 
 func (c *forecastCard) finish(at time.Time) Forecast {
 	u := workch.Unify(int(c.Primary), c.sources, nil)
-	conflict := len(u.Sequences) > 1
 	const maxIntervals = 8
-	var latest int
-	tips := map[model.MangaID]int{}
-	dates := map[model.MangaID][]time.Time{}
-	row := map[model.MangaID]Release{}
-	if len(u.Sequences) == 1 {
-		seq := u.Sequences[0]
-		for i, e := range slices.Backward(seq.Entries) {
-			if e.Conflict != 0 || e.Match == workch.Ambiguous {
-				conflict = true
+	dates := make(map[model.MangaID][]time.Time, len(c.Predictions))
+	for _, source := range c.sources {
+		uLocal := workch.Unify(source.Manga, []workch.Source{source}, nil)
+		if len(uLocal.Sequences) != 1 {
+			continue
+		}
+		seq := uLocal.Sequences[0]
+		var seenDays map[time.Time]bool
+		for _, e := range slices.Backward(seq.Entries) {
+			if e.Conflict != 0 || e.Match == workch.Ambiguous || !forecastKind(seq.Scheme, e.Key.Kind) {
 				continue
 			}
-			if e.Key.Kind != workch.Regular && e.Key.Kind != workch.Volume {
+			r, ok := c.release(e.Versions)
+			if !ok {
 				continue
 			}
-			latest = max(latest, i+1)
-			var first Release
-			clear(row)
-			for _, v := range e.Versions {
-				r := c.releases[v.Chapter]
-				prev, ok := row[r.Manga]
-				if !ok || !r.At.IsZero() && (prev.At.IsZero() || r.At.Before(prev.At)) {
-					row[r.Manga] = r
+			if len(dates[r.Manga]) == 0 {
+				dates[r.Manga] = []time.Time{r.At}
+				seenDays = map[time.Time]bool{}
+				if !r.At.IsZero() {
+					seenDays[releaseDay(r.At)] = true
 				}
-				// Equal timestamps prefer the primary member by Unify's version order.
-				if !r.At.IsZero() && (first.At.IsZero() || r.At.Before(first.At)) {
-					first = r
-				}
-			}
-			for mid, r := range row {
-				ts := dates[mid]
-				// Walk backwards. Preserve an undated tip instead of projecting
-				// from an older issue. Ignore late fills and collapse bursts.
-				if len(ts) == 0 {
-					tips[mid] = i + 1
-					dates[mid] = []time.Time{r.At}
-				} else if len(ts) <= maxIntervals && !r.At.IsZero() && ts[len(ts)-1].Sub(r.At) >= 12*time.Hour {
-					dates[mid] = append(ts, r.At)
-				}
-			}
-			if !first.At.IsZero() && (len(c.History) == 0 || first.At.Before(c.History[len(c.History)-1].At)) {
-				c.History = append(c.History, first)
+			} else if !r.At.IsZero() && !dates[r.Manga][0].IsZero() && len(dates[r.Manga]) <= maxIntervals && !seenDays[releaseDay(r.At)] {
+				dates[r.Manga] = append(dates[r.Manga], r.At)
+				seenDays[releaseDay(r.At)] = true
 			}
 		}
 	}
-	slices.Reverse(c.History)
+	for _, seq := range u.Sequences {
+		var history []Release
+		for _, e := range slices.Backward(seq.Entries) {
+			if e.Conflict != 0 || e.Match == workch.Ambiguous || !forecastKind(seq.Scheme, e.Key.Kind) {
+				continue
+			}
+			if r, ok := c.release(e.Versions); ok {
+				if !r.At.IsZero() && (len(history) == 0 || r.At.Before(history[len(history)-1].At)) {
+					history = append(history, r)
+				}
+			}
+		}
+		slices.Reverse(history)
+		c.History = append(c.History, history...)
+	}
+	slices.SortFunc(c.History, func(a, b Release) int { return a.At.Compare(b.At) })
+	c.History = slices.CompactFunc(c.History, func(a, b Release) bool {
+		return a.Chapter == b.Chapter && a.Manga == b.Manga
+	})
+	behind := make(map[model.MangaID]bool)
+	if len(u.Sequences) == 1 {
+		seq := u.Sequences[0]
+		latest := 0
+		tips := make(map[model.MangaID]int)
+		for _, e := range seq.Entries {
+			if e.Conflict != 0 || e.Match == workch.Ambiguous || !forecastKind(seq.Scheme, e.Key.Kind) {
+				continue
+			}
+			latest++
+			for _, v := range e.Versions {
+				tips[model.MangaID(v.Manga)] = latest
+			}
+		}
+		for mid, tip := range tips {
+			behind[mid] = tip < latest
+		}
+	}
 	for i := range c.Predictions {
 		p := &c.Predictions[i]
 		ts := dates[p.Manga]
 		switch {
 		case p.Reason != "":
 			continue
-		case conflict:
-			p.Reason = "conflict"
-		case tips[p.Manga] == 0:
-			p.Reason = "insufficient_samples"
-		case tips[p.Manga] < latest:
+		case behind[p.Manga]:
 			p.Reason = "behind"
+		case len(ts) == 0:
+			p.Reason = "insufficient_samples"
 		case ts[0].IsZero():
 			p.Reason = "missing_date"
 		default:
@@ -218,6 +235,32 @@ func (c *forecastCard) finish(at time.Time) Forecast {
 		}
 	}
 	return c.Forecast
+}
+
+func forecastKind(scheme workch.Scheme, kind workch.Kind) bool {
+	if scheme == workch.Volumes {
+		return kind == workch.Volume
+	}
+	return kind == workch.Regular || kind == workch.Part || kind == workch.Decimal
+}
+
+func releaseDay(t time.Time) time.Time {
+	u := t.UTC()
+	return time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC)
+}
+
+func (c *forecastCard) release(refs []workch.Ref) (Release, bool) {
+	var out Release
+	for _, ref := range refs {
+		r, ok := c.releases[ref.Chapter]
+		if !ok || r.At.IsZero() && !out.At.IsZero() {
+			continue
+		}
+		if out.Chapter == 0 || !r.At.IsZero() && (out.At.IsZero() || r.At.Before(out.At)) {
+			out = r
+		}
+	}
+	return out, out.Chapter != 0
 }
 
 func medianInterval(values []time.Duration) time.Duration {
@@ -253,7 +296,7 @@ func (p *Prediction) estimate(ts []time.Time, at time.Time) {
 	if at.After(center.Add(width)) {
 		p.OverdueSince = center.Add(width)
 		p.Reason = "overdue"
-		if at.Sub(ts[0]) > 3*period {
+		if at.Sub(ts[0]) > max(3*period, 30*24*time.Hour) {
 			p.Reason = "stale"
 		}
 		return
