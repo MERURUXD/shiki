@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -156,6 +158,19 @@ func (s *server) tracks(w http.ResponseWriter, r *http.Request) error {
 	return writeTracks(w, recs)
 }
 
+func (s *server) trackChanged(ctx context.Context, uid model.UserID, manga model.MangaID) {
+	work, err := s.DB.WorkForManga(context.WithoutCancel(ctx), uid, manga)
+	switch {
+	case err == nil:
+		s.changed(uid, work.MangaIDs, api.EventManga)
+	case errors.Is(err, model.ErrNotFound):
+		s.changed(uid, []model.MangaID{manga}, api.EventManga)
+	default:
+		s.log.Warn("could not find work of changed track", "err", err)
+		s.changed(uid, nil, api.EventManga)
+	}
+}
+
 func (s *server) bindTrack(w http.ResponseWriter, r *http.Request) error {
 	id, err := pathID(r, "id")
 	if err != nil {
@@ -170,7 +185,7 @@ func (s *server) bindTrack(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	s.changed(uid, []model.MangaID{rec.MangaID}, api.EventManga)
+	s.trackChanged(r.Context(), uid, rec.MangaID)
 	return writeJSON(w, http.StatusOK, toAPITrack(rec))
 }
 
@@ -195,7 +210,7 @@ func (s *server) patchTrack(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	s.changed(uid, []model.MangaID{rec.MangaID}, api.EventManga)
+	s.trackChanged(r.Context(), uid, rec.MangaID)
 	return writeJSON(w, http.StatusOK, toAPITrack(rec))
 }
 
@@ -209,7 +224,7 @@ func (s *server) refreshTrack(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	s.changed(uid, []model.MangaID{rec.MangaID}, api.EventManga)
+	s.trackChanged(r.Context(), uid, rec.MangaID)
 	return writeJSON(w, http.StatusOK, toAPITrack(rec))
 }
 
@@ -234,7 +249,7 @@ func (s *server) unbindTrack(w http.ResponseWriter, r *http.Request) error {
 	if err := s.Tracking.Unbind(r.Context(), uid, model.TrackID(id), remote); err != nil {
 		return err
 	}
-	s.changed(uid, []model.MangaID{tr.MangaID}, api.EventManga)
+	s.trackChanged(r.Context(), uid, tr.MangaID)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }

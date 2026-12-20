@@ -460,9 +460,27 @@ func (s *Service) Bind(ctx context.Context, uid model.UserID, manga model.MangaI
 	if remoteID <= 0 {
 		return Record{}, fmt.Errorf("%w: bad remote id", model.ErrInvalid)
 	}
+	release, err := s.turn(ctx, writeKey{uid, id})
+	if err != nil {
+		return Record{}, err
+	}
+	defer release()
 	// Before anything reaches the tracker.
 	if _, err := s.db.Manga(ctx, manga); err != nil {
 		return Record{}, err
+	}
+	work, err := s.db.WorkForManga(ctx, uid, manga)
+	if err != nil && !errors.Is(err, model.ErrNotFound) {
+		return Record{}, err
+	}
+	if work.ID != 0 {
+		_, tracks, err := s.db.WorkTracks(ctx, uid, work.ID)
+		if err != nil {
+			return Record{}, err
+		}
+		if slices.ContainsFunc(tracks, func(x model.Track) bool { return x.Tracker == id && x.RemoteID != remoteID }) {
+			return Record{}, fmt.Errorf("%w: the work is bound to another entry on %s", model.ErrConflict, t.Info().Name)
+		}
 	}
 	read, err := s.db.ReadProgress(ctx, uid, manga)
 	if err != nil {
@@ -473,6 +491,9 @@ func (s *Service) Bind(ctx context.Context, uid model.UserID, manga model.MangaI
 		return Record{}, err
 	}
 	tr.UserID, tr.MangaID, tr.Tracker, tr.RemoteID = uid, manga, id, remoteID
+	if work.ID != 0 {
+		return s.savedWorkMember(ctx, uid, work.ID, manga, tr)
+	}
 	return s.saved(ctx, uid, tr)
 }
 
@@ -504,8 +525,12 @@ func (s *Service) bind(ctx context.Context, uid model.UserID, t Tracker, remoteI
 			tr.Private = *private
 		}
 		// Catch the entry up with what was read here.
-		if read.Highest > tr.LastChapterRead {
-			tr = s.progress(info, tr, read.Highest)
+		to := read.Highest
+		if tr.TotalChapters > 0 && to > float64(tr.TotalChapters) {
+			to = float64(tr.TotalChapters)
+		}
+		if to > tr.LastChapterRead {
+			tr = s.progress(info, tr, to)
 		}
 		if info.ReadingDates && tr.StartedAt.IsZero() && !read.First.IsZero() {
 			tr.StartedAt = Day(read.First)
@@ -523,11 +548,14 @@ func (s *Service) bind(ctx context.Context, uid model.UserID, t Tracker, remoteI
 // progress moves the record to chapter, as Suwayomi does: a first chapter
 // read starts reading, the last one completes the entry.
 func (s *Service) progress(info Info, tr model.Track, chapter float64) model.Track {
+	if tr.TotalChapters > 0 && chapter > float64(tr.TotalChapters) {
+		chapter = float64(tr.TotalChapters)
+	}
 	if tr.LastChapterRead == 0 && chapter > 0 && tr.Status != info.Rereading {
 		tr.Status = info.Reading
 	}
 	tr.LastChapterRead = chapter
-	if tr.TotalChapters > 0 && int(chapter) == tr.TotalChapters {
+	if tr.TotalChapters > 0 && int(chapter) >= tr.TotalChapters {
 		s.complete(info, &tr)
 	}
 	return tr
@@ -559,9 +587,32 @@ type Patch struct {
 
 // Update changes the record and the tracker's entry with it.
 func (s *Service) Update(ctx context.Context, uid model.UserID, id model.TrackID, p Patch) (Record, error) {
+	tr, _, err := s.loadRecord(ctx, uid, id)
+	if err != nil {
+		return Record{}, err
+	}
+	release, err := s.turn(ctx, writeKey{uid, tr.Tracker})
+	if err != nil {
+		return Record{}, err
+	}
+	defer release()
 	tr, t, err := s.loadRecord(ctx, uid, id)
 	if err != nil {
 		return Record{}, err
+	}
+	work, err := s.db.WorkForManga(ctx, uid, tr.MangaID)
+	if err != nil && !errors.Is(err, model.ErrNotFound) {
+		return Record{}, err
+	}
+	if work.ID != 0 {
+		wtr, wt, err := s.workBinding(ctx, uid, work.ID, tr.Tracker, tr.RemoteID)
+		if err != nil {
+			return Record{}, err
+		}
+		if wtr, err = s.update(ctx, uid, wt, wtr, p, true); err != nil {
+			return Record{}, err
+		}
+		return s.savedWorkMember(ctx, uid, work.ID, tr.MangaID, wtr)
 	}
 	if tr, err = s.update(ctx, uid, t, tr, p, false); err != nil {
 		return Record{}, err
@@ -632,9 +683,36 @@ func (s *Service) update(ctx context.Context, uid model.UserID, t Tracker, base 
 
 // Refresh takes the tracker's entry over the record.
 func (s *Service) Refresh(ctx context.Context, uid model.UserID, id model.TrackID) (Record, error) {
+	tr, _, err := s.loadRecord(ctx, uid, id)
+	if err != nil {
+		return Record{}, err
+	}
+	release, err := s.turn(ctx, writeKey{uid, tr.Tracker})
+	if err != nil {
+		return Record{}, err
+	}
+	defer release()
 	tr, t, err := s.loadRecord(ctx, uid, id)
 	if err != nil {
 		return Record{}, err
+	}
+	work, err := s.db.WorkForManga(ctx, uid, tr.MangaID)
+	if err != nil && !errors.Is(err, model.ErrNotFound) {
+		return Record{}, err
+	}
+	if work.ID != 0 {
+		wtr, wt, err := s.workBinding(ctx, uid, work.ID, tr.Tracker, tr.RemoteID)
+		if err != nil {
+			return Record{}, err
+		}
+		err = s.call(ctx, uid, wt, func(ss Session, _ model.TrackerLogin) (err error) {
+			wtr, err = s.fetch(ctx, ss, wt, wtr)
+			return err
+		})
+		if err != nil {
+			return Record{}, err
+		}
+		return s.savedWorkMember(ctx, uid, work.ID, tr.MangaID, wtr)
 	}
 	err = s.call(ctx, uid, t, func(ss Session, _ model.TrackerLogin) (err error) {
 		tr, err = s.fetch(ctx, ss, t, tr)
@@ -665,14 +743,31 @@ func (s *Service) fetch(ctx context.Context, ss Session, t Tracker, tr model.Tra
 // Unbind forgets the record, and with deleteRemote also removes the entry
 // from the user's list on trackers that allow it.
 func (s *Service) Unbind(ctx context.Context, uid model.UserID, id model.TrackID, deleteRemote bool) error {
+	tr, _, err := s.loadRecord(ctx, uid, id)
+	if err != nil {
+		return err
+	}
+	release, err := s.turn(ctx, writeKey{uid, tr.Tracker})
+	if err != nil {
+		return err
+	}
+	defer release()
 	tr, t, err := s.loadRecord(ctx, uid, id)
 	if err != nil {
+		return err
+	}
+	work, err := s.db.WorkForManga(ctx, uid, tr.MangaID)
+	if err != nil && !errors.Is(err, model.ErrNotFound) {
 		return err
 	}
 	if deleteRemote && t.Info().Delete {
 		if err := s.call(ctx, uid, t, func(ss Session, _ model.TrackerLogin) error { return t.Delete(ctx, ss, tr) }); err != nil {
 			return err
 		}
+	}
+	if work.ID != 0 {
+		_, err := s.db.DeleteWorkTrack(ctx, uid, work.ID, tr.Tracker, tr.RemoteID)
+		return err
 	}
 	return s.db.DeleteTrack(ctx, uid, id)
 }

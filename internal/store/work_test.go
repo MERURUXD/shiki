@@ -443,3 +443,55 @@ func TestPluginTakeoverFoldsWorkMembers(t *testing.T) {
 		})
 	}
 }
+
+func TestUndoWorkLinkInvalidatedByWorkTrack(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	a := f.manga
+	source := mustManga(t, f.db, a).SourceID
+	b := addWorkManga(t, f.db, source, "/edition/b")
+	c := addWorkManga(t, f.db, source, "/edition/c")
+	d := addWorkManga(t, f.db, source, "/edition/d")
+
+	// SaveWorkTrack invalidates the undo token so UndoWorkLink cannot leak tracks to a detached member.
+	work := createTestWork(t, f.db, f.alice, a, a, b)
+	if _, err := f.db.SaveWorkTrack(ctx, f.alice, work.ID, model.Track{
+		UserID: f.alice, Tracker: model.TrackerAniList, RemoteID: 1001, Title: "Moon", Status: 1, LastChapterRead: 5,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	work, changed, err := f.db.SaveWork(ctx, f.alice, work.ID, work.Revision, a, []model.MangaID{a, b, c})
+	if err != nil || !changed {
+		t.Fatalf("add member C: %+v, %v, %v", work, changed, err)
+	}
+	// A conflicting SaveWorkTrack does not invalidate the undo token.
+	if _, err := f.db.SaveWorkTrack(ctx, f.alice, work.ID, model.Track{
+		UserID: f.alice, Tracker: model.TrackerAniList, RemoteID: 1002, Title: "Sun",
+	}); !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("conflicting SaveWorkTrack = %v, want ErrConflict", err)
+	}
+	// A successful SaveWorkTrack syncs C and invalidates the undo token.
+	if _, err := f.db.SaveWorkTrack(ctx, f.alice, work.ID, model.Track{
+		UserID: f.alice, Tracker: model.TrackerAniList, RemoteID: 1001, Title: "Moon", Status: 1, LastChapterRead: 6,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.UndoWorkLink(ctx, f.alice, work.ID, work.Revision); !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("UndoWorkLink after SaveWorkTrack = %v, want ErrConflict", err)
+	}
+
+	// DeleteWorkTrack also invalidates the undo token, while a missing delete does not.
+	work, changed, err = f.db.SaveWork(ctx, f.alice, work.ID, work.Revision, a, []model.MangaID{a, b, c, d})
+	if err != nil || !changed {
+		t.Fatalf("add member D: %+v, %v, %v", work, changed, err)
+	}
+	if _, err := f.db.DeleteWorkTrack(ctx, f.alice, work.ID, model.TrackerAniList, 9999); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("missing DeleteWorkTrack = %v, want ErrNotFound", err)
+	}
+	if _, err := f.db.DeleteWorkTrack(ctx, f.alice, work.ID, model.TrackerAniList, 1001); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.UndoWorkLink(ctx, f.alice, work.ID, work.Revision); !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("UndoWorkLink after DeleteWorkTrack = %v, want ErrConflict", err)
+	}
+}

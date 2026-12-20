@@ -88,6 +88,12 @@ func (f *AniList) PutEntry(e AniListEntry) {
 	f.List[e.MediaID] = &e
 }
 
+func (f *AniList) DeleteEntry(media int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.List, media)
+}
+
 func (f *AniList) SetToken(token string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

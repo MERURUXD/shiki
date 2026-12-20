@@ -86,6 +86,9 @@ func (db *DB) SaveWorkTrack(ctx context.Context, uid model.UserID, id model.Work
 				return err
 			}
 		}
+		if err := deleteGlobalMark(ctx, tx, uid, workLinkKey(id)); err != nil {
+			return err
+		}
 		members = work.MangaIDs
 		return nil
 	})
@@ -108,6 +111,9 @@ func (db *DB) DeleteWorkTrack(ctx context.Context, uid model.UserID, id model.Wo
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			return fmt.Errorf("%w: the work is not bound to entry %d on tracker %d", model.ErrNotFound, remote, tracker)
+		}
+		if err := deleteGlobalMark(ctx, tx, uid, workLinkKey(id)); err != nil {
+			return err
 		}
 		members = work.MangaIDs
 		return nil
