@@ -1,35 +1,110 @@
 name: OpenCodeReview OCR
 
+# Reviews pull requests opened by Stitch (google-labs-stitch[bot]) with
+# OpenCodeReview, and no others.
+#
+# - label: when Stitch opens or reopens a pull request, adds the
+#   `stitch-generated` label. Only this job can write labels.
+# - review: reviews a pull request that carries `stitch-generated`. It also
+#   reviews a Stitch pull request on the event that opened it, because a label
+#   added with GITHUB_TOKEN does not start another workflow run. Adding the
+#   label by hand starts a review; removing it stops later pushes from being
+#   reviewed. Pushes are reviewed incrementally.
+#
+# Model settings (Settings -> Secrets and variables -> Actions):
+#   secret    OCR_LLM_URL            API base URL of the model provider
+#   secret    OCR_LLM_AUTH_TOKEN     API key
+#   variable  OCR_LLM_MODEL          model name
+#   variable  OCR_LLM_USE_ANTHROPIC  'true' for the Anthropic API; unset or
+#                                    'false' for any OpenAI-compatible API
+#   variable  OCR_LLM_EXTRA_BODY     optional JSON object added to every request
+#                                    body; unset sends no extra fields
+# Until the two secrets and the model are set, the review only leaves a warning.
+
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, reopened, synchronize, labeled]
 
-permissions:
-  contents: read
-  pull-requests: write
-
-concurrency:
-  group: ocr-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
+# Each job asks for what it needs.
+permissions: {}
 
 jobs:
+  label:
+    if: >-
+      github.event.pull_request.user.login == 'google-labs-stitch[bot]'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && (github.event.action == 'opened' || github.event.action == 'reopened')
+      && !contains(github.event.pull_request.labels.*.name, 'stitch-generated')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Add the review label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: >-
+          gh api --method POST
+          "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels"
+          -f "labels[]=stitch-generated" --silent
+
   review:
-    if: contains(github.event.pull_request.labels.*.name, 'stitch-generated')
+    # Same-repository pull requests only: a fork never gets the API key.
+    # A `labeled` event counts only for the review label, so labelling a
+    # pull request for anything else does not start another review.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository
+      && (github.event.action != 'labeled' || github.event.label.name == 'stitch-generated')
+      && (
+        contains(github.event.pull_request.labels.*.name, 'stitch-generated')
+        || (
+          github.event.pull_request.user.login == 'google-labs-stitch[bot]'
+          && (github.event.action == 'opened' || github.event.action == 'reopened')
+        )
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: write
+    # A newer push to the same pull request cancels the review still running.
+    # Adding some other label lands in a group of its own, so it cannot cancel
+    # a running review.
+    concurrency:
+      group: >-
+        ${{
+          (github.event.action != 'labeled' || github.event.label.name == 'stitch-generated')
+          && format('ocr-review-{0}', github.event.pull_request.number)
+          || format('ocr-review-noop-{0}', github.run_id)
+        }}
+      cancel-in-progress: true
+    env:
+      HAS_MODEL: ${{ secrets.OCR_LLM_URL != '' && secrets.OCR_LLM_AUTH_TOKEN != '' && vars.OCR_LLM_MODEL != '' }}
     steps:
-      - name: Run OpenCodeReview
-        id: ocr
-        uses: alibaba/open-code-review@0ec4f613d66e1d291b7d424f154235bebafc58bb # main, 2026-12-20
+      - name: Check model settings
+        if: env.HAS_MODEL != 'true'
+        run: echo "::warning::Skipping review because OCR_LLM_URL, OCR_LLM_AUTH_TOKEN or OCR_LLM_MODEL is not set."
+
+      # The action reviews the diff from git objects and never runs code from
+      # the pull request.
+      - name: Review
+        if: env.HAS_MODEL == 'true'
+        # alibaba/open-code-review v1.14.16
+        uses: alibaba/open-code-review@0ec4f613d66e1d291b7d424f154235bebafc58bb
         with:
+          ocr_version: '1.14.16'
           llm_url: ${{ secrets.OCR_LLM_URL }}
           llm_auth_token: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
-          llm_model: ${{ vars.OCR_LLM_MODEL || 'deepseek-chat' }}
-          ocr_version: '1.14.16'
+          llm_model: ${{ vars.OCR_LLM_MODEL }}
+          llm_use_anthropic: ${{ vars.OCR_LLM_USE_ANTHROPIC || 'false' }}
+          # The action's default body adds a `thinking` field that strict
+          # OpenAI-compatible APIs reject, so send none unless one is configured.
+          llm_extra_body: ${{ vars.OCR_LLM_EXTRA_BODY || '{}' }}
+          language: Chinese
+          background: ${{ github.event.pull_request.title }}
           effort: high
-          llm_protocol: openai
           max_tokens_budget: '200000'
           sticky_summary: 'true'
           incremental: 'true'
           upload_artifacts: 'true'
-          language: Chinese
