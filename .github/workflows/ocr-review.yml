@@ -27,7 +27,6 @@ jobs:
           llm_model: ${{ vars.OCR_LLM_MODEL || 'deepseek-chat' }}
           ocr_version: '1.10.0'
           llm_protocol: openai
-          effort: low
           max_tokens_budget: '200000'
           sticky_summary: 'true'
           incremental: 'true'
