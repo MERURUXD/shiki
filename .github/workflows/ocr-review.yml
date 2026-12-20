@@ -22,9 +22,10 @@ jobs:
         id: ocr
         uses: alibaba/open-code-review@0ec4f613d66e1d291b7d424f154235bebafc58bb # main, 2026-12-20
         with:
-          llm_url: ${{ vars.OCR_LLM_URL }}
+          llm_url: ${{ secrets.OCR_LLM_URL }}
           llm_auth_token: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
           llm_model: ${{ vars.OCR_LLM_MODEL || 'deepseek-chat' }}
+          ocr_version: '1.9.10'
           llm_protocol: openai
           effort: low
           max_tokens_budget: '200000'
