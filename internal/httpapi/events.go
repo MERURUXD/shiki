@@ -100,7 +100,7 @@ func (s *server) events(w http.ResponseWriter, r *http.Request) error {
 	}); ok {
 		defer pipe.CloseOnContextDone(ctx)()
 	}
-	ch, stop := s.bus.Subscribe(user)
+	ch, stop := s.bus.SubscribeWithCancel(user, cancel)
 	defer stop()
 	rc := http.NewResponseController(w)
 	h := w.Header()
