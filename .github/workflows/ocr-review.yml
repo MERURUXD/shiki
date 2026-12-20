@@ -25,7 +25,7 @@ jobs:
           llm_url: ${{ secrets.OCR_LLM_URL }}
           llm_auth_token: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
           llm_model: ${{ vars.OCR_LLM_MODEL || 'deepseek-chat' }}
-          ocr_version: '1.9.10'
+          ocr_version: '1.10.0'
           llm_protocol: openai
           effort: low
           max_tokens_budget: '200000'
