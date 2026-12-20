@@ -334,3 +334,81 @@ func TestSyncChaptersIgnoresUnreferencedHistoricalURL(t *testing.T) {
 			got.Transferred, len(got.New), states[got.IDs[0]].Bookmarked, err)
 	}
 }
+
+func TestSyncChaptersReconcilesUnreadURLChange(t *testing.T) {
+	t.Run("direct and consecutive unread URL changes inherit fetched_at and page_count", func(t *testing.T) {
+		f := newFixture(t)
+		keep := model.ChapterInfo{URL: "fiction/2", Number: 2, Name: "第2话", SourceOrder: 0}
+		if err := f.db.SetChapterPageCount(t.Context(), f.chapters[0], 24); err != nil {
+			t.Fatal(err)
+		}
+		orig, err := f.db.Chapter(t.Context(), f.chapters[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		tick()
+		first := syncReconcileChapters(t, f,
+			model.ChapterInfo{URL: "mirror/fiction/1", Number: 1, Name: "第1话", SourceOrder: 1},
+			keep,
+		)
+		if first.Added != 1 || first.Missing != 1 || first.Transferred != 0 || first.Ambiguous != 0 || len(first.New) != 0 {
+			t.Fatalf("first unread URL change = %+v, want Added=1 Missing=1 Transferred=0 Ambiguous=0 New=[]", first)
+		}
+		ch1, err := f.db.Chapter(t.Context(), first.IDs[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ch1.FetchedAt.Equal(orig.FetchedAt) || ch1.PageCount != 24 {
+			t.Fatalf("first successor = (FetchedAt=%v, PageCount=%d), want (%v, 24)", ch1.FetchedAt, ch1.PageCount, orig.FetchedAt)
+		}
+
+		tick()
+		second := syncReconcileChapters(t, f,
+			model.ChapterInfo{URL: "other/fiction/1", Number: 1, Name: "第1话", SourceOrder: 1},
+			keep,
+		)
+		if second.Added != 1 || second.Missing != 1 || second.Transferred != 0 || second.Ambiguous != 0 || len(second.New) != 0 {
+			t.Fatalf("second unread URL change = %+v, want Added=1 Missing=1 Transferred=0 Ambiguous=0 New=[]", second)
+		}
+		ch2, err := f.db.Chapter(t.Context(), second.IDs[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ch2.FetchedAt.Equal(orig.FetchedAt) || ch2.PageCount != 24 {
+			t.Fatalf("second successor = (FetchedAt=%v, PageCount=%d), want (%v, 24)", ch2.FetchedAt, ch2.PageCount, orig.FetchedAt)
+		}
+	})
+
+	t.Run("ambiguous unread URL change stays in New and does not inherit metadata", func(t *testing.T) {
+		f := newFixture(t)
+		keep := model.ChapterInfo{URL: "fiction/2", Number: 2, Name: "第2话", SourceOrder: 0}
+		if err := f.db.SetChapterPageCount(t.Context(), f.chapters[0], 24); err != nil {
+			t.Fatal(err)
+		}
+		orig, err := f.db.Chapter(t.Context(), f.chapters[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		tick()
+		got := syncReconcileChapters(t, f,
+			model.ChapterInfo{URL: "mirror-a/fiction/1", Number: 1, Name: "第1话", SourceOrder: 2},
+			model.ChapterInfo{URL: "mirror-b/fiction/1", Number: 1, Name: "第1话", SourceOrder: 1},
+			keep,
+		)
+		if got.Ambiguous != 2 || got.Transferred != 0 || len(got.New) != 2 {
+			t.Fatalf("ambiguous unread URL change = %+v, want Ambiguous=2 Transferred=0 len(New)=2", got)
+		}
+		for _, id := range got.IDs[:2] {
+			ch, err := f.db.Chapter(t.Context(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !ch.FetchedAt.After(orig.FetchedAt) || ch.PageCount != 0 {
+				t.Fatalf("ambiguous candidate %d = (FetchedAt=%v, PageCount=%d), want FetchedAt > %v and PageCount=0",
+					id, ch.FetchedAt, ch.PageCount, orig.FetchedAt)
+			}
+		}
+	})
+}

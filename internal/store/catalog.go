@@ -405,7 +405,8 @@ func conflictingUploadDates(a, b sql.NullInt64) bool {
 	return a.Valid && b.Valid && a.Int64 != b.Int64
 }
 
-// reconcile returns the added chapters that took over no user data.
+// reconcile transfers user data or inherits metadata for uniquely matched
+// replacements and returns the added chapters that took over no missing chapter.
 func reconcile(ctx context.Context, tx *sql.Tx, listed []syncListing, gone []syncChapter, res *SyncResult) ([]syncChapter, error) {
 	goneByNumber := map[float64][]syncChapter{}
 	for _, c := range gone {
@@ -455,8 +456,10 @@ func reconcile(ctx context.Context, tx *sql.Tx, listed []syncListing, gone []syn
 					return nil, err
 				}
 				res.Transferred++
-				continue
+			} else if err := inheritChapterMetadata(ctx, tx, predecessor.id, c.id); err != nil {
+				return nil, err
 			}
+			continue
 		}
 		if c.added {
 			fresh = append(fresh, c.syncChapter)
