@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -146,6 +149,242 @@ func TestInProcessBodilessResponses(t *testing.T) {
 			t.Errorf("%s %d: in process %s, over TCP %s", tc.method, tc.status, in, tcp)
 		}
 	}
+}
+
+type trackingBody struct {
+	io.Reader
+	once   sync.Once
+	closed chan struct{}
+}
+
+func newTrackingBody(s string) *trackingBody {
+	return &trackingBody{
+		Reader: strings.NewReader(s),
+		closed: make(chan struct{}),
+	}
+}
+
+func (b *trackingBody) Close() error {
+	b.once.Do(func() { close(b.closed) })
+	return nil
+}
+
+func (b *trackingBody) waitClosed(t *testing.T, label string) {
+	t.Helper()
+	select {
+	case <-b.closed:
+	case <-time.After(time.Second):
+		t.Errorf("%s: request body was not closed", label)
+	}
+}
+
+// TestInProcessRequestBodyContract verifies that InProcess matches TCP
+// (http.DefaultTransport) for the http.RoundTripper request contract:
+// always closing non-nil request bodies (on early return, pre-canceled
+// context, in-flight cancellation, and panic) and never mutating req.Body.
+func TestInProcessRequestBodyContract(t *testing.T) {
+	t.Run("early return without reading body", func(t *testing.T) {
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+		})
+		srv := httptest.NewServer(h)
+		defer srv.Close()
+
+		for _, tc := range []struct {
+			name string
+			rt   http.RoundTripper
+			url  string
+		}{
+			{"tcp", http.DefaultTransport, srv.URL},
+			{"in-process", client.InProcess(h), "http://shiki/upload"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				body := newTrackingBody("fictional payload")
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, tc.url, body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, err := tc.rt.RoundTrip(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusRequestEntityTooLarge {
+					t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusRequestEntityTooLarge)
+				}
+				body.waitClosed(t, tc.name)
+			})
+		}
+	})
+
+	t.Run("early return unblocks streaming pipe writer", func(t *testing.T) {
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+		})
+		pr, pw := io.Pipe()
+		writeErr := make(chan error, 1)
+		go func() {
+			_, err := pw.Write([]byte("streamed chunk"))
+			writeErr <- err
+		}()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://shiki/upload", pr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.InProcess(h).RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+
+		select {
+		case err := <-writeErr:
+			if !errors.Is(err, io.ErrClosedPipe) {
+				t.Fatalf("pipe write err = %v, want io.ErrClosedPipe", err)
+			}
+		case <-time.After(time.Second):
+			pr.Close()
+			t.Fatal("streaming pipe writer remained blocked after early handler return")
+		}
+	})
+
+	t.Run("pre-canceled context closes body", func(t *testing.T) {
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		srv := httptest.NewServer(h)
+		defer srv.Close()
+
+		for _, tc := range []struct {
+			name string
+			rt   http.RoundTripper
+			url  string
+		}{
+			{"tcp", http.DefaultTransport, srv.URL},
+			{"in-process", client.InProcess(h), "http://shiki/canceled"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				body := newTrackingBody("fictional payload")
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, tc.url, body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, err := tc.rt.RoundTrip(req)
+				if !errors.Is(err, context.Canceled) {
+					if resp != nil {
+						resp.Body.Close()
+					}
+					t.Fatalf("RoundTrip err = %v, want context.Canceled", err)
+				}
+				body.waitClosed(t, tc.name)
+			})
+		}
+	})
+
+	t.Run("nil request body is not mutated", func(t *testing.T) {
+		var sawNilBody bool
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sawNilBody = r.Body == nil
+			w.WriteHeader(http.StatusOK)
+		})
+		srv := httptest.NewServer(h)
+		defer srv.Close()
+
+		for _, tc := range []struct {
+			name string
+			rt   http.RoundTripper
+			url  string
+		}{
+			{"tcp", http.DefaultTransport, srv.URL},
+			{"in-process", client.InProcess(h), "http://shiki/nil-body"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sawNilBody = false
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, tc.url, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, err := tc.rt.RoundTrip(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				if req.Body != nil {
+					t.Errorf("%s: caller req.Body mutated to %T, want nil", tc.name, req.Body)
+				}
+				if sawNilBody {
+					t.Errorf("%s: handler saw nil r.Body, want non-nil", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("handler panic closes body", func(t *testing.T) {
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			panic("boom")
+		})
+		srv := httptest.NewServer(h)
+		srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+		defer srv.Close()
+
+		for _, tc := range []struct {
+			name string
+			rt   http.RoundTripper
+			url  string
+		}{
+			{"tcp", http.DefaultTransport, srv.URL},
+			{"in-process", client.InProcess(h), "http://shiki/panic"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				body := newTrackingBody("fictional payload")
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, tc.url, body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, err := tc.rt.RoundTrip(req)
+				if err == nil {
+					_, readErr := io.ReadAll(resp.Body)
+					resp.Body.Close()
+					if readErr == nil {
+						t.Fatalf("%s: expected error reading panicked response body", tc.name)
+					}
+				}
+				body.waitClosed(t, tc.name)
+			})
+		}
+	})
+
+	t.Run("in-flight cancellation closes body without race", func(t *testing.T) {
+		entered := make(chan struct{})
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(entered)
+			<-r.Context().Done()
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		body := newTrackingBody("fictional payload")
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://shiki/cancel", body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			<-entered
+			cancel()
+		}()
+		resp, err := client.InProcess(h).RoundTrip(req)
+		if !errors.Is(err, context.Canceled) {
+			if resp != nil {
+				resp.Body.Close()
+			}
+			t.Fatalf("RoundTrip err = %v, want context.Canceled", err)
+		}
+		body.waitClosed(t, "in-process")
+	})
 }
 
 // TestExportBackupNeedsSkippedCount: an export without the count of manga
