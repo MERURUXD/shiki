@@ -10,13 +10,6 @@ name: OpenCodeReview OCR
 #   added with GITHUB_TOKEN does not start another workflow run. Adding the
 #   label by hand starts a review; removing it stops later pushes from being
 #   reviewed. Pushes are reviewed incrementally.
-# - relay: when a review of a Stitch pull request posts medium or higher
-#   findings, asks Stitch in one pull request comment to address them on the
-#   same branch. Stitch revises a pull request when asked in a comment, but
-#   does not act on review comments by themselves. Each finding is relayed
-#   once, and a pull request gets at most three relays, so a fix that draws new
-#   findings cannot loop. Run it by hand (Actions -> Run workflow) to relay the
-#   findings already on a pull request's head.
 #
 # Model settings (Settings -> Secrets and variables -> Actions):
 #   secret    OCR_LLM_URL            API base URL of the model provider
@@ -26,11 +19,6 @@ name: OpenCodeReview OCR
 #                                    'false' for any OpenAI-compatible API
 #   variable  OCR_LLM_EXTRA_BODY     optional JSON object added to every request
 #                                    body; unset sends no extra fields
-#   secret    STITCH_RELAY_TOKEN     optional token of a maintainer with write
-#                                    access (fine-grained, this repository,
-#                                    Pull requests: read and write). Relay
-#                                    comments then come from that account;
-#                                    unset, they come from github-actions[bot]
 # Until the two secrets and the model are set, the review only leaves a warning.
 # Review focus for this repository is in .opencodereview/rule.json, which OCR
 # loads by itself.
@@ -38,12 +26,6 @@ name: OpenCodeReview OCR
 on:
   pull_request:
     types: [opened, reopened, synchronize, labeled]
-  workflow_dispatch:
-    inputs:
-      pr:
-        description: Number of the Stitch pull request whose findings to relay
-        required: true
-        type: number
 
 # Each job asks for what it needs.
 permissions: {}
@@ -88,8 +70,6 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-    outputs:
-      inline: ${{ steps.ocr.outputs.comments_inline }}
     # A newer push to the same pull request cancels the review still running.
     # Adding some other label lands in a group of its own, so it cannot cancel
     # a running review.
@@ -111,7 +91,6 @@ jobs:
       # The action reviews the diff from git objects and never runs code from
       # the pull request.
       - name: Review
-        id: ocr
         if: env.HAS_MODEL == 'true'
         # alibaba/open-code-review v1.14.16
         uses: alibaba/open-code-review@0ec4f613d66e1d291b7d424f154235bebafc58bb
@@ -138,130 +117,3 @@ jobs:
           # Low-severity findings go to the summary instead of inline threads.
           route_severity_below: low
           upload_artifacts: 'true'
-
-  relay:
-    needs: review
-    # After a review that posted inline findings on a Stitch pull request, or
-    # when run by hand. `!cancelled()` lets the manual run go ahead while the
-    # review job is skipped; a review cancelled by a newer push relays nothing.
-    if: >-
-      !cancelled()
-      && (
-        github.event_name == 'workflow_dispatch'
-        || (
-          needs.review.result == 'success'
-          && needs.review.outputs.inline != ''
-          && needs.review.outputs.inline != '0'
-          && github.event.pull_request.user.login == 'google-labs-stitch[bot]'
-        )
-      )
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    # Only comments are written. The job never checks out or runs code from
-    # the pull request.
-    permissions:
-      pull-requests: write
-    concurrency:
-      group: stitch-relay-${{ github.event.pull_request.number || inputs.pr }}
-      cancel-in-progress: false
-    steps:
-      - name: Ask Stitch to address the findings
-        env:
-          GH_TOKEN: ${{ secrets.STITCH_RELAY_TOKEN || github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr }}
-          # The commit this run reviewed; empty on a manual run, which uses the
-          # current head.
-          REVIEWED_SHA: ${{ github.event.pull_request.head.sha }}
-          MAX_RELAYS: '3'
-          HAS_RELAY_TOKEN: ${{ secrets.STITCH_RELAY_TOKEN != '' }}
-        run: |
-          set -euo pipefail
-          repo=$GITHUB_REPOSITORY
-          marker='<!-- stitch-relay:v1 '
-          # Only relay comments posted by this job count, so a comment that
-          # copies the marker cannot use up the relays or hide findings.
-          author='github-actions[bot]'
-          if [ "$HAS_RELAY_TOKEN" = true ]; then
-            author=$(gh api user --jq .login)
-          fi
-
-          gh api "repos/$repo/pulls/$PR_NUMBER" > pr.json
-          if ! jq -e --arg repo "$repo" '
-              .user.login == "google-labs-stitch[bot]"
-              and .state == "open"
-              and .head.repo.full_name == $repo' pr.json > /dev/null; then
-            echo "#$PR_NUMBER is not an open Stitch pull request from this repository; nothing to relay."
-            exit 0
-          fi
-          head=$(jq -r .head.sha pr.json)
-          sha=${REVIEWED_SHA:-$head}
-          if [ "$sha" != "$head" ]; then
-            echo "The head moved past $sha; the review of the new head relays its own findings."
-            exit 0
-          fi
-
-          gh api --paginate "repos/$repo/issues/$PR_NUMBER/comments" | jq -s 'add // []' > issue-comments.json
-          gh api --paginate "repos/$repo/pulls/$PR_NUMBER/comments" | jq -s 'add // []' > review-comments.json
-
-          jq --arg author "$author" '[ .[]
-              | select(.user.login == $author
-                       and (.body | test("^<!-- stitch-relay:v1 sha=[0-9a-f]{40} ids=[0-9,]* -->"))) ]' \
-            issue-comments.json > relays.json
-          relays=$(jq length relays.json)
-          if [ "$relays" -ge "$MAX_RELAYS" ]; then
-            echo "::notice::Stitch was already asked $relays times on #$PR_NUMBER; leaving the rest to a maintainer."
-            exit 0
-          fi
-
-          # Top-level OCR findings of medium or higher severity made on this
-          # commit, not relayed before and not yet answered by Stitch.
-          jq --arg sha "$sha" --slurpfile relays relays.json '
-            ([ $relays[0][] | .body
-               | capture("ids=(?<ids>[0-9,]*)").ids | split(",")[]
-               | select(. != "") | tonumber ]) as $relayed
-            | ([ .[] | select(.user.login == "google-labs-stitch[bot]" and .in_reply_to_id != null)
-                 | .in_reply_to_id ]) as $answered
-            | [ .[]
-                | select(.user.login == "github-actions[bot]"
-                         and .in_reply_to_id == null
-                         and .original_commit_id == $sha)
-                | . as $c
-                | ($c.body | capture("^<!-- ocr-[0-9]+-[0-9]+-[0-9a-f]+ -->\r?\n!\\[(?<badge>[^\\]]*)\\]\\([^)]*\\)\r?\n(?<text>[\\s\\S]*)$")) as $f
-                | select($f.badge | test("· (critical|high|medium)$"))
-                | select(($relayed | index($c.id)) == null and ($answered | index($c.id)) == null)
-                | { id: $c.id,
-                    path: $c.path,
-                    line: ($c.line // $c.original_line),
-                    url: $c.html_url,
-                    badge: $f.badge,
-                    text: $f.text }
-              ]' review-comments.json > findings.json
-
-          count=$(jq length findings.json)
-          if [ "$count" -eq 0 ]; then
-            echo "No new medium or higher findings on $sha."
-            exit 0
-          fi
-
-          # The request follows the comments Stitch has acted on: what to change
-          # and where, one numbered item each, on the same branch. Finding text
-          # is quoted without its suggestion block (the linked comment keeps
-          # it), shortened, and with mentions defused.
-          jq -r --arg sha "$sha" --arg m "$marker" '
-            def quote: split("\n") | map("   > " + .) | join("\n");
-            def excerpt:
-              (split("\n**Suggestion:**")[0] | sub("\\s+$"; "")) as $t
-              | (if ($t | length) > 1200 then $t[0:1200] + "…" else $t end)
-              | gsub("@"; "@\u200b");
-            "\($m)sha=\($sha) ids=\(map(.id | tostring) | join(",")) -->",
-            "@google-labs-stitch 请在这个 PR 的原分支上继续修改。OpenCodeReview 在 `\($sha[0:7])` 上提出了 \(length) 条中等及以上的问题：",
-            "",
-            (to_entries[]
-              | "\(.key + 1). **\(.value.badge)** `\(.value.path):\(.value.line)`（[原评论](\(.value.url))）",
-                (.value.text | excerpt | quote),
-                ""),
-            "请逐条核实：属实的就修复，必要时补回归测试，并在对应的原评论下回复修复所在的提交；判断不属实的不要改代码，在原评论下说明理由。只改与这些问题相关的代码。"
-          ' findings.json > body.md
-
-          gh api --method POST "repos/$repo/issues/$PR_NUMBER/comments" -F body=@body.md --silent
-          echo "Asked Stitch to address $count finding(s) on #$PR_NUMBER."
