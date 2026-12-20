@@ -263,15 +263,7 @@ func TestEventsWriteDeadline(t *testing.T) {
 	}
 }
 
-func setEventWriteTimeout(t *testing.T, d time.Duration) {
-	t.Helper()
-	prev := eventWriteTimeout
-	eventWriteTimeout = d
-	t.Cleanup(func() { eventWriteTimeout = prev })
-}
-
 func TestEventsInProcessSlowSubscriberReclaimsSlots(t *testing.T) {
-	setEventWriteTimeout(t, 120*time.Millisecond)
 	s := &server{bus: events.NewBus(), stopping: make(chan struct{})}
 	h := s.handle(s.events)
 
@@ -326,27 +318,28 @@ func TestEventsInProcessSlowSubscriberReclaimsSlots(t *testing.T) {
 	rejected.resp.Body.Close()
 
 	// Stop reading all 8 streams and publish more than the 64-event bus buffer.
+	// The bus evicts each stalled subscriber and cancels its stream context,
+	// closing the in-process pipe so the handler exits and releases its slot.
 	for range 70 {
 		s.bus.Publish(1, api.Event{Type: "burst"})
 	}
 
-	// All 8 slow subscribers must time out, exit their handlers, and release slots.
-	deadline := time.After(eventWriteTimeout + 2*time.Second)
+	deadline := time.After(2 * time.Second)
 	for i, sub := range streams {
 		select {
 		case <-sub.done:
 		case <-deadline:
-			t.Fatalf("slow subscriber %d handler did not exit within bounded write timeout", i)
+			t.Fatalf("slow subscriber %d handler did not exit after bus eviction", i)
 		}
-		if _, err := io.ReadAll(sub.resp.Body); !errors.Is(err, os.ErrDeadlineExceeded) {
-			t.Fatalf("slow subscriber %d read err = %v, want os.ErrDeadlineExceeded", i, err)
+		if _, err := io.ReadAll(sub.resp.Body); err != nil {
+			t.Fatalf("slow subscriber %d read err = %v, want EOF", i, err)
 		}
 	}
 
 	// A new subscription must now succeed with 200 OK.
 	fresh := open(1)
 	if fresh.resp.StatusCode != http.StatusOK {
-		t.Fatalf("new stream after slow subscribers timed out = %d, want 200", fresh.resp.StatusCode)
+		t.Fatalf("new stream after slow subscribers evicted = %d, want 200", fresh.resp.StatusCode)
 	}
 	buf := make([]byte, len(greeting))
 	if _, err := io.ReadFull(fresh.resp.Body, buf); err != nil || string(buf) != greeting {
@@ -360,64 +353,64 @@ func TestEventsInProcessSlowSubscriberReclaimsSlots(t *testing.T) {
 	}
 }
 
-func TestEventsInProcessIdleStreamSurvivesWriteDeadline(t *testing.T) {
-	setEventWriteTimeout(t, 80*time.Millisecond)
+func TestEventsInProcessSlowConsumerReceivesQueuedEvents(t *testing.T) {
 	s := &server{bus: events.NewBus(), stopping: make(chan struct{})}
 	h := s.handle(s.events)
 	done := make(chan struct{})
-	transport := client.InProcess(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	c := client.NewInProcess(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer close(done)
-		h.ServeHTTP(w, r)
+		h.ServeHTTP(w, r.WithContext(withUser(r.Context(), model.User{ID: 1})))
 	}))
-	ctx, cancel := context.WithTimeout(withUser(t.Context(), model.User{ID: 1}), 5*time.Second)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://shiki.in-process/api/v1/events", nil)
-	resp, err := transport.RoundTrip(req)
+	evCh, err := c.Events(ctx)
 	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("stream status = %d, want 200", resp.StatusCode)
+		t.Fatalf("Events: %v", err)
 	}
 
-	const greeting = ": ok\n\n"
-	buf := make([]byte, len(greeting))
-	if _, err := io.ReadFull(resp.Body, buf); err != nil || string(buf) != greeting {
-		t.Fatalf("opening frame = %q, err = %v", buf, err)
+	// Queue multiple events while the consumer is paused; without an in-process
+	// write deadline the handler waits for the host rather than timing out.
+	want := []string{"first", "second", "third"}
+	for _, typ := range want {
+		s.bus.Publish(1, api.Event{Type: typ})
 	}
+	time.Sleep(250 * time.Millisecond)
 
-	// Stay idle well past eventWriteTimeout across multiple frames to verify
-	// that successful writes clear/stop the write deadline timer.
-	for i := range 2 {
-		time.Sleep(200 * time.Millisecond)
-		s.bus.Publish(1, api.Event{Type: "idle-check"})
-		const wantPrefix = "event: idle-check\ndata: "
-		prefix := make([]byte, len(wantPrefix))
-		if _, err := io.ReadFull(resp.Body, prefix); err != nil || string(prefix) != wantPrefix {
-			t.Fatalf("frame %d prefix = %q, err = %v", i, prefix, err)
-		}
-		// Drain the rest of the frame up to "\n\n".
-		var tail []byte
-		b := make([]byte, 1)
-		for len(tail) < 2 || string(tail[len(tail)-2:]) != "\n\n" {
-			if _, err := io.ReadFull(resp.Body, b); err != nil {
-				t.Fatalf("frame %d tail read err = %v", i, err)
+	for i, typ := range want {
+		select {
+		case ev, ok := <-evCh:
+			if !ok {
+				t.Fatalf("stream closed before event %d (%q)", i, typ)
 			}
-			tail = append(tail, b[0])
+			if ev.Type != typ {
+				t.Fatalf("event %d type = %q, want %q", i, ev.Type, typ)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for event %d (%q)", i, typ)
 		}
+	}
+
+	// Stream must remain open for subsequent events.
+	s.bus.Publish(1, api.Event{Type: "after-pause"})
+	select {
+	case ev, ok := <-evCh:
+		if !ok || ev.Type != "after-pause" {
+			t.Fatalf("subsequent event = %+v (ok=%v), want after-pause", ev, ok)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for subsequent event")
 	}
 
 	cancel()
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("idle stream handler did not exit after cancel")
+		t.Fatal("handler did not exit after cancel")
 	}
 }
 
-func TestEventsInProcessDeadlineCancellationConcurrency(t *testing.T) {
-	setEventWriteTimeout(t, 15*time.Millisecond)
+func TestEventsInProcessEvictionCancellationConcurrency(t *testing.T) {
 	s := &server{bus: events.NewBus(), stopping: make(chan struct{})}
 	h := s.handle(s.events)
 
@@ -456,29 +449,29 @@ func TestEventsInProcessDeadlineCancellationConcurrency(t *testing.T) {
 	}
 
 	// Concurrently trigger:
-	// - bus publishes (blocking unread writers against SetWriteDeadline)
-	// - session revocation (CloseOnContextDone via stopUserEventStreams)
+	// - bus eviction (> 64 publishes against unread in-process writers)
+	// - session revocation (stopUserEventStreams)
 	// - request cancellation
-	// - server shutdown (CloseStreams)
+	// - bus close and server shutdown (CloseStreams)
 	var wg sync.WaitGroup
 	wg.Add(4)
 	go func() {
 		defer wg.Done()
 		for u := range numUsers {
-			for range 10 {
+			for range 70 {
 				s.bus.Publish(model.UserID(u+1), api.Event{Type: "race"})
 			}
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 		s.stopUserEventStreams(1, "")
 		s.stopUserEventStreams(2, "")
 	}()
 	go func() {
 		defer wg.Done()
-		time.Sleep(12 * time.Millisecond)
+		time.Sleep(7 * time.Millisecond)
 		for _, sub := range subs {
 			if sub.user == 3 {
 				sub.cancel()
@@ -487,7 +480,8 @@ func TestEventsInProcessDeadlineCancellationConcurrency(t *testing.T) {
 	}()
 	go func() {
 		defer wg.Done()
-		time.Sleep(15 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
+		s.bus.Close()
 		(&Handler{s: s}).CloseStreams()
 	}()
 	wg.Wait()
@@ -501,7 +495,7 @@ func TestEventsInProcessDeadlineCancellationConcurrency(t *testing.T) {
 		_, err := io.ReadAll(sub.resp.Body)
 		sub.resp.Body.Close()
 		sub.cancel()
-		if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) && !errors.Is(err, context.Canceled) {
+		if err != nil && !errors.Is(err, context.Canceled) {
 			t.Fatalf("stream %d unexpected read err = %v", i, err)
 		}
 	}

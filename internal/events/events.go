@@ -2,6 +2,7 @@
 package events
 
 import (
+	"context"
 	"sync"
 
 	"github.com/MERURUXD/shiki/api"
@@ -20,22 +21,34 @@ type Bus struct {
 }
 
 type sub struct {
-	user model.UserID
-	ch   chan api.Event
+	user    model.UserID
+	ch      chan api.Event
+	onClose context.CancelFunc
 }
 
 func NewBus() *Bus { return &Bus{subs: map[*sub]struct{}{}} }
 
 // Subscribe returns the user's event stream and a function that ends it.
 func (b *Bus) Subscribe(user model.UserID) (<-chan api.Event, func()) {
-	s := &sub{user: user, ch: make(chan api.Event, buffer)}
+	return b.SubscribeWithCancel(user, nil)
+}
+
+// SubscribeWithCancel is like Subscribe, and calls cancel when the bus cuts
+// off the subscriber or closes. Caller-initiated unsubscribes via the returned
+// stop function do not call cancel.
+func (b *Bus) SubscribeWithCancel(user model.UserID, cancel context.CancelFunc) (<-chan api.Event, func()) {
+	s := &sub{user: user, ch: make(chan api.Event, buffer), onClose: cancel}
 	b.mu.Lock()
-	if b.closed {
+	closed := b.closed
+	if closed {
 		close(s.ch)
 	} else {
 		b.subs[s] = struct{}{}
 	}
 	b.mu.Unlock()
+	if closed && cancel != nil {
+		cancel()
+	}
 	return s.ch, func() { b.drop(s) }
 }
 
@@ -60,8 +73,8 @@ func (b *Bus) Broadcast(ev api.Event) {
 }
 
 func (b *Bus) send(ev api.Event, to func(*sub) bool) {
+	var evicted []context.CancelFunc
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	for s := range b.subs {
 		if !to(s) {
 			continue
@@ -71,17 +84,31 @@ func (b *Bus) send(ev api.Event, to func(*sub) bool) {
 		default:
 			delete(b.subs, s)
 			close(s.ch)
+			if s.onClose != nil {
+				evicted = append(evicted, s.onClose)
+			}
 		}
+	}
+	b.mu.Unlock()
+	for _, cancel := range evicted {
+		cancel()
 	}
 }
 
 // Close ends every subscription, present and future.
 func (b *Bus) Close() {
+	var callbacks []context.CancelFunc
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.closed = true
 	for s := range b.subs {
 		delete(b.subs, s)
 		close(s.ch)
+		if s.onClose != nil {
+			callbacks = append(callbacks, s.onClose)
+		}
+	}
+	b.mu.Unlock()
+	for _, cancel := range callbacks {
+		cancel()
 	}
 }

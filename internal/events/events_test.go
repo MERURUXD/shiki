@@ -65,3 +65,50 @@ func TestStopAndClose(t *testing.T) {
 	}
 	b.Publish(1, api.Event{}) // no panic on closed bus
 }
+
+func TestSubscribeWithCancel(t *testing.T) {
+	b := NewBus()
+
+	var manualCanceled int
+	chManual, stopManual := b.SubscribeWithCancel(1, func() { manualCanceled++ })
+	stopManual()
+	if _, ok := <-chManual; ok {
+		t.Fatal("stopped channel still open")
+	}
+	if manualCanceled != 0 {
+		t.Fatalf("manual stop invoked cancel %d times, want 0", manualCanceled)
+	}
+
+	var evicted int
+	chEvict, stopEvict := b.SubscribeWithCancel(1, func() { evicted++ })
+	defer stopEvict()
+	for range buffer + 1 {
+		b.Publish(1, api.Event{Type: "burst"})
+	}
+	if evicted != 1 {
+		t.Fatalf("eviction invoked cancel %d times, want 1", evicted)
+	}
+	for range chEvict {
+	}
+
+	var closedActive int
+	chClose, stopClose := b.SubscribeWithCancel(1, func() { closedActive++ })
+	defer stopClose()
+	b.Close()
+	if closedActive != 1 {
+		t.Fatalf("Bus.Close invoked cancel %d times, want 1", closedActive)
+	}
+	if _, ok := <-chClose; ok {
+		t.Fatal("closed channel still open")
+	}
+
+	var closedFuture int
+	chFuture, stopFuture := b.SubscribeWithCancel(1, func() { closedFuture++ })
+	defer stopFuture()
+	if closedFuture != 1 {
+		t.Fatalf("SubscribeWithCancel on closed bus invoked cancel %d times, want 1", closedFuture)
+	}
+	if _, ok := <-chFuture; ok {
+		t.Fatal("future channel on closed bus still open")
+	}
+}
