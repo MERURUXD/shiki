@@ -68,4 +68,30 @@ func TestMigrationClearsOutOfRangeReadAt(t *testing.T) {
 		readAt != 253402300800000 || duration != 9000 {
 		t.Fatalf("read event = %d, %d, %v; want it unchanged", readAt, duration, err)
 	}
+
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name     string
+		q        StatsQuery
+		wantDays int
+	}{
+		{"utc0 manga", StatsQuery{Top: 5}, 2},
+		{"utc+8 work", StatsQuery{Top: 5, Offset: 8 * time.Hour, GroupByWork: true}, 1},
+	} {
+		s, err := db.Stats(ctx, 1, tc.q)
+		if err != nil {
+			t.Fatalf("Stats(%s) after migration 0030: %v", tc.name, err)
+		}
+		if s.Duration != 9*time.Second || s.Sessions != 1 || s.ChaptersRead != 2 {
+			t.Fatalf("Stats(%s) totals = %+v, want duration=9s sessions=1 chaptersRead=2", tc.name, s)
+		}
+		if len(s.Days) != tc.wantDays {
+			t.Fatalf("Stats(%s) days = %+v, want %d valid days", tc.name, s.Days, tc.wantDays)
+		}
+		for _, d := range s.Days {
+			if d.Date == "" {
+				t.Fatalf("Stats(%s) produced empty day bucket: %+v", tc.name, s.Days)
+			}
+		}
+	}
 }
