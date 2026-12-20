@@ -173,10 +173,17 @@ jobs:
           # current head.
           REVIEWED_SHA: ${{ github.event.pull_request.head.sha }}
           MAX_RELAYS: '3'
+          HAS_RELAY_TOKEN: ${{ secrets.STITCH_RELAY_TOKEN != '' }}
         run: |
           set -euo pipefail
           repo=$GITHUB_REPOSITORY
           marker='<!-- stitch-relay:v1 '
+          # Only relay comments posted by this job count, so a comment that
+          # copies the marker cannot use up the relays or hide findings.
+          author='github-actions[bot]'
+          if [ "$HAS_RELAY_TOKEN" = true ]; then
+            author=$(gh api user --jq .login)
+          fi
 
           gh api "repos/$repo/pulls/$PR_NUMBER" > pr.json
           if ! jq -e --arg repo "$repo" '
@@ -196,7 +203,11 @@ jobs:
           gh api --paginate "repos/$repo/issues/$PR_NUMBER/comments" | jq -s 'add // []' > issue-comments.json
           gh api --paginate "repos/$repo/pulls/$PR_NUMBER/comments" | jq -s 'add // []' > review-comments.json
 
-          relays=$(jq --arg m "$marker" '[.[] | select(.body | startswith($m))] | length' issue-comments.json)
+          jq --arg author "$author" '[ .[]
+              | select(.user.login == $author
+                       and (.body | test("^<!-- stitch-relay:v1 sha=[0-9a-f]{40} ids=[0-9,]* -->"))) ]' \
+            issue-comments.json > relays.json
+          relays=$(jq length relays.json)
           if [ "$relays" -ge "$MAX_RELAYS" ]; then
             echo "::notice::Stitch was already asked $relays times on #$PR_NUMBER; leaving the rest to a maintainer."
             exit 0
@@ -204,9 +215,9 @@ jobs:
 
           # Top-level OCR findings of medium or higher severity made on this
           # commit, not relayed before and not yet answered by Stitch.
-          jq --arg sha "$sha" --arg m "$marker" --slurpfile issues issue-comments.json '
-            ([ $issues[0][] | .body | select(startswith($m))
-               | (capture("ids=(?<ids>[0-9,]*)").ids // "") | split(",")[]
+          jq --arg sha "$sha" --slurpfile relays relays.json '
+            ([ $relays[0][] | .body
+               | capture("ids=(?<ids>[0-9,]*)").ids | split(",")[]
                | select(. != "") | tonumber ]) as $relayed
             | ([ .[] | select(.user.login == "google-labs-stitch[bot]" and .in_reply_to_id != null)
                  | .in_reply_to_id ]) as $answered
