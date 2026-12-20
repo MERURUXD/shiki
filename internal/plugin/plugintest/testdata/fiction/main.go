@@ -13,6 +13,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MERURUXD/shiki/sdk"
@@ -151,7 +152,12 @@ func (source) Latest(*sdk.Env, int) (sdk.MangaPage, error) {
 	return sdk.MangaPage{}, sdk.ErrUnsupported
 }
 
-var sink int
+var (
+	sink       int
+	poisoned   bool
+	stateCalls int
+	testMu     sync.Mutex
+)
 
 func (s source) Search(env *sdk.Env, q sdk.SearchQuery) (sdk.MangaPage, error) {
 	cmd, arg, _ := strings.Cut(q.Query, ":")
@@ -164,6 +170,21 @@ func (s source) Search(env *sdk.Env, q sdk.SearchQuery) (sdk.MangaPage, error) {
 		time.Sleep(time.Hour)
 	case "panic":
 		panic("fiction panics")
+	case "panic-state":
+		poisoned = true
+		panic("fiction panicked after mutating state")
+	case "state":
+		stateCalls++
+		return sdk.MangaPage{Manga: []sdk.Manga{{URL: "/state", Title: fmt.Sprintf("poisoned=%v calls=%d", poisoned, stateCalls)}}}, nil
+	case "panic-lock":
+		testMu.Lock()
+		panic("fiction panicked while holding mutex")
+	case "lock":
+		testMu.Lock()
+		testMu.Unlock()
+		return sdk.MangaPage{Manga: []sdk.Manga{{URL: "/lock", Title: "unlocked"}}}, nil
+	case "fail":
+		return sdk.MangaPage{}, errors.New("fictional business error")
 	case "exit":
 		fmt.Fprint(os.Stderr, arg)
 		os.Exit(3)

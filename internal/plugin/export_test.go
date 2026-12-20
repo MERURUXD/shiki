@@ -60,6 +60,13 @@ func Resident(p *Plugin) (compiled bool, live int) {
 	return p.compiled != nil, p.live
 }
 
+// PoolCounts reports the number of live and idle instances held by p.
+func PoolCounts(p *Plugin) (live, idle int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.live, len(p.idle)
+}
+
 // DropIdle frees p's idle instances, so its next call starts one.
 func DropIdle(p *Plugin) {
 	p.mu.Lock()
