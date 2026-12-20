@@ -139,31 +139,43 @@ jobs:
               ]' review-comments.json > inline.json
 
           # Findings OCR could not attach to a diff line (no line info, or the
-          # inline post failed) are listed in its summary comment instead. Take
-          # those of medium or higher severity from the summary of this commit,
-          # once per commit.
+          # inline post failed) are listed in its summary comment instead, which
+          # continues in further comments when it is too long. Take those of
+          # medium or higher severity from the summary of this commit, once per
+          # commit.
           jq --arg sha "$sha" --slurpfile relays relays.json '
             def relayed_summary:
               [ $relays[0][] | .body
                 | select(test("^<!-- stitch-relay:v1 sha=" + $sha + " [^>]* summary=[1-9]")) ]
               | length > 0;
-            if relayed_summary then [] else
-            [ .[]
-              | select(.user.login == "github-actions[bot]"
-                       and (.body | startswith("<!-- ocr-summary -->"))
-                       and (.body | contains("→ `" + $sha + "`")))
-              | . as $c
-              | $c.body | gsub("\r"; "") | split("\n\n---\n\n")[]
-              | capture("^!\\[(?<badge>[^\\]]*)\\]\\([^)]*\\)\n### 📄 `(?<path>[^`]+)`(?: \\(L(?<line>[0-9]+)(?:-L[0-9]+)?\\))?\n\n(?<text>[\\s\\S]*)$")
-              | select(.badge | test("· (critical|high|medium)$"))
-              | { id: null,
-                  path: .path,
-                  line: (.line // ""),
-                  url: $c.html_url,
-                  badge: .badge,
-                  text: (.text | sub("^⚠️ GitHub could not post this as an inline comment: [^\n]*\n\n"; "")
-                        | split("\n\n<details>")[0] | split("\n\n<!--")[0]) }
-            ] end' issue-comments.json > summary.json
+            def nolink: gsub("\n\n\\[Continue reading\\]\\(#issuecomment-[0-9]+\\)"; "")
+                        | gsub("\n\n_Posting the remaining review details…_"; "");
+            [ .[] | select(.user.login == "github-actions[bot]") | .body |= gsub("\r"; "") ] as $bot
+            | ([ $bot[]
+                 | select((.body | startswith("<!-- ocr-summary -->"))
+                          and (.body | contains("→ `" + $sha + "`"))) ] | last) as $primary
+            | if relayed_summary or $primary == null then [] else
+              ($primary.body | capture("<!-- ocr-summary-run:(?<tag>[0-9]+-[0-9]+) -->").tag // "") as $tag
+              | ([ $bot[]
+                   | select($tag != "" and (.body | startswith("<!-- ocr-summary-part:" + $tag + ":")))
+                   | { n: (.body | capture("^<!-- ocr-summary-part:[^:]+:(?<n>[0-9]+) -->").n | tonumber),
+                       text: (.body | nolink | sub("^<!-- [^>]* -->\n\\*\\*OpenCodeReview · Summary continued\\*\\*\n\n"; "")) } ]
+                 | sort_by(.n) | map(.text) | join("")) as $rest
+              | ($primary.body | nolink
+                 | split("\n\n<!-- ocr-checkpoint:")[0]
+                 | split("\n\n<details>\n<summary>Review info</summary>")[0]) as $head
+              | [ ($head + $rest) | split("\n\n---\n\n")[]
+                  | select(test("^!\\[[^\\]]*\\]\\([^)]*\\)\n### 📄 `"))
+                  | capture("^!\\[(?<badge>[^\\]]*)\\]\\([^)]*\\)\n### 📄 `(?<path>[^`]+)`(?: \\(L(?<line>[0-9]+)(?:-L[0-9]+)?\\))?\n\n(?<text>[\\s\\S]*)$")
+                  | select(.badge | test("· (critical|high|medium)$"))
+                  | { id: null,
+                      path: .path,
+                      line: (.line // ""),
+                      url: $primary.html_url,
+                      badge: .badge,
+                      text: (.text | sub("^⚠️ GitHub could not post this as an inline comment: [^\n]*\n\n"; "")
+                              | split("\n\n<details>")[0] | split("\n\n<!--")[0]) } ]
+              end' issue-comments.json > summary.json
 
           jq -s 'add' inline.json summary.json > findings.json
 
