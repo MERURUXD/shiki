@@ -177,7 +177,12 @@ jobs:
                               | split("\n\n<details>")[0] | split("\n\n<!--")[0]) } ]
               end' issue-comments.json > summary.json
 
-          jq -s 'add' inline.json summary.json > findings.json
+          # OCR lists inline-posted findings only as counts in its summary, but
+          # drop any summary finding at an inline finding's place all the same.
+          jq -s '.[0] as $inline
+            | $inline + [ .[1][]
+                | select(. as $f | $inline | all(.path != $f.path or (.line | tostring) != $f.line)) ]' \
+            inline.json summary.json > findings.json
 
           count=$(jq length findings.json)
           if [ "$count" -eq 0 ]; then
