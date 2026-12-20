@@ -140,19 +140,22 @@ func readingStats(ctx context.Context, tx *sql.Tx, uid model.UserID, q StatsQuer
 			return s, err
 		}
 		for rows.Next() {
-			var d string
+			var d sql.NullString
 			var ms float64
 			var n, reported int
 			if err := rows.Scan(&d, &ms, &n, &reported); err != nil {
 				rows.Close()
 				return s, err
 			}
-			bucket := day(d)
-			bucket.Duration = millisDuration(ms)
-			bucket.Reading.ReportedSessions = reported
-			s.Duration = addDurations(s.Duration, bucket.Duration)
+			dur := millisDuration(ms)
+			s.Duration = addDurations(s.Duration, dur)
 			s.Sessions += n
 			s.Reading.ReportedSessions += reported
+			if d.Valid {
+				bucket := day(d.String)
+				bucket.Duration = dur
+				bucket.Reading.ReportedSessions = reported
+			}
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
@@ -166,7 +169,7 @@ func readingStats(ctx context.Context, tx *sql.Tx, uid model.UserID, q StatsQuer
 		}
 		for rows.Next() {
 			var kind int
-			var d string
+			var d sql.NullString
 			var ms float64
 			var a, b int64
 			if err := rows.Scan(&kind, &d, &ms, &a, &b); err != nil {
@@ -174,12 +177,15 @@ func readingStats(ctx context.Context, tx *sql.Tx, uid model.UserID, q StatsQuer
 				return s, err
 			}
 			if kind == 0 {
-				bucket := day(d)
-				bucket.Duration = millisDuration(ms)
-				bucket.Reading.ReportedSessions = int(b)
-				s.Duration = addDurations(s.Duration, bucket.Duration)
+				dur := millisDuration(ms)
+				s.Duration = addDurations(s.Duration, dur)
 				s.Sessions += int(a)
 				s.Reading.ReportedSessions += int(b)
+				if d.Valid {
+					bucket := day(d.String)
+					bucket.Duration = dur
+					bucket.Reading.ReportedSessions = int(b)
+				}
 			} else {
 				ranked = append(ranked, rankedEntry{
 					mangaID: model.MangaID(a),
@@ -199,14 +205,16 @@ func readingStats(ctx context.Context, tx *sql.Tx, uid model.UserID, q StatsQuer
 		return s, err
 	}
 	for rows.Next() {
-		var d string
+		var d sql.NullString
 		var n int
 		if err := rows.Scan(&d, &n); err != nil {
 			rows.Close()
 			return s, err
 		}
-		day(d).ChaptersRead = n
 		s.ChaptersRead += n
+		if d.Valid {
+			day(d.String).ChaptersRead = n
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -219,17 +227,19 @@ func readingStats(ctx context.Context, tx *sql.Tx, uid model.UserID, q StatsQuer
 		return s, err
 	}
 	for rows.Next() {
-		var date string
+		var date sql.NullString
 		var n int
 		var earliest int64
 		if err := rows.Scan(&date, &n, &earliest); err != nil {
 			rows.Close()
 			return s, err
 		}
-		day(date).Reading.Completions = n
 		s.Reading.Completions += n
 		if t := fromMillis(earliest); s.FirstCompletedAt.IsZero() || t.Before(s.FirstCompletedAt) {
 			s.FirstCompletedAt = t
+		}
+		if date.Valid {
+			day(date.String).Reading.Completions = n
 		}
 	}
 	rows.Close()
@@ -395,7 +405,7 @@ func (s *Stats) countReadingPages(ctx context.Context, tx *sql.Tx, scope string,
 	var covered []uint64
 	for rows.Next() {
 		var nextChapter model.ChapterID
-		var date string
+		var date sql.NullString
 		var pages []byte
 		if err := rows.Scan(&nextChapter, &date, &pages); err != nil {
 			return err
@@ -422,11 +432,13 @@ func (s *Stats) countReadingPages(ctx context.Context, tx *sql.Tx, scope string,
 				covered[word] |= mask
 			}
 		}
-		bucket := day(date)
-		bucket.Reading.SessionsWithPages++
-		bucket.Reading.PagesRead += n
 		s.Reading.SessionsWithPages++
 		s.Reading.PagesRead += n
+		if date.Valid {
+			bucket := day(date.String)
+			bucket.Reading.SessionsWithPages++
+			bucket.Reading.PagesRead += n
+		}
 	}
 	return rows.Err()
 }

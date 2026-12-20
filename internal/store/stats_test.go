@@ -73,6 +73,159 @@ func TestReadingStats(t *testing.T) {
 	}
 }
 
+func TestStatsNullableDateBuckets(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("historical out-of-range read_event", func(t *testing.T) {
+		f := newFixture(t)
+		manga, err := f.db.Manga(ctx, f.manga)
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := f.db.AddBrowsedManga(ctx, manga.SourceID, []model.MangaInfo{{URL: "/second", Title: "Second"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		work, _, err := f.db.SaveWork(ctx, f.alice, 0, 0, f.manga, []model.MangaID{f.manga, second[0].ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Migration 0030 preserves out-of-range imported read_event rows so total
+		// reading duration is not lost.
+		if _, err := f.db.w.ExecContext(ctx,
+			`INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms, imported) VALUES (?, ?, ?, ?, 1)`,
+			f.alice, f.chapters[0], int64(253402300800000), int64(60_000)); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, tc := range []struct {
+			name string
+			q    StatsQuery
+		}{
+			{"utc0 top0", StatsQuery{}},
+			{"utc0 top5", StatsQuery{Top: 5}},
+			{"utc0 top5 work", StatsQuery{Top: 5, GroupByWork: true}},
+			{"utc+8 top0", StatsQuery{Offset: 8 * time.Hour}},
+			{"utc+8 top5", StatsQuery{Top: 5, Offset: 8 * time.Hour}},
+			{"utc+8 top5 work", StatsQuery{Top: 5, Offset: 8 * time.Hour, GroupByWork: true}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s, err := f.db.Stats(ctx, f.alice, tc.q)
+				if err != nil {
+					t.Fatalf("Stats(%+v) error: %v", tc.q, err)
+				}
+				if s.Duration != time.Minute || s.Sessions != 1 || s.Reading.ReportedSessions != 0 {
+					t.Fatalf("totals = %+v, want 1m / 1 session / 0 reported", s)
+				}
+				if len(s.Days) != 0 {
+					t.Fatalf("days = %+v, want empty (no blank or fake 9999-12-31 bucket)", s.Days)
+				}
+				if tc.q.Top > 0 {
+					if tc.q.GroupByWork {
+						if len(s.TopWorks) != 1 || s.TopWorks[0].Work != work.ID || s.TopWorks[0].Duration != time.Minute {
+							t.Fatalf("top works = %+v, want work %d with 1m", s.TopWorks, work.ID)
+						}
+					} else {
+						if len(s.TopManga) != 1 || s.TopManga[0].Manga.ID != f.manga || s.TopManga[0].Duration != time.Minute {
+							t.Fatalf("top manga = %+v, want manga %d with 1m", s.TopManga, f.manga)
+						}
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("max boundary timestamps with positive and negative offsets", func(t *testing.T) {
+		f := newFixture(t)
+		maxAt := time.Date(9999, 12, 31, 23, 59, 59, 999e6, time.UTC)
+		if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{f.chapters[0]}, StatePatch{
+			Read:   ptr(true),
+			ReadAt: maxAt,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.w.ExecContext(ctx,
+			`INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms, imported, session_id, completed_at, pages)
+			 VALUES (?, ?, ?, ?, 0, 'max-boundary', ?, '[{"start":0,"end":5},{"start":5,"end":8}]')`,
+			f.alice, f.chapters[0], maxMillis, int64(30_000), maxMillis); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, offset := range []time.Duration{8 * time.Hour, 14 * time.Hour} {
+			s, err := f.db.Stats(ctx, f.alice, StatsQuery{Top: 5, Offset: offset})
+			if err != nil {
+				t.Fatalf("Stats(+%v) error: %v", offset, err)
+			}
+			if s.Duration != 30*time.Second || s.Sessions != 1 || s.Reading.ReportedSessions != 1 {
+				t.Fatalf("reading totals (+%v) = %+v", offset, s)
+			}
+			if s.ChaptersRead != 1 || s.Reading.Completions != 1 || !s.FirstCompletedAt.Equal(maxAt) {
+				t.Fatalf("completion totals (+%v) = chapters:%d completions:%d first:%v", offset, s.ChaptersRead, s.Reading.Completions, s.FirstCompletedAt)
+			}
+			if s.Reading.SessionsWithPages != 1 || s.Reading.PagesRead != 8 || s.UniquePages != 8 {
+				t.Fatalf("page totals (+%v) = %+v unique=%d", offset, s.Reading, s.UniquePages)
+			}
+			if len(s.Days) != 0 {
+				t.Fatalf("days (+%v) = %+v, want empty", offset, s.Days)
+			}
+		}
+
+		// Negative offset keeps 9999-12-31T23:59:59.999Z within 9999-12-31.
+		s, err := f.db.Stats(ctx, f.alice, StatsQuery{Top: 5, Offset: -8 * time.Hour})
+		if err != nil {
+			t.Fatalf("Stats(-8h) error: %v", err)
+		}
+		if s.ChaptersRead != 1 || s.Reading.Completions != 1 || s.Reading.PagesRead != 8 || s.UniquePages != 8 {
+			t.Fatalf("totals (-8h) = %+v", s)
+		}
+		wantDay := DayStats{
+			Date:         "9999-12-31",
+			Duration:     30 * time.Second,
+			ChaptersRead: 1,
+			Reading: ReadingActivity{
+				ReportedSessions:  1,
+				SessionsWithPages: 1,
+				PagesRead:         8,
+				Completions:       1,
+			},
+		}
+		if len(s.Days) != 1 || s.Days[0] != wantDay {
+			t.Fatalf("days (-8h) = %+v, want [%+v]", s.Days, wantDay)
+		}
+	})
+
+	t.Run("min boundary timestamps with negative offset", func(t *testing.T) {
+		f := newFixture(t)
+		// SQLite date() returns NULL before Julian day 0 (-4713-11-24).
+		const belowSQLiteMin int64 = -210866803200000 // -4713-11-24T00:00:00Z
+		minAt := time.Date(0, 1, 1, 0, 0, 0, 0, time.UTC)
+		if _, err := f.db.w.ExecContext(ctx,
+			`INSERT INTO chapter_state (user_id, chapter_id, read, last_read_at, updated_at) VALUES (?, ?, 1, ?, 100)`,
+			f.alice, f.chapters[0], belowSQLiteMin); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.w.ExecContext(ctx,
+			`INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms, imported, session_id, completed_at, pages)
+			 VALUES (?, ?, ?, ?, 0, 'min-boundary', ?, '[{"start":0,"end":4}]')`,
+			f.alice, f.chapters[0], belowSQLiteMin, int64(45_000), belowSQLiteMin); err != nil {
+			t.Fatal(err)
+		}
+
+		s, err := f.db.Stats(ctx, f.alice, StatsQuery{Since: time.UnixMilli(belowSQLiteMin).UTC(), Top: 5, Offset: -8 * time.Hour})
+		if err != nil {
+			t.Fatalf("Stats(min -8h) error: %v", err)
+		}
+		if s.Duration != 45*time.Second || s.Sessions != 1 || s.ChaptersRead != 1 ||
+			s.Reading.Completions != 1 || !s.FirstCompletedAt.Equal(minAt) ||
+			s.Reading.SessionsWithPages != 1 || s.Reading.PagesRead != 4 || s.UniquePages != 4 {
+			t.Fatalf("min -8h totals = %+v", s)
+		}
+		if len(s.Days) != 0 {
+			t.Fatalf("min -8h days = %+v, want empty", s.Days)
+		}
+	})
+}
+
 func TestReadingDurationsSaturate(t *testing.T) {
 	ctx := t.Context()
 	f := newFixture(t)
