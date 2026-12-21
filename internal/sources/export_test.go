@@ -2,6 +2,7 @@ package sources
 
 import (
 	"context"
+	"maps"
 	"os"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -19,6 +20,49 @@ func SetDownloadDirSync(m *Manager, f func(string) error) { m.dl.syncDir = f }
 // to. Set it before queueing.
 func SetDownloadCreate(m *Manager, f func(dir, pattern string) (*os.File, error)) {
 	m.dl.createTemp = f
+}
+
+// SetBeforeStartDownload sets a hook that runs in dispatch immediately before
+// DB.StartDownload (after cancel handle pre-registration). Set it before queueing.
+func SetBeforeStartDownload(m *Manager, f func(model.ChapterID)) {
+	m.dl.beforeStartDownload = f
+}
+
+// SetAfterStartDownload sets a hook that runs in dispatch immediately after
+// DB.StartDownload returns ok == true. Set it before queueing.
+func SetAfterStartDownload(m *Manager, f func(model.ChapterID)) {
+	m.dl.afterStartDownload = f
+}
+
+// IsRunningDownload reports whether id currently has an active cancel handle
+// registered in the download manager.
+func IsRunningDownload(m *Manager, id model.ChapterID) bool {
+	m.dl.mu.Lock()
+	defer m.dl.mu.Unlock()
+	_, ok := m.dl.running[id]
+	return ok
+}
+
+// UnremovedDownloads returns a snapshot of files awaiting deferred removal.
+func UnremovedDownloads(m *Manager) map[string]int64 {
+	m.dl.mu.Lock()
+	defer m.dl.mu.Unlock()
+	return maps.Clone(m.dl.unremoved)
+}
+
+// RemoveUnremovedForTest runs one deferred-removal sweep and returns the
+// remaining unremoved byte count.
+func RemoveUnremovedForTest(m *Manager) int64 {
+	m.dl.measure.Lock()
+	defer m.dl.measure.Unlock()
+	return m.removeUnremoved()
+}
+
+// OverCapForTest reports whether finished plus unremoved bytes reach maxBytes.
+func OverCapForTest(m *Manager, unremoved int64) (bool, error) {
+	m.dl.measure.Lock()
+	defer m.dl.measure.Unlock()
+	return m.overCap(unremoved)
 }
 
 // HoldCachedSentinelFlight starts a shared fetch flight for the given chapter

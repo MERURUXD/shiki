@@ -66,7 +66,11 @@ type downloads struct {
 	syncDir func(string) error
 	// createTemp creates the file a chapter is written to.
 	createTemp func(dir, pattern string) (*os.File, error)
-	wake       chan struct{}
+	// beforeStartDownload and afterStartDownload are test hooks around
+	// DB.StartDownload in dispatch.
+	beforeStartDownload func(model.ChapterID)
+	afterStartDownload  func(model.ChapterID)
+	wake                chan struct{}
 	// atOnce is how many chapters download at once, never two of one
 	// source: with pagesAtOnce, the queue is the only throttle on image
 	// requests, at most pagesAtOnce in flight per source.
@@ -318,7 +322,11 @@ func (m *Manager) RemoveDownloads(ctx context.Context, ids []model.ChapterID, wi
 	if err := m.downloadsEnabled(); err != nil {
 		return err
 	}
-	return m.deleteDownloads(func() ([]store.Download, error) { return m.cfg.DB.RemoveDownloads(ctx, ids, withDone) })
+	if err := m.deleteDownloads(func() ([]store.Download, error) { return m.cfg.DB.RemoveDownloads(ctx, ids, withDone) }); err != nil {
+		return err
+	}
+	m.cancelRunning(ids)
+	return nil
 }
 
 // DeleteDownloads removes downloads, returning the remaining counts from
@@ -332,7 +340,11 @@ func (m *Manager) DeleteDownloads(ctx context.Context, ids []model.ChapterID) ([
 		gone, manga, err = m.cfg.DB.DeleteDownloads(ctx, ids)
 		return gone, err
 	})
-	return manga, err
+	if err != nil {
+		return nil, err
+	}
+	m.cancelRunning(ids)
+	return manga, nil
 }
 
 // DeleteReadDownloads deletes the downloads of chapters reader has just
@@ -383,7 +395,21 @@ func (m *Manager) removeFile(d store.Download) {
 		m.dl.mu.Lock()
 		m.dl.unremoved[d.File] = d.Size
 		m.dl.mu.Unlock()
+		m.wakeDownloads()
 	}
+}
+
+func (m *Manager) cancelRunning(ids []model.ChapterID) {
+	if len(ids) == 0 {
+		return
+	}
+	m.dl.mu.Lock()
+	for _, id := range ids {
+		if cancel, ok := m.dl.running[id]; ok {
+			cancel()
+		}
+	}
+	m.dl.mu.Unlock()
 }
 
 func (m *Manager) cleanDownloads(gone []store.Download) {
@@ -544,14 +570,6 @@ func (m *Manager) dispatch() {
 				if busy[d.SourceID] {
 					continue
 				}
-				ok, err := m.cfg.DB.StartDownload(m.ctx, d.ChapterID)
-				if err != nil && m.ctx.Err() == nil {
-					m.log.Error("starting a download failed", "chapter", d.ChapterID, "err", err)
-					retry = time.After(retryAfter)
-				}
-				if !ok {
-					continue // cancelled meanwhile
-				}
 				ctx, cancel := context.WithCancel(m.ctx)
 				m.dl.mu.Lock()
 				paused := m.dl.paused
@@ -561,10 +579,41 @@ func (m *Manager) dispatch() {
 				m.dl.mu.Unlock()
 				if paused { // since the queue was read
 					cancel()
-					if _, err := m.cfg.DB.RequeueDownload(m.ctx, d.ChapterID); err != nil && m.ctx.Err() == nil {
-						m.log.Error("putting a download back in the queue failed", "chapter", d.ChapterID, "err", err)
-					}
 					break
+				}
+				if fn := m.dl.beforeStartDownload; fn != nil {
+					fn(d.ChapterID)
+				}
+				ok, err := m.cfg.DB.StartDownload(m.ctx, d.ChapterID)
+				if err != nil && m.ctx.Err() == nil {
+					m.log.Error("starting a download failed", "chapter", d.ChapterID, "err", err)
+					retry = time.After(retryAfter)
+				}
+				if !ok {
+					m.dl.mu.Lock()
+					delete(m.dl.running, d.ChapterID)
+					m.dl.mu.Unlock()
+					cancel()
+					continue // cancelled meanwhile
+				}
+				if fn := m.dl.afterStartDownload; fn != nil {
+					fn(d.ChapterID)
+				}
+				if ctx.Err() != nil {
+					m.dl.mu.Lock()
+					paused = m.dl.paused
+					delete(m.dl.running, d.ChapterID)
+					m.dl.mu.Unlock()
+					cancel()
+					if m.ctx.Err() == nil {
+						if _, err := m.cfg.DB.RequeueDownload(m.ctx, d.ChapterID); err != nil && m.ctx.Err() == nil {
+							m.log.Error("putting a download back in the queue failed", "chapter", d.ChapterID, "err", err)
+						}
+					}
+					if paused || m.ctx.Err() != nil {
+						break
+					}
+					continue
 				}
 				busy[d.SourceID] = true
 				running++
@@ -581,6 +630,9 @@ func (m *Manager) dispatch() {
 					}
 				})
 				if !started {
+					m.dl.mu.Lock()
+					delete(m.dl.running, d.ChapterID)
+					m.dl.mu.Unlock()
 					cancel()
 					return
 				}
@@ -610,8 +662,14 @@ func (m *Manager) dispatch() {
 // any failure no file stays behind.
 func (m *Manager) download(ctx context.Context, d store.Download) {
 	id := d.ChapterID
-	m.report(DownloadProgress{ChapterID: id, State: store.DownloadDownloading})
-	file, pages, size, err := m.writeChapter(ctx, id)
+	var file string
+	var pages int
+	var size int64
+	err := ctx.Err()
+	if err == nil {
+		m.report(DownloadProgress{ChapterID: id, State: store.DownloadDownloading})
+		file, pages, size, err = m.writeChapter(ctx, id)
+	}
 	if err == nil {
 		ok, ferr := m.cfg.DB.FinishDownload(m.ctx, id, file, pages, size)
 		if ferr == nil && ok {
@@ -619,7 +677,7 @@ func (m *Manager) download(ctx context.Context, d store.Download) {
 			return
 		}
 		// No row took the file, so it must go.
-		os.Remove(filepath.Join(m.dl.dir, file))
+		m.removeFile(store.Download{ChapterID: id, File: file, Size: size})
 		if ferr == nil {
 			// The row was cancelled, or a refresh moved it to a successor
 			// chapter, where it is queued again.
