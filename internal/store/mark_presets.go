@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -294,6 +295,30 @@ func workMemberLists(ctx context.Context, q querier, uid model.UserID, manga []m
 		out[w] = append(out[w], m)
 	}
 	return out, rows.Err()
+}
+
+// keepWorkPresetMarks keeps a work's favorite and later marks on its
+// remaining members when the members that held them leave. Remaining members
+// that already hold a mark keep their own join times, and a mark one of them
+// holds changes nothing.
+func keepWorkPresetMarks(ctx context.Context, tx *sql.Tx, uid model.UserID, remaining []model.MangaID, values workMarkValues) error {
+	if len(remaining) == 0 {
+		return nil
+	}
+	times, err := presetMarkTimes(ctx, tx, uid, remaining)
+	if err != nil {
+		return err
+	}
+	for _, f := range presetMarkFeatures {
+		v := values[f]
+		if v == "" || slices.ContainsFunc(remaining, func(id model.MangaID) bool { _, ok := times[id][f]; return ok }) {
+			continue
+		}
+		if err := setPresetMark(ctx, tx, uid, f, remaining, v); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // storedWorkMarks is what a work record keeps of its values: the membership

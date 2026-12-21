@@ -228,3 +228,86 @@ func TestLegacyMetaWritesPresetMarks(t *testing.T) {
 		t.Fatalf("legacy marks after delete = %v", got)
 	}
 }
+
+func presetTimes(t *testing.T, db *DB, uid model.UserID, feature string, manga ...model.MangaID) map[model.MangaID]int64 {
+	t.Helper()
+	times, err := presetMarkTimes(t.Context(), db.r, uid, manga)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[model.MangaID]int64{}
+	for id, features := range times {
+		if at, ok := features[feature]; ok {
+			out[id] = at
+		}
+	}
+	return out
+}
+
+// Editing a work leaves its members' own memberships alone unless the
+// members holding a mark leave.
+func TestSaveWorkKeepsMemberMarksApart(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	source := mustManga(t, f.db, f.manga).SourceID
+	a := f.manga
+	b := addWorkManga(t, f.db, source, "/apart/b")
+	c := addWorkManga(t, f.db, source, "/apart/c")
+	work := createTestWork(t, f.db, f.alice, a, a, b)
+	key := model.MetaKey{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("favorite", a)}
+	if err := f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{key: "40"}); err != nil {
+		t.Fatal(err)
+	}
+	appended, _, err := f.db.SaveWork(ctx, f.alice, work.ID, work.Revision, b, []model.MangaID{a, b, c})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := presetTimes(t, f.db, f.alice, "favorite", a, b, c); !maps.Equal(got, map[model.MangaID]int64{a: 40}) {
+		t.Fatalf("favorites after a primary change and an append = %v", got)
+	}
+	if _, _, err := f.db.SaveWork(ctx, f.alice, work.ID, appended.Revision, b, []model.MangaID{b, c}); err != nil {
+		t.Fatal(err)
+	}
+	if got := presetTimes(t, f.db, f.alice, "favorite", a, b, c); !maps.Equal(got, map[model.MangaID]int64{a: 40, b: 40, c: 40}) {
+		t.Fatalf("favorites after the holder left = %v", got)
+	}
+}
+
+// A plugin takeover that moves a work's only marked member into another
+// work leaves the mark on the members that stay.
+func TestPluginTakeoverKeepsSurvivingWorkMarks(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	install := func(version string, aliases []int64) {
+		t.Helper()
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: version},
+			[]PluginSource{{Key: "plugin", Name: "Plugin", MihonIDs: aliases}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	install("1.0.0", nil)
+	sources, err := f.db.Sources(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var native model.SourceID
+	for _, s := range sources {
+		if s.Key == "plugin" {
+			native = s.ID
+		}
+	}
+	to := addWorkManga(t, f.db, native, "/takeover")
+	_, from, _ := importForeign(t, f, 42, "/takeover")
+	stays := addWorkManga(t, f.db, native, "/takeover/stays")
+	partner := addWorkManga(t, f.db, native, "/takeover/partner")
+	createTestWork(t, f.db, f.alice, from, from, stays)
+	createTestWork(t, f.db, f.alice, to, to, partner)
+	key := model.MetaKey{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("later", from)}
+	if err := f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{key: "60"}); err != nil {
+		t.Fatal(err)
+	}
+	install("1.1.0", []int64{42})
+	if got := presetTimes(t, f.db, f.alice, "later", to, stays, partner); !maps.Equal(got, map[model.MangaID]int64{to: 60, stays: 60}) {
+		t.Fatalf("later after the takeover = %v", got)
+	}
+}

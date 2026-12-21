@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 
 	"github.com/MERURUXD/shiki/internal/model"
 )
@@ -234,7 +235,7 @@ func mergeWorkMembers(ctx context.Context, tx *sql.Tx, from, to int64) error {
 		return err
 	}
 	for _, m := range members {
-		if err := preserveCatalogMergeWorkMarks(ctx, tx, m.uid, m.fromWork, m.toWork); err != nil {
+		if err := preserveCatalogMergeWorkMarks(ctx, tx, m.uid, model.MangaID(from), m.fromWork, m.toWork); err != nil {
 			return err
 		}
 		if m.toWork == 0 {
@@ -329,7 +330,7 @@ func remapSource(ctx context.Context, tx *sql.Tx, from, to int64) (moved, merged
 	return moved, merged, nil
 }
 
-func preserveCatalogMergeWorkMarks(ctx context.Context, tx *sql.Tx, uid model.UserID, from, to model.WorkID) error {
+func preserveCatalogMergeWorkMarks(ctx context.Context, tx *sql.Tx, uid model.UserID, manga model.MangaID, from, to model.WorkID) error {
 	work, err := getWork(ctx, tx, uid, "w.id = ?2", from)
 	if err != nil {
 		return err
@@ -348,8 +349,14 @@ func preserveCatalogMergeWorkMarks(ctx context.Context, tx *sql.Tx, uid model.Us
 	if err != nil {
 		return err
 	}
-	_, err = ensureWorkMarks(ctx, tx, uid, work, meta)
-	return err
+	values, err := ensureWorkMarks(ctx, tx, uid, work, meta)
+	if err != nil || to == 0 || from == to {
+		return err
+	}
+	// The manga leaves for another work and takes its preset memberships
+	// along; the rest of this work keeps the marks.
+	remaining := slices.DeleteFunc(slices.Clone(work.MangaIDs), func(id model.MangaID) bool { return id == manga })
+	return keepWorkPresetMarks(ctx, tx, uid, remaining, values)
 }
 
 func userIDSet(ctx context.Context, tx *sql.Tx, query string, args ...any) (map[model.UserID]bool, error) {
