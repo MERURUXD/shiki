@@ -124,11 +124,15 @@ func (db *DB) SaveShelf(ctx context.Context, uid model.UserID, shelf Shelf) (She
 					shelf.Name, shelf.Position, policy, shelf.Icon, uid, shelf.ID))
 			}
 		}
+		// A rule on a deleted category or preset would read as "not a member"
+		// and could unblock background downloads, so it must not be saved.
 		var missing bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
-			SELECT 1 FROM json_each(?) WHERE value ->> 'field' = 'category'
-			AND value ->> 'number' > 0
-			AND value ->> 'number' NOT IN (SELECT id FROM category WHERE user_id = ?)
+			SELECT 1 FROM json_each(?1) r WHERE (r.value ->> 'field' = 'category'
+				AND r.value ->> 'number' > 0
+				AND r.value ->> 'number' NOT IN (SELECT id FROM category WHERE user_id = ?2))
+			OR (r.value ->> 'field' IN ('favorite', 'later')
+				AND NOT EXISTS (SELECT 1 FROM category WHERE user_id = ?2 AND preset_key = r.value ->> 'field'))
 		)`, string(rules), uid).Scan(&missing); err != nil {
 			return err
 		}
