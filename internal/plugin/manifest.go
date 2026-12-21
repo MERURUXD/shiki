@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"slices"
 	"strconv"
@@ -120,6 +121,13 @@ func (m *Manifest) Validate() error {
 		}
 		if s.RateLimit < 0 || s.RateLimit > 100 {
 			return fmt.Errorf("source %s: rate limit %v out of range", s.Key, s.RateLimit)
+		}
+		for j, h := range s.Hosts {
+			norm, err := normalizeHost(h)
+			if err != nil {
+				return fmt.Errorf("source %s hosts: %w", s.Key, err)
+			}
+			s.Hosts[j] = norm
 		}
 		if err := ValidHeaders(s.ImageHeaders); err != nil {
 			return fmt.Errorf("source %s image headers: %w", s.Key, err)
@@ -403,4 +411,40 @@ func validHeaderName(s string) bool {
 		}
 	}
 	return true
+}
+
+// normalizeHost validates and canonicalizes a bare host name or IP literal for
+// SourceInfo.Hosts and outbound request matching. DNS names are lowercased with
+// an optional single trailing dot removed; IP literals must not carry a zone.
+func normalizeHost(s string) (string, error) {
+	if s == "" || strings.TrimSpace(s) != s {
+		return "", fmt.Errorf("invalid host %q", s)
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] == 0x7f {
+			return "", fmt.Errorf("invalid host %q", s)
+		}
+	}
+	if addr, err := netip.ParseAddr(s); err == nil {
+		if addr.Zone() != "" {
+			return "", fmt.Errorf("invalid host %q", s)
+		}
+		return addr.String(), nil
+	}
+	host := strings.ToLower(strings.TrimSuffix(s, "."))
+	if len(host) == 0 || len(host) > 253 {
+		return "", fmt.Errorf("invalid host %q", s)
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", fmt.Errorf("invalid host %q", s)
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return "", fmt.Errorf("invalid host %q", s)
+			}
+		}
+	}
+	return host, nil
 }
