@@ -3,12 +3,17 @@ package localcomic
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"maps"
 	"path/filepath"
 
 	"github.com/MERURUXD/shiki/internal/model"
 )
+
+func booksEqual(a, b map[string]indexedBook) bool {
+	return maps.EqualFunc(a, b, func(x, y indexedBook) bool { return x.ID == y.ID && x.Stamp == y.Stamp })
+}
 
 // Fingerprint the same two directory levels the scanner consumes, without
 // decoding unchanged images or opening archives. Keep a separate walk budget.
@@ -76,10 +81,24 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 			report(done, failed)
 		}
 	}
+	checkpoint := func(cause error) error {
+		if booksEqual(old.Books, next.Books) {
+			return cause
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.roots[id] != old {
+			return cause
+		}
+		if err := m.replace(id, &next); err != nil {
+			return errors.Join(cause, err)
+		}
+		return cause
+	}
 	progress()
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
-			return done, failed, err
+			return done, failed, checkpoint(err)
 		}
 		if !entry.dir && !isArchive(entry.name) {
 			continue
@@ -107,7 +126,7 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 		before := s.failed
 		s.chapter(&b, entry, true)
 		if err := ctx.Err(); err != nil {
-			return done, failed, err
+			return done, failed, checkpoint(err)
 		}
 		if s.failed != before {
 			failed += s.failed - before
@@ -122,7 +141,7 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 		}
 		indexed, err := m.syncBook(ctx, id, old, url, stamp, b)
 		if err != nil {
-			return done, failed, err
+			return done, failed, checkpoint(err)
 		}
 		next.Books[url] = indexed
 		seen[url] = true
@@ -130,7 +149,7 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 		progress()
 	}
 	if err := ctx.Err(); err != nil {
-		return done, failed, err
+		return done, failed, checkpoint(err)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -139,24 +158,39 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 	}
 	current, err := m.acquire(old)
 	if err != nil {
+		if !booksEqual(old.Books, next.Books) {
+			if saveErr := m.replace(id, &next); saveErr != nil {
+				return done, failed, errors.Join(err, saveErr)
+			}
+		}
 		return done, failed, err
 	}
 	defer current.Close()
 	// Only a complete scan of the still-authorized root confirms absence.
 	// Keep the previous index on write failure so a later scan can retry.
 	if failed == 0 {
-		missing := make(map[string]model.MangaID)
-		for url, book := range next.Books {
+		for url := range next.Books {
 			if !seen[url] {
-				missing[url] = book.ID
 				delete(next.Books, url)
 			}
 		}
-		if err := m.db.MarkLocalBooksMissing(ctx, missing); err != nil {
+		keep := make(map[string]model.MangaID, len(next.Books))
+		for url, book := range next.Books {
+			keep[url] = book.ID
+		}
+		for otherID, g := range m.roots {
+			if otherID == id {
+				continue
+			}
+			for url, book := range g.Books {
+				keep[url] = book.ID
+			}
+		}
+		if err := m.markMissingExcept(ctx, keep); err != nil {
 			return done, failed, err
 		}
 	}
-	if maps.EqualFunc(old.Books, next.Books, func(a, b indexedBook) bool { return a.ID == b.ID && a.Stamp == b.Stamp }) {
+	if booksEqual(old.Books, next.Books) {
 		return done, failed, nil
 	}
 	return done, failed, m.replace(id, &next)

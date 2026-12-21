@@ -1,6 +1,7 @@
 package localcomic
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -478,7 +479,234 @@ func TestManagerConfirmedRemoval(t *testing.T) {
 			if !errors.Is(err, errRoot) {
 				t.Fatal(err)
 			}
-			check(false)
+			check(true)
 		})
+	}
+}
+
+func TestManagerRescanCancelCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	db, dir := managerDB(t)
+	path := t.TempDir()
+	png := fixturePNG(t)
+	putFixture(t, path, "Alpha/1.png", png)
+	putFixture(t, path, "Beta/1.png", png)
+	m := mustOpen(t, db, dir, true)
+	root, err := m.Add(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done, failed, err := m.Rescan(scanCtx, root.ID, func(d, _ int) {
+		if d == 1 {
+			cancel()
+		}
+	})
+	if !errors.Is(err, context.Canceled) || done != 1 || failed != 0 {
+		t.Fatalf("want context.Canceled after 1 book, got done=%d failed=%d err=%v", done, failed, err)
+	}
+	// Reopen manager to ensure the checkpoint was durably persisted to localcomic.json.
+	m = mustOpen(t, db, dir, true)
+	books, more, err := m.Browse(ctx, "", 1)
+	if err != nil || more || len(books) != 1 {
+		t.Fatalf("want 1 persisted book after cancel, got len=%d more=%v err=%v", len(books), more, err)
+	}
+	if im, err := m.Cover(ctx, books[0].ID); err != nil || im.Size != int64(len(png)) {
+		t.Fatalf("cover unreadable after cancel checkpoint: im=%+v err=%v", im, err)
+	}
+	chapters, err := db.Chapters(ctx, books[0].ID)
+	if err != nil || len(chapters) != 1 {
+		t.Fatalf("chapters=%+v err=%v", chapters, err)
+	}
+	if n, err := m.PageCount(ctx, chapters[0].ID); err != nil || n != 1 {
+		t.Fatalf("page count unreadable after cancel checkpoint: n=%d err=%v", n, err)
+	}
+}
+
+func TestManagerRescanReconcilesSQLiteOrphans(t *testing.T) {
+	ctx := t.Context()
+	db, dir := managerDB(t)
+	path := t.TempDir()
+	png := fixturePNG(t)
+	putFixture(t, path, "Keep/1.png", png)
+	putFixture(t, path, "Gone/1.png", png)
+	m := mustOpen(t, db, dir, true)
+	root, err := m.Add(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 2 || f != 0 {
+		t.Fatalf("initial scan: n=%d f=%d err=%v", n, f, e)
+	}
+	addOrphan := func(name string) model.ChapterID {
+		t.Helper()
+		url := key(root.ID, name)
+		rows, err := db.AddBrowsedManga(ctx, m.SourceID(), []model.MangaInfo{{URL: url, Title: name}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chURL := key(url, name)
+		if _, err := db.SyncChaptersByURL(ctx, rows[0].ID, []model.ChapterInfo{{URL: chURL, Name: "1", Number: 1}}); err != nil {
+			t.Fatal(err)
+		}
+		chs, err := db.Chapters(ctx, rows[0].ID)
+		if err != nil || len(chs) != 1 {
+			t.Fatalf("orphan chapters=%+v err=%v", chs, err)
+		}
+		return chs[0].ID
+	}
+	// Simulate an offline second root: its books must remain active when root1 reconciles.
+	offlineBase := t.TempDir()
+	path2 := filepath.Join(offlineBase, "disk2")
+	putFixture(t, path2, "OfflineBook/1.png", png)
+	root2, err := m.Add(path2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, f, e := m.Rescan(ctx, root2.ID, nil); e != nil || n != 1 || f != 0 {
+		t.Fatalf("scan root2: n=%d f=%d err=%v", n, f, e)
+	}
+	offlineBooks, _, err := m.Browse(ctx, "OfflineBook", 1)
+	if err != nil || len(offlineBooks) != 1 {
+		t.Fatalf("browse OfflineBook: %+v %v", offlineBooks, err)
+	}
+	offlineChs, err := db.Chapters(ctx, offlineBooks[0].ID)
+	if err != nil || len(offlineChs) != 1 {
+		t.Fatalf("offline chapters: %+v %v", offlineChs, err)
+	}
+	if err := os.Rename(path2, filepath.Join(offlineBase, "unmounted")); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a crash-only SQLite orphan that was never written to localcomic.json.
+	orphan1 := addOrphan("CrashedBeforeIndex")
+	if err := os.RemoveAll(filepath.Join(path, "Gone")); err != nil {
+		t.Fatal(err)
+	}
+	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
+		t.Fatalf("reconcile scan: n=%d f=%d err=%v", n, f, e)
+	}
+	c1, err := db.Chapter(ctx, orphan1)
+	if err != nil || c1.MissingSince.IsZero() {
+		t.Fatalf("want orphan1 marked missing, got chapter=%+v err=%v", c1, err)
+	}
+	offlineCh, err := db.Chapter(ctx, offlineChs[0].ID)
+	if err != nil || !offlineCh.MissingSince.IsZero() {
+		t.Fatalf("offline root chapter falsely marked missing: %+v err=%v", offlineCh, err)
+	}
+	// Even when localcomic.json has no changes (old.Books == next.Books), a full
+	// rescan must still reconcile and mark SQLite-only orphans as missing.
+	orphan2 := addOrphan("CrashedUnchangedIndex")
+	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
+		t.Fatalf("unchanged-index reconcile scan: n=%d f=%d err=%v", n, f, e)
+	}
+	c2, err := db.Chapter(ctx, orphan2)
+	if err != nil || c2.MissingSince.IsZero() {
+		t.Fatalf("want orphan2 marked missing, got chapter=%+v err=%v", c2, err)
+	}
+	// Repeated full rescan is idempotent and preserves existing missing timestamps.
+	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
+		t.Fatalf("idempotent scan: n=%d f=%d err=%v", n, f, e)
+	}
+	c2After, err := db.Chapter(ctx, orphan2)
+	if err != nil || !c2After.MissingSince.Equal(c2.MissingSince) {
+		t.Fatalf("missing timestamp changed on idempotent rescan: before=%v after=%v err=%v", c2.MissingSince, c2After.MissingSince, err)
+	}
+	books, _, err := m.Browse(ctx, "Keep", 1)
+	if err != nil || len(books) != 1 {
+		t.Fatalf("keep book missing: books=%+v err=%v", books, err)
+	}
+	keepChs, err := db.Chapters(ctx, books[0].ID)
+	if err != nil || len(keepChs) != 1 || !keepChs[0].MissingSince.IsZero() {
+		t.Fatalf("keep chapter should stay active: chs=%+v err=%v", keepChs, err)
+	}
+}
+
+func TestManagerRemoveMarksMissingAndRestores(t *testing.T) {
+	ctx := t.Context()
+	db, dir := managerDB(t)
+	user, err := db.EnsureLocalUser(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pathA, pathB := t.TempDir(), t.TempDir()
+	png := fixturePNG(t)
+	putFixture(t, pathA, "StoryA/1.png", png)
+	putFixture(t, pathB, "StoryB/1.png", png)
+	m := mustOpen(t, db, dir, true)
+	rootA, err := m.Add(pathA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootB, err := m.Add(pathB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, f, e := m.Rescan(ctx, rootA.ID, nil); e != nil || n != 1 || f != 0 {
+		t.Fatalf("scan A: n=%d f=%d err=%v", n, f, e)
+	}
+	if n, f, e := m.Rescan(ctx, rootB.ID, nil); e != nil || n != 1 || f != 0 {
+		t.Fatalf("scan B: n=%d f=%d err=%v", n, f, e)
+	}
+	booksA, _, err := m.Browse(ctx, "StoryA", 1)
+	if err != nil || len(booksA) != 1 {
+		t.Fatalf("browse A: %+v %v", booksA, err)
+	}
+	booksB, _, err := m.Browse(ctx, "StoryB", 1)
+	if err != nil || len(booksB) != 1 {
+		t.Fatalf("browse B: %+v %v", booksB, err)
+	}
+	midA, midB := booksA[0].ID, booksB[0].ID
+	chsA, err := db.Chapters(ctx, midA)
+	if err != nil || len(chsA) != 1 {
+		t.Fatalf("chapters A: %+v %v", chsA, err)
+	}
+	chsB, err := db.Chapters(ctx, midB)
+	if err != nil || len(chsB) != 1 {
+		t.Fatalf("chapters B: %+v %v", chsB, err)
+	}
+	cidA, cidB := chsA[0].ID, chsB[0].ID
+	if err := db.AddToLibrary(ctx, user.ID, midA); err != nil {
+		t.Fatal(err)
+	}
+	mark := true
+	if err := db.PatchChapterStates(ctx, user.ID, []model.ChapterID{cidA}, store.StatePatch{Read: &mark, Bookmarked: &mark}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Remove(rootA.ID); err != nil {
+		t.Fatal(err)
+	}
+	cA, err := db.Chapter(ctx, cidA)
+	if err != nil || cA.MissingSince.IsZero() {
+		t.Fatalf("want StoryA chapter marked missing after Remove(rootA), got %+v err=%v", cA, err)
+	}
+	if _, err := m.Cover(ctx, midA); err == nil {
+		t.Fatal("want StoryA cover unreadable after Remove(rootA)")
+	}
+	cB, err := db.Chapter(ctx, cidB)
+	if err != nil || !cB.MissingSince.IsZero() {
+		t.Fatalf("want StoryB chapter still active after Remove(rootA), got %+v err=%v", cB, err)
+	}
+	if im, err := m.Cover(ctx, midB); err != nil || im.Size != int64(len(png)) {
+		t.Fatalf("want StoryB cover still readable, got im=%+v err=%v", im, err)
+	}
+	// Re-add rootA and rescan: chapters should be restored and reading state preserved.
+	againA, err := m.Add(pathA)
+	if err != nil || againA.ID != rootA.ID {
+		t.Fatalf("re-add rootA: %+v %v", againA, err)
+	}
+	if n, f, e := m.Rescan(ctx, rootA.ID, nil); e != nil || n != 1 || f != 0 {
+		t.Fatalf("rescan A: n=%d f=%d err=%v", n, f, e)
+	}
+	cA, err = db.Chapter(ctx, cidA)
+	if err != nil || !cA.MissingSince.IsZero() {
+		t.Fatalf("want StoryA chapter restored after re-add+rescan, got %+v err=%v", cA, err)
+	}
+	if _, err := m.PageImage(ctx, cidA, 0); err != nil {
+		t.Fatalf("want StoryA page readable after restore, got %v", err)
+	}
+	v, err := db.MangaView(ctx, user.ID, midA)
+	if err != nil || !v.InLibrary || !v.States[cidA].Read || !v.States[cidA].Bookmarked {
+		t.Fatalf("lost library or reading state after restore: %+v %v", v, err)
 	}
 }

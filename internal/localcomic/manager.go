@@ -263,11 +263,37 @@ func (m *Manager) Add(path string) (Root, error) {
 	return Root{ID: id, Path: path}, nil
 }
 
+func (m *Manager) markMissingExcept(ctx context.Context, keep map[string]model.MangaID) error {
+	active, err := m.db.ActiveLocalBooks(ctx)
+	if err != nil {
+		return err
+	}
+	missing := make(map[string]model.MangaID)
+	for url, mid := range active {
+		if keepID, ok := keep[url]; !ok || keepID != mid {
+			missing[url] = mid
+		}
+	}
+	return m.db.MarkLocalBooksMissing(ctx, missing)
+}
+
 func (m *Manager) Remove(id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.roots[id] == nil {
 		return model.ErrNotFound
+	}
+	keep := make(map[string]model.MangaID)
+	for otherID, g := range m.roots {
+		if otherID == id {
+			continue
+		}
+		for url, book := range g.Books {
+			keep[url] = book.ID
+		}
+	}
+	if err := m.markMissingExcept(context.Background(), keep); err != nil {
+		return err
 	}
 	return m.replace(id, nil)
 }
