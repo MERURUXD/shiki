@@ -320,6 +320,7 @@ func (s *server) deleteUser(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	s.stopUserEventStreams(uid, "")
+	s.jobs.CancelOwner(uid)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }

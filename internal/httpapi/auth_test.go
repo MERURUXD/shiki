@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -18,6 +19,8 @@ import (
 
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/internal/auth"
+	"github.com/MERURUXD/shiki/internal/jobs"
+	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/settings"
 	"github.com/MERURUXD/shiki/internal/store"
 )
@@ -368,6 +371,180 @@ func TestSecretsStayOutOfLogs(t *testing.T) {
 	for _, secret := range []string{"admin-pass-1", "wrong-pass-9", testSetupToken, "forged-token-value", s.AccessToken, s.RefreshToken, next.AccessToken, next.RefreshToken} {
 		if strings.Contains(logs, secret) {
 			t.Fatalf("log contains a secret: %q", logs)
+		}
+	}
+}
+
+func TestDeleteUserCancelsAndClearsJobs(t *testing.T) {
+	e := newEnv(t, nil)
+	admin := e.setupAdmin().AccessToken
+
+	var victim, bystander api.User
+	e.want(201, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "victim", Password: "victim-pass-1", Role: "user"}, &victim)
+	e.want(201, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "bystander", Password: "bystander-pass-1", Role: "user"}, &bystander)
+	bystanderToken := e.login("bystander", "bystander-pass-1").AccessToken
+
+	victimUID := model.UserID(victim.ID)
+	bystanderUID := model.UserID(bystander.ID)
+
+	// Start a finished job for victim.
+	finishedDone := make(chan struct{})
+	finishedJob, err := e.s.jobs.Start(victimUID, "finished.kind", func(context.Context, func(int, int)) (any, error) {
+		defer close(finishedDone)
+		return "done", nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-finishedDone
+
+	// Start a running backup.import job for victim that holds s.backupSlot.
+	releaseSlot, err := e.s.backupTurn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	backupStarted := make(chan struct{})
+	backupCanceled := make(chan struct{})
+	backupJob, err := e.s.jobs.Start(victimUID, jobBackupImport, func(ctx context.Context, _ func(int, int)) (any, error) {
+		defer releaseSlot()
+		close(backupStarted)
+		<-ctx.Done()
+		close(backupCanceled)
+		return nil, ctx.Err()
+	})
+	if err != nil {
+		releaseSlot()
+		t.Fatal(err)
+	}
+	<-backupStarted
+
+	// Start a running library.update job for victim.
+	updateStarted := make(chan struct{})
+	updateCanceled := make(chan struct{})
+	updateJob, err := e.s.jobs.Start(victimUID, jobLibraryUpdate, func(ctx context.Context, _ func(int, int)) (any, error) {
+		close(updateStarted)
+		<-ctx.Done()
+		close(updateCanceled)
+		return nil, ctx.Err()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-updateStarted
+
+	// Start running jobs for bystander and jobs.Everyone that must not be affected.
+	bystanderRelease := make(chan struct{})
+	bystanderStarted := make(chan struct{})
+	bystanderJob, err := e.s.jobs.Start(bystanderUID, jobLibraryUpdate, func(ctx context.Context, _ func(int, int)) (any, error) {
+		close(bystanderStarted)
+		select {
+		case <-bystanderRelease:
+			return "ok", nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-bystanderStarted
+	defer close(bystanderRelease)
+
+	sharedRelease := make(chan struct{})
+	sharedStarted := make(chan struct{})
+	sharedDone := make(chan jobs.Job, 1)
+	go func() {
+		j, _ := e.s.jobs.Run(context.Background(), jobs.Everyone, jobLibraryUpdate, func(ctx context.Context, _ func(int, int)) (any, error) {
+			close(sharedStarted)
+			select {
+			case <-sharedRelease:
+				return "shared-ok", nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		})
+		sharedDone <- j
+	}()
+	<-sharedStarted
+	defer close(sharedRelease)
+
+	// Deleting victim must cancel victim's running jobs, free backupSlot, and drop victim's job records.
+	e.want(204, "DELETE", "/api/v1/users/"+itoa(victim.ID), admin, nil, nil)
+
+	for name, ch := range map[string]chan struct{}{
+		"backup.import":  backupCanceled,
+		"library.update": updateCanceled,
+	} {
+		select {
+		case <-ch:
+		case <-time.After(time.Second):
+			t.Fatalf("%s job was not canceled after deleting user", name)
+		}
+	}
+
+	// Bystander can now acquire the backup slot via HTTP without being blocked by the deleted user.
+	resp := e.post("/api/v1/backup/validate", bystanderToken, fictionalBackup())
+	if resp.StatusCode != 200 {
+		t.Fatalf("bystander backup validate status = %d, want 200", resp.StatusCode)
+	}
+
+	// Victim's finished and running jobs must all be gone from s.jobs.
+	for _, id := range []string{finishedJob.ID, backupJob.ID, updateJob.ID} {
+		if _, err := e.s.jobs.Get(victimUID, id); !errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("deleted user's job %s still present: err=%v", id, err)
+		}
+	}
+	for _, j := range e.s.jobs.List(victimUID) {
+		if j.Owner == victimUID {
+			t.Fatalf("deleted user's job still listed: %+v", j)
+		}
+	}
+
+	// Bystander's job and the shared Everyone job must still be running.
+	if got, err := e.s.jobs.Get(bystanderUID, bystanderJob.ID); err != nil || got.State != jobs.Running {
+		t.Fatalf("bystander job affected: got=%+v err=%v", got, err)
+	}
+	var sharedFound bool
+	for _, j := range e.s.jobs.List(bystanderUID) {
+		if j.Owner == jobs.Everyone && j.State == jobs.Running {
+			sharedFound = true
+		}
+	}
+	if !sharedFound {
+		t.Fatal("shared Everyone job was affected by deleting a user")
+	}
+
+	// End-to-end check: multiple users importing fictitious backups then being deleted leave 0 retained records.
+	file := fictionalBackup()
+	for i := range 5 {
+		name := "temp-user-" + itoa(int64(i))
+		var u api.User
+		e.want(201, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: name, Password: "temp-pass-1", Role: "user"}, &u)
+		tok := e.login(name, "temp-pass-1").AccessToken
+		impResp := e.post("/api/v1/backup/import", tok, file)
+		if impResp.StatusCode != 202 {
+			t.Fatalf("import for %s: status %d", name, impResp.StatusCode)
+		}
+		j := decode[api.Job](t, impResp.Body)
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			var cur api.Job
+			e.want(200, "GET", "/api/v1/jobs/"+j.ID, tok, nil, &cur)
+			if cur.State != string(jobs.Running) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("import job %s for %s did not finish", j.ID, name)
+			}
+		}
+		e.want(204, "DELETE", "/api/v1/users/"+itoa(u.ID), admin, nil, nil)
+		uid := model.UserID(u.ID)
+		if _, err := e.s.jobs.Get(uid, j.ID); !errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("deleted user %d retained backup.import job %s: err=%v", u.ID, j.ID, err)
+		}
+		for _, kept := range e.s.jobs.List(uid) {
+			if kept.Owner == uid {
+				t.Fatalf("deleted user %d still has listed job: %+v", u.ID, kept)
+			}
 		}
 	}
 }
