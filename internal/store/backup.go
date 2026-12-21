@@ -146,6 +146,19 @@ func (db *DB) ImportCategories(ctx context.Context, uid model.UserID, cats []Imp
 			if c.Name == "" {
 				continue
 			}
+			// A backup's discard shelf lands in the account's preset when it
+			// has one, instead of becoming a second marked category.
+			if _, ok := c.Meta[shelfCategoryKey]; ok {
+				var preset model.CategoryID
+				err := tx.QueryRowContext(ctx, `SELECT id FROM category WHERE user_id = ? AND preset_key = 'discarded'`, uid).Scan(&preset)
+				if err == nil {
+					ids[c.Name] = preset
+					continue
+				}
+				if !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+			}
 			residue := c.Residue
 			if len(residue) > 0 {
 				var existing []byte

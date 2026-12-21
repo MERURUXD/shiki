@@ -330,3 +330,82 @@ func TestUnifiedShelfMangaMergeKeepsJoinTime(t *testing.T) {
 		t.Fatalf("merged join time = %d, %v", at, err)
 	}
 }
+
+func TestUnifiedShelfMergeIntoLibraryTargetKeepsOneTable(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	from := addWorkManga(t, f.db, f.source, "/from")
+	cat, err := f.db.CreateCategory(ctx, f.alice, "Later")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allow := true
+	if _, err := f.db.UpdateCategory(ctx, f.alice, cat.ID, CategoryPatch{AllowOutsideLibrary: &allow, Revision: &cat.Revision}); err != nil {
+		t.Fatal(err)
+	}
+	// from is outside the library in the shelf; the target f.manga is in the library.
+	if _, err := f.db.w.Exec(`INSERT INTO category_external_manga(user_id,category_id,manga_id,added_at) VALUES (?,?,?,77)`, f.alice, cat.ID, from); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.tx(ctx, func(tx *sql.Tx) error { return mergeManga(ctx, tx, int64(from), int64(f.manga)) }); err != nil {
+		t.Fatal(err)
+	}
+	var internal, external int
+	if err := f.db.r.QueryRow(`SELECT (SELECT count(*) FROM category_manga WHERE user_id=?1 AND manga_id=?2),
+		(SELECT count(*) FROM category_external_manga WHERE user_id=?1 AND manga_id=?2)`, f.alice, f.manga).Scan(&internal, &external); err != nil {
+		t.Fatal(err)
+	}
+	if internal != 1 || external != 0 {
+		t.Fatalf("merged membership: internal=%d external=%d", internal, external)
+	}
+	if err := f.db.RemoveFromLibrary(ctx, f.alice, f.manga); err != nil {
+		t.Fatalf("leaving the library after a merge = %v", err)
+	}
+}
+
+func TestUnifiedShelfLeavingLibraryToleratesStrayOutsideRow(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	cat, err := f.db.CreateCategory(ctx, f.alice, "Later")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allow := true
+	if _, err := f.db.UpdateCategory(ctx, f.alice, cat.ID, CategoryPatch{AllowOutsideLibrary: &allow, Revision: &cat.Revision}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetMangaCategories(ctx, f.alice, f.manga, []model.CategoryID{cat.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.w.Exec(`INSERT INTO category_external_manga(user_id,category_id,manga_id,added_at) VALUES (?,?,?,1)`, f.alice, cat.ID, f.manga); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.RemoveFromLibrary(ctx, f.alice, f.manga); err != nil {
+		t.Fatalf("leaving the library with a stray outside row = %v", err)
+	}
+}
+
+func TestUnifiedShelfImportRoutesDiscardShelfToPreset(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	shelf, err := f.db.CreateCategory(ctx, f.alice, "弃置")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{
+		{Scope: model.MetaCategory, TargetID: int64(shelf.ID), Key: "sukimi.shelf"}: "1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := f.db.ImportCategories(ctx, f.alice, []ImportCategory{{Name: "搁置", Meta: map[string]string{"sukimi.shelf": "1"}}}, 1<<20,
+		func(existing, incoming []byte, _ int) ([]byte, error) { return existing, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids["搁置"] != shelf.ID {
+		t.Fatalf("imported discard shelf = %d, want preset %d", ids["搁置"], shelf.ID)
+	}
+	if got := mustCategories(t, f.db, f.alice); len(got) != 1 {
+		t.Fatalf("categories after import = %+v", got)
+	}
+}

@@ -158,9 +158,16 @@ func mergeManga(ctx context.Context, tx *sql.Tx, from, to int64) error {
 			SELECT user_id, category_id, ?2, added_at FROM category_manga WHERE manga_id = ?1
 			ON CONFLICT (user_id, category_id, manga_id) DO UPDATE SET added_at = min(added_at, excluded.added_at)`,
 		`DELETE FROM category_manga WHERE manga_id = ?1`,
+		// An outside-library membership joins the library table for a user
+		// who already has the target in the library.
+		`INSERT INTO category_manga (user_id, category_id, manga_id, added_at)
+			SELECT e.user_id, e.category_id, ?2, e.added_at FROM category_external_manga e
+			WHERE e.manga_id = ?1 AND EXISTS (SELECT 1 FROM library_entry l WHERE l.user_id = e.user_id AND l.manga_id = ?2)
+			ON CONFLICT (user_id, category_id, manga_id) DO UPDATE SET added_at = min(added_at, excluded.added_at)`,
 		`INSERT INTO category_external_manga (user_id, category_id, manga_id, added_at)
-			SELECT user_id, category_id, ?2, added_at FROM category_external_manga WHERE manga_id = ?1
-			ON CONFLICT(user_id, category_id, manga_id) DO UPDATE SET added_at=min(added_at, excluded.added_at)`,
+			SELECT e.user_id, e.category_id, ?2, e.added_at FROM category_external_manga e
+			WHERE e.manga_id = ?1 AND NOT EXISTS (SELECT 1 FROM library_entry l WHERE l.user_id = e.user_id AND l.manga_id = ?2)
+			ON CONFLICT (user_id, category_id, manga_id) DO UPDATE SET added_at = min(added_at, excluded.added_at)`,
 		`DELETE FROM category_external_manga WHERE manga_id = ?1`,
 		`DELETE FROM library_entry WHERE manga_id = ?1`,
 		`INSERT OR IGNORE INTO manga_residue (user_id, manga_id, data)

@@ -394,13 +394,10 @@ type Category struct {
 	IncludeInDownload string `json:"includeInDownload"`
 }
 
+// CategoryRequest creates a category. Set its shelf fields afterwards with a
+// CategoryPatch carrying the returned revision.
 type CategoryRequest struct {
-	Name                string          `json:"name"`
-	IncludeInUpdate     *string         `json:"includeInUpdate,omitempty"`
-	IncludeInDownload   *string         `json:"includeInDownload,omitempty"`
-	ShowInBar           *bool           `json:"showInBar,omitempty"`
-	AllowOutsideLibrary *bool           `json:"allowOutsideLibrary,omitempty"`
-	ShelfPolicy         map[string]bool `json:"shelfPolicy,omitempty"`
+	Name string `json:"name"`
 }
 
 // CategoryPatch changes the given fields of a category.

@@ -631,7 +631,7 @@ func TestSyncTombstoneOnPresetClearsOnlyMembers(t *testing.T) {
 		t.Fatal(err)
 	}
 	cats, err := f.db.Categories(ctx, f.alice)
-	if err != nil || len(cats) != 1 || cats[0].ID != shelf.ID || cats[0].Preset != "discarded" {
+	if err != nil || len(cats) != 1 || cats[0].ID != shelf.ID || cats[0].Preset != "discarded" || cats[0].Name != "搁置" {
 		t.Fatalf("preset after tombstone = %+v, %v", cats, err)
 	}
 	if n := members(); n != 0 {

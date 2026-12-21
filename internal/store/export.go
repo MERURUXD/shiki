@@ -251,7 +251,6 @@ const exportSizeQuery = `WITH manga_ids(id) AS MATERIALIZED (` + exportedMangaQu
 	UNION ALL SELECT coalesce(length(residue), 0) + coalesce(length(history_residue), 0) FROM chapter_state WHERE user_id = ?1
 	UNION ALL SELECT length(CAST(name AS BLOB)) + coalesce(length(residue), 0) FROM category WHERE user_id = ?1
 	UNION ALL SELECT 0 FROM category_manga WHERE user_id = ?1
-	UNION ALL SELECT 0 FROM category_external_manga WHERE user_id = ?1
 	UNION ALL SELECT length(CAST(key AS BLOB)) + length(CAST(value AS BLOB)) FROM user_meta WHERE user_id = ?1
 	UNION ALL SELECT length(CAST(title AS BLOB)) + length(CAST(url AS BLOB)) + coalesce(length(backup), 0) FROM track WHERE user_id = ?1
 	UNION ALL SELECT length(data) FROM manga_residue WHERE user_id = ?1

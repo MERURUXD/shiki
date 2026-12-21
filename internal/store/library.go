@@ -167,7 +167,7 @@ func (db *DB) SetMangaCategories(ctx context.Context, uid model.UserID, manga mo
 		if !inLibrary {
 			return fmt.Errorf("%w: manga %d is not in the library", model.ErrNotFound, manga)
 		}
-		members, err := workMembersOrSelf(ctx, tx, uid, manga)
+		members, err := expandWorkMembers(ctx, tx, uid, []model.MangaID{manga})
 		if err != nil {
 			return err
 		}
@@ -175,22 +175,41 @@ func (db *DB) SetMangaCategories(ctx context.Context, uid model.UserID, manga mo
 	})
 }
 
-func workMembersOrSelf(ctx context.Context, tx *sql.Tx, uid model.UserID, manga model.MangaID) ([]model.MangaID, error) {
-	var exists bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM manga WHERE id=?)`, manga).Scan(&exists); err != nil {
-		return nil, err
-	}
-	if !exists {
-		return nil, fmt.Errorf("%w: manga %d", model.ErrNotFound, manga)
-	}
-	w, err := workForManga(ctx, tx, uid, manga)
-	if errors.Is(err, model.ErrNotFound) {
-		return []model.MangaID{manga}, nil
-	}
+// maxExpandedMembers bounds one category write after expanding works, so a
+// single request cannot hold the writer for long.
+const maxExpandedMembers = 50_000
+
+// expandWorkMembers resolves the given manga to every member of their works in
+// one query, keeping ungrouped manga as they are.
+func expandWorkMembers(ctx context.Context, tx *sql.Tx, uid model.UserID, manga []model.MangaID) ([]model.MangaID, error) {
+	list, err := json.Marshal(manga)
 	if err != nil {
 		return nil, err
 	}
-	return w.MangaIDs, nil
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT coalesce(o.manga_id, x.value)
+		FROM json_each(?2) x
+		LEFT JOIN work_member w ON w.user_id = ?1 AND w.manga_id = x.value
+		LEFT JOIN work_member o ON o.user_id = ?1 AND o.work_id = w.work_id
+		ORDER BY 1 LIMIT ?3`, uid, string(list), maxExpandedMembers+1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.MangaID
+	for rows.Next() {
+		var id model.MangaID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) > maxExpandedMembers {
+		return nil, fmt.Errorf("%w: too many work members in one edit", model.ErrInvalid)
+	}
+	return out, nil
 }
 
 func replaceCategoryMembers(ctx context.Context, tx *sql.Tx, uid model.UserID, members []model.MangaID, cats []model.CategoryID) error {
@@ -221,26 +240,26 @@ func replaceCategoryMembers(ctx context.Context, tx *sql.Tx, uid model.UserID, m
 		AND category_id NOT IN (SELECT value FROM json_each(?3))`, uid, string(list), string(catList)); err != nil {
 		return err
 	}
-	for _, c := range cats {
-		var allow bool
-		if err := tx.QueryRowContext(ctx, `SELECT allow_outside_library FROM category WHERE user_id=? AND id=?`, uid, c).Scan(&allow); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO category_manga(user_id,category_id,manga_id,added_at)
-			SELECT ?1,?2,value,?4 FROM json_each(?3) WHERE EXISTS(SELECT 1 FROM library_entry l WHERE l.user_id=?1 AND l.manga_id=value)
-			ON CONFLICT DO NOTHING`, uid, c, string(list), now()); err != nil {
-			return err
-		}
-		if allow {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO category_external_manga(user_id,category_id,manga_id,added_at)
-				SELECT ?1,?2,value,?4 FROM json_each(?3)
-				WHERE NOT EXISTS(SELECT 1 FROM library_entry l WHERE l.user_id=?1 AND l.manga_id=value)
-				ON CONFLICT DO NOTHING`, uid, c, string(list), now()); err != nil {
-				return err
-			}
-		}
+	return addCategoryMembers(ctx, tx, uid, string(list), string(catList))
+}
+
+// addCategoryMembers adds the manga to the categories: library entries to
+// category_manga, the rest to category_external_manga where it is allowed.
+// Existing memberships keep their join time.
+func addCategoryMembers(ctx context.Context, tx *sql.Tx, uid model.UserID, manga, cats string) error {
+	at := now()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO category_manga(user_id,category_id,manga_id,added_at)
+		SELECT ?1,c.value,m.value,?4 FROM json_each(?3) c CROSS JOIN json_each(?2) m
+		WHERE EXISTS(SELECT 1 FROM library_entry l WHERE l.user_id=?1 AND l.manga_id=m.value)
+		ON CONFLICT DO NOTHING`, uid, manga, cats, at); err != nil {
+		return err
 	}
-	return nil
+	_, err := tx.ExecContext(ctx, `INSERT INTO category_external_manga(user_id,category_id,manga_id,added_at)
+		SELECT ?1,k.id,m.value,?4 FROM category k CROSS JOIN json_each(?2) m
+		WHERE k.user_id=?1 AND k.allow_outside_library=1 AND k.id IN (SELECT value FROM json_each(?3))
+		  AND NOT EXISTS(SELECT 1 FROM library_entry l WHERE l.user_id=?1 AND l.manga_id=m.value)
+		ON CONFLICT DO NOTHING`, uid, manga, cats, at)
+	return err
 }
 
 func placeholders(n int) string {
@@ -426,19 +445,9 @@ func (db *DB) ReorderCategories(ctx context.Context, uid model.UserID, ids []mod
 // user's library and the categories the user's.
 func (db *DB) ChangeMangaCategories(ctx context.Context, uid model.UserID, manga []model.MangaID, add, remove []model.CategoryID) error {
 	return db.tx(ctx, func(tx *sql.Tx) error {
-		var expanded []model.MangaID
-		seen := map[model.MangaID]bool{}
-		for _, id := range manga {
-			members, err := workMembersOrSelf(ctx, tx, uid, id)
-			if err != nil {
-				return err
-			}
-			for _, mid := range members {
-				if !seen[mid] {
-					seen[mid] = true
-					expanded = append(expanded, mid)
-				}
-			}
+		expanded, err := expandWorkMembers(ctx, tx, uid, manga)
+		if err != nil {
+			return err
 		}
 		list, err := json.Marshal(expanded)
 		if err != nil {
@@ -476,26 +485,13 @@ func (db *DB) ChangeMangaCategories(ctx context.Context, uid model.UserID, manga
 				return err
 			}
 		}
-		for _, c := range add {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO category_manga (user_id, category_id, manga_id, added_at)
-				SELECT ?1, ?2, value, ?4 FROM json_each(?3)
-				WHERE EXISTS(SELECT 1 FROM library_entry l WHERE l.user_id=?1 AND l.manga_id=value)
-				ON CONFLICT DO NOTHING`, uid, c, string(list), now()); err != nil {
-				return err
-			}
-			var allow bool
-			if err := tx.QueryRowContext(ctx, `SELECT allow_outside_library FROM category WHERE user_id=? AND id=?`, uid, c).Scan(&allow); err != nil {
-				return err
-			}
-			if allow {
-				if _, err := tx.ExecContext(ctx, `INSERT INTO category_external_manga(user_id,category_id,manga_id,added_at)
-					SELECT ?1,?2,value,?4 FROM json_each(?3)
-					WHERE NOT EXISTS(SELECT 1 FROM library_entry l WHERE l.user_id=?1 AND l.manga_id=value)
-					ON CONFLICT DO NOTHING`, uid, c, string(list), now()); err != nil {
-					return err
-				}
-			}
+		if len(add) == 0 {
+			return nil
 		}
-		return nil
+		adds, err := json.Marshal(add)
+		if err != nil {
+			return err
+		}
+		return addCategoryMembers(ctx, tx, uid, string(list), string(adds))
 	})
 }

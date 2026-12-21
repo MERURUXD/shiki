@@ -29,7 +29,7 @@ CREATE INDEX category_external_manga_user ON category_external_manga(user_id, ma
 -- Library membership is the boundary between the two category member tables.
 CREATE TRIGGER category_external_to_internal AFTER INSERT ON library_entry
 BEGIN
-    INSERT INTO category_manga(user_id, category_id, manga_id, added_at)
+    INSERT OR IGNORE INTO category_manga(user_id, category_id, manga_id, added_at)
     SELECT e.user_id, e.category_id, NEW.manga_id, e.added_at
     FROM category_external_manga e
     WHERE e.user_id=NEW.user_id AND e.manga_id=NEW.manga_id;
@@ -42,8 +42,9 @@ BEGIN
     SELECT cm.user_id, cm.category_id, OLD.manga_id, cm.added_at
     FROM category_manga cm JOIN category c
       ON c.user_id=cm.user_id AND c.id=cm.category_id
-    WHERE cm.user_id=OLD.user_id AND cm.manga_id=OLD.manga_id
-      AND c.allow_outside_library=1;
+    WHERE true AND cm.user_id=OLD.user_id AND cm.manga_id=OLD.manga_id
+      AND c.allow_outside_library=1
+    ON CONFLICT (user_id, category_id, manga_id) DO UPDATE SET added_at = min(added_at, excluded.added_at);
 END;
 
 -- Promote the lowest existing sukimi.shelf category. Other marked categories
