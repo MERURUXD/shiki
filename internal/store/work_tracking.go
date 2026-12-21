@@ -86,8 +86,10 @@ func (db *DB) SaveWorkTrack(ctx context.Context, uid model.UserID, id model.Work
 				return err
 			}
 		}
-		if err := deleteGlobalMark(ctx, tx, uid, workLinkKey(id)); err != nil {
-			return err
+		if len(current) < len(work.MangaIDs) {
+			if err := deleteGlobalMark(ctx, tx, uid, workLinkKey(id)); err != nil {
+				return err
+			}
 		}
 		members = work.MangaIDs
 		return nil

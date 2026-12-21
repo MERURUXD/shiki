@@ -494,4 +494,25 @@ func TestUndoWorkLinkInvalidatedByWorkTrack(t *testing.T) {
 	if err := f.db.UndoWorkLink(ctx, f.alice, work.ID, work.Revision); !errors.Is(err, model.ErrConflict) {
 		t.Fatalf("UndoWorkLink after DeleteWorkTrack = %v, want ErrConflict", err)
 	}
+
+	// SaveWorkTrack does not invalidate the undo token when every member is already bound to the same remote entry
+	// (e.g. RefreshWork / AdvanceWork after linking already-bound editions).
+	e := addWorkManga(t, f.db, source, "/edition/e")
+	g := addWorkManga(t, f.db, source, "/edition/g")
+	for _, mid := range []model.MangaID{e, g} {
+		if _, err := f.db.SaveTrack(ctx, model.Track{
+			UserID: f.alice, MangaID: mid, Tracker: model.TrackerAniList, RemoteID: 2002, Title: "Star", Status: 1, LastChapterRead: 3,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w2 := createTestWork(t, f.db, f.alice, e, e, g)
+	if _, err := f.db.SaveWorkTrack(ctx, f.alice, w2.ID, model.Track{
+		UserID: f.alice, Tracker: model.TrackerAniList, RemoteID: 2002, Title: "Star", Status: 1, LastChapterRead: 3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.UndoWorkLink(ctx, f.alice, w2.ID, w2.Revision); err != nil {
+		t.Fatalf("UndoWorkLink after no-new-binding SaveWorkTrack = %v, want nil", err)
+	}
 }

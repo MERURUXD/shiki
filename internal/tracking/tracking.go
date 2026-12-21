@@ -548,14 +548,11 @@ func (s *Service) bind(ctx context.Context, uid model.UserID, t Tracker, remoteI
 // progress moves the record to chapter, as Suwayomi does: a first chapter
 // read starts reading, the last one completes the entry.
 func (s *Service) progress(info Info, tr model.Track, chapter float64) model.Track {
-	if tr.TotalChapters > 0 && chapter > float64(tr.TotalChapters) {
-		chapter = float64(tr.TotalChapters)
-	}
 	if tr.LastChapterRead == 0 && chapter > 0 && tr.Status != info.Rereading {
 		tr.Status = info.Reading
 	}
 	tr.LastChapterRead = chapter
-	if tr.TotalChapters > 0 && int(chapter) >= tr.TotalChapters {
+	if tr.TotalChapters > 0 && int(chapter) == tr.TotalChapters {
 		s.complete(info, &tr)
 	}
 	return tr

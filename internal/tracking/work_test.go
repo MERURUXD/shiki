@@ -403,6 +403,68 @@ func TestWorkBindingClampsInitialProgress(t *testing.T) {
 	}
 }
 
+func TestPatchChapterExceedingTotalPreservesValue(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.svc.Login(e.ctx, e.user, model.TrackerAniList, "", "al-token"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Standalone manga PATCH above TotalChapters (20) keeps 25 and does not auto-complete.
+	solo := e.addManga(t, "/solo-patch")
+	soloRec, err := e.svc.Bind(e.ctx, e.user, solo, model.TrackerAniList, 1001, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch25 := 25.0
+	gotSolo, err := e.svc.Update(e.ctx, e.user, soloRec.ID, tracking.Patch{LastChapterRead: &ch25})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotSolo.LastChapterRead != 25 || gotSolo.Status != 1 || !gotSolo.FinishedAt.IsZero() {
+		t.Fatalf("standalone Update(>total) = %+v, want ch=25 status=1 unfinished", gotSolo)
+	}
+	if entry, _ := e.al.Entry(1001); entry.Progress != 25 || entry.Status != "CURRENT" {
+		t.Fatalf("standalone Update(>total) remote = %+v, want progress=25 CURRENT", entry)
+	}
+
+	// Work-level UpdateWork and work-member Update above TotalChapters also preserve the explicit value.
+	e.al.DeleteEntry(1001)
+	a, b := e.manga, e.addManga(t, "/b-patch")
+	work, _, err := e.db.SaveWork(e.ctx, e.user, 0, 0, a, []model.MangaID{a, b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.BindWork(e.ctx, e.user, work.ID, model.TrackerAniList, 1001, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	gotWork, err := e.svc.UpdateWork(e.ctx, e.user, work.ID, model.TrackerAniList, 1001, tracking.Patch{LastChapterRead: &ch25})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotWork.LastChapterRead != 25 || gotWork.Status != 1 || !gotWork.FinishedAt.IsZero() {
+		t.Fatalf("UpdateWork(>total) = %+v, want ch=25 status=1 unfinished", gotWork)
+	}
+	if entry, _ := e.al.Entry(1001); entry.Progress != 25 || entry.Status != "CURRENT" {
+		t.Fatalf("UpdateWork(>total) remote = %+v, want progress=25 CURRENT", entry)
+	}
+
+	bRecs, err := e.svc.Records(e.ctx, e.user, b)
+	if err != nil || len(bRecs) != 1 || bRecs[0].LastChapterRead != 25 || bRecs[0].Status != 1 {
+		t.Fatalf("member b after UpdateWork(>total) = %+v, %v", bRecs, err)
+	}
+	ch26 := 26.0
+	gotMember, err := e.svc.Update(e.ctx, e.user, bRecs[0].ID, tracking.Patch{LastChapterRead: &ch26})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotMember.LastChapterRead != 26 || gotMember.Status != 1 || !gotMember.FinishedAt.IsZero() {
+		t.Fatalf("member Update(>total) = %+v, want ch=26 status=1 unfinished", gotMember)
+	}
+	if entry, _ := e.al.Entry(1001); entry.Progress != 26 || entry.Status != "CURRENT" {
+		t.Fatalf("member Update(>total) remote = %+v, want progress=26 CURRENT", entry)
+	}
+}
+
 func TestWorkTrackConcurrentWrites(t *testing.T) {
 	e := newEnv(t)
 	if _, err := e.svc.Login(e.ctx, e.user, model.TrackerAniList, "", "al-token"); err != nil {
