@@ -3,6 +3,8 @@ package plugin_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -927,5 +930,253 @@ func TestCloseStopsCompiles(t *testing.T) {
 	}
 	if err := <-loaded; !errors.Is(err, plugin.ErrClosed) {
 		t.Fatalf("load cut short by Close = %v, want ErrClosed", err)
+	}
+}
+
+// TestSetLoaderIdleReapAndReload verifies that SetLoader drops raw wasm bytes
+// after compilation/reap, reloads on demand concurrently without races, and
+// that in-memory Load remains backward compatible.
+func TestSetLoaderIdleReapAndReload(t *testing.T) {
+	ctx := context.Background()
+	wasm := plugintest.Fiction(t, map[string]string{"pluginID": "file-reap", "sourceKey": "file-reap"})
+	sum := sha256.Sum256(wasm)
+	wasmPath := filepath.Join(t.TempDir(), "file-reap.wasm")
+	if err := os.WriteFile(wasmPath, wasm, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := newRuntime(t, plugin.Config{
+		IdleTimeout:  60 * time.Millisecond,
+		MaxInstances: 4,
+		Transport:    fictionSite(t, nil),
+	})
+
+	pFile, err := rt.Load(ctx, wasm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pFile.SetLoader(func() ([]byte, error) {
+		b, err := os.ReadFile(wasmPath)
+		if err != nil {
+			return nil, err
+		}
+		if sha256.Sum256(b) != sum {
+			return nil, errors.New("module digest mismatch")
+		}
+		return b, nil
+	})
+	if plugin.HasRawWasm(pFile) {
+		t.Fatal("SetLoader retained raw wasm bytes after initial load")
+	}
+
+	pMem, err := rt.Load(ctx, wasm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !plugin.HasRawWasm(pMem) {
+		t.Fatal("in-memory Load should retain raw wasm bytes for backward compatibility")
+	}
+
+	// Wait for the reaper to drop idle instances and compiled modules.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		fc, fl := plugin.Resident(pFile)
+		mc, ml := plugin.Resident(pMem)
+		if !fc && fl == 0 && !mc && ml == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("plugins not reaped in time: file=(%v,%d) mem=(%v,%d)", fc, fl, mc, ml)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if plugin.HasRawWasm(pFile) {
+		t.Fatal("file-backed plugin still holds raw wasm after idle reap")
+	}
+
+	// Concurrent calls into the reaped file-backed plugin must reload safely.
+	var wg sync.WaitGroup
+	errs := make(chan error, 6)
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			page, err := pFile.Popular(ctx, "file-reap", nil, 1)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if len(page.Manga) == 0 {
+				errs <- errors.New("empty popular page after reload")
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if plugin.HasRawWasm(pFile) {
+		t.Fatal("file-backed plugin retained raw wasm bytes after reload")
+	}
+
+	// In-memory plugin still reloads from its retained wasm slice.
+	if page, err := pMem.Popular(ctx, "file-reap", nil, 1); err != nil || len(page.Manga) == 0 {
+		t.Fatalf("in-memory plugin reload = %+v, %v", page, err)
+	}
+}
+
+// TestConcurrentCompileCacheRecordingAndPrune verifies that:
+//  1. Two plugins compiling concurrently into the same CacheDir both have their
+//     cache artifacts recorded and preserved by PruneCache.
+//  2. PruneCache running while a compile is in flight does not delete the newly
+//     written artifact before it is recorded.
+//  3. PruneCache only removes wazero-* sibling dirs (leaving unrelated entries
+//     in CacheDir untouched) and cleans up leftover .tmp files when idle.
+func TestConcurrentCompileCacheRecordingAndPrune(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	rt, err := plugin.NewRuntime(ctx, plugin.Config{
+		CacheDir:  dir,
+		Transport: fictionSite(t, nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { rt.Close(context.Background()) })
+
+	wasmA := plugintest.Fiction(t, map[string]string{"pluginID": "conc-a", "sourceKey": "conc-a", "version": "1.0.0"})
+	wasmB := plugintest.Fiction(t, map[string]string{"pluginID": "conc-b", "sourceKey": "conc-b", "version": "1.0.0"})
+	wasmC := plugintest.Fiction(t, map[string]string{"pluginID": "conc-c", "sourceKey": "conc-c", "version": "1.0.0"})
+	sumHex := func(b []byte) string {
+		s := sha256.Sum256(b)
+		return hex.EncodeToString(s[:])
+	}
+	shaA, shaB, shaC := sumHex(wasmA), sumHex(wasmB), sumHex(wasmC)
+
+	// 1. Force two compiles to overlap in the snapshot -> compile -> record window.
+	entered := make(chan struct{}, 2)
+	releaseBoth := make(chan struct{})
+	restore := plugin.HookCompiles(func() {
+		entered <- struct{}{}
+		<-releaseBoth
+	}, nil)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for _, w := range [][]byte{wasmA, wasmB} {
+		wg.Add(1)
+		go func(wasm []byte) {
+			defer wg.Done()
+			_, err := rt.Load(ctx, wasm)
+			errs <- err
+		}(w)
+	}
+	<-entered
+	<-entered
+	close(releaseBoth)
+	wg.Wait()
+	restore()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent Load: %v", err)
+		}
+	}
+
+	// Find active wazero subdir.
+	topEntries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var activeSubdir string
+	for _, e := range topEntries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), "wazero-") {
+			activeSubdir = filepath.Join(dir, e.Name())
+			break
+		}
+	}
+	if activeSubdir == "" {
+		t.Fatal("active wazero cache subdir not found")
+	}
+
+	// PruneCache with both A and B active must retain both compiled artifacts.
+	if err := rt.PruneCache(map[string]struct{}{shaA: {}, shaB: {}}); err != nil {
+		t.Fatalf("PruneCache(A, B): %v", err)
+	}
+	subEntries, err := os.ReadDir(activeSubdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subEntries) != 2 {
+		t.Fatalf("cache files after concurrent compile + prune = %d, want 2", len(subEntries))
+	}
+
+	// 2. PruneCache while compile C has written its artifact but not yet
+	// recorded it must skip pruning cacheSubdir and preserve C's artifact.
+	wroteC := make(chan struct{})
+	finishC := make(chan struct{})
+	restore = plugin.HookCompiles(nil, func() {
+		close(wroteC)
+		<-finishC
+	})
+	errC := make(chan error, 1)
+	go func() {
+		_, err := rt.Load(ctx, wasmC)
+		errC <- err
+	}()
+	<-wroteC
+	if err := rt.PruneCache(map[string]struct{}{shaA: {}, shaB: {}}); err != nil {
+		t.Fatalf("PruneCache during in-flight compile: %v", err)
+	}
+	close(finishC)
+	restore()
+	if err := <-errC; err != nil {
+		t.Fatalf("Load(C): %v", err)
+	}
+	if err := rt.PruneCache(map[string]struct{}{shaA: {}, shaB: {}, shaC: {}}); err != nil {
+		t.Fatalf("PruneCache(A, B, C): %v", err)
+	}
+	subEntries, err = os.ReadDir(activeSubdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subEntries) != 3 {
+		t.Fatalf("cache files after in-flight prune + C active = %d, want 3", len(subEntries))
+	}
+
+	// 3. Unrelated entries in CacheDir are preserved; stale wazero-* dirs and
+	// leftover .tmp files are removed when idle.
+	unrelatedFile := filepath.Join(dir, "keep-me.txt")
+	unrelatedDir := filepath.Join(dir, "other-data")
+	staleWazeroDir := filepath.Join(dir, "wazero-v0.0.0-stale")
+	staleTmp := filepath.Join(activeSubdir, "crashed-compile.tmp")
+	if err := os.WriteFile(unrelatedFile, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(unrelatedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(staleWazeroDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staleTmp, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := rt.PruneCache(map[string]struct{}{shaA: {}, shaB: {}, shaC: {}}); err != nil {
+		t.Fatalf("PruneCache hardening check: %v", err)
+	}
+	if _, err := os.Stat(unrelatedFile); err != nil {
+		t.Fatalf("unrelated file in CacheDir was removed: %v", err)
+	}
+	if _, err := os.Stat(unrelatedDir); err != nil {
+		t.Fatalf("unrelated dir in CacheDir was removed: %v", err)
+	}
+	if _, err := os.Stat(staleWazeroDir); !os.IsNotExist(err) {
+		t.Fatalf("stale wazero-* dir still exists: %v", err)
+	}
+	if _, err := os.Stat(staleTmp); !os.IsNotExist(err) {
+		t.Fatalf("leftover .tmp file still exists: %v", err)
 	}
 }

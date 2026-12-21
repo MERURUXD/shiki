@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,12 +17,17 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"os"
+	"path/filepath"
+	goruntime "runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/MERURUXD/shiki/internal/fsutil"
 	"github.com/MERURUXD/shiki/internal/netproxy"
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
@@ -111,12 +118,17 @@ func (e *Error) Unwrap() error { return e.Err }
 func (e *Error) Is(target error) bool { return target == ErrUnsupported && e.Code == "unsupported" }
 
 type Runtime struct {
-	cfg       Config
-	log       *slog.Logger
-	rt        wazero.Runtime
-	cache     wazero.CompilationCache
-	transport http.RoundTripper
-	guard     netGuard
+	cfg            Config
+	log            *slog.Logger
+	rt             wazero.Runtime
+	cache          wazero.CompilationCache
+	cacheDir       string
+	cacheSubdir    string
+	cacheMu        sync.Mutex
+	cacheKeys      map[string][]string
+	cacheCompiling int
+	transport      http.RoundTripper
+	guard          netGuard
 
 	mu      sync.Mutex
 	plugins map[*Plugin]struct{}
@@ -168,11 +180,20 @@ func NewRuntime(ctx context.Context, cfg Config) (*Runtime, error) {
 		WithCloseOnContextDone(true).
 		WithMemoryLimitPages(uint32(cfg.MemoryLimit / 65536))
 	if cfg.CacheDir != "" {
-		cache, err := wazero.NewCompilationCacheWithDir(cfg.CacheDir)
+		absDir, err := filepath.Abs(cfg.CacheDir)
+		if err != nil {
+			return nil, err
+		}
+		cache, err := wazero.NewCompilationCacheWithDir(absDir)
 		if err != nil {
 			return nil, err
 		}
 		r.cache = cache
+		r.cacheDir = absDir
+		if sub := filepath.Join(absDir, wazeroCacheSubdirName()); isDir(sub) {
+			r.cacheSubdir = sub
+			r.cacheKeys = loadCacheIndex(filepath.Join(absDir, cacheIndexFile))
+		}
 		rc = rc.WithCompilationCache(cache)
 	}
 	r.rt = wazero.NewRuntimeWithConfig(ctx, rc)
@@ -315,9 +336,17 @@ func (r *Runtime) reaper() {
 }
 
 // Load compiles a module, checks its ABI and reads its manifest. The
-// plugin keeps wasm and recompiles from it after idling.
+// plugin keeps wasm and recompiles from it after idling unless SetLoader is
+// configured.
 func (r *Runtime) Load(ctx context.Context, wasm []byte) (*Plugin, error) {
-	p := &Plugin{rt: r, wasm: bytes.Clone(wasm), sem: make(chan struct{}, r.cfg.MaxInstances), lastUsed: time.Now()}
+	sum := sha256.Sum256(wasm)
+	p := &Plugin{
+		rt:       r,
+		wasm:     bytes.Clone(wasm),
+		wasmSHA:  hex.EncodeToString(sum[:]),
+		sem:      make(chan struct{}, r.cfg.MaxInstances),
+		lastUsed: time.Now(),
+	}
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -345,6 +374,230 @@ func (r *Runtime) Load(ctx context.Context, wasm []byte) (*Plugin, error) {
 		}
 	}
 	return p, nil
+}
+
+const cacheIndexFile = "index.json"
+
+func wazeroCacheSubdirName() string {
+	ver := "dev"
+	if info, ok := debug.ReadBuildInfo(); ok {
+		var found string
+		for _, dep := range info.Deps {
+			if strings.Contains(dep.Path, "github.com/tetratelabs/wazero") {
+				found = dep.Version
+			}
+		}
+		if found == "" || found == "(devel)" {
+			found = info.Main.Version
+		}
+		if found != "" && found != "(devel)" {
+			ver = found
+		}
+	}
+	return "wazero-" + ver + "-" + goruntime.GOARCH + "-" + goruntime.GOOS
+}
+
+func isDir(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.IsDir()
+}
+
+func loadCacheIndex(path string) map[string][]string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return map[string][]string{}
+	}
+	var m map[string][]string
+	if err := json.Unmarshal(b, &m); err != nil || m == nil {
+		return map[string][]string{}
+	}
+	return m
+}
+
+func saveCacheIndex(path string, m map[string][]string) error {
+	b, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	return fsutil.WriteFileAtomic(path, b, 0o600)
+}
+
+func (r *Runtime) beginCacheCompile(wasmSHA string) (before map[string]struct{}, tracked bool) {
+	if r.cacheSubdir == "" {
+		return nil, false
+	}
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+	r.cacheCompiling++
+	if wasmSHA == "" {
+		return nil, true
+	}
+	if fnames := r.cacheKeys[wasmSHA]; len(fnames) > 0 {
+		allExist := true
+		for _, fname := range fnames {
+			if _, err := os.Stat(filepath.Join(r.cacheSubdir, fname)); err != nil {
+				allExist = false
+				break
+			}
+		}
+		if allExist {
+			return nil, true
+		}
+		delete(r.cacheKeys, wasmSHA)
+	}
+	entries, err := os.ReadDir(r.cacheSubdir)
+	if err != nil {
+		return nil, true
+	}
+	snap := make(map[string]struct{}, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() && !strings.HasSuffix(e.Name(), ".tmp") {
+			snap[e.Name()] = struct{}{}
+		}
+	}
+	return snap, true
+}
+
+func (r *Runtime) finishCacheCompile(wasmSHA string, before map[string]struct{}, tracked, ok bool) {
+	if !tracked {
+		return
+	}
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+	defer func() { r.cacheCompiling-- }()
+	if !ok || before == nil || r.cacheSubdir == "" || wasmSHA == "" {
+		return
+	}
+	entries, err := os.ReadDir(r.cacheSubdir)
+	if err != nil {
+		return
+	}
+	var added []string
+	for _, e := range entries {
+		if e.IsDir() || strings.HasSuffix(e.Name(), ".tmp") {
+			continue
+		}
+		if _, existed := before[e.Name()]; !existed {
+			added = append(added, e.Name())
+		}
+	}
+	if len(added) == 0 {
+		return
+	}
+	// If multiple compiles ran concurrently, filter out files already recorded
+	// under other digests; if all newly observed files are already claimed,
+	// keep all of them under wasmSHA (keep-over-delete) so active artifacts
+	// are never pruned prematurely.
+	if len(added) > 1 {
+		claimed := make(map[string]struct{})
+		for sha, fnames := range r.cacheKeys {
+			if sha == wasmSHA {
+				continue
+			}
+			for _, fn := range fnames {
+				claimed[fn] = struct{}{}
+			}
+		}
+		var unclaimed []string
+		for _, fn := range added {
+			if _, used := claimed[fn]; !used {
+				unclaimed = append(unclaimed, fn)
+			}
+		}
+		if len(unclaimed) > 0 {
+			added = unclaimed
+		}
+	}
+	slices.Sort(added)
+	if r.cacheKeys == nil {
+		r.cacheKeys = map[string][]string{}
+	}
+	r.cacheKeys[wasmSHA] = added
+	if err := saveCacheIndex(filepath.Join(r.cacheDir, cacheIndexFile), r.cacheKeys); err != nil {
+		r.log.Warn("could not save the plugin cache index", "err", err)
+	}
+}
+
+// PruneCache removes orphaned compiled module artifacts from Config.CacheDir
+// that do not correspond to any SHA-256 digest in activeSHA256. It only
+// touches wazero cache directories and index.json inside Config.CacheDir.
+func (r *Runtime) PruneCache(activeSHA256 map[string]struct{}) error {
+	if r.cacheDir == "" || r.cacheSubdir == "" {
+		return nil
+	}
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return nil
+	}
+
+	var errs error
+	activeSubdirName := filepath.Base(r.cacheSubdir)
+	if topEntries, err := os.ReadDir(r.cacheDir); err == nil {
+		for _, entry := range topEntries {
+			name := entry.Name()
+			// Only wazero's own versioned cache directories are ours to remove.
+			if name == activeSubdirName || !strings.HasPrefix(name, "wazero-") {
+				continue
+			}
+			if err := os.RemoveAll(filepath.Join(r.cacheDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = errors.Join(errs, err)
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		errs = errors.Join(errs, err)
+	}
+
+	// Skip pruning the active cache subdir while any compile is in flight so
+	// artifacts written between beginCacheCompile and finishCacheCompile are
+	// never deleted out from under an active compile.
+	if r.cacheCompiling > 0 {
+		return errs
+	}
+
+	keepFiles := make(map[string]struct{}, len(activeSHA256))
+	for sha, fnames := range r.cacheKeys {
+		if _, ok := activeSHA256[sha]; ok {
+			for _, fname := range fnames {
+				keepFiles[fname] = struct{}{}
+			}
+		} else {
+			delete(r.cacheKeys, sha)
+		}
+	}
+
+	if subEntries, err := os.ReadDir(r.cacheSubdir); err == nil {
+		for _, entry := range subEntries {
+			name := entry.Name()
+			if entry.IsDir() {
+				if err := os.RemoveAll(filepath.Join(r.cacheSubdir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+					errs = errors.Join(errs, err)
+				}
+				continue
+			}
+			if _, keep := keepFiles[name]; !keep {
+				if err := os.Remove(filepath.Join(r.cacheSubdir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+					errs = errors.Join(errs, err)
+				}
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		errs = errors.Join(errs, err)
+	}
+
+	indexPath := filepath.Join(r.cacheDir, cacheIndexFile)
+	if len(r.cacheKeys) == 0 {
+		if err := os.Remove(indexPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = errors.Join(errs, err)
+		}
+	} else if err := saveCacheIndex(indexPath, r.cacheKeys); err != nil {
+		r.log.Warn("could not save the plugin cache index", "err", err)
+		errs = errors.Join(errs, err)
+	}
+	return errs
 }
 
 func limitRedirects(req *http.Request, via []*http.Request) error {
@@ -398,12 +651,14 @@ func (p *Plugin) readManifest(ctx context.Context) (Manifest, error) {
 // Config.MaxInstances run at once, each in its own instance.
 type Plugin struct {
 	rt      *Runtime
-	wasm    []byte
+	wasmSHA string
 	man     Manifest
 	sources map[string]*sourceState
 	sem     chan struct{}
 
 	mu        sync.Mutex
+	wasm      []byte // nil once compiled/reaped when loader is set
+	loader    func() ([]byte, error)
 	compiled  wazero.CompiledModule // nil while idle
 	compiling *compileCall          // the compile callers are waiting on
 	idle      []*instance
@@ -475,6 +730,18 @@ func (in *instance) sleep(ns int64) {
 
 func (p *Plugin) Manifest() Manifest { return p.man }
 
+// SetLoader configures an on-demand bytecode loader for p. When set, p does
+// not retain raw wasm bytes in memory after compilation or idle reaping,
+// reloading them via loader when a future call needs to recompile.
+func (p *Plugin) SetLoader(loader func() ([]byte, error)) {
+	p.mu.Lock()
+	p.loader = loader
+	if p.loader != nil && p.compiled != nil && p.compiling == nil {
+		p.wasm = nil
+	}
+	p.mu.Unlock()
+}
+
 // Close frees the plugin. Calls in flight finish; later calls fail.
 func (p *Plugin) Close() {
 	p.mu.Lock()
@@ -485,6 +752,9 @@ func (p *Plugin) Close() {
 	}
 	p.idle = nil
 	p.dropCompiledLocked()
+	if p.compiling == nil {
+		p.wasm = nil
+	}
 	p.mu.Unlock()
 	p.starting.Wait()
 	p.rt.mu.Lock()
@@ -496,6 +766,9 @@ func (p *Plugin) dropCompiledLocked() {
 	if p.live == 0 && p.compiled != nil {
 		_ = p.compiled.Close(context.Background())
 		p.compiled = nil
+	}
+	if p.live == 0 && p.compiled == nil && p.compiling == nil && p.loader != nil {
+		p.wasm = nil
 	}
 }
 
@@ -600,22 +873,44 @@ func (p *Plugin) compile(deadline time.Time) *compileCall {
 	cctx, cancel := context.WithDeadline(p.rt.compiles, deadline)
 	call := &compileCall{deadline: cctx.Done(), done: make(chan struct{})}
 	p.compiling = call
+	wasm := p.wasm
+	loader := p.loader
+	wasmSHA := p.wasmSHA
 	go func() {
 		defer p.rt.endCompile()
 		defer cancel()
-		// The slot taken by admitCompile is held until wazero returns, past
-		// the deadline if need be, so compiles that overran cannot pile up.
-		// wazero checks for cancellation between functions only when it
-		// compiles with several workers.
-		c, err := compileModule(experimental.WithCompilationWorkers(cctx, compileWorkers), p.rt.rt, p.wasm)
-		if err == nil {
-			if err = checkExports(c); err != nil {
-				_ = c.Close(context.Background())
+		var c wazero.CompiledModule
+		var err error
+		if len(wasm) == 0 {
+			if loader == nil {
+				err = errors.New("plugin: module bytecode unavailable")
+			} else {
+				wasm, err = loader()
 			}
-		} else if p.rt.compiles.Err() != nil {
-			err = ErrClosed
-		} else {
-			err = fmt.Errorf("plugin: compile: %w", err)
+		}
+		if err == nil {
+			// The slot taken by admitCompile is held until wazero returns, past
+			// the deadline if need be, so compiles that overran cannot pile up.
+			// wazero checks for cancellation between functions only when it
+			// compiles with several workers.
+			before, tracked := p.rt.beginCacheCompile(wasmSHA)
+			compiledOK := false
+			func() {
+				defer func() {
+					p.rt.finishCacheCompile(wasmSHA, before, tracked, compiledOK)
+				}()
+				c, err = compileModule(experimental.WithCompilationWorkers(cctx, compileWorkers), p.rt.rt, wasm)
+				compiledOK = err == nil
+			}()
+			if err == nil {
+				if err = checkExports(c); err != nil {
+					_ = c.Close(context.Background())
+				}
+			} else if p.rt.compiles.Err() != nil {
+				err = ErrClosed
+			} else {
+				err = fmt.Errorf("plugin: compile: %w", err)
+			}
 		}
 		p.mu.Lock()
 		p.compiling = nil
@@ -627,6 +922,12 @@ func (p *Plugin) compile(deadline time.Time) *compileCall {
 			// Its callers are about to use it; the reaper must not take it
 			// for idle by the time of the plugin's last call.
 			p.lastUsed = time.Now()
+			if p.loader != nil {
+				p.wasm = nil
+			}
+		}
+		if p.closed {
+			p.wasm = nil
 		}
 		call.err = err
 		p.mu.Unlock()

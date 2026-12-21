@@ -60,6 +60,13 @@ func Resident(p *Plugin) (compiled bool, live int) {
 	return p.compiled != nil, p.live
 }
 
+// HasRawWasm reports whether p currently retains raw wasm bytecode in memory.
+func HasRawWasm(p *Plugin) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.wasm) > 0
+}
+
 // PoolCounts reports the number of live and idle instances held by p.
 func PoolCounts(p *Plugin) (live, idle int) {
 	p.mu.Lock()
@@ -86,6 +93,23 @@ func WatchCompiles(started chan<- struct{}, finished chan<- error) (restore func
 		started <- struct{}{}
 		c, err := old(ctx, rt, wasm)
 		finished <- err
+		return c, err
+	}
+	return func() { compileModule = old }
+}
+
+// HookCompiles runs before right before wazero compiles a module and after
+// right after wazero returns (before finishCacheCompile runs).
+func HookCompiles(before, after func()) (restore func()) {
+	old := compileModule
+	compileModule = func(ctx context.Context, rt wazero.Runtime, wasm []byte) (wazero.CompiledModule, error) {
+		if before != nil {
+			before()
+		}
+		c, err := old(ctx, rt, wasm)
+		if after != nil {
+			after()
+		}
 		return c, err
 	}
 	return func() { compileModule = old }
