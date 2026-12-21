@@ -52,8 +52,8 @@ func TestDownloadAheadSharedWindow(t *testing.T) {
 	if ok, err := db.StartDownload(ctx, b); !ok || err != nil {
 		t.Fatal(ok, err)
 	}
-	if ok, err := db.FailDownload(ctx, b, "failed", time.Time{}); !ok || err != nil {
-		t.Fatal(ok, err)
+	if tr, err := db.FailDownload(ctx, b, "failed", time.Time{}); tr != DownloadUpdated || err != nil {
+		t.Fatal(tr, err)
 	}
 	setAhead(t, db, f.alice, 1, second)
 	if d, err := db.Download(ctx, b); err != nil || d.State != DownloadQueued || d.Tries != 0 {
@@ -98,9 +98,58 @@ func TestDownloadAheadReleaseRunning(t *testing.T) {
 	if ok, err := f.db.FinishDownload(ctx, a, "a.cbz", 1, 1); !ok || err != nil {
 		t.Fatal(ok, err)
 	}
-	if ok, err := f.db.FailDownload(ctx, b, "failed", time.Time{}); !ok || err != nil {
-		t.Fatal(ok, err)
+	if tr, err := f.db.FailDownload(ctx, b, "failed", time.Time{}); tr != DownloadRemoved || err != nil {
+		t.Fatal(tr, err)
 	}
+	if tr, err := f.db.FailDownload(ctx, b, "failed", time.Time{}); tr != DownloadUnchanged || err != nil {
+		t.Fatal(tr, err)
+	}
+	if got := downloadStates(t, f.db); len(got) != 1 || got[a] != DownloadDone {
+		t.Fatal(got)
+	}
+
+	// Returning a released download-ahead chapter via requeue, postpone, or
+	// retryable failure also reports DownloadRemoved.
+	again := time.Now().Add(time.Minute)
+	cases := []struct {
+		name string
+		fn   func() (DownloadTransition, error)
+	}{
+		{"requeue", func() (DownloadTransition, error) { return f.db.RequeueDownload(ctx, b) }},
+		{"postpone", func() (DownloadTransition, error) { return f.db.PostponeDownload(ctx, b, "disk full", again) }},
+		{"fail_retry", func() (DownloadTransition, error) { return f.db.FailDownload(ctx, b, "HTTP 503", again) }},
+	}
+	for _, tc := range cases {
+		setAhead(t, f.db, f.alice, 1, DownloadChoice{Chapter: b})
+		if ok, err := f.db.StartDownload(ctx, b); !ok || err != nil {
+			t.Fatalf("%s start: %v, %v", tc.name, ok, err)
+		}
+		setAhead(t, f.db, f.alice, 0)
+		if tr, err := tc.fn(); tr != DownloadRemoved || err != nil {
+			t.Fatalf("%s after release = %v, %v, want DownloadRemoved", tc.name, tr, err)
+		}
+		if _, err := f.db.Download(ctx, b); !errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("%s download still exists: %v", tc.name, err)
+		}
+	}
+
+	// While another user still holds a download_ahead reference, all three
+	// transitions keep the row and report DownloadUpdated.
+	setAhead(t, f.db, f.alice, 1, DownloadChoice{Chapter: b})
+	setAhead(t, f.db, f.bob, 0, DownloadChoice{Chapter: b})
+	setAhead(t, f.db, f.alice, 0)
+	for _, tc := range cases {
+		if ok, err := f.db.StartDownload(ctx, b); !ok || err != nil {
+			t.Fatalf("shared %s start: %v, %v", tc.name, ok, err)
+		}
+		if tr, err := tc.fn(); tr != DownloadUpdated || err != nil {
+			t.Fatalf("shared %s = %v, %v, want DownloadUpdated", tc.name, tr, err)
+		}
+		if d, err := f.db.Download(ctx, b); err != nil || d.State != DownloadQueued {
+			t.Fatalf("shared %s download = %+v, %v", tc.name, d, err)
+		}
+	}
+	setAhead(t, f.db, f.bob, 0)
 	if got := downloadStates(t, f.db); len(got) != 1 || got[a] != DownloadDone {
 		t.Fatal(got)
 	}
@@ -221,8 +270,8 @@ func TestDownloadAheadFailedAndRemoved(t *testing.T) {
 	if ok, err := f.db.StartDownload(ctx, a); !ok || err != nil {
 		t.Fatal(ok, err)
 	}
-	if ok, err := f.db.FailDownload(ctx, a, "failed", time.Time{}); !ok || err != nil {
-		t.Fatal(ok, err)
+	if tr, err := f.db.FailDownload(ctx, a, "failed", time.Time{}); tr != DownloadUpdated || err != nil {
+		t.Fatal(tr, err)
 	}
 	if removed, err := f.db.RemoveDownloads(ctx, []model.ChapterID{b}, false); len(removed) != 1 || err != nil {
 		t.Fatal(removed, err)

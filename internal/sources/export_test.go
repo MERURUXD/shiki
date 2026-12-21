@@ -21,6 +21,14 @@ func SetDownloadCreate(m *Manager, f func(dir, pattern string) (*os.File, error)
 	m.dl.createTemp = f
 }
 
+// SetAfterDownloadStart sets a function that runs in dispatch right after
+// StartDownload succeeds and before dispatch checks whether downloads are paused.
+func SetAfterDownloadStart(m *Manager, f func(model.ChapterID)) {
+	m.dl.mu.Lock()
+	m.dl.afterStart = f
+	m.dl.mu.Unlock()
+}
+
 // HoldCachedSentinelFlight starts a shared fetch flight for the given chapter
 // page that blocks until release is closed and then returns the cache-hit
 // sentinel (fetched{cached: true}), mirroring sourcePage and prefetch.
