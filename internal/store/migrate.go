@@ -136,12 +136,16 @@ func (db *DB) MigrateManga(ctx context.Context, uid model.UserID, from, to model
 				SELECT user_id, ?3, url, data FROM mihon_orphan_history WHERE user_id = ?1 AND manga_id = ?2`,
 			copyTracks,
 			`INSERT INTO library_entry (user_id, manga_id, added_at) VALUES (?1, ?3, ?4) ON CONFLICT DO NOTHING`,
-			`INSERT OR IGNORE INTO category_manga (user_id, category_id, manga_id)
-				SELECT user_id, category_id, ?3 FROM category_manga WHERE user_id = ?1 AND manga_id = ?2`,
+			`INSERT INTO category_manga (user_id, category_id, manga_id, added_at)
+				SELECT user_id, category_id, ?3, added_at FROM category_manga WHERE user_id = ?1 AND manga_id = ?2
+				ON CONFLICT (user_id, category_id, manga_id) DO UPDATE SET added_at = ` + mergedJoinTime,
 		} {
 			if _, err := tx.ExecContext(ctx, q, uid, from, to, t); err != nil {
 				return err
 			}
+		}
+		if err := migrateLegacyWorkMarks(ctx, tx, uid, from, to, removeOld); err != nil {
+			return err
 		}
 		if removeOld {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM library_entry WHERE user_id = ? AND manga_id = ?`, uid, from); err != nil {
@@ -180,6 +184,36 @@ func (db *DB) MigrateManga(ctx context.Context, uid model.UserID, from, to model
 		return nil
 	})
 	return res, err
+}
+
+// migrateLegacyWorkMarks merges the user's standalone work marks from from
+// onto to inside the migration transaction, and clears from's marks when
+// removeOld is set.
+func migrateLegacyWorkMarks(ctx context.Context, tx *sql.Tx, uid model.UserID, from, to model.MangaID, removeOld bool) error {
+	meta, err := globalMarks(ctx, tx, uid)
+	if err != nil {
+		return err
+	}
+	moved := fuseLegacyWorkMarks([]model.MangaID{from}, meta)
+	kept := fuseLegacyWorkMarks([]model.MangaID{to}, meta)
+	for _, feature := range workMarkFeatures {
+		if value, ok := moved[feature]; ok {
+			if current, ok := kept[feature]; ok {
+				both := workMarkValues{feature: current}
+				mergeWorkMarkValues(both, workMarkValues{feature: value})
+				value = both[feature]
+			}
+			if err := setLegacyWorkMark(ctx, tx, uid, to, feature, value, meta); err != nil {
+				return err
+			}
+		}
+		if removeOld {
+			if err := setLegacyWorkMark(ctx, tx, uid, from, feature, "", meta); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // copyChapterData merges one user's data from the matching chapters into to.
