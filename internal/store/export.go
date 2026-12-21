@@ -94,6 +94,15 @@ func (db *DB) ExportUserWithin(ctx context.Context, uid model.UserID, budget int
 		return nil, err
 	}
 	out.GlobalMeta = meta[metaTarget{model.MetaGlobal, 0}]
+	// Legacy keys carry marks of exported manga outside the library.
+	global := map[string]string{}
+	maps.Copy(global, out.GlobalMeta)
+	if err := overlayPresetMarks(ctx, tx, uid, global, nil); err != nil {
+		return nil, err
+	}
+	if out.GlobalMeta != nil || len(global) > 0 {
+		out.GlobalMeta = global
+	}
 	if err := excludeGroupedLegacyMarks(ctx, tx, uid, out.GlobalMeta); err != nil {
 		return nil, err
 	}

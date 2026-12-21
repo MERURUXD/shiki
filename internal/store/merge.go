@@ -102,6 +102,13 @@ const chapterReferencedQuery = `SELECT
 	EXISTS (SELECT 1 FROM user_meta WHERE scope = 'chapter' AND target_id = ?1) OR
 	EXISTS (SELECT 1 FROM download WHERE chapter_id = ?1)`
 
+// mergedJoinTime keeps a membership's earliest join time, except in the
+// favorite and later presets, where it is the mark time and the latest wins
+// as merged marks always did.
+const mergedJoinTime = `CASE WHEN EXISTS (SELECT 1 FROM category k WHERE k.id = excluded.category_id
+	AND k.preset_key IN ('favorite', 'later')) THEN max(added_at, excluded.added_at)
+	ELSE min(added_at, excluded.added_at) END`
+
 // mergeManga moves everything of manga from onto manga to and deletes from.
 // Chapters with the same URL are merged; the rest move over with their ids.
 func mergeManga(ctx context.Context, tx *sql.Tx, from, to int64) error {
@@ -156,18 +163,18 @@ func mergeManga(ctx context.Context, tx *sql.Tx, from, to int64) error {
 			ON CONFLICT (user_id, manga_id) DO UPDATE SET added_at = min(added_at, excluded.added_at)`,
 		`INSERT INTO category_manga (user_id, category_id, manga_id, added_at)
 			SELECT user_id, category_id, ?2, added_at FROM category_manga WHERE manga_id = ?1
-			ON CONFLICT (user_id, category_id, manga_id) DO UPDATE SET added_at = min(added_at, excluded.added_at)`,
+			ON CONFLICT (user_id, category_id, manga_id) DO UPDATE SET added_at = ` + mergedJoinTime,
 		`DELETE FROM category_manga WHERE manga_id = ?1`,
 		// An outside-library membership joins the library table for a user
 		// who already has the target in the library.
 		`INSERT INTO category_manga (user_id, category_id, manga_id, added_at)
 			SELECT e.user_id, e.category_id, ?2, e.added_at FROM category_external_manga e
 			WHERE e.manga_id = ?1 AND EXISTS (SELECT 1 FROM library_entry l WHERE l.user_id = e.user_id AND l.manga_id = ?2)
-			ON CONFLICT (user_id, category_id, manga_id) DO UPDATE SET added_at = min(added_at, excluded.added_at)`,
+			ON CONFLICT (user_id, category_id, manga_id) DO UPDATE SET added_at = ` + mergedJoinTime,
 		`INSERT INTO category_external_manga (user_id, category_id, manga_id, added_at)
 			SELECT e.user_id, e.category_id, ?2, e.added_at FROM category_external_manga e
 			WHERE e.manga_id = ?1 AND NOT EXISTS (SELECT 1 FROM library_entry l WHERE l.user_id = e.user_id AND l.manga_id = ?2)
-			ON CONFLICT (user_id, category_id, manga_id) DO UPDATE SET added_at = min(added_at, excluded.added_at)`,
+			ON CONFLICT (user_id, category_id, manga_id) DO UPDATE SET added_at = ` + mergedJoinTime,
 		`DELETE FROM category_external_manga WHERE manga_id = ?1`,
 		`DELETE FROM library_entry WHERE manga_id = ?1`,
 		`INSERT OR IGNORE INTO manga_residue (user_id, manga_id, data)
@@ -413,6 +420,11 @@ func mergeLegacyWorkMarks(ctx context.Context, tx *sql.Tx, from, to model.MangaI
 			}
 		}
 		for _, feature := range workMarkFeatures {
+			// Favorite and later are preset memberships, which the category
+			// merge below moves.
+			if isPresetMark(feature) {
+				continue
+			}
 			if err := setLegacyWorkMark(ctx, tx, uid, from, feature, "", meta); err != nil {
 				return err
 			}
@@ -434,7 +446,7 @@ func mergeLegacyWorkMarks(ctx context.Context, tx *sql.Tx, from, to model.MangaI
 		}
 		changed := false
 		for feature, value := range moved {
-			if _, set := values[feature]; !set && !(feature == "nsfw" && value == "0") {
+			if _, set := values[feature]; !set && !isPresetMark(feature) && !(feature == "nsfw" && value == "0") {
 				values[feature] = value
 				changed = true
 			}

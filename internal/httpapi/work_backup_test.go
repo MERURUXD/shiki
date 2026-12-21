@@ -126,7 +126,8 @@ func TestWorkBackupsRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(portable.Manga) != 2 || len(portable.Categories) != 2 {
+	// The favorite preset exports as a third category.
+	if len(portable.Manga) != 2 || len(portable.Categories) != 3 {
 		t.Fatalf("Mihon export = %+v", portable)
 	}
 	for key := range portable.Meta {
@@ -135,7 +136,7 @@ func TestWorkBackupsRoundTrip(t *testing.T) {
 		}
 	}
 	original, alternate := portable.Manga[0], portable.Manga[1]
-	if original.Source != input.Manga[0].Source || !original.Favorite || !slices.Equal(original.Categories, []int64{0, 1}) ||
+	if original.Source != input.Manga[0].Source || !original.Favorite || !slices.Equal(original.Categories, []int64{0, 1, 2}) ||
 		alternate.Source != input.Manga[1].Source || alternate.Favorite || !bytes.Equal(alternate.Unknown, tracking) ||
 		len(alternate.Chapters) != 1 || alternate.Chapters[0].LastPageRead != 3 ||
 		len(alternate.History) != 1 || alternate.History[0].LastRead != input.Manga[1].History[0].LastRead {
@@ -201,7 +202,12 @@ func TestWorkBackupsRoundTrip(t *testing.T) {
 		}
 	}
 	lib, err := fresh.Library(ctx, user.ID)
-	if err != nil || len(lib) != 1 || lib[0].MangaID != resolved[0] || len(lib[0].Categories) != 2 {
+	if err != nil || len(lib) != 1 || lib[0].MangaID != resolved[0] || len(lib[0].Categories) != 3 {
 		t.Fatalf("library after portable import = %+v, %v", lib, err)
+	}
+	// The exported favorite shelf becomes the fresh account's preset.
+	cats, err := fresh.Categories(ctx, user.ID)
+	if err != nil || !slices.ContainsFunc(cats, func(c model.Category) bool { return c.Preset == "favorite" && c.Name == "特别关心" }) {
+		t.Fatalf("categories after portable import = %+v, %v", cats, err)
 	}
 }

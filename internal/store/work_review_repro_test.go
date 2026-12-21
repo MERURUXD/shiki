@@ -64,7 +64,8 @@ func TestUndoWorkLinkRestoresExistingWorkMarks(t *testing.T) {
 		t.Fatal(err)
 	}
 	groups, _, err := f.db.WorkMarks(ctx, f.alice)
-	want := workMarkValues{"favorite": "", "later": "300", "nsfw": "1", "tags": `{"add":["现有"],"hide":[]}`}
+	// The added member keeps its own favorite, which marks the work.
+	want := workMarkValues{"favorite": "200", "later": "300", "nsfw": "1", "tags": `{"add":["现有"],"hide":[]}`}
 	if err != nil || len(groups) != 1 || !maps.Equal(groups[0].Values, want) || !slices.Equal(groups[0].HiddenCoverMangaIDs, []model.MangaID{c}) {
 		t.Fatalf("appended marks = %+v, %v; want %v", groups, err, want)
 	}
@@ -139,7 +140,7 @@ func TestWorkMarkBackupPreviewCountsLegacyAndExplicitClears(t *testing.T) {
 		if err := deleteGlobalMark(ctx, tx, f.alice, workMarkKey(legacy.ID)); err != nil {
 			return err
 		}
-		return putGlobalMark(ctx, tx, f.alice, legacyWorkMarkKey("later", b), "30")
+		return setPresetMark(ctx, tx, f.alice, "later", []model.MangaID{b}, "30")
 	}); err != nil {
 		t.Fatal(err)
 	}

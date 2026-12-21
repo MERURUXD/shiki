@@ -74,7 +74,7 @@ func TestShelfFactsVersions(t *testing.T) {
 	if a.Work != w.ID || a.Primary != b ||
 		!slices.Equal(a.Members, []model.MangaID{f.manga, b}) ||
 		!slices.Equal(a.Sources, []model.SourceID{f.source, src}) ||
-		!slices.Equal(a.Categories, []model.CategoryID{cat.ID}) || !a.Favorite || !a.Later ||
+		!slices.Equal(a.Categories, append([]model.CategoryID{cat.ID}, markPresetIDs(t, f.db, f.alice)...)) || !a.Favorite || !a.Later ||
 		!slices.Contains(a.Authors, "Alice") ||
 		!slices.Contains(a.Genres, "Drama") ||
 		!slices.Contains(a.Tags, "Custom") ||
@@ -153,4 +153,18 @@ func TestShelfFactsLegacyAndEmpty(t *testing.T) {
 			t.Fatalf("loaded: %+v", c)
 		}
 	}
+}
+
+// markPresetIDs lists the user's favorite and later presets, in that order.
+func markPresetIDs(t *testing.T, db *DB, uid model.UserID) []model.CategoryID {
+	t.Helper()
+	var ids []model.CategoryID
+	for _, feature := range presetMarkFeatures {
+		id, ok, err := markPreset(t.Context(), db.r, uid, feature)
+		if err != nil || !ok {
+			t.Fatalf("%s preset = %v, %v", feature, ok, err)
+		}
+		ids = append(ids, id)
+	}
+	return ids
 }

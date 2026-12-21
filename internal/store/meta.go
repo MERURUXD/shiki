@@ -35,6 +35,12 @@ func (db *DB) SetMeta(ctx context.Context, uid model.UserID, entries map[model.M
 	return db.tx(ctx, func(tx *sql.Tx) error {
 		var marked []model.CategoryID
 		for k, v := range entries {
+			if handled, err := writeLegacyPresetMark(ctx, tx, uid, k, v); handled || err != nil {
+				if err != nil {
+					return err
+				}
+				continue
+			}
 			_, err := tx.ExecContext(ctx, upsertMetaSQL, uid, k.Scope, k.TargetID, k.Key, v)
 			if isForeignKeyViolation(err) {
 				return fmt.Errorf("%w: user %d", model.ErrNotFound, uid)
@@ -68,6 +74,12 @@ func (db *DB) DeleteMeta(ctx context.Context, uid model.UserID, keys ...model.Me
 			if k.Scope == model.MetaGlobal && strings.HasPrefix(k.Key, WorkMarkPrefix) {
 				return fmt.Errorf("%w: reserved work mark key", model.ErrInvalid)
 			}
+			if handled, err := writeLegacyPresetMark(ctx, tx, uid, k, ""); handled || err != nil {
+				if err != nil {
+					return err
+				}
+				continue
+			}
 			if _, err := tx.ExecContext(ctx, `DELETE FROM user_meta WHERE user_id = ? AND scope = ? AND target_id = ? AND key = ?`,
 				uid, k.Scope, k.TargetID, k.Key); err != nil {
 				return err
@@ -94,8 +106,40 @@ type MetaFilter struct {
 	Keys   []string
 }
 
+// ListMeta lists meta entries. In global meta, legacy favorite and later
+// keys and work records show the preset membership they stand for.
 func (db *DB) ListMeta(ctx context.Context, uid model.UserID, f MetaFilter) (map[model.MetaKey]string, error) {
-	return listMeta(ctx, db.r, uid, f)
+	if f.Scope != model.MetaGlobal {
+		return listMeta(ctx, db.r, uid, f)
+	}
+	var out map[model.MetaKey]string
+	err := db.readTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		if out, err = listMeta(ctx, tx, uid, f); err != nil {
+			return err
+		}
+		view, err := globalMarks(ctx, tx, uid)
+		if err != nil {
+			return err
+		}
+		for k := range out {
+			if presetMarkKey(k.Key) {
+				delete(out, k)
+			}
+		}
+		for key, value := range view {
+			if presetMarkKey(key) && f.matchesGlobal(key) {
+				out[model.MetaKey{Scope: model.MetaGlobal, Key: key}] = value
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
+func (f MetaFilter) matchesGlobal(key string) bool {
+	return (f.Target == nil || *f.Target == 0) && strings.HasPrefix(key, f.Prefix) &&
+		(f.Keys == nil || slices.Contains(f.Keys, key))
 }
 
 func listMeta(ctx context.Context, db querier, uid model.UserID, f MetaFilter) (map[model.MetaKey]string, error) {

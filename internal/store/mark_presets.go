@@ -1,0 +1,408 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"math"
+	"strconv"
+	"strings"
+
+	"github.com/MERURUXD/shiki/internal/model"
+)
+
+// Favorite and later are memberships of the account's preset shelves; the
+// join time is the mark's time. The work mark records and the legacy
+// per-manga keys that clients still read and write are views of that
+// membership: overlayPresetMarks rewrites them on every read, and the
+// writers turn mark edits into membership edits. A stored work record keeps
+// only an explicit clear ("") of these features, so RequireUnset can still
+// tell a cleared work from one that never had the mark.
+var presetMarkFeatures = []string{"favorite", "later"}
+
+// presetMarkNames are the names a preset gets when it is first needed. The
+// user can rename it; a taken name gets a number.
+var presetMarkNames = map[string]string{"favorite": "特别关心", "later": "稍后再看"}
+
+func isPresetMark(feature string) bool { return feature == "favorite" || feature == "later" }
+
+// presetMarkKey reports whether a global meta key is a view the preset
+// membership is the truth of: a legacy favorite or later key, or a work
+// record.
+func presetMarkKey(key string) bool {
+	if f, _, ok := parseLegacyWorkMarkKey(key); ok {
+		return isPresetMark(f)
+	}
+	_, ok := parseWorkMarkKey(key)
+	return ok
+}
+
+func parseWorkMarkKey(key string) (model.WorkID, bool) {
+	raw, ok := strings.CutPrefix(key, WorkMarkPrefix)
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n <= 0 || strconv.FormatInt(n, 10) != raw {
+		return 0, false
+	}
+	return model.WorkID(n), true
+}
+
+// presetMarkTime is the join time a mark value stands for. Clients write
+// JavaScript millisecond times, possibly fractional.
+func presetMarkTime(value string) (int64, error) {
+	at, ok := legacyWorkMarkNumber(value)
+	if !ok || at < 0 {
+		return 0, fmt.Errorf("%w: invalid mark time", model.ErrInvalid)
+	}
+	return int64(min(math.Floor(at), maxLegacyWorkMarkID)), nil
+}
+
+func markPreset(ctx context.Context, q querier, uid model.UserID, feature string) (model.CategoryID, bool, error) {
+	var id model.CategoryID
+	err := q.QueryRowContext(ctx, `SELECT id FROM category WHERE user_id = ? AND preset_key = ?`, uid, feature).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	return id, err == nil, err
+}
+
+// ensureMarkPreset returns the preset for a mark, creating it at the end of
+// the user's categories. Mark presets keep members outside the library, as
+// the marks always did.
+func ensureMarkPreset(ctx context.Context, tx *sql.Tx, uid model.UserID, feature string) (model.CategoryID, error) {
+	id, ok, err := markPreset(ctx, tx, uid, feature)
+	if ok || err != nil {
+		return id, err
+	}
+	base := presetMarkNames[feature]
+	for n := 1; n <= 100; n++ {
+		name := base
+		if n > 1 {
+			name = fmt.Sprintf("%s %d", base, n)
+		}
+		err := tx.QueryRowContext(ctx, `INSERT INTO category (user_id, name, sort, preset_key, allow_outside_library)
+			VALUES (?1, ?2, (SELECT coalesce(max(sort), -1) + 1 FROM category WHERE user_id = ?1), ?3, 1)
+			ON CONFLICT (user_id, name) DO NOTHING RETURNING id`, uid, name, feature).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if isForeignKeyViolation(err) {
+			return 0, fmt.Errorf("%w: user %d", model.ErrNotFound, uid)
+		}
+		return id, err
+	}
+	return 0, fmt.Errorf("%w: no free name for the %s shelf", model.ErrConflict, feature)
+}
+
+// setPresetMark sets or, with an empty value, clears a mark on the manga.
+// Setting it makes the value the join time, in the library table or outside
+// it as each manga is in the library or not. Manga that no longer exist
+// are skipped, as legacy keys may name them.
+func setPresetMark(ctx context.Context, tx *sql.Tx, uid model.UserID, feature string, manga []model.MangaID, value string) error {
+	list, err := json.Marshal(manga)
+	if err != nil {
+		return err
+	}
+	if value == "" {
+		id, ok, err := markPreset(ctx, tx, uid, feature)
+		if !ok || err != nil {
+			return err
+		}
+		for _, table := range []string{"category_manga", "category_external_manga"} {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE user_id = ?1 AND category_id = ?2
+				AND manga_id IN (SELECT value FROM json_each(?3))`, uid, id, string(list)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	at, err := presetMarkTime(value)
+	if err != nil {
+		return err
+	}
+	id, err := ensureMarkPreset(ctx, tx, uid, feature)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO category_manga (user_id, category_id, manga_id, added_at)
+		SELECT ?1, ?2, m.value, ?4 FROM json_each(?3) m
+		WHERE EXISTS (SELECT 1 FROM library_entry l WHERE l.user_id = ?1 AND l.manga_id = m.value)
+		ON CONFLICT (user_id, category_id, manga_id) DO UPDATE SET added_at = excluded.added_at`,
+		uid, id, string(list), at); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO category_external_manga (user_id, category_id, manga_id, added_at)
+		SELECT ?1, ?2, m.value, ?4 FROM json_each(?3) m
+		WHERE EXISTS (SELECT 1 FROM manga WHERE id = m.value)
+		  AND NOT EXISTS (SELECT 1 FROM library_entry l WHERE l.user_id = ?1 AND l.manga_id = m.value)
+		ON CONFLICT (user_id, category_id, manga_id) DO UPDATE SET added_at = excluded.added_at`,
+		uid, id, string(list), at)
+	return err
+}
+
+// writeLegacyPresetMark applies a client's write of a legacy favorite or
+// later key, or an empty value for its removal, to that manga's membership.
+// A grouped manga's own membership counts towards its work's mark and stays
+// with it through undo. It reports false for any other key, which the
+// caller stores as meta.
+func writeLegacyPresetMark(ctx context.Context, tx *sql.Tx, uid model.UserID, k model.MetaKey, value string) (bool, error) {
+	if k.Scope != model.MetaGlobal {
+		return false, nil
+	}
+	feature, mid, ok := parseLegacyWorkMarkKey(k.Key)
+	if !ok || !isPresetMark(feature) {
+		return false, nil
+	}
+	// Keys written before the move may still be stored under any alias.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM user_meta WHERE user_id = ? AND scope = 'global' AND target_id = 0 AND key = ?`,
+		uid, k.Key); err != nil {
+		return true, err
+	}
+	return true, setPresetMark(ctx, tx, uid, feature, []model.MangaID{mid}, value)
+}
+
+// presetMarkTimes reads the join times of the mark presets, of the given
+// manga or, for nil, all of them.
+func presetMarkTimes(ctx context.Context, q querier, uid model.UserID, manga []model.MangaID) (map[model.MangaID]map[string]int64, error) {
+	query := `SELECT x.manga_id, c.preset_key, x.added_at FROM (
+			SELECT category_id, manga_id, added_at FROM category_manga WHERE user_id = ?1
+			UNION ALL SELECT category_id, manga_id, added_at FROM category_external_manga WHERE user_id = ?1) x
+		JOIN category c ON c.user_id = ?1 AND c.id = x.category_id
+		WHERE c.preset_key IN ('favorite', 'later')`
+	args := []any{uid}
+	if manga != nil {
+		list, err := json.Marshal(manga)
+		if err != nil {
+			return nil, err
+		}
+		query += ` AND x.manga_id IN (SELECT value FROM json_each(?2))`
+		args = append(args, string(list))
+	}
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[model.MangaID]map[string]int64{}
+	for rows.Next() {
+		var mid model.MangaID
+		var feature string
+		var at int64
+		if err := rows.Scan(&mid, &feature, &at); err != nil {
+			return nil, err
+		}
+		if out[mid] == nil {
+			out[mid] = map[string]int64{}
+		}
+		out[mid][feature] = at
+	}
+	return out, rows.Err()
+}
+
+// overlayPresetMarks rewrites the favorite and later views in global meta
+// from the presets: a legacy key for each member manga, and in each work
+// record the latest join time among the work's members. A record keeps an
+// explicit clear only while no member is in the preset. manga limits the
+// rewrite to those manga, which must cover the members of every record in
+// meta; nil rewrites all of the user's.
+func overlayPresetMarks(ctx context.Context, q querier, uid model.UserID, meta map[string]string, manga []model.MangaID) error {
+	times, err := presetMarkTimes(ctx, q, uid, manga)
+	if err != nil {
+		return err
+	}
+	for key := range meta {
+		if f, _, ok := parseLegacyWorkMarkKey(key); ok && isPresetMark(f) {
+			delete(meta, key)
+		}
+	}
+	for mid, features := range times {
+		for f, at := range features {
+			meta[legacyWorkMarkKey(f, mid)] = strconv.FormatInt(at, 10)
+		}
+	}
+	works := map[model.WorkID]bool{}
+	for key := range meta {
+		if id, ok := parseWorkMarkKey(key); ok {
+			works[id] = true
+		}
+	}
+	if len(works) == 0 {
+		return nil
+	}
+	members, err := workMemberLists(ctx, q, uid, manga)
+	if err != nil {
+		return err
+	}
+	for id := range works {
+		key := workMarkKey(id)
+		values, err := decodeWorkMarks(meta[key])
+		if err != nil {
+			// A broken record stays for its readers to report.
+			continue
+		}
+		for _, f := range presetMarkFeatures {
+			best := int64(-1)
+			for _, mid := range members[id] {
+				if at, ok := times[mid][f]; ok && at > best {
+					best = at
+				}
+			}
+			switch {
+			case best >= 0:
+				values[f] = strconv.FormatInt(best, 10)
+			case values[f] != "":
+				delete(values, f)
+			}
+		}
+		data, err := json.Marshal(values)
+		if err != nil {
+			return err
+		}
+		meta[key] = string(data)
+	}
+	return nil
+}
+
+func workMemberLists(ctx context.Context, q querier, uid model.UserID, manga []model.MangaID) (map[model.WorkID][]model.MangaID, error) {
+	query := `SELECT work_id, manga_id FROM work_member WHERE user_id = ?1`
+	args := []any{uid}
+	if manga != nil {
+		list, err := json.Marshal(manga)
+		if err != nil {
+			return nil, err
+		}
+		query += ` AND work_id IN (SELECT work_id FROM work_member WHERE user_id = ?1 AND manga_id IN (SELECT value FROM json_each(?2)))`
+		args = append(args, string(list))
+	}
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[model.WorkID][]model.MangaID{}
+	for rows.Next() {
+		var w model.WorkID
+		var m model.MangaID
+		if err := rows.Scan(&w, &m); err != nil {
+			return nil, err
+		}
+		out[w] = append(out[w], m)
+	}
+	return out, rows.Err()
+}
+
+// storedWorkMarks is what a work record keeps of its values: the membership
+// holds set favorite and later marks.
+func storedWorkMarks(values workMarkValues) workMarkValues {
+	stored := maps.Clone(values)
+	for _, f := range presetMarkFeatures {
+		if stored[f] != "" {
+			delete(stored, f)
+		}
+	}
+	return stored
+}
+
+// backfillMarkPresets moves the favorite and later marks stored as global
+// meta onto the presets, once, after the migration that starts it. A work
+// record decides for its work, as it did for readers; legacy keys decide for
+// ungrouped manga and for works without a record.
+func backfillMarkPresets(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT user_id FROM user_meta WHERE scope = 'global' AND target_id = 0
+		AND (key GLOB 'sukimi.favorite.*' OR key GLOB 'sukimi.later.*' OR key GLOB 'sukimi.work.*')`)
+	if err != nil {
+		return err
+	}
+	var users []model.UserID
+	for rows.Next() {
+		var uid model.UserID
+		if err := rows.Scan(&uid); err != nil {
+			rows.Close()
+			return err
+		}
+		users = append(users, uid)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for _, uid := range users {
+		if err := backfillUserMarkPresets(ctx, tx, uid); err != nil {
+			return fmt.Errorf("user %d: %w", uid, err)
+		}
+	}
+	return nil
+}
+
+func backfillUserMarkPresets(ctx context.Context, tx *sql.Tx, uid model.UserID) error {
+	raw, err := storedGlobalMarks(ctx, tx, uid)
+	if err != nil {
+		return err
+	}
+	groups, err := readWorkMarkGroups(ctx, tx, uid)
+	if err != nil {
+		return err
+	}
+	grouped := map[model.MangaID]bool{}
+	set := func(members []model.MangaID, values workMarkValues) error {
+		for _, f := range presetMarkFeatures {
+			v := values[f]
+			if v == "" || !validWorkMarkValue(f, v) {
+				continue
+			}
+			if err := setPresetMark(ctx, tx, uid, f, members, v); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, g := range groups {
+		for _, mid := range g.MangaIDs {
+			grouped[mid] = true
+		}
+		record, ok := raw[workMarkKey(g.ID)]
+		if !ok {
+			if err := set(g.MangaIDs, fuseLegacyWorkMarks(g.MangaIDs, raw)); err != nil {
+				return err
+			}
+			continue
+		}
+		values, err := decodeWorkMarks(record)
+		if err != nil {
+			continue
+		}
+		if err := set(g.MangaIDs, values); err != nil {
+			return err
+		}
+		if err := putWorkMarkValues(ctx, tx, uid, g.ID, values); err != nil {
+			return err
+		}
+	}
+	legacy := map[model.MangaID]map[string]string{}
+	for key, value := range raw {
+		f, mid, ok := parseLegacyWorkMarkKey(key)
+		if !ok || !isPresetMark(f) {
+			continue
+		}
+		if err := deleteGlobalMark(ctx, tx, uid, key); err != nil {
+			return err
+		}
+		if grouped[mid] {
+			continue
+		}
+		if legacy[mid] == nil {
+			legacy[mid] = map[string]string{}
+		}
+		legacy[mid][key] = value
+	}
+	for mid, keys := range legacy {
+		if err := set([]model.MangaID{mid}, fuseLegacyWorkMarks([]model.MangaID{mid}, keys)); err != nil {
+			return err
+		}
+	}
+	return nil
+}

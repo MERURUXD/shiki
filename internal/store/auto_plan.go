@@ -93,5 +93,8 @@ func downloadMarks(ctx context.Context, tx *sql.Tx, uid model.UserID, f shelfFac
 		}
 		meta[k] = v
 	}
-	return meta, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return meta, overlayPresetMarks(ctx, tx, uid, meta, f.Members)
 }

@@ -132,6 +132,17 @@ func (db *DB) SaveWork(ctx context.Context, uid model.UserID, id model.WorkID, r
 			if err := detachWorkMarks(ctx, tx, uid, current, members, meta, previous); err != nil {
 				return err
 			}
+			// The work keeps a mark held only by a member that leaves.
+			kept := slices.DeleteFunc(slices.Clone(members), func(id model.MangaID) bool {
+				return !slices.Contains(current.MangaIDs, id)
+			})
+			for _, f := range presetMarkFeatures {
+				if v := previous[f]; v != "" && len(kept) > 0 {
+					if err := setPresetMark(ctx, tx, uid, f, kept, v); err != nil {
+						return err
+					}
+				}
+			}
 		}
 
 		work = Work{ID: id, Revision: current.Revision + 1, PrimaryMangaID: primary, MangaIDs: members}

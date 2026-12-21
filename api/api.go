@@ -100,7 +100,9 @@ const (
 //	17: administrator-managed local comic roots and local sources
 //	18: update history, per-source forecasts and optional smart checks
 //	19: categories as shelves: discarded preset, shelf policy, revisions and outside-library members
-const Level = 19
+//	20: favorite and later presets hold those work marks; WorkMarks and the
+//	    legacy meta keys read and write their membership
+const Level = 20
 
 type ServerInfo struct {
 	Name    string `json:"name"`

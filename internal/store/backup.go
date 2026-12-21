@@ -159,6 +159,23 @@ func (db *DB) ImportCategories(ctx context.Context, uid model.UserID, cats []Imp
 					return err
 				}
 			}
+			// A backup's mark shelf under its default name becomes the preset
+			// on an account that has neither, instead of taking its name.
+			for _, f := range presetMarkFeatures {
+				if c.Name != presetMarkNames[f] {
+					continue
+				}
+				var taken bool
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM category WHERE user_id = ?1
+					AND (name = ?2 OR preset_key = ?3))`, uid, c.Name, f).Scan(&taken); err != nil {
+					return err
+				}
+				if !taken {
+					if _, err := ensureMarkPreset(ctx, tx, uid, f); err != nil {
+						return err
+					}
+				}
+			}
 			residue := c.Residue
 			if len(residue) > 0 {
 				var existing []byte
@@ -524,6 +541,13 @@ func (db *DB) ImportGlobalMeta(ctx context.Context, uid model.UserID, entries ma
 				if !match {
 					continue
 				}
+			}
+			if handled, err := writeLegacyPresetMark(ctx, tx, uid, k, v); handled {
+				// An unreadable mark time is dropped like an unknown manga.
+				if err != nil && !errors.Is(err, model.ErrInvalid) {
+					return err
+				}
+				continue
 			}
 			var err error
 			if k.Scope == model.MetaChapter && k.Key == pageBookmarkMetaKey {
