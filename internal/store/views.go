@@ -273,12 +273,10 @@ func (db *DB) MangaView(ctx context.Context, uid model.UserID, id model.MangaID)
 			uid, id).Scan(&v.InLibrary); err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT category_id FROM (
-			SELECT cm.category_id, c.sort, c.id FROM category_manga cm JOIN category c ON c.user_id=cm.user_id AND c.id=cm.category_id
-			WHERE cm.user_id=? AND cm.manga_id=?
-			UNION SELECT e.category_id, c.sort, c.id FROM category_external_manga e JOIN category c ON c.user_id=e.user_id AND c.id=e.category_id
-			WHERE e.user_id=? AND e.manga_id=?
-		) ORDER BY sort, id`, uid, id, uid, id)
+		rows, err := tx.QueryContext(ctx, `SELECT cm.category_id
+			FROM (`+allCategoryLinksSQL(` AND manga_id = ?2`)+`) cm
+			JOIN category c ON c.user_id = ?1 AND c.id = cm.category_id
+			ORDER BY c.sort, c.id`, uid, id)
 		if err != nil {
 			return err
 		}

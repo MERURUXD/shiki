@@ -33,6 +33,15 @@ var libraryWorksQuery = summaryQuery(`cards AS (
 	`, t.work_id, t.revision, t.added_at`,
 	` ORDER BY t.added_at DESC, t.work_id, t.singleton`)
 
+// allCategoryLinksSQL returns a compound SELECT of (manga_id, category_id)
+// across both in-library and outside-library category membership tables for
+// user ?1, with an optional extra WHERE predicate (such as " AND manga_id = ?2"
+// or " AND manga_id IN (SELECT mid FROM members)").
+func allCategoryLinksSQL(extraWhere string) string {
+	return `SELECT manga_id, category_id FROM category_manga WHERE user_id = ?1` + extraWhere +
+		` UNION SELECT manga_id, category_id FROM category_external_manga WHERE user_id = ?1` + extraWhere
+}
+
 // LibraryWorks projects the user's favorites into work cards. Read the
 // display manga first so summaryQuery only counts chapters once per card.
 func (db *DB) LibraryWorks(ctx context.Context, uid model.UserID) ([]WorkLibraryItem, error) {
@@ -92,8 +101,9 @@ func (db *DB) LibraryWorks(ctx context.Context, uid model.UserID) ([]WorkLibrary
 		}
 
 		links, err := tx.QueryContext(ctx, `SELECT cm.manga_id, cm.category_id
-			FROM category_manga cm JOIN category c ON c.user_id = cm.user_id AND c.id = cm.category_id
-			WHERE cm.user_id = ? ORDER BY c.sort, c.id`, uid)
+			FROM (`+allCategoryLinksSQL("")+`) cm
+			JOIN category c ON c.user_id = ?1 AND c.id = cm.category_id
+			ORDER BY c.sort, c.id`, uid)
 		if err != nil {
 			return err
 		}
@@ -104,7 +114,11 @@ func (db *DB) LibraryWorks(ctx context.Context, uid model.UserID) ([]WorkLibrary
 			if err := links.Scan(&mid, &cid); err != nil {
 				return err
 			}
-			it := &out[byManga[mid]]
+			i, ok := byManga[mid]
+			if !ok {
+				continue
+			}
+			it := &out[i]
 			if n := len(it.Categories); n == 0 || it.Categories[n-1] != cid {
 				it.Categories = append(it.Categories, cid)
 			}
