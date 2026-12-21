@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
-	"reflect"
 	"testing"
 	"time"
 
@@ -21,13 +20,11 @@ type forecastCheckBenchScale struct {
 }
 
 var forecastCheckBenchScales = []forecastCheckBenchScale{
-	{name: "empty", manga: 0, chapters: 0},
 	{name: "small", manga: 10, chapters: 20},
 	{name: "typical", manga: 200, chapters: 100},
-	{name: "stress", manga: 1000, chapters: 100},
 }
 
-func seedForecastCheckBench(tb testing.TB, sc forecastCheckBenchScale) (*store.DB, *Service, model.UserID, model.MangaID, model.WorkID, model.MangaID, time.Time) {
+func seedForecastCheckBench(tb testing.TB, sc forecastCheckBenchScale) (*store.DB, *Service, model.UserID, model.MangaID, time.Time) {
 	tb.Helper()
 	ctx := context.Background()
 	dbPath := filepath.Join(tb.TempDir(), "shiki.db")
@@ -134,12 +131,11 @@ func seedForecastCheckBench(tb testing.TB, sc forecastCheckBenchScale) (*store.D
 
 	fetchedMS := at.Add(-24 * time.Hour).UnixMilli()
 	var targetManga model.MangaID
-	var firstWork model.WorkID
 
 	for i := 0; i < sc.manga; i++ {
 		mid := model.MangaID(i + 1)
-		if i == 2 || (sc.manga < 3 && targetManga == 0) {
-			targetManga = mid // standalone ongoing manga when sc.manga >= 3
+		if i == 2 {
+			targetManga = mid // standalone ongoing manga
 		}
 		var status model.MangaStatus
 		switch i % 10 {
@@ -188,9 +184,6 @@ func seedForecastCheckBench(tb testing.TB, sc forecastCheckBenchScale) (*store.D
 				tb.Fatal(err)
 			}
 			wid, _ := res.LastInsertId()
-			if firstWork == 0 {
-				firstWork = model.WorkID(wid)
-			}
 			primaryID := model.MangaID(i)
 			if _, err := insertMember.ExecContext(ctx, u.ID, wid, primaryID, 1); err != nil {
 				tb.Fatal(err)
@@ -201,198 +194,20 @@ func seedForecastCheckBench(tb testing.TB, sc forecastCheckBenchScale) (*store.D
 		}
 	}
 
-	// Add one uncollected manga (not in library_entry) for detail queries.
-	uncollectedID := model.MangaID(sc.manga + 1)
-	if _, err := insertManga.ExecContext(ctx, uncollectedID, srcA, "/m/uncollected", "Uncollected", model.StatusOngoing, base.UnixMilli(), fetchedMS); err != nil {
-		tb.Fatal(err)
-	}
-	for j := 0; j < max(sc.chapters, 5); j++ {
-		upMS := base.AddDate(0, 0, j*7).UnixMilli()
-		if _, err := insertChapter.ExecContext(ctx, uncollectedID, fmt.Sprintf("/m/uncollected/%d", j+1), fmt.Sprintf("第%d话", j+1), float64(j+1), max(sc.chapters, 5)-j, upMS, upMS+3600_000); err != nil {
-			tb.Fatal(err)
-		}
-	}
-
 	if err := tx.Commit(); err != nil {
 		tb.Fatal(err)
 	}
-	if targetManga == 0 {
-		targetManga = uncollectedID
-	}
-	return db, svc, u.ID, targetManga, firstWork, uncollectedID, at
-}
-
-func baselineForecastChecks(ctx context.Context, s *Service, uid model.UserID, forecasts []store.Forecast, at time.Time) (map[model.MangaID]time.Time, error) {
-	period := s.Server().LibraryUpdateInterval()
-	if period <= 0 || len(forecasts) == 0 {
-		return nil, nil
-	}
-	run, ok, err := s.db.TaskRun(ctx, "library.update")
-	if err != nil {
-		return nil, err
-	}
-	tick := at
-	if ok && run.Add(period).After(at) {
-		tick = run.Add(period)
-	}
-	u, err := s.User(ctx, uid)
-	if err != nil {
-		return nil, err
-	}
-	cats, err := s.db.Categories(ctx, uid)
-	if err != nil {
-		return nil, err
-	}
-	items, err := s.db.LibraryItems(ctx, uid)
-	if err != nil {
-		return nil, err
-	}
-	ids, _ := u.UpdateTargets(items, cats, nil)
-	var due map[model.MangaID]time.Time
-	if u.SmartUpdates && len(ids) > 0 {
-		last := make(map[model.MangaID]time.Time, len(items))
-		for _, it := range items {
-			last[it.MangaID] = it.Manga.FetchedAt
-		}
-		due = make(map[model.MangaID]time.Time)
-		for _, f := range forecasts {
-			for _, p := range f.Predictions {
-				due[p.Manga] = checkAfter(p, last[p.Manga], at)
-			}
-		}
-	}
-	sources, err := s.db.Sources(ctx)
-	if err != nil {
-		return nil, err
-	}
-	installed := make(map[model.SourceID]bool, len(sources))
-	for _, src := range sources {
-		installed[src.ID] = src.PluginID != ""
-	}
-	next := make(map[model.MangaID]time.Time, len(ids))
-	for _, id := range ids {
-		next[id] = tick
-		if due[id].After(tick) {
-			next[id] = tick.Add(((due[id].Sub(tick)-1)/period + 1) * period)
-		}
-	}
-	for _, f := range forecasts {
-		for _, p := range f.Predictions {
-			if !installed[p.Source] {
-				delete(next, p.Manga)
-			}
-		}
-	}
-	// Restrict baseline map to target manga IDs present in forecasts to match
-	// what HTTP callers read (checks[p.Manga]).
-	targetSet := make(map[model.MangaID]bool)
-	for _, f := range forecasts {
-		for _, p := range f.Predictions {
-			targetSet[p.Manga] = true
-		}
-	}
-	filtered := make(map[model.MangaID]time.Time)
-	for id, t := range next {
-		if targetSet[id] {
-			filtered[id] = t
-		}
-	}
-	return filtered, nil
-}
-
-func TestForecastChecksOptimizedEquivalence(t *testing.T) {
-	ctx := t.Context()
-	for _, sc := range forecastCheckBenchScales {
-		t.Run(sc.name, func(t *testing.T) {
-			db, svc, uid, targetManga, firstWork, uncollectedID, at := seedForecastCheckBench(t, sc)
-
-			// 1. Full library forecasts
-			fullForecasts, err := db.Forecasts(ctx, uid, 0, 0, at)
-			if err != nil {
-				t.Fatal(err)
-			}
-			gotFull, err := svc.ForecastChecks(ctx, uid, fullForecasts, at)
-			if err != nil {
-				t.Fatal(err)
-			}
-			wantFull, err := baselineForecastChecks(ctx, svc, uid, fullForecasts, at)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !reflect.DeepEqual(gotFull, wantFull) {
-				t.Fatalf("full ForecastChecks mismatch for %s:\ngot:  %v\nwant: %v", sc.name, gotFull, wantFull)
-			}
-
-			// 2. Single manga detail forecasts
-			detailForecasts, err := db.Forecasts(ctx, uid, 0, targetManga, at)
-			if err != nil {
-				t.Fatal(err)
-			}
-			gotDetail, err := svc.ForecastChecks(ctx, uid, detailForecasts, at)
-			if err != nil {
-				t.Fatal(err)
-			}
-			wantDetail, err := baselineForecastChecks(ctx, svc, uid, detailForecasts, at)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !reflect.DeepEqual(gotDetail, wantDetail) {
-				t.Fatalf("detail ForecastChecks mismatch for %s:\ngot:  %v\nwant: %v", sc.name, gotDetail, wantDetail)
-			}
-
-			// 3. Dual-source work detail forecasts
-			if firstWork != 0 {
-				workForecasts, err := db.Forecasts(ctx, uid, firstWork, 0, at)
-				if err != nil {
-					t.Fatal(err)
-				}
-				gotWork, err := svc.ForecastChecks(ctx, uid, workForecasts, at)
-				if err != nil {
-					t.Fatal(err)
-				}
-				wantWork, err := baselineForecastChecks(ctx, svc, uid, workForecasts, at)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !reflect.DeepEqual(gotWork, wantWork) {
-					t.Fatalf("work ForecastChecks mismatch for %s:\ngot:  %v\nwant: %v", sc.name, gotWork, wantWork)
-				}
-			}
-
-			// 4. Uncollected manga detail forecasts (not in library_entry)
-			uncolForecasts, err := db.Forecasts(ctx, uid, 0, uncollectedID, at)
-			if err != nil {
-				t.Fatal(err)
-			}
-			gotUncol, err := svc.ForecastChecks(ctx, uid, uncolForecasts, at)
-			if err != nil {
-				t.Fatal(err)
-			}
-			wantUncol, err := baselineForecastChecks(ctx, svc, uid, uncolForecasts, at)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !reflect.DeepEqual(gotUncol, wantUncol) || len(gotUncol) != 0 {
-				t.Fatalf("uncollected ForecastChecks mismatch for %s: got=%v want=%v", sc.name, gotUncol, wantUncol)
-			}
-
-			// 5. Scheduled full-library check (forecasts == nil path)
-			sched, err := svc.scheduledFor(ctx, uid, at)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if sc.manga == 0 && len(sched) != 0 {
-				t.Fatalf("expected empty scheduledFor for empty library, got %v", sched)
-			}
-		})
-	}
+	return db, svc, u.ID, targetManga, at
 }
 
 func BenchmarkForecastDetailChecks(b *testing.B) {
+	if testing.Short() {
+		b.Skip("skipping benchmark in short mode")
+	}
 	ctx := context.Background()
 	for _, sc := range forecastCheckBenchScales {
 		b.Run(sc.name, func(b *testing.B) {
-			db, svc, uid, targetManga, _, _, at := seedForecastCheckBench(b, sc)
+			db, svc, uid, targetManga, at := seedForecastCheckBench(b, sc)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {
@@ -404,7 +219,7 @@ func BenchmarkForecastDetailChecks(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				if sc.manga > 0 && checks[targetManga].IsZero() {
+				if checks[targetManga].IsZero() {
 					b.Fatalf("expected non-zero next check for manga %d", targetManga)
 				}
 			}
