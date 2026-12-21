@@ -23,9 +23,19 @@ func TestParse(t *testing.T) {
 		{"Tower of 99", "Tower of 99 Chapter 4", 4},
 		{"1", "第12话", 12},
 		{"1", "12", 12},
+		{"1", "12话", 12},
 		{"1", "1.5", 1.5},
 		{"86", "86", 86},
 		{"86", "86 Chapter 17", 17},
+		{"虚构之月", "第2巻 第15話", 15},
+		{"虚构之月", "第2巻", -1},
+		{"虚构之月", "2026特别篇 第12话", 12},
+		{"虚构之月", "2026 Special Chapter 12", 12},
+		{"三体2", "三体2第5话", 5},
+		{"86不存在的战区", "86不存在的战区第12话", 12},
+		{"三体", "三体世界第5话", 5},
+		{"", "Group 2 Chapter 386", 386},
+		{"", "2026 #12", 12},
 
 		// Mihon's ChapterRecognitionTest, one name at a time.
 		{"Mokushiroku Alice", "Mokushiroku Alice Vol.1 Ch.4: Misrepresentation", 4},
@@ -110,7 +120,8 @@ func TestParseList(t *testing.T) {
 	}{
 		// Numbers every similar name shares are ignored.
 		{"", []ch{{"Group 2 Chapter 387", 387}, {"Group 2 Chapter 386", 386}, {"Group 2 Chapter 385", 385}}},
-		{"", []ch{{"Group 2 Chapter 386", 2}, {"Group 2 Chapter 385", 2}}}, // too few to tell: read one by one
+		{"", []ch{{"Group 2 - 387", 387}, {"Group 2 - 386", 386}, {"Group 2 - 385", 385}}},
+		{"", []ch{{"Group 2 - 386", 2}, {"Group 2 - 385", 2}}}, // too few to tell: read one by one
 		// Shared numbers after a chapter prefix are kept.
 		{"", []ch{{"Chapter 5 Part 3", 5.3}, {"Chapter 5 Part 2", 5.2}, {"Chapter 5 Part 1", 5.1}}},
 		{"", []ch{{"第5话 (3)", 5}, {"第5话 (2)", 5}, {"第5话 (1)", 5}}},
@@ -143,6 +154,8 @@ func TestParseList(t *testing.T) {
 		{"", []ch{{"Vol.2 Extra", 10.5}, {"Vol.2 Ch.10", 10}}},
 		{"", []ch{{"Vol.3 Extra", -1}, {"Vol.2 Ch.10", 10}}},
 		{"", []ch{{"第2卷 番外", -1}, {"第1卷 第10话", 10}}},
+		{"", []ch{{"第2巻 番外", -1}, {"第1巻 第10話", 10}}},
+		{"", []ch{{"第2巻 番外", 10.5}, {"第2巻 第10話", 10}}},
 		// Every marker counts, not only the first.
 		{"", []ch{{"Season 1 Vol.2 Chapter 3", 3}, {"Rain", -1}, {"Season 1 Vol.1 Chapter 1", 1}}},
 		{"", []ch{{"Season 001 Ch.3", 3}, {"Rain", 2}, {"Season 1 Ch.1", 1}}},
@@ -171,7 +184,7 @@ func TestParseList(t *testing.T) {
 		{"", []ch{{"Chapter 14,1", 14.1}, {"Chapter 13,1", 13.1}, {"Chapter 12,1", 12.1}}},
 		// A chapter from two releases is one name, not two.
 		{"", []ch{{"Chapter 14 Part 1", 14.1}, {"Chapter 14 Part 1", 14.1}, {"Chapter 13 Part 1", 13.1}, {"Chapter 12 Part 1", 12.1}}},
-		{"", []ch{{"Group 2 Chapter 386", 2}, {"Group 2 Chapter 386", 2}, {"Group 2 Chapter 385", 2}}},
+		{"", []ch{{"Group 2 - 386", 2}, {"Group 2 - 386", 2}, {"Group 2 - 385", 2}}},
 		{"", []ch{{"Chapter 4", 4}, {"Rain", 3}, {"Rain", 3}, {"Chapter 2", 2}}},
 		{"", []ch{{"Chapter 11", 11}, {"Rain", 10.6}, {"Snow", 10.5}, {"Snow", 10.5}, {"Chapter 10", 10}}},
 		{"", []ch{{"Afterword", 100.5}, {"Afterword", 100.5}, {"Chapter 100", 100}}},

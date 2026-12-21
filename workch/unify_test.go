@@ -851,3 +851,23 @@ func TestWholeAndPartsInOneSourceConflict(t *testing.T) {
 		}
 	}
 }
+
+func TestJapaneseVolumeMarkerAndVolResetMerge(t *testing.T) {
+	gotCh := parse("虚构之月", "第2巻 第15話")
+	if gotCh.volume != 2 || gotCh.kind != Regular || gotCh.num != 15000 {
+		t.Fatalf("parse(第2巻 第15話) = %+v, want volume=2 kind=Regular num=15000", gotCh)
+	}
+	gotVol := parse("虚构之月", "第2巻")
+	if gotVol.volume != 2 || gotVol.kind != Volume || gotVol.num != 2000 {
+		t.Fatalf("parse(第2巻) = %+v, want volume=2 kind=Volume num=2000", gotVol)
+	}
+
+	a := source(1, "虚构之月", "第1卷 第1话", "第1卷 第2话", "第2卷 第1话", "第2卷 第2话")
+	b := source(2, "虚构之月", "第1巻 第1話", "第1巻 第2話", "第2巻 第1話", "第2巻 第2話")
+	check(t, renderAll(Unify(1, []Source{a, b}, nil), a, b), [][]string{{
+		"= A:第1卷 第1话 B:第1巻 第1話",
+		"= A:第1卷 第2话 B:第1巻 第2話",
+		"= A:第2卷 第1话 B:第2巻 第1話",
+		"= A:第2卷 第2话 B:第2巻 第2話",
+	}})
+}
