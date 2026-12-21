@@ -1,6 +1,9 @@
 package client_test
 
 import (
+	"errors"
+	"maps"
+	"net/http"
 	"slices"
 	"testing"
 
@@ -147,5 +150,43 @@ func TestNSFWShelfOverAPI(t *testing.T) {
 		if slices.Contains(got.Included, id) != (mode == "include") || slices.Contains(got.Excluded, id) != (mode == "exclude") || mode != "clear" && slices.Contains(got.Matched, id) != (mode == "include") {
 			t.Fatalf("%s: %+v", mode, got)
 		}
+	}
+}
+
+func TestSmartShelfPolicyOverAPI(t *testing.T) {
+	ctx := t.Context()
+	srv, _ := newServer(t, true)
+	c := client.NewInProcess(srv.Handler())
+	if info := must[api.ServerInfo](t)(c.Info(ctx)); info.APILevel < 23 {
+		t.Fatal(info.APILevel)
+	}
+	list := func() api.Shelf {
+		t.Helper()
+		all := must[[]api.ShelfResult](t)(c.Shelves(ctx))
+		if len(all) != 1 || all[0].System != "nsfw" {
+			t.Fatalf("shelves = %+v", all)
+		}
+		return all[0].Shelf
+	}
+	s := list()
+	want := map[string]bool{
+		"updateNotification": false, "showOnHome": false, "showContinueReading": false,
+		"showUnreadCount": false, "blurCovers": true, "hideFromHome": true,
+	}
+	if !maps.Equal(s.Policy, want) {
+		t.Fatalf("default policy = %v", s.Policy)
+	}
+	want["blurCovers"] = false
+	for _, policy := range []map[string]bool{{"blurCovers": false, "hideFromHome": true}, nil} {
+		s.Policy = policy
+		s = must[api.Shelf](t)(c.ReplaceShelf(ctx, s.ID, s.SaveShelf))
+		if got := list(); !maps.Equal(s.Policy, want) || !maps.Equal(got.Policy, want) {
+			t.Fatalf("PUT %v: saved %v, listed %v", policy, s.Policy, got.Policy)
+		}
+	}
+	s.Policy = map[string]bool{"removeAfterRead": true}
+	_, err := c.ReplaceShelf(ctx, s.ID, s.SaveShelf)
+	if e, ok := errors.AsType[*client.Error](err); !ok || e.Status != http.StatusBadRequest || e.Code != api.CodeInvalid {
+		t.Fatalf("removeAfterRead: %v", err)
 	}
 }

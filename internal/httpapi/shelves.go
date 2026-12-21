@@ -9,7 +9,7 @@ import (
 )
 
 func toAPIShelf(s store.Shelf) api.Shelf {
-	req := api.SaveShelf{Name: s.Name, Revision: s.Revision, Position: s.Position, Match: s.Match, Rules: make([]api.ShelfRule, len(s.Rules))}
+	req := api.SaveShelf{Name: s.Name, Revision: s.Revision, Position: s.Position, Match: s.Match, Policy: s.Policy, Rules: make([]api.ShelfRule, len(s.Rules))}
 	for i, r := range s.Rules {
 		req.Rules[i] = api.ShelfRule{Field: r.Field, Op: r.Op, Number: r.Number, Text: r.Text}
 	}
@@ -34,7 +34,7 @@ func (s *server) saveShelf(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
 	}
-	def := store.Shelf{Name: req.Name, Revision: req.Revision, Position: req.Position, Match: req.Match}
+	def := store.Shelf{Name: req.Name, Revision: req.Revision, Position: req.Position, Match: req.Match, Policy: req.Policy}
 	if r.Method == http.MethodPut {
 		id, err := pathID(r, "id")
 		if err != nil {

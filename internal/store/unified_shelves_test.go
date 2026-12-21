@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -232,10 +233,14 @@ func TestUnifiedShelfRevisionAndTypedPolicy(t *testing.T) {
 			got = item
 		}
 	}
-	policy := map[string]bool{"showOnHome": true, "allowOutsideLibrary": true}
+	policy := map[string]bool{"hideFromHome": true, "showOnHome": true, "allowOutsideLibrary": true}
 	updated, err := f.db.UpdateCategory(ctx, f.alice, c.ID, CategoryPatch{ShelfPolicy: policy, Revision: &got.Revision})
 	if err != nil || !updated.AllowOutsideLibrary || updated.ShelfPolicy == "" {
 		t.Fatalf("typed shelf policy = %+v, %v", updated, err)
+	}
+	var stored model.ShelfPolicy
+	if err := json.Unmarshal([]byte(updated.ShelfPolicy), &stored); err != nil || !stored.HideFromHome {
+		t.Fatalf("stored policy = %s, %v", updated.ShelfPolicy, err)
 	}
 	policy["unknown"] = true
 	if _, err := f.db.UpdateCategory(ctx, f.alice, c.ID, CategoryPatch{ShelfPolicy: policy, Revision: &updated.Revision}); !errors.Is(err, model.ErrInvalid) {

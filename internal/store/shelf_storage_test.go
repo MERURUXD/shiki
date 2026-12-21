@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"reflect"
 	"testing"
 
@@ -144,4 +145,49 @@ func TestShelfStorageCategoryReuse(t *testing.T) {
 		t.Fatalf("rebind = %+v, %v", restored, err)
 	}
 	checkStoredShelves(t, f.db, f.alice, restored, other)
+}
+
+func TestSmartShelfPolicy(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	empty := map[string]bool{
+		"updateNotification": false, "showOnHome": false, "showContinueReading": false,
+		"showUnreadCount": false, "blurCovers": false, "hideFromHome": false,
+	}
+	save := func(s Shelf, want map[string]bool) Shelf {
+		t.Helper()
+		got, err := f.db.SaveShelf(ctx, f.alice, s)
+		if err != nil || !maps.Equal(got.Policy, want) {
+			t.Fatalf("save policy = %v, %v, want %v", got.Policy, err, want)
+		}
+		if listed := shelfResult(t, f.db, f.alice, got.ID); !maps.Equal(listed.Policy, want) {
+			t.Fatalf("listed policy = %v, want %v", listed.Policy, want)
+		}
+		return got
+	}
+	s := Shelf{Name: "Started", Match: "all", Rules: []ShelfRule{{Field: "started", Op: "is"}}}
+	plain := save(s, empty)
+	var raw string
+	if err := f.db.r.QueryRowContext(ctx, "SELECT policy FROM smart_shelf WHERE id = ?", plain.ID).Scan(&raw); err != nil || raw != "{}" {
+		t.Fatalf("default policy = %q, %v", raw, err)
+	}
+	s.Name = "Private"
+	s.Policy = map[string]bool{"hideFromHome": true, "blurCovers": true}
+	want := maps.Clone(empty)
+	want["hideFromHome"], want["blurCovers"] = true, true
+	s = save(s, want)
+	s.Policy = nil
+	s = save(s, want)
+	s.Policy = map[string]bool{"showOnHome": true}
+	want = maps.Clone(empty)
+	want["showOnHome"] = true
+	s = save(s, want)
+	for _, key := range []string{"allowOutsideLibrary", "removeAfterRead", "unknown"} {
+		s.Policy = map[string]bool{key: false}
+		if _, err := f.db.SaveShelf(ctx, f.alice, s); !errors.Is(err, model.ErrInvalid) {
+			t.Fatalf("policy key %q: %v", key, err)
+		}
+	}
+	s.Policy = map[string]bool{}
+	save(s, empty)
 }

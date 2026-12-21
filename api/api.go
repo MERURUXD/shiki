@@ -105,7 +105,8 @@ const (
 //	21: smart shelf overrides via PUT /shelves/{id}/overrides and
 //	    ShelfResult.Included/Excluded
 //	22: NSFW system smart shelf (Shelf.System) and the nsfw rule field
-const Level = 22
+//	23: smart shelf display policy (Shelf.Policy) and the hideFromHome policy key
+const Level = 23
 
 type ServerInfo struct {
 	Name    string `json:"name"`
