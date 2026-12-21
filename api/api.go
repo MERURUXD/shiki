@@ -102,7 +102,9 @@ const (
 //	19: categories as shelves: discarded preset, shelf policy, revisions and outside-library members
 //	20: favorite and later presets hold those work marks; WorkMarks and the
 //	    legacy meta keys read and write their membership
-const Level = 20
+//	21: smart shelf overrides via PUT /shelves/{id}/overrides and
+//	    ShelfResult.Included/Excluded
+const Level = 21
 
 type ServerInfo struct {
 	Name    string `json:"name"`

@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/store"
 )
 
@@ -22,7 +23,8 @@ func (s *server) shelves(w http.ResponseWriter, r *http.Request) error {
 	}
 	out := make([]api.ShelfResult, len(entries))
 	for i, e := range entries {
-		out[i] = api.ShelfResult{Shelf: toAPIShelf(e.Shelf), Matched: ids(e.Matched), Unknown: ids(e.Unknown)}
+		out[i] = api.ShelfResult{Shelf: toAPIShelf(e.Shelf), Matched: ids(e.Matched), Unknown: ids(e.Unknown),
+			Included: ids(e.Included), Excluded: ids(e.Excluded)}
 	}
 	return writeJSON(w, http.StatusOK, out)
 }
@@ -55,6 +57,39 @@ func (s *server) saveShelf(w http.ResponseWriter, r *http.Request) error {
 	}
 	s.changed(uid, nil, api.EventLibrary)
 	return writeJSON(w, http.StatusOK, toAPIShelf(saved))
+}
+
+func (s *server) setShelfOverrides(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	var req api.ShelfOverrides
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	mode := req.Mode
+	switch mode {
+	case store.ShelfInclude, store.ShelfExclude:
+	case "clear":
+		mode = ""
+	default:
+		return badRequest("mode must be include, exclude or clear")
+	}
+	manga := make([]model.MangaID, len(req.MangaIDs))
+	for i, m := range req.MangaIDs {
+		if m <= 0 {
+			return badRequest("manga IDs must be positive")
+		}
+		manga[i] = model.MangaID(m)
+	}
+	uid := currentUser(r).ID
+	if err := s.DB.SetShelfOverrides(r.Context(), uid, id, manga, mode); err != nil {
+		return err
+	}
+	s.changed(uid, nil, api.EventLibrary)
+	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 func (s *server) deleteShelf(w http.ResponseWriter, r *http.Request) error {

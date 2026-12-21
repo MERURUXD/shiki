@@ -20,6 +20,12 @@ func (c *Client) ReplaceShelf(ctx context.Context, id int64, req api.SaveShelf) 
 	var v api.Shelf
 	return v, c.call(ctx, "PUT", fmt.Sprintf("/api/v1/shelves/%d", id), jsonBody(req), &v)
 }
+
+// SetShelfOverrides includes, excludes or ("clear") returns manga to a
+// shelf's rules.
+func (c *Client) SetShelfOverrides(ctx context.Context, id int64, req api.ShelfOverrides) error {
+	return c.call(ctx, "PUT", fmt.Sprintf("/api/v1/shelves/%d/overrides", id), jsonBody(req), nil)
+}
 func (c *Client) DeleteShelf(ctx context.Context, id, revision int64) error {
 	return c.call(ctx, "DELETE", fmt.Sprintf("/api/v1/shelves/%d?revision=%d", id, revision), body{}, nil)
 }

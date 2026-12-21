@@ -31,8 +31,22 @@ type Shelf struct {
 
 // ShelfResult uses the primary manga ID from each LibraryWorks card.
 // Refresh after membership changes. Unknown entries are not confirmed matches.
+// Included and Excluded are the cards a ShelfOverrides edit put on or kept
+// off the shelf, whatever its rules say; Included cards are also in Matched.
 type ShelfResult struct {
 	Shelf
-	Matched []int64 `json:"matched"`
-	Unknown []int64 `json:"unknown"`
+	Matched  []int64 `json:"matched"`
+	Unknown  []int64 `json:"unknown"`
+	Included []int64 `json:"included,omitempty"`
+	Excluded []int64 `json:"excluded,omitempty"`
+}
+
+// ShelfOverrides is PUT /shelves/{id}/overrides. Mode is "include",
+// "exclude" or "clear", which returns the manga to the rules. It applies to
+// every member of the manga's works, like a category edit, and needs no
+// shelf revision. Overrides of manga outside the library wait until they
+// return to it.
+type ShelfOverrides struct {
+	MangaIDs []int64 `json:"mangaIds"`
+	Mode     string  `json:"mode"`
 }
