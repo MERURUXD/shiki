@@ -319,6 +319,11 @@ func (db *DB) UpdateCategory(ctx context.Context, uid model.UserID, id model.Cat
 		if p.Revision != nil && *p.Revision != current {
 			return model.ErrConflict
 		}
+		if p.AllowOutsideLibrary != nil && !*p.AllowOutsideLibrary {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM category_external_manga WHERE user_id=? AND category_id=?`, uid, id); err != nil {
+				return err
+			}
+		}
 		return tx.QueryRowContext(ctx, `UPDATE category SET name=coalesce(?,name), flags=coalesce(?,flags),
 			in_update=coalesce(?,in_update), in_download=coalesce(?,in_download),
 			show_in_bar=coalesce(?,show_in_bar), allow_outside_library=coalesce(?,allow_outside_library),
@@ -353,7 +358,8 @@ func marshalShelfPolicy(raw map[string]bool) ([]byte, error) {
 		"showUnreadCount":     func(p *model.ShelfPolicy) { p.ShowUnreadCount = raw["showUnreadCount"] },
 		"blurCovers":          func(p *model.ShelfPolicy) { p.BlurCovers = raw["blurCovers"] },
 		"removeAfterRead":     func(p *model.ShelfPolicy) { p.RemoveAfterRead = raw["removeAfterRead"] },
-		"allowOutsideLibrary": func(p *model.ShelfPolicy) { p.AllowOutsideLibrary = raw["allowOutsideLibrary"] },
+		// The allow_outside_library column holds this one; UpdateCategory moves it there.
+		"allowOutsideLibrary": func(*model.ShelfPolicy) {},
 	}
 	p := model.ShelfPolicy{}
 	for key := range raw {

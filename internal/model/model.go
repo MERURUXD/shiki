@@ -195,7 +195,6 @@ type ShelfPolicy struct {
 	ShowUnreadCount     bool `json:"showUnreadCount"`
 	BlurCovers          bool `json:"blurCovers"`
 	RemoveAfterRead     bool `json:"removeAfterRead"`
-	AllowOutsideLibrary bool `json:"allowOutsideLibrary"`
 }
 
 // Inclusion says whether a category's manga take part in something: if any

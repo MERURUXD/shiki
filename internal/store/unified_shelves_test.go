@@ -1,7 +1,9 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -238,5 +240,93 @@ func TestUnifiedShelfRevisionAndTypedPolicy(t *testing.T) {
 	policy["unknown"] = true
 	if _, err := f.db.UpdateCategory(ctx, f.alice, c.ID, CategoryPatch{ShelfPolicy: policy, Revision: &updated.Revision}); !errors.Is(err, model.ErrInvalid) {
 		t.Fatalf("unknown shelf policy key = %v", err)
+	}
+}
+
+func TestUnifiedShelfWorkEditsCoverOutsideMembers(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	second := addWorkManga(t, f.db, f.source, "/outside")
+	work := createTestWork(t, f.db, f.alice, f.manga, f.manga, second)
+	cat, err := f.db.CreateCategory(ctx, f.alice, "Reading")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allow := true
+	if cat, err = f.db.UpdateCategory(ctx, f.alice, cat.ID, CategoryPatch{AllowOutsideLibrary: &allow, Revision: &cat.Revision}); err != nil {
+		t.Fatal(err)
+	}
+	outside := func() int {
+		t.Helper()
+		var n int
+		if err := f.db.r.QueryRow(`SELECT count(*) FROM category_external_manga WHERE user_id=? AND category_id=? AND manga_id=?`, f.alice, cat.ID, second).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	edit := func(action string, add, remove []model.CategoryID) {
+		t.Helper()
+		w, err := f.db.Work(ctx, f.alice, work.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.EditWorkLibrary(ctx, f.alice, WorkLibraryEdit{
+			Targets: []WorkLibraryTarget{{MangaID: f.manga, WorkID: w.ID, Revision: w.Revision}},
+			Action:  action, Categories: add, Remove: remove,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	edit("change", []model.CategoryID{cat.ID}, nil)
+	if outside() != 1 {
+		t.Fatal("work-level add left the outside member out")
+	}
+	edit("change", nil, []model.CategoryID{cat.ID})
+	if outside() != 0 {
+		t.Fatal("work-level remove kept the outside member")
+	}
+	edit("set", []model.CategoryID{cat.ID}, nil)
+	if outside() != 1 {
+		t.Fatal("work-level set left the outside member out")
+	}
+	edit("set", nil, nil)
+	if outside() != 0 {
+		t.Fatal("work-level set to nothing kept the outside member")
+	}
+
+	edit("set", []model.CategoryID{cat.ID}, nil)
+	deny := false
+	got, err := f.db.UpdateCategory(ctx, f.alice, cat.ID, CategoryPatch{AllowOutsideLibrary: &deny, Revision: &cat.Revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outside() != 0 || got.AllowOutsideLibrary {
+		t.Fatalf("disabling outside members kept them: %+v", got)
+	}
+	if strings.Contains(got.ShelfPolicy, "allowOutsideLibrary") {
+		t.Fatalf("policy stores a second copy of the column: %s", got.ShelfPolicy)
+	}
+}
+
+func TestUnifiedShelfMangaMergeKeepsJoinTime(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	other := addWorkManga(t, f.db, f.source, "/other")
+	cat, err := f.db.CreateCategory(ctx, f.alice, "Reading")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetMangaCategories(ctx, f.alice, f.manga, []model.CategoryID{cat.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.w.Exec(`UPDATE category_manga SET added_at=1234 WHERE user_id=? AND category_id=?`, f.alice, cat.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.tx(ctx, func(tx *sql.Tx) error { return mergeManga(ctx, tx, int64(f.manga), int64(other)) }); err != nil {
+		t.Fatal(err)
+	}
+	var at int64
+	if err := f.db.r.QueryRow(`SELECT added_at FROM category_manga WHERE user_id=? AND category_id=? AND manga_id=?`, f.alice, cat.ID, other).Scan(&at); err != nil || at != 1234 {
+		t.Fatalf("merged join time = %d, %v", at, err)
 	}
 }

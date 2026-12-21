@@ -92,9 +92,8 @@ func shelfPolicyMap(raw string, allowOutside bool) map[string]bool {
 	if json.Unmarshal([]byte(raw), &out) != nil || len(out) == 0 {
 		out = map[string]bool{}
 	}
-	if _, ok := out["allowOutsideLibrary"]; !ok {
-		out["allowOutsideLibrary"] = allowOutside
-	}
+	// The column is the only stored copy; report it in the policy too.
+	out["allowOutsideLibrary"] = allowOutside
 	return out
 }
 
