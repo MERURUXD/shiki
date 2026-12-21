@@ -177,6 +177,12 @@ func mergeManga(ctx context.Context, tx *sql.Tx, from, to int64) error {
 			WHERE e.manga_id = ?1 AND NOT EXISTS (SELECT 1 FROM library_entry l WHERE l.user_id = e.user_id AND l.manga_id = ?2)
 			ON CONFLICT (user_id, category_id, manga_id) DO UPDATE SET added_at = ` + mergedJoinTime,
 		`DELETE FROM category_external_manga WHERE manga_id = ?1`,
+		// An exclude on either side wins, as it does within a work.
+		`INSERT INTO smart_shelf_override (user_id, shelf_id, manga_id, mode, added_at)
+			SELECT user_id, shelf_id, ?2, mode, added_at FROM smart_shelf_override WHERE manga_id = ?1
+			ON CONFLICT (user_id, shelf_id, manga_id) DO UPDATE SET
+				mode = CASE WHEN 'exclude' IN (mode, excluded.mode) THEN 'exclude' ELSE mode END`,
+		`DELETE FROM smart_shelf_override WHERE manga_id = ?1`,
 		`DELETE FROM library_entry WHERE manga_id = ?1`,
 		`INSERT OR IGNORE INTO manga_residue (user_id, manga_id, data)
 			SELECT user_id, ?2, data FROM manga_residue WHERE manga_id = ?1`,

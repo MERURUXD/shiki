@@ -59,7 +59,7 @@ func (db *DB) DownloadWork(ctx context.Context, uid model.UserID, mid model.Mang
 			}
 			for _, s := range shelves {
 				if s.ID == shelfID && s.BackgroundBlock() == "" {
-					w.ShelfMatch = s.matches(f, time.Now()) == shelfYes
+					w.ShelfMatch = s.decide(f, time.Now()) == shelfYes
 					break
 				}
 			}

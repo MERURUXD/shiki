@@ -65,3 +65,34 @@ func TestShelvesOverAPI(t *testing.T) {
 		t.Fatal("shelf deletion changed favorites")
 	}
 }
+
+func TestShelfOverridesOverAPI(t *testing.T) {
+	ctx := t.Context()
+	srv, _ := newServer(t, true)
+	c := client.NewInProcess(srv.Handler())
+	if info := must[api.ServerInfo](t)(c.Info(ctx)); info.APILevel < 21 {
+		t.Fatal(info.APILevel)
+	}
+	if job := waitJob(t, c, must[api.Job](t)(c.ImportBackup(ctx, fictionalBackup(t)))); job.State != api.JobSucceeded {
+		t.Fatal(job.State)
+	}
+	s := must[api.Shelf](t)(c.CreateShelf(ctx, api.SaveShelf{Name: "Never", Match: "all", Rules: []api.ShelfRule{{Field: "unread", Op: "gte", Number: 100000}}}))
+	lib := must[api.Library](t)(c.Library(ctx))
+	id := lib.Entries[0].Manga.ID
+	if err := c.SetShelfOverrides(ctx, s.ID, api.ShelfOverrides{MangaIDs: []int64{id}, Mode: "include"}); err != nil {
+		t.Fatal(err)
+	}
+	shelves := must[[]api.ShelfResult](t)(c.Shelves(ctx))
+	if len(shelves) != 1 || len(shelves[0].Matched) != 1 || shelves[0].Matched[0] != id || len(shelves[0].Included) != 1 {
+		t.Fatalf("shelves = %+v", shelves)
+	}
+	if err := c.SetShelfOverrides(ctx, s.ID, api.ShelfOverrides{MangaIDs: []int64{id}, Mode: "pin"}); !client.IsCode(err, api.CodeInvalid) {
+		t.Fatalf("bad mode: %v", err)
+	}
+	if err := c.SetShelfOverrides(ctx, s.ID, api.ShelfOverrides{MangaIDs: []int64{id}, Mode: "clear"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := must[[]api.ShelfResult](t)(c.Shelves(ctx)); len(got[0].Matched) != 0 || len(got[0].Included) != 0 {
+		t.Fatalf("after clear = %+v", got)
+	}
+}

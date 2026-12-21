@@ -151,9 +151,12 @@ func (r ShelfRule) test(f *shelfFacts, at time.Time) shelfMatch {
 	return shelfNo
 }
 
+// ShelfResult lists cards by primary manga. Included and Excluded are the
+// cards an override puts on or keeps off the shelf; Included are in Matched.
 type ShelfResult struct {
 	Shelf
-	Matched, Unknown []model.MangaID
+	Matched, Unknown   []model.MangaID
+	Included, Excluded []model.MangaID
 }
 
 // Shelves evaluates all rules against one account snapshot. A primary manga
@@ -175,14 +178,15 @@ func (db *DB) Shelves(ctx context.Context, uid model.UserID) ([]ShelfResult, err
 				return err
 			}
 			result := ShelfResult{Shelf: s}
-			invalid := validateShelf(s) != nil
 			for i := range facts {
 				f := &facts[i]
-				if invalid {
-					result.Unknown = append(result.Unknown, f.Primary)
-					continue
+				switch f.Overrides[s.ID] {
+				case ShelfInclude:
+					result.Included = append(result.Included, f.Primary)
+				case ShelfExclude:
+					result.Excluded = append(result.Excluded, f.Primary)
 				}
-				switch s.matches(f, at) {
+				switch s.decide(f, at) {
 				case shelfYes:
 					result.Matched = append(result.Matched, f.Primary)
 				case shelfUnknown:

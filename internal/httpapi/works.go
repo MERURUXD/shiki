@@ -14,6 +14,7 @@ func (s *server) workRoutes(user route) {
 	user("POST /api/v1/shelves", s.saveShelf)
 	user("PUT /api/v1/shelves/{id}", s.saveShelf)
 	user("DELETE /api/v1/shelves/{id}", s.deleteShelf)
+	user("PUT /api/v1/shelves/{id}/overrides", s.setShelfOverrides)
 	user("GET /api/v1/library/works", s.libraryWorks)
 	user("POST /api/v1/library/works", s.editWorkLibrary)
 	user("GET /api/v1/works", s.workForManga)

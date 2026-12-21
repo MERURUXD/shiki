@@ -23,6 +23,8 @@ type shelfFacts struct {
 	LastRead, Updated                           time.Time
 	Unread, DownloadedUnread, Downloaded, Total int
 	Complete                                    bool // False means none of the four counts can be used.
+	// Overrides maps a shelf ID to the card's include or exclude.
+	Overrides map[int64]string
 }
 
 // Expand each library work once, even if several members are in the library.
@@ -127,6 +129,9 @@ func (q shelfQuery) load(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]s
 		return nil, err
 	}
 	if err := applyShelfMarks(facts, byMember, meta); err != nil {
+		return nil, err
+	}
+	if err := q.loadShelfOverrides(ctx, tx, uid, facts, byMember); err != nil {
 		return nil, err
 	}
 	if err := q.loadShelfChapters(ctx, tx, facts, byMember, titles); err != nil {
