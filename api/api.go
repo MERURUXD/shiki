@@ -1314,7 +1314,10 @@ type Tracks struct {
 
 // TrackBind binds a manga to RemoteID on a tracker, taking over the entry
 // on the caller's list or adding it, then brings it up to the chapters
-// read. Private omitted keeps what the tracker has.
+// read. Private omitted keeps what the tracker has. For a manga in a work,
+// binding writes every member of the work and fails with CodeConflict when
+// any member is bound to another entry on the same tracker (including
+// rebinding this manga).
 type TrackBind struct {
 	TrackerID int64 `json:"trackerId"`
 	RemoteID  int64 `json:"remoteId"`
@@ -1357,6 +1360,9 @@ type TrackProgress struct {
 // TrackPatch changes a track record and the tracker's entry with it;
 // omitted fields stay. Setting LastChapterRead to the last chapter
 // completes the entry, as setting the completed status fills progress.
+// For a manga in a work, the update writes every member of the work and
+// fails with CodeConflict while members hold conflicting entries on the
+// same tracker.
 type TrackPatch struct {
 	Status          *int     `json:"status,omitempty"`
 	LastChapterRead *float64 `json:"lastChapterRead,omitempty"`

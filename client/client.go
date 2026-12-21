@@ -871,19 +871,28 @@ func (c *Client) Tracks(ctx context.Context, manga ...int64) ([]api.Track, error
 	return v.Tracks, err
 }
 
-// BindTrack binds a manga to an entry on a tracker.
+// BindTrack binds a manga to an entry on a tracker. When the manga belongs
+// to a work, the binding is written to every member of the work and fails
+// with api.CodeConflict if any member is bound to another entry on the same
+// tracker (including rebinding this manga).
 func (c *Client) BindTrack(ctx context.Context, manga int64, req api.TrackBind) (api.Track, error) {
 	var v api.Track
 	return v, c.call(ctx, "POST", fmt.Sprintf("/api/v1/manga/%d/tracks", manga), jsonBody(req), &v)
 }
 
-// UpdateTrack changes a track record and the tracker's entry with it.
+// UpdateTrack changes a track record and the tracker's entry with it. When
+// the manga belongs to a work, the update is written to every member of the
+// work and fails with api.CodeConflict while members hold conflicting
+// entries on the same tracker.
 func (c *Client) UpdateTrack(ctx context.Context, id int64, p api.TrackPatch) (api.Track, error) {
 	var v api.Track
 	return v, c.call(ctx, "PATCH", fmt.Sprintf("/api/v1/tracks/%d", id), jsonBody(p), &v)
 }
 
-// RefreshTrack takes the tracker's entry over the record.
+// RefreshTrack takes the tracker's entry over the record. When the manga
+// belongs to a work, the refreshed entry is written to every member of the
+// work and fails with api.CodeConflict while members hold conflicting
+// entries on the same tracker.
 func (c *Client) RefreshTrack(ctx context.Context, id int64) (api.Track, error) {
 	var v api.Track
 	return v, c.call(ctx, "POST", fmt.Sprintf("/api/v1/tracks/%d/refresh", id), body{}, &v)
@@ -928,7 +937,9 @@ func (c *Client) UnbindWorkTrack(ctx context.Context, work, tracker, entry int64
 }
 
 // UnbindTrack forgets a track record; deleteRemote also removes the entry
-// from the caller's list on trackers that allow it.
+// from the caller's list on trackers that allow it. When the manga belongs
+// to a work, every member's binding to the same entry on that tracker is
+// removed.
 func (c *Client) UnbindTrack(ctx context.Context, id int64, deleteRemote bool) error {
 	return c.call(ctx, "DELETE", fmt.Sprintf("/api/v1/tracks/%d?remote=%t", id, deleteRemote), body{}, nil)
 }
