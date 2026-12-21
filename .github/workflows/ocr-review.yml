@@ -178,7 +178,8 @@ jobs:
           head_sha: ${{ steps.pr.outputs.head_sha }}
           background: ${{ github.event.pull_request.title || steps.pr.outputs.title }}
           effort: high
-          max_tokens_budget: '10000000'
+          # A review that runs out stops partway, leaving files unreviewed.
+          max_tokens_budget: '30000000'
           sticky_summary: 'true'
           # Lines that already carry a comment are not commented on again.
           incremental: 'true'
