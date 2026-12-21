@@ -277,11 +277,12 @@ func (s *server) previewExport(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	return writeJSON(w, http.StatusOK, api.BackupExportPreview{
-		Skipped:          estimate.Skipped,
-		SkippedTitles:    estimate.SkippedTitles,
-		Truncated:        estimate.Skipped > len(estimate.SkippedTitles),
-		WorksOmitted:     estimate.WorksOmitted,
-		WorkMarksOmitted: estimate.WorkMarksOmitted,
+		Skipped:               estimate.Skipped,
+		SkippedTitles:         estimate.SkippedTitles,
+		Truncated:             estimate.Skipped > len(estimate.SkippedTitles),
+		WorksOmitted:          estimate.WorksOmitted,
+		WorkMarksOmitted:      estimate.WorkMarksOmitted,
+		OutsideLibraryOmitted: estimate.OutsideLibraryOmitted,
 	})
 }
 

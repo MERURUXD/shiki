@@ -45,6 +45,11 @@ func (db *DB) SetMeta(ctx context.Context, uid model.UserID, entries map[model.M
 					return err
 				}
 			}
+			if k.Scope == model.MetaCategory && k.Key == shelfCategoryKey {
+				if err := promoteShelfCategory(ctx, tx, uid, model.CategoryID(k.TargetID)); err != nil {
+					return err
+				}
+			}
 		}
 		return nil
 	})

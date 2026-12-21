@@ -12,6 +12,30 @@ import (
 	"github.com/MERURUXD/shiki/internal/model"
 )
 
+// shelfCategoryKey is the category meta the Sukimi clients use to mark their
+// discard ("shelved") category.
+const shelfCategoryKey = "sukimi.shelf"
+
+// promoteShelfCategory turns a category marked by a client as its discard
+// shelf into the account's discarded preset, unless the account already has
+// one. The preset keeps the marker so older clients still recognize it, and
+// it is excluded from library updates and automatic downloads.
+func promoteShelfCategory(ctx context.Context, tx *sql.Tx, uid model.UserID, id model.CategoryID) error {
+	_, err := tx.ExecContext(ctx, `UPDATE category SET preset_key = 'discarded', in_update = 'exclude', in_download = 'exclude',
+			revision = revision + 1
+		WHERE user_id = ?1 AND id = ?2 AND preset_key = ''
+		  AND NOT EXISTS (SELECT 1 FROM category WHERE user_id = ?1 AND preset_key = 'discarded')`, uid, id)
+	return err
+}
+
+func categoryFromRow(c *model.Category, preset string, show, outside bool, raw string, revision int64) {
+	c.Preset = preset
+	c.ShowInBar = show
+	c.AllowOutsideLibrary = outside
+	c.ShelfPolicy = raw
+	c.Revision = revision
+}
+
 // AddToLibrary puts a manga in the user's library; adding it again is a no-op.
 func (db *DB) AddToLibrary(ctx context.Context, uid model.UserID, manga model.MangaID) error {
 	_, err := db.w.ExecContext(ctx, `INSERT INTO library_entry (user_id, manga_id, added_at) VALUES (?, ?, ?)
@@ -70,7 +94,7 @@ func (db *DB) CreateCategory(ctx context.Context, uid model.UserID, name string)
 	if name == "" {
 		return model.Category{}, fmt.Errorf("%w: category name is required", model.ErrInvalid)
 	}
-	c := model.Category{Name: name, InUpdate: model.InclusionUnset, InDownload: model.InclusionUnset}
+	c := model.Category{Name: name, ShowInBar: true, Revision: 1, ShelfPolicy: "{}", InUpdate: model.InclusionUnset, InDownload: model.InclusionUnset}
 	err := db.w.QueryRowContext(ctx, `INSERT INTO category (user_id, name, sort)
 		VALUES (?1, ?2, (SELECT coalesce(max(sort), -1) + 1 FROM category WHERE user_id = ?1))
 		RETURNING id, sort`, uid, name).Scan(&c.ID, &c.Sort)
@@ -84,7 +108,9 @@ func (db *DB) CreateCategory(ctx context.Context, uid model.UserID, name string)
 }
 
 func (db *DB) Categories(ctx context.Context, uid model.UserID) ([]model.Category, error) {
-	rows, err := db.r.QueryContext(ctx, `SELECT id, name, sort, flags, in_update, in_download FROM category WHERE user_id = ? ORDER BY sort, id`, uid)
+	rows, err := db.r.QueryContext(ctx, `SELECT id, name, sort, flags, in_update, in_download,
+		preset_key, show_in_bar, allow_outside_library, shelf_policy, revision
+		FROM category WHERE user_id = ? ORDER BY sort, id`, uid)
 	if err != nil {
 		return nil, err
 	}
@@ -92,9 +118,13 @@ func (db *DB) Categories(ctx context.Context, uid model.UserID) ([]model.Categor
 	var out []model.Category
 	for rows.Next() {
 		var c model.Category
-		if err := rows.Scan(&c.ID, &c.Name, &c.Sort, &c.Flags, &c.InUpdate, &c.InDownload); err != nil {
+		var preset, raw string
+		var show, outside int
+		if err := rows.Scan(&c.ID, &c.Name, &c.Sort, &c.Flags, &c.InUpdate, &c.InDownload,
+			&preset, &show, &outside, &raw, &c.Revision); err != nil {
 			return nil, err
 		}
+		categoryFromRow(&c, preset, show != 0, outside != 0, raw, c.Revision)
 		out = append(out, c)
 	}
 	return out, rows.Err()
@@ -104,6 +134,16 @@ func (db *DB) Categories(ctx context.Context, uid model.UserID) ([]model.Categor
 // its meta. The manga stay in the library.
 func (db *DB) DeleteCategory(ctx context.Context, uid model.UserID, id model.CategoryID) error {
 	return db.tx(ctx, func(tx *sql.Tx) error {
+		var preset string
+		if err := tx.QueryRowContext(ctx, `SELECT preset_key FROM category WHERE user_id=? AND id=?`, uid, id).Scan(&preset); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("%w: category %d", model.ErrNotFound, id)
+			}
+			return err
+		}
+		if preset != "" {
+			return fmt.Errorf("%w: preset category cannot be deleted", model.ErrInvalid)
+		}
 		res, err := tx.ExecContext(ctx, `DELETE FROM category WHERE user_id = ? AND id = ?`, uid, id)
 		if err != nil {
 			return err
@@ -121,28 +161,86 @@ func (db *DB) DeleteCategory(ctx context.Context, uid model.UserID, id model.Cat
 func (db *DB) SetMangaCategories(ctx context.Context, uid model.UserID, manga model.MangaID, cats []model.CategoryID) error {
 	return db.tx(ctx, func(tx *sql.Tx) error {
 		var inLibrary bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM library_entry WHERE user_id = ? AND manga_id = ?)`,
-			uid, manga).Scan(&inLibrary); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM library_entry WHERE user_id=? AND manga_id=?)`, uid, manga).Scan(&inLibrary); err != nil {
 			return err
 		}
 		if !inLibrary {
 			return fmt.Errorf("%w: manga %d is not in the library", model.ErrNotFound, manga)
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM category_manga WHERE user_id = ? AND manga_id = ?`, uid, manga); err != nil {
+		members, err := workMembersOrSelf(ctx, tx, uid, manga)
+		if err != nil {
 			return err
 		}
-		for _, c := range cats {
-			_, err := tx.ExecContext(ctx, `INSERT INTO category_manga (user_id, category_id, manga_id) VALUES (?, ?, ?)
-				ON CONFLICT DO NOTHING`, uid, c, manga)
-			if isForeignKeyViolation(err) {
-				return fmt.Errorf("%w: category %d", model.ErrNotFound, c)
-			}
-			if err != nil {
+		return replaceCategoryMembers(ctx, tx, uid, members, cats)
+	})
+}
+
+func workMembersOrSelf(ctx context.Context, tx *sql.Tx, uid model.UserID, manga model.MangaID) ([]model.MangaID, error) {
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM manga WHERE id=?)`, manga).Scan(&exists); err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, fmt.Errorf("%w: manga %d", model.ErrNotFound, manga)
+	}
+	w, err := workForManga(ctx, tx, uid, manga)
+	if errors.Is(err, model.ErrNotFound) {
+		return []model.MangaID{manga}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return w.MangaIDs, nil
+}
+
+func replaceCategoryMembers(ctx context.Context, tx *sql.Tx, uid model.UserID, members []model.MangaID, cats []model.CategoryID) error {
+	if len(members) == 0 {
+		return model.ErrNotFound
+	}
+	list, err := json.Marshal(members)
+	if err != nil {
+		return err
+	}
+	catList, err := json.Marshal(cats)
+	if err != nil {
+		return err
+	}
+	var missing int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM (SELECT DISTINCT value FROM json_each(?2))
+		WHERE value NOT IN (SELECT id FROM category WHERE user_id=?1)`, uid, string(catList)).Scan(&missing); err != nil {
+		return err
+	}
+	if missing != 0 {
+		return fmt.Errorf("%w: category is not owned by the user", model.ErrNotFound)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM category_manga WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?2))
+		AND category_id NOT IN (SELECT value FROM json_each(?3))`, uid, string(list), string(catList)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM category_external_manga WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?2))
+		AND category_id NOT IN (SELECT value FROM json_each(?3))`, uid, string(list), string(catList)); err != nil {
+		return err
+	}
+	for _, c := range cats {
+		var allow bool
+		if err := tx.QueryRowContext(ctx, `SELECT allow_outside_library FROM category WHERE user_id=? AND id=?`, uid, c).Scan(&allow); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO category_manga(user_id,category_id,manga_id,added_at)
+			SELECT ?1,?2,value,?4 FROM json_each(?3) WHERE EXISTS(SELECT 1 FROM library_entry l WHERE l.user_id=?1 AND l.manga_id=value)
+			ON CONFLICT DO NOTHING`, uid, c, string(list), now()); err != nil {
+			return err
+		}
+		if allow {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO category_external_manga(user_id,category_id,manga_id,added_at)
+				SELECT ?1,?2,value,?4 FROM json_each(?3)
+				WHERE NOT EXISTS(SELECT 1 FROM library_entry l WHERE l.user_id=?1 AND l.manga_id=value)
+				ON CONFLICT DO NOTHING`, uid, c, string(list), now()); err != nil {
 				return err
 			}
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 func placeholders(n int) string {
@@ -159,10 +257,14 @@ func anySlice[T any](s []T) []any {
 
 // CategoryPatch changes the given fields of a category; nil fields stay.
 type CategoryPatch struct {
-	Name       *string
-	Flags      *int64
-	InUpdate   *model.Inclusion
-	InDownload *model.Inclusion
+	Name                *string
+	Flags               *int64
+	InUpdate            *model.Inclusion
+	InDownload          *model.Inclusion
+	ShowInBar           *bool
+	AllowOutsideLibrary *bool
+	ShelfPolicy         map[string]bool
+	Revision            *int64
 }
 
 func (db *DB) UpdateCategory(ctx context.Context, uid model.UserID, id model.CategoryID, p CategoryPatch) (model.Category, error) {
@@ -186,12 +288,51 @@ func (db *DB) UpdateCategory(ctx context.Context, uid model.UserID, id model.Cat
 	if err != nil {
 		return model.Category{}, err
 	}
+	hasShelfFields := p.ShowInBar != nil || p.AllowOutsideLibrary != nil || p.ShelfPolicy != nil
+	if hasShelfFields && p.Revision == nil {
+		return model.Category{}, fmt.Errorf("%w: shelf fields require revision", model.ErrInvalid)
+	}
+	policy, err := marshalShelfPolicy(p.ShelfPolicy)
+	if p.ShelfPolicy == nil {
+		policy = nil
+	}
+	if err != nil {
+		return model.Category{}, err
+	}
+	var policyValue any
+	if policy != nil {
+		policyValue = string(policy)
+	}
+	if p.ShelfPolicy != nil {
+		if allow, ok := p.ShelfPolicy["allowOutsideLibrary"]; ok {
+			p.AllowOutsideLibrary = &allow
+		}
+	}
 	c := model.Category{ID: id}
-	err = db.w.QueryRowContext(ctx, `UPDATE category SET name = coalesce(?, name), flags = coalesce(?, flags),
-		in_update = coalesce(?, in_update), in_download = coalesce(?, in_download)
-		WHERE user_id = ? AND id = ? RETURNING name, sort, flags, in_update, in_download`,
-		name, flags, inUpdate, inDownload, uid, id).
-		Scan(&c.Name, &c.Sort, &c.Flags, &c.InUpdate, &c.InDownload)
+	var preset, raw string
+	var show, outside int
+	err = db.tx(ctx, func(tx *sql.Tx) error {
+		var current int64
+		if err := tx.QueryRowContext(ctx, `SELECT revision FROM category WHERE user_id=? AND id=?`, uid, id).Scan(&current); err != nil {
+			return err
+		}
+		if p.Revision != nil && *p.Revision != current {
+			return model.ErrConflict
+		}
+		return tx.QueryRowContext(ctx, `UPDATE category SET name=coalesce(?,name), flags=coalesce(?,flags),
+			in_update=coalesce(?,in_update), in_download=coalesce(?,in_download),
+			show_in_bar=coalesce(?,show_in_bar), allow_outside_library=coalesce(?,allow_outside_library),
+			shelf_policy=coalesce(?,shelf_policy), revision=revision+1
+			WHERE user_id=? AND id=? RETURNING name,sort,flags,in_update,in_download,preset_key,show_in_bar,allow_outside_library,shelf_policy,revision`,
+			name, flags, inUpdate, inDownload, boolArg(p.ShowInBar), boolArg(p.AllowOutsideLibrary), policyValue,
+			uid, id).Scan(&c.Name, &c.Sort, &c.Flags, &c.InUpdate, &c.InDownload, &preset, &show, &outside, &raw, &c.Revision)
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return c, fmt.Errorf("%w: category %d", model.ErrNotFound, id)
+	}
+	if err == nil {
+		categoryFromRow(&c, preset, show != 0, outside != 0, raw, c.Revision)
+	}
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return c, fmt.Errorf("%w: category %d", model.ErrNotFound, id)
@@ -199,6 +340,40 @@ func (db *DB) UpdateCategory(ctx context.Context, uid model.UserID, id model.Cat
 		return c, fmt.Errorf("%w: category %q exists", model.ErrConflict, deref(p.Name))
 	}
 	return c, err
+}
+
+func marshalShelfPolicy(raw map[string]bool) ([]byte, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	allowed := map[string]func(*model.ShelfPolicy){
+		"updateNotification":  func(p *model.ShelfPolicy) { p.UpdateNotification = raw["updateNotification"] },
+		"showOnHome":          func(p *model.ShelfPolicy) { p.ShowOnHome = raw["showOnHome"] },
+		"showContinueReading": func(p *model.ShelfPolicy) { p.ShowContinueReading = raw["showContinueReading"] },
+		"showUnreadCount":     func(p *model.ShelfPolicy) { p.ShowUnreadCount = raw["showUnreadCount"] },
+		"blurCovers":          func(p *model.ShelfPolicy) { p.BlurCovers = raw["blurCovers"] },
+		"removeAfterRead":     func(p *model.ShelfPolicy) { p.RemoveAfterRead = raw["removeAfterRead"] },
+		"allowOutsideLibrary": func(p *model.ShelfPolicy) { p.AllowOutsideLibrary = raw["allowOutsideLibrary"] },
+	}
+	p := model.ShelfPolicy{}
+	for key := range raw {
+		set, ok := allowed[key]
+		if !ok {
+			return nil, fmt.Errorf("%w: unknown shelf policy key %q", model.ErrInvalid, key)
+		}
+		set(&p)
+	}
+	return json.Marshal(p)
+}
+
+func boolArg(v *bool) any {
+	if v == nil {
+		return nil
+	}
+	if *v {
+		return 1
+	}
+	return 0
 }
 
 // inclusion is the column value for an optional inclusion, nil to keep it.
@@ -245,13 +420,28 @@ func (db *DB) ReorderCategories(ctx context.Context, uid model.UserID, ids []mod
 // user's library and the categories the user's.
 func (db *DB) ChangeMangaCategories(ctx context.Context, uid model.UserID, manga []model.MangaID, add, remove []model.CategoryID) error {
 	return db.tx(ctx, func(tx *sql.Tx) error {
-		list, err := json.Marshal(manga)
+		var expanded []model.MangaID
+		seen := map[model.MangaID]bool{}
+		for _, id := range manga {
+			members, err := workMembersOrSelf(ctx, tx, uid, id)
+			if err != nil {
+				return err
+			}
+			for _, mid := range members {
+				if !seen[mid] {
+					seen[mid] = true
+					expanded = append(expanded, mid)
+				}
+			}
+		}
+		list, err := json.Marshal(expanded)
 		if err != nil {
 			return err
 		}
 		var missing int
+		original, _ := json.Marshal(manga)
 		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM (SELECT DISTINCT value FROM json_each(?2))
-			WHERE value NOT IN (SELECT manga_id FROM library_entry WHERE user_id = ?1)`, uid, string(list)).Scan(&missing); err != nil {
+			WHERE value NOT IN (SELECT manga_id FROM library_entry WHERE user_id = ?1)`, uid, string(original)).Scan(&missing); err != nil {
 			return err
 		}
 		if missing > 0 {
@@ -275,11 +465,29 @@ func (db *DB) ChangeMangaCategories(ctx context.Context, uid model.UserID, manga
 				AND manga_id IN (SELECT value FROM json_each(?3))`, uid, c, string(list)); err != nil {
 				return err
 			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM category_external_manga WHERE user_id = ?1 AND category_id = ?2
+				AND manga_id IN (SELECT value FROM json_each(?3))`, uid, c, string(list)); err != nil {
+				return err
+			}
 		}
 		for _, c := range add {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO category_manga (user_id, category_id, manga_id)
-				SELECT ?1, ?2, value FROM json_each(?3) WHERE true ON CONFLICT DO NOTHING`, uid, c, string(list)); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO category_manga (user_id, category_id, manga_id, added_at)
+				SELECT ?1, ?2, value, ?4 FROM json_each(?3)
+				WHERE EXISTS(SELECT 1 FROM library_entry l WHERE l.user_id=?1 AND l.manga_id=value)
+				ON CONFLICT DO NOTHING`, uid, c, string(list), now()); err != nil {
 				return err
+			}
+			var allow bool
+			if err := tx.QueryRowContext(ctx, `SELECT allow_outside_library FROM category WHERE user_id=? AND id=?`, uid, c).Scan(&allow); err != nil {
+				return err
+			}
+			if allow {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO category_external_manga(user_id,category_id,manga_id,added_at)
+					SELECT ?1,?2,value,?4 FROM json_each(?3)
+					WHERE NOT EXISTS(SELECT 1 FROM library_entry l WHERE l.user_id=?1 AND l.manga_id=value)
+					ON CONFLICT DO NOTHING`, uid, c, string(list), now()); err != nil {
+					return err
+				}
 			}
 		}
 		return nil

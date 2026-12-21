@@ -227,6 +227,22 @@ func (r *SyncRound) categories(ctx context.Context, s SyncTx, local, remote *mih
 			r.sent["k"+ids[c.Order]] = st
 			continue
 		}
+		var preset string
+		if err := s.tx.QueryRowContext(ctx, `SELECT preset_key FROM category WHERE user_id=? AND id=?`, s.userID, c.Order).Scan(&preset); err != nil {
+			return err
+		}
+		if preset != "" {
+			// Sync tombstones may remove a preset on the other device, but a
+			// preset is part of the server contract. Keep its identity and
+			// policy while clearing only its memberships.
+			if _, err = s.tx.ExecContext(ctx, `DELETE FROM category_manga WHERE user_id=? AND category_id=?`, s.userID, c.Order); err != nil {
+				return err
+			}
+			if _, err = s.tx.ExecContext(ctx, `DELETE FROM category_external_manga WHERE user_id=? AND category_id=?`, s.userID, c.Order); err != nil {
+				return err
+			}
+			continue
+		}
 		if _, err = s.tx.ExecContext(ctx, "DELETE FROM category WHERE user_id=? AND id=?", s.userID, c.Order); err != nil {
 			return err
 		}

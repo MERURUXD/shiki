@@ -159,9 +159,9 @@ func editLibraryCard(ctx context.Context, tx *sql.Tx, uid model.UserID, w Work, 
 		}
 	}
 	if add != "[]" {
-		if err := exec(`INSERT INTO category_manga(user_id,manga_id,category_id)
-			SELECT ?1,f.manga_id,c.value FROM (`+favorites+`) f CROSS JOIN json_each(?3) c
-			WHERE true ON CONFLICT DO NOTHING`, add); err != nil {
+		if err := exec(`INSERT INTO category_manga(user_id,manga_id,category_id,added_at)
+			SELECT ?1,f.manga_id,c.value,?4 FROM (`+favorites+`) f CROSS JOIN json_each(?3) c
+			WHERE true ON CONFLICT DO NOTHING`, add, now()); err != nil {
 			return false, err
 		}
 	}

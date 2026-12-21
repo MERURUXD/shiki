@@ -287,7 +287,7 @@ func (s SyncTx) syncMembership(ctx context.Context, mid model.MangaID, m mihon.M
 		return err
 	}
 	for _, id := range m.Categories {
-		if _, err := s.tx.ExecContext(ctx, `INSERT INTO category_manga(user_id, category_id, manga_id) VALUES(?, ?, ?) ON CONFLICT DO NOTHING`, s.userID, id, mid); err != nil {
+		if _, err := s.tx.ExecContext(ctx, `INSERT INTO category_manga(user_id, category_id, manga_id, added_at) VALUES(?, ?, ?, ?) ON CONFLICT DO NOTHING`, s.userID, id, mid, m.DateAdded); err != nil {
 			return err
 		}
 	}

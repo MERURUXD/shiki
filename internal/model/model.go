@@ -168,11 +168,34 @@ type Category struct {
 	Name  string
 	Sort  int
 	Flags int64
+	// Preset is empty for a user-created shelf. Only "discarded" is in use;
+	// "favorite" and "later" are reserved. Presets cannot be deleted.
+	Preset string
+	// ShowInBar controls whether the shelf is offered in the category bar.
+	ShowInBar bool
+	// AllowOutsideLibrary keeps members that leave the library, and lets
+	// manga outside it join, instead of dropping them with the library entry.
+	AllowOutsideLibrary bool
+	// Revision protects shelf policy edits from lost updates.
+	Revision    int64
+	ShelfPolicy string
 	// InUpdate is whether its manga take part in updates of the whole
 	// library, InDownload whether their new chapters download by
 	// themselves.
 	InUpdate   Inclusion
 	InDownload Inclusion
+}
+
+// ShelfPolicy is the fixed client-side policy payload stored on a category.
+// Server-side update and download inclusion remains in the category columns.
+type ShelfPolicy struct {
+	UpdateNotification  bool `json:"updateNotification"`
+	ShowOnHome          bool `json:"showOnHome"`
+	ShowContinueReading bool `json:"showContinueReading"`
+	ShowUnreadCount     bool `json:"showUnreadCount"`
+	BlurCovers          bool `json:"blurCovers"`
+	RemoveAfterRead     bool `json:"removeAfterRead"`
+	AllowOutsideLibrary bool `json:"allowOutsideLibrary"`
 }
 
 // Inclusion says whether a category's manga take part in something: if any

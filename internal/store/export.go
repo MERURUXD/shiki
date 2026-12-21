@@ -154,10 +154,11 @@ const exportPreviewQuery = `WITH manga_ids(id) AS (` + exportedMangaQuery + `)
 	ORDER BY m.id LIMIT ?2`
 
 type MihonExportEstimate struct {
-	Skipped          int
-	SkippedTitles    []string
-	WorksOmitted     int
-	WorkMarksOmitted int
+	Skipped               int
+	SkippedTitles         []string
+	WorksOmitted          int
+	WorkMarksOmitted      int
+	OutsideLibraryOmitted int
 }
 
 // MihonExportPreview counts the user's omitted work groupings and manga
@@ -170,6 +171,9 @@ func (db *DB) MihonExportPreview(ctx context.Context, uid model.UserID) (MihonEx
 	defer tx.Rollback()
 	out := MihonExportEstimate{SkippedTitles: make([]string, 0, exportPreviewLimit)}
 	if err := tx.QueryRowContext(ctx, omittedWorksQuery, uid).Scan(&out.WorksOmitted); err != nil {
+		return MihonExportEstimate{}, err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM category_external_manga WHERE user_id = ?`, uid).Scan(&out.OutsideLibraryOmitted); err != nil {
 		return MihonExportEstimate{}, err
 	}
 	if out.WorksOmitted > 0 {
@@ -247,6 +251,7 @@ const exportSizeQuery = `WITH manga_ids(id) AS MATERIALIZED (` + exportedMangaQu
 	UNION ALL SELECT coalesce(length(residue), 0) + coalesce(length(history_residue), 0) FROM chapter_state WHERE user_id = ?1
 	UNION ALL SELECT length(CAST(name AS BLOB)) + coalesce(length(residue), 0) FROM category WHERE user_id = ?1
 	UNION ALL SELECT 0 FROM category_manga WHERE user_id = ?1
+	UNION ALL SELECT 0 FROM category_external_manga WHERE user_id = ?1
 	UNION ALL SELECT length(CAST(key AS BLOB)) + length(CAST(value AS BLOB)) FROM user_meta WHERE user_id = ?1
 	UNION ALL SELECT length(CAST(title AS BLOB)) + length(CAST(url AS BLOB)) + coalesce(length(backup), 0) FROM track WHERE user_id = ?1
 	UNION ALL SELECT length(data) FROM manga_residue WHERE user_id = ?1
@@ -266,6 +271,8 @@ const exportMangaQuery = `WITH manga_ids(id) AS MATERIALIZED (` + exportedMangaQ
 	LEFT JOIN manga_residue r ON r.user_id = ?1 AND r.manga_id = m.id
 	ORDER BY m.id`
 
+// Mihon categories need a library entry, so outside-library shelf members are
+// not exported; MihonExportPreview reports the omitted later entries.
 const exportCategoriesQuery = `SELECT cm.manga_id, cm.category_id FROM category_manga cm JOIN category c ON c.id = cm.category_id
 	WHERE cm.user_id = ? ORDER BY cm.manga_id, c.sort`
 
