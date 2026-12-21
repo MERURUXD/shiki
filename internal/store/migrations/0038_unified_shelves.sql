@@ -14,6 +14,10 @@ CREATE UNIQUE INDEX category_preset ON category(user_id, preset_key)
     WHERE preset_key <> '';
 
 ALTER TABLE category_manga ADD COLUMN added_at INTEGER NOT NULL DEFAULT 0;
+-- Existing memberships have no join time of their own; use the library's.
+UPDATE category_manga SET added_at = coalesce((
+    SELECT l.added_at FROM library_entry l
+    WHERE l.user_id = category_manga.user_id AND l.manga_id = category_manga.manga_id), 0);
 
 CREATE TABLE category_external_manga (
     user_id INTEGER NOT NULL,

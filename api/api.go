@@ -375,15 +375,16 @@ type Manga struct {
 }
 
 type Category struct {
-	ID                  int64           `json:"id"`
-	Name                string          `json:"name"`
-	Sort                int             `json:"sort"`
-	Flags               int64           `json:"flags"`
-	Preset              string          `json:"preset,omitempty"`
-	ShowInBar           bool            `json:"showInBar"`
-	AllowOutsideLibrary bool            `json:"allowOutsideLibrary"`
-	Revision            int64           `json:"revision"`
-	ShelfPolicy         map[string]bool `json:"shelfPolicy,omitempty"`
+	ID                  int64  `json:"id"`
+	Name                string `json:"name"`
+	Sort                int    `json:"sort"`
+	Flags               int64  `json:"flags"`
+	Preset              string `json:"preset,omitempty"`
+	ShowInBar           bool   `json:"showInBar"`
+	AllowOutsideLibrary bool   `json:"allowOutsideLibrary"`
+	// Revision changes on every edit; send it back in CategoryPatch.Revision.
+	Revision    int64           `json:"revision"`
+	ShelfPolicy map[string]bool `json:"shelfPolicy,omitempty"`
 	// IncludeInUpdate is unset, include or exclude: if any category is
 	// included, an update of the whole library refreshes only manga in an
 	// included one, and never manga in an excluded one.
@@ -400,7 +401,13 @@ type CategoryRequest struct {
 	Name string `json:"name"`
 }
 
-// CategoryPatch changes the given fields of a category.
+// CategoryPatch changes the given fields of a category. Changing ShowInBar,
+// AllowOutsideLibrary or ShelfPolicy requires Revision, the revision last
+// read: a missing one is rejected with 400 and a stale one with 409. Name,
+// Flags and the inclusions can still be changed without it. ShelfPolicy
+// replaces the whole policy, so omitted keys become false, and an unknown key
+// is rejected with 400. Turning AllowOutsideLibrary off drops the category's
+// members outside the library.
 type CategoryPatch struct {
 	Name                *string         `json:"name,omitempty"`
 	Flags               *int64          `json:"flags,omitempty"`

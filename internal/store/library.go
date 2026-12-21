@@ -351,9 +351,6 @@ func (db *DB) UpdateCategory(ctx context.Context, uid model.UserID, id model.Cat
 			name, flags, inUpdate, inDownload, boolArg(p.ShowInBar), boolArg(p.AllowOutsideLibrary), policyValue,
 			uid, id).Scan(&c.Name, &c.Sort, &c.Flags, &c.InUpdate, &c.InDownload, &preset, &show, &outside, &raw, &c.Revision)
 	})
-	if errors.Is(err, sql.ErrNoRows) {
-		return c, fmt.Errorf("%w: category %d", model.ErrNotFound, id)
-	}
 	if err == nil {
 		categoryFromRow(&c, preset, show != 0, outside != 0, raw, c.Revision)
 	}

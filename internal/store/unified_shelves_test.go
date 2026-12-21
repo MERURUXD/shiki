@@ -409,3 +409,29 @@ func TestUnifiedShelfImportRoutesDiscardShelfToPreset(t *testing.T) {
 		t.Fatalf("categories after import = %+v", got)
 	}
 }
+
+func TestUnifiedShelfMarkerBatchPromotesLowestID(t *testing.T) {
+	for range 20 {
+		f := newFixture(t)
+		ctx := t.Context()
+		a, err := f.db.CreateCategory(ctx, f.alice, "A")
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := f.db.CreateCategory(ctx, f.alice, "B")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{
+			{Scope: model.MetaCategory, TargetID: int64(b.ID), Key: "sukimi.shelf"}: "1",
+			{Scope: model.MetaCategory, TargetID: int64(a.ID), Key: "sukimi.shelf"}: "1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range mustCategories(t, f.db, f.alice) {
+			if (c.Preset == "discarded") != (c.ID == a.ID) {
+				t.Fatalf("promoted %+v, want category %d", c, a.ID)
+			}
+		}
+	}
+}
