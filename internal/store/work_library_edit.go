@@ -146,6 +146,8 @@ func editLibraryCard(ctx context.Context, tx *sql.Tx, uid model.UserID, w Work, 
 			return false, model.ErrNotFound
 		}
 	}
+	// Members outside the library stay only in categories that allow them.
+	const outside = `SELECT value FROM json_each(?2) WHERE value NOT IN (SELECT manga_id FROM library_entry WHERE user_id=?1)`
 	if action == "set" || remove != "[]" {
 		filter := "IN"
 		cats := remove
@@ -157,11 +159,21 @@ func editLibraryCard(ctx context.Context, tx *sql.Tx, uid model.UserID, w Work, 
 				AND category_id `+filter+` (SELECT value FROM json_each(?3))`, cats); err != nil {
 			return false, err
 		}
+		if err := exec(`DELETE FROM category_external_manga WHERE user_id=?1 AND manga_id IN (`+outside+`)
+				AND category_id `+filter+` (SELECT value FROM json_each(?3))`, cats); err != nil {
+			return false, err
+		}
 	}
 	if add != "[]" {
-		if err := exec(`INSERT INTO category_manga(user_id,manga_id,category_id)
-			SELECT ?1,f.manga_id,c.value FROM (`+favorites+`) f CROSS JOIN json_each(?3) c
-			WHERE true ON CONFLICT DO NOTHING`, add); err != nil {
+		if err := exec(`INSERT INTO category_manga(user_id,manga_id,category_id,added_at)
+			SELECT ?1,f.manga_id,c.value,?4 FROM (`+favorites+`) f CROSS JOIN json_each(?3) c
+			WHERE true ON CONFLICT DO NOTHING`, add, now()); err != nil {
+			return false, err
+		}
+		if err := exec(`INSERT INTO category_external_manga(user_id,category_id,manga_id,added_at)
+			SELECT ?1,c.id,o.value,?4 FROM (`+outside+`) o CROSS JOIN category c
+			WHERE c.user_id=?1 AND c.allow_outside_library=1 AND c.id IN (SELECT value FROM json_each(?3))
+			ON CONFLICT DO NOTHING`, add, now()); err != nil {
 			return false, err
 		}
 	}
@@ -194,8 +206,9 @@ func preserveWorkLibrary(ctx context.Context, tx *sql.Tx, uid model.UserID, befo
 			VALUES (?,?,?) ON CONFLICT(user_id,manga_id) DO NOTHING`, uid, keeper, now()); err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO category_manga(user_id,manga_id,category_id)
-			SELECT ?1,?4,category_id FROM category_manga WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?2))
-			EXCEPT SELECT ?1,?4,category_id FROM category_manga WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?3))`, uid, string(old), string(next), keeper)
+	_, err = tx.ExecContext(ctx, `INSERT INTO category_manga(user_id,manga_id,category_id,added_at)
+			SELECT ?1,?4,category_id,min(added_at) FROM category_manga WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?2))
+			AND category_id NOT IN (SELECT category_id FROM category_manga WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?3)))
+			GROUP BY category_id`, uid, string(old), string(next), keeper)
 	return err
 }

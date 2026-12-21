@@ -596,3 +596,57 @@ func TestSyncCategoryPendingRecoveryAndAccountIsolation(t *testing.T) {
 		t.Fatalf("bob's category was affected by alice's sync: %+v, err=%v", bobCats, err)
 	}
 }
+
+func TestSyncTombstoneOnPresetClearsOnlyMembers(t *testing.T) {
+	ctx := t.Context()
+	f, prepare := syncFixture(t)
+	shelf, err := f.db.CreateCategory(ctx, f.alice, "搁置")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{
+		{Scope: model.MetaCategory, TargetID: int64(shelf.ID), Key: "sukimi.shelf"}: "1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.AddToLibrary(ctx, f.alice, f.manga); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetMangaCategories(ctx, f.alice, f.manga, []model.CategoryID{shelf.ID}); err != nil {
+		t.Fatal(err)
+	}
+	members := func() int {
+		t.Helper()
+		var n int
+		if err := f.db.r.QueryRow(`SELECT count(*) FROM category_manga WHERE user_id=? AND category_id=?`, f.alice, shelf.ID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	r := prepare()
+	_, _, uid := mihon.SyncVersion(r.Request.Backup.Categories[0].Unknown, "category")
+	reply := &mihon.SyncBackup{Deletions: []mihon.Deletion{{Kind: "category", Key: "uid:" + uid}}}
+	if err := f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 2, Backup: reply}); err != nil {
+		t.Fatal(err)
+	}
+	cats, err := f.db.Categories(ctx, f.alice)
+	if err != nil || len(cats) != 1 || cats[0].ID != shelf.ID || cats[0].Preset != "discarded" || cats[0].Name != "搁置" {
+		t.Fatalf("preset after tombstone = %+v, %v", cats, err)
+	}
+	if n := members(); n != 0 {
+		t.Fatalf("preset members after tombstone = %d", n)
+	}
+
+	// Later rounds must not keep replaying the tombstone onto new members.
+	if err := f.db.SetMangaCategories(ctx, f.alice, f.manga, []model.CategoryID{shelf.ID}); err != nil {
+		t.Fatal(err)
+	}
+	r = prepare()
+	if err := f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 3, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatal(err)
+	}
+	if n := members(); n != 1 {
+		t.Fatalf("preset members after a later round = %d", n)
+	}
+}

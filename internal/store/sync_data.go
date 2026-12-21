@@ -283,11 +283,17 @@ func (s SyncTx) syncMembership(ctx context.Context, mid model.MangaID, m mihon.M
 		ON CONFLICT (user_id, manga_id) DO UPDATE SET added_at = excluded.added_at`, s.userID, mid, m.DateAdded); err != nil {
 		return err
 	}
-	if _, err := s.tx.ExecContext(ctx, `DELETE FROM category_manga WHERE user_id = ? AND manga_id = ?`, s.userID, mid); err != nil {
+	keep, err := json.Marshal(m.Categories)
+	if err != nil {
+		return err
+	}
+	// Keep the memberships that stay so their join times survive the round.
+	if _, err := s.tx.ExecContext(ctx, `DELETE FROM category_manga WHERE user_id = ? AND manga_id = ?
+		AND category_id NOT IN (SELECT value FROM json_each(?))`, s.userID, mid, string(keep)); err != nil {
 		return err
 	}
 	for _, id := range m.Categories {
-		if _, err := s.tx.ExecContext(ctx, `INSERT INTO category_manga(user_id, category_id, manga_id) VALUES(?, ?, ?) ON CONFLICT DO NOTHING`, s.userID, id, mid); err != nil {
+		if _, err := s.tx.ExecContext(ctx, `INSERT INTO category_manga(user_id, category_id, manga_id, added_at) VALUES(?, ?, ?, ?) ON CONFLICT DO NOTHING`, s.userID, id, mid, m.DateAdded); err != nil {
 			return err
 		}
 	}

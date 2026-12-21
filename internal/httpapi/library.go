@@ -315,7 +315,9 @@ func (s *server) updateCategory(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	p := store.CategoryPatch{Name: req.Name, Flags: req.Flags,
-		InUpdate: (*model.Inclusion)(req.IncludeInUpdate), InDownload: (*model.Inclusion)(req.IncludeInDownload)}
+		InUpdate: (*model.Inclusion)(req.IncludeInUpdate), InDownload: (*model.Inclusion)(req.IncludeInDownload),
+		ShowInBar: req.ShowInBar, AllowOutsideLibrary: req.AllowOutsideLibrary,
+		ShelfPolicy: req.ShelfPolicy, Revision: req.Revision}
 	uid := currentUser(r).ID
 	c, err := s.DB.UpdateCategory(r.Context(), uid, model.CategoryID(id), p)
 	if err != nil {

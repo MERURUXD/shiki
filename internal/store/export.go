@@ -154,10 +154,11 @@ const exportPreviewQuery = `WITH manga_ids(id) AS (` + exportedMangaQuery + `)
 	ORDER BY m.id LIMIT ?2`
 
 type MihonExportEstimate struct {
-	Skipped          int
-	SkippedTitles    []string
-	WorksOmitted     int
-	WorkMarksOmitted int
+	Skipped               int
+	SkippedTitles         []string
+	WorksOmitted          int
+	WorkMarksOmitted      int
+	OutsideLibraryOmitted int
 }
 
 // MihonExportPreview counts the user's omitted work groupings and manga
@@ -170,6 +171,9 @@ func (db *DB) MihonExportPreview(ctx context.Context, uid model.UserID) (MihonEx
 	defer tx.Rollback()
 	out := MihonExportEstimate{SkippedTitles: make([]string, 0, exportPreviewLimit)}
 	if err := tx.QueryRowContext(ctx, omittedWorksQuery, uid).Scan(&out.WorksOmitted); err != nil {
+		return MihonExportEstimate{}, err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM category_external_manga WHERE user_id = ?`, uid).Scan(&out.OutsideLibraryOmitted); err != nil {
 		return MihonExportEstimate{}, err
 	}
 	if out.WorksOmitted > 0 {
@@ -266,6 +270,8 @@ const exportMangaQuery = `WITH manga_ids(id) AS MATERIALIZED (` + exportedMangaQ
 	LEFT JOIN manga_residue r ON r.user_id = ?1 AND r.manga_id = m.id
 	ORDER BY m.id`
 
+// Mihon categories need a library entry, so outside-library shelf members are
+// not exported; MihonExportPreview reports the omitted later entries.
 const exportCategoriesQuery = `SELECT cm.manga_id, cm.category_id FROM category_manga cm JOIN category c ON c.id = cm.category_id
 	WHERE cm.user_id = ? ORDER BY cm.manga_id, c.sort`
 

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"cmp"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"time"
@@ -81,8 +82,19 @@ func toAPIChapter(c model.Chapter, st model.ChapterState) api.Chapter {
 }
 
 func toAPICategory(c model.Category) api.Category {
-	return api.Category{ID: int64(c.ID), Name: c.Name, Sort: c.Sort, Flags: c.Flags, IncludeInUpdate: string(c.InUpdate),
-		IncludeInDownload: string(c.InDownload)}
+	return api.Category{ID: int64(c.ID), Name: c.Name, Sort: c.Sort, Flags: c.Flags, Preset: c.Preset,
+		ShowInBar: c.ShowInBar, AllowOutsideLibrary: c.AllowOutsideLibrary, Revision: c.Revision,
+		ShelfPolicy: shelfPolicyMap(c.ShelfPolicy, c.AllowOutsideLibrary), IncludeInUpdate: string(c.InUpdate), IncludeInDownload: string(c.InDownload)}
+}
+
+func shelfPolicyMap(raw string, allowOutside bool) map[string]bool {
+	var out map[string]bool
+	if json.Unmarshal([]byte(raw), &out) != nil || len(out) == 0 {
+		out = map[string]bool{}
+	}
+	// The column is the only stored copy; report it in the policy too.
+	out["allowOutsideLibrary"] = allowOutside
+	return out
 }
 
 func toAPICategories(cs []model.Category) []api.Category {

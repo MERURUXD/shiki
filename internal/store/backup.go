@@ -146,6 +146,19 @@ func (db *DB) ImportCategories(ctx context.Context, uid model.UserID, cats []Imp
 			if c.Name == "" {
 				continue
 			}
+			// A backup's discard shelf lands in the account's preset when it
+			// has one, instead of becoming a second marked category.
+			if _, ok := c.Meta[shelfCategoryKey]; ok {
+				var preset model.CategoryID
+				err := tx.QueryRowContext(ctx, `SELECT id FROM category WHERE user_id = ? AND preset_key = 'discarded'`, uid).Scan(&preset)
+				if err == nil {
+					ids[c.Name] = preset
+					continue
+				}
+				if !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+			}
 			residue := c.Residue
 			if len(residue) > 0 {
 				var existing []byte
@@ -189,6 +202,11 @@ func (db *DB) ImportCategories(ctx context.Context, uid model.UserID, cats []Imp
 			ids[c.Name] = id
 			if err := setMetaTx(ctx, tx, uid, model.MetaCategory, int64(id), c.Meta); err != nil {
 				return err
+			}
+			if _, ok := c.Meta[shelfCategoryKey]; ok {
+				if err := promoteShelfCategory(ctx, tx, uid, id); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -278,8 +296,8 @@ func (db *DB) ImportManga(ctx context.Context, uid model.UserID, src model.Sourc
 				return err
 			}
 			for _, c := range m.Categories {
-				_, err := tx.ExecContext(ctx, `INSERT INTO category_manga (user_id, category_id, manga_id) VALUES (?, ?, ?)
-					ON CONFLICT DO NOTHING`, uid, c, mid)
+				_, err := tx.ExecContext(ctx, `INSERT INTO category_manga (user_id, category_id, manga_id, added_at) VALUES (?, ?, ?, ?)
+					ON CONFLICT DO NOTHING`, uid, c, mid, added)
 				if isForeignKeyViolation(err) {
 					return fmt.Errorf("%w: category %d", model.ErrNotFound, c)
 				}

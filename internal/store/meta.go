@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -32,6 +33,7 @@ func (db *DB) SetMeta(ctx context.Context, uid model.UserID, entries map[model.M
 		}
 	}
 	return db.tx(ctx, func(tx *sql.Tx) error {
+		var marked []model.CategoryID
 		for k, v := range entries {
 			_, err := tx.ExecContext(ctx, upsertMetaSQL, uid, k.Scope, k.TargetID, k.Key, v)
 			if isForeignKeyViolation(err) {
@@ -44,6 +46,16 @@ func (db *DB) SetMeta(ctx context.Context, uid model.UserID, entries map[model.M
 				if err := replaceBookmarkPages(ctx, tx, uid, k.TargetID, v); err != nil {
 					return err
 				}
+			}
+			if k.Scope == model.MetaCategory && k.Key == shelfCategoryKey {
+				marked = append(marked, model.CategoryID(k.TargetID))
+			}
+		}
+		// Promote the lowest marked category, as the migration does, rather
+		// than whichever one the map yields first.
+		if len(marked) > 0 {
+			if err := promoteShelfCategory(ctx, tx, uid, slices.Min(marked)); err != nil {
+				return err
 			}
 		}
 		return nil

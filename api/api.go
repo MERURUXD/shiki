@@ -99,7 +99,8 @@ const (
 //	16: download scope, explicit retention and read-ahead windows
 //	17: administrator-managed local comic roots and local sources
 //	18: update history, per-source forecasts and optional smart checks
-const Level = 18
+//	19: categories as shelves: discarded preset, shelf policy, revisions and outside-library members
+const Level = 19
 
 type ServerInfo struct {
 	Name    string `json:"name"`
@@ -374,10 +375,16 @@ type Manga struct {
 }
 
 type Category struct {
-	ID    int64  `json:"id"`
-	Name  string `json:"name"`
-	Sort  int    `json:"sort"`
-	Flags int64  `json:"flags"`
+	ID                  int64  `json:"id"`
+	Name                string `json:"name"`
+	Sort                int    `json:"sort"`
+	Flags               int64  `json:"flags"`
+	Preset              string `json:"preset,omitempty"`
+	ShowInBar           bool   `json:"showInBar"`
+	AllowOutsideLibrary bool   `json:"allowOutsideLibrary"`
+	// Revision changes on every edit; send it back in CategoryPatch.Revision.
+	Revision    int64           `json:"revision"`
+	ShelfPolicy map[string]bool `json:"shelfPolicy,omitempty"`
 	// IncludeInUpdate is unset, include or exclude: if any category is
 	// included, an update of the whole library refreshes only manga in an
 	// included one, and never manga in an excluded one.
@@ -388,16 +395,28 @@ type Category struct {
 	IncludeInDownload string `json:"includeInDownload"`
 }
 
+// CategoryRequest creates a category. Set its shelf fields afterwards with a
+// CategoryPatch carrying the returned revision.
 type CategoryRequest struct {
 	Name string `json:"name"`
 }
 
-// CategoryPatch changes the given fields of a category.
+// CategoryPatch changes the given fields of a category. Changing ShowInBar,
+// AllowOutsideLibrary or ShelfPolicy requires Revision, the revision last
+// read: a missing one is rejected with 400 and a stale one with 409. Name,
+// Flags and the inclusions can still be changed without it. ShelfPolicy
+// replaces the whole policy, so omitted keys become false, and an unknown key
+// is rejected with 400. Turning AllowOutsideLibrary off drops the category's
+// members outside the library.
 type CategoryPatch struct {
-	Name              *string `json:"name,omitempty"`
-	Flags             *int64  `json:"flags,omitempty"`
-	IncludeInUpdate   *string `json:"includeInUpdate,omitempty"`
-	IncludeInDownload *string `json:"includeInDownload,omitempty"`
+	Name                *string         `json:"name,omitempty"`
+	Flags               *int64          `json:"flags,omitempty"`
+	IncludeInUpdate     *string         `json:"includeInUpdate,omitempty"`
+	IncludeInDownload   *string         `json:"includeInDownload,omitempty"`
+	ShowInBar           *bool           `json:"showInBar,omitempty"`
+	AllowOutsideLibrary *bool           `json:"allowOutsideLibrary,omitempty"`
+	ShelfPolicy         map[string]bool `json:"shelfPolicy,omitempty"`
+	Revision            *int64          `json:"revision,omitempty"`
 }
 
 // CategoryOrder lists each of the caller's categories once, in the new
@@ -1016,6 +1035,9 @@ type BackupExportPreview struct {
 	Truncated        bool     `json:"truncated"`
 	WorksOmitted     int      `json:"worksOmitted"`
 	WorkMarksOmitted int      `json:"workMarksOmitted"`
+	// OutsideLibraryOmitted counts shelf memberships of manga outside the
+	// library, which a Mihon backup cannot hold.
+	OutsideLibraryOmitted int `json:"outsideLibraryOmitted"`
 }
 
 type ImportResult struct {
