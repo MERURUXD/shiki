@@ -13,7 +13,7 @@ func toAPIShelf(s store.Shelf) api.Shelf {
 	for i, r := range s.Rules {
 		req.Rules[i] = api.ShelfRule{Field: r.Field, Op: r.Op, Number: r.Number, Text: r.Text}
 	}
-	return api.Shelf{SaveShelf: req, ID: s.ID, BackgroundBlock: s.BackgroundBlock()}
+	return api.Shelf{SaveShelf: req, ID: s.ID, System: s.System, BackgroundBlock: s.BackgroundBlock()}
 }
 
 func (s *server) shelves(w http.ResponseWriter, r *http.Request) error {
@@ -87,7 +87,8 @@ func (s *server) setShelfOverrides(w http.ResponseWriter, r *http.Request) error
 	if err := s.DB.SetShelfOverrides(r.Context(), uid, id, manga, mode); err != nil {
 		return err
 	}
-	s.changed(uid, nil, api.EventLibrary)
+	// Edits on the NSFW shelf change work marks, which clients read from meta.
+	s.changed(uid, nil, api.EventLibrary, api.EventMeta)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }

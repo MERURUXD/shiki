@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,7 +20,8 @@ type shelfFacts struct {
 	Categories                                  []model.CategoryID
 	Sources                                     []model.SourceID
 	Authors, Genres, Tags                       []string
-	Favorite, Later, Started                    bool
+	NSFWMark                                    string
+	NSFW, Favorite, Later, Started              bool
 	LastRead, Updated                           time.Time
 	Unread, DownloadedUnread, Downloaded, Total int
 	Complete                                    bool // False means none of the four counts can be used.
@@ -50,24 +52,27 @@ func loadShelfFacts(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]shelfF
 
 func (q shelfQuery) load(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]shelfFacts, error) {
 	rows, err := tx.QueryContext(ctx, q.members+`
-		SELECT b.work_id, b.mid, b.preferred, m.source_id, m.title, m.author, m.genres
-		FROM members b JOIN manga m ON m.id = b.mid ORDER BY b.work_id, b.mid`, q.args...)
+		SELECT b.work_id, b.mid, b.preferred, m.source_id, m.title, m.author, m.genres, s.content_rating = 'adult'
+		FROM members b JOIN manga m ON m.id = b.mid JOIN source s ON s.id = m.source_id
+		ORDER BY b.work_id, b.mid`, q.args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	adult := map[model.SourceID]bool{}
 	var facts []shelfFacts
 	byMember := map[model.MangaID]int{}
 	titles := map[model.MangaID]string{}
 	for rows.Next() {
 		var wid model.WorkID
 		var mid model.MangaID
-		var preferred bool
+		var preferred, isAdult bool
 		var source model.SourceID
 		var title, author, raw string
-		if err := rows.Scan(&wid, &mid, &preferred, &source, &title, &author, &raw); err != nil {
+		if err := rows.Scan(&wid, &mid, &preferred, &source, &title, &author, &raw, &isAdult); err != nil {
 			return nil, err
 		}
+		adult[source] = isAdult
 		if wid == 0 || len(facts) == 0 || facts[len(facts)-1].Work != wid {
 			facts = append(facts, shelfFacts{Work: wid})
 		}
@@ -128,7 +133,7 @@ func (q shelfQuery) load(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]s
 	if err != nil {
 		return nil, err
 	}
-	if err := applyShelfMarks(facts, byMember, meta); err != nil {
+	if err := applyShelfMarks(facts, byMember, meta, adult); err != nil {
 		return nil, err
 	}
 	if err := q.loadShelfOverrides(ctx, tx, uid, facts, byMember); err != nil {
@@ -140,7 +145,7 @@ func (q shelfQuery) load(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]s
 	return facts, nil
 }
 
-func applyShelfMarks(facts []shelfFacts, byMember map[model.MangaID]int, meta map[string]string) error {
+func applyShelfMarks(facts []shelfFacts, byMember map[model.MangaID]int, meta map[string]string, adult map[model.SourceID]bool) error {
 	// Index legacy keys once so singleton cards don't each scan all user metadata.
 	legacy := make([]map[string]string, len(facts))
 	for k, v := range meta {
@@ -157,16 +162,12 @@ func applyShelfMarks(facts []shelfFacts, byMember map[model.MangaID]int, meta ma
 	}
 	for i := range facts {
 		f := &facts[i]
-		var marks workMarkValues
-		if raw, ok := meta[workMarkKey(f.Work)]; f.Work != 0 && ok {
-			var err error
-			marks, err = decodeWorkMarks(raw)
-			if err != nil {
-				return err
-			}
-		} else {
-			marks = fuseLegacyWorkMarks(f.Members, legacy[i])
+		marks, err := shelfMarkValues(f.Work, f.Members, meta, legacy[i])
+		if err != nil {
+			return err
 		}
+		f.NSFWMark = marks["nsfw"]
+		f.NSFW = f.isNSFW(meta, adult)
 		f.Favorite = marks["favorite"] != "" && validWorkMarkValue("favorite", marks["favorite"])
 		f.Later = marks["later"] != "" && validWorkMarkValue("later", marks["later"])
 		edit := decodeLegacyWorkMarkTags(marks["tags"])
@@ -189,6 +190,46 @@ func applyShelfMarks(facts []shelfFacts, byMember map[model.MangaID]int, meta ma
 		f.Tags = appendLegacyWorkMarkTags(f.Tags, seen, edit["add"])
 	}
 	return nil
+}
+
+func shelfMarkValues(id model.WorkID, members []model.MangaID, meta, legacy map[string]string) (workMarkValues, error) {
+	if raw, ok := meta[workMarkKey(id)]; id != 0 && ok {
+		return decodeWorkMarks(raw)
+	}
+	return fuseLegacyWorkMarks(members, legacy), nil
+}
+
+func nsfwKey(kind string, id int64) string {
+	if id <= 0 || id > maxLegacyWorkMarkID {
+		return ""
+	}
+	return "sukimi.nsfw." + kind + "." + strconv.FormatInt(id, 10)
+}
+
+func (f *shelfFacts) isNSFW(meta map[string]string, adult map[model.SourceID]bool) bool {
+	switch f.NSFWMark {
+	case "1":
+		return true
+	case "0":
+		return false
+	}
+	for _, id := range f.Categories {
+		if meta[nsfwKey("c", int64(id))] == "1" {
+			return true
+		}
+	}
+	for _, id := range f.Sources {
+		switch meta[nsfwKey("s", int64(id))] {
+		case "1":
+			return true
+		case "0":
+			continue
+		}
+		if adult[id] {
+			return true
+		}
+	}
+	return false
 }
 
 type shelfVersion struct{ read, downloaded bool }

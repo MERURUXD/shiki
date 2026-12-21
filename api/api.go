@@ -104,7 +104,8 @@ const (
 //	    legacy meta keys read and write their membership
 //	21: smart shelf overrides via PUT /shelves/{id}/overrides and
 //	    ShelfResult.Included/Excluded
-const Level = 21
+//	22: NSFW system smart shelf (Shelf.System) and the nsfw rule field
+const Level = 22
 
 type ServerInfo struct {
 	Name    string `json:"name"`

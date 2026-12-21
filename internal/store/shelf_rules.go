@@ -30,7 +30,7 @@ func validShelfRule(r ShelfRule) bool {
 		return membership && r.Number > 0 && r.Text == ""
 	case "genre", "tag", "author":
 		return membership && r.Number == 0 && strings.TrimSpace(r.Text) != "" && len(r.Text) <= 256
-	case "started", "favorite", "later":
+	case "started", "favorite", "later", "nsfw":
 		return membership && r.Number == 0 && r.Text == ""
 	case "unread", "downloaded", "downloadedUnread", "lastReadDays", "updatedDays", "estimatedMinutes":
 		return (r.Op == "gte" || r.Op == "lte" || r.Op == "eq") && r.Number >= 0 && r.Number <= 1_000_000 && r.Text == ""
@@ -110,6 +110,8 @@ func (r ShelfRule) test(f *shelfFacts, at time.Time) shelfMatch {
 			return shelfUnknown
 		}
 		yes = f.Started
+	case "nsfw":
+		yes = f.NSFW
 	case "favorite":
 		yes = f.Favorite
 	case "later":
@@ -180,7 +182,7 @@ func (db *DB) Shelves(ctx context.Context, uid model.UserID) ([]ShelfResult, err
 			result := ShelfResult{Shelf: s}
 			for i := range facts {
 				f := &facts[i]
-				switch f.Overrides[s.ID] {
+				switch s.overrideMode(f) {
 				case ShelfInclude:
 					result.Included = append(result.Included, f.Primary)
 				case ShelfExclude:

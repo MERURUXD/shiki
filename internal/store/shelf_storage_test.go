@@ -16,7 +16,13 @@ func checkStoredShelves(t *testing.T, db *DB, uid model.UserID, want ...Shelf) {
 	ctx := context.Background()
 	err := db.readTx(ctx, func(tx *sql.Tx) error {
 		got, err := listShelves(ctx, tx, uid)
-		if err == nil && !reflect.DeepEqual(got, want) {
+		var custom []Shelf
+		for _, s := range got {
+			if s.System == "" {
+				custom = append(custom, s)
+			}
+		}
+		if err == nil && !reflect.DeepEqual(custom, want) {
 			t.Errorf("shelves = %+v, want %+v", got, want)
 		}
 		return err
