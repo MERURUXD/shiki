@@ -154,8 +154,16 @@ func (c *forecastCard) finish(at time.Time) Forecast {
 	u := workch.Unify(int(c.Primary), c.sources, nil)
 	const maxIntervals = 8
 	dates := make(map[model.MangaID][]time.Time, len(c.Predictions))
-	for _, source := range c.sources {
-		uLocal := workch.Unify(source.Manga, []workch.Source{source}, nil)
+	for i, source := range c.sources {
+		if c.Predictions[i].Reason != "" {
+			continue
+		}
+		var uLocal workch.Unified
+		if len(c.sources) == 1 && int(c.Primary) == source.Manga {
+			uLocal = u
+		} else {
+			uLocal = workch.Unify(source.Manga, []workch.Source{source}, nil)
+		}
 		if len(uLocal.Sequences) != 1 {
 			continue
 		}
