@@ -182,6 +182,9 @@ func (s *server) startSession(w http.ResponseWriter, r *http.Request, u model.Us
 }
 
 func (s *server) refresh(w http.ResponseWriter, r *http.Request) error {
+	if s.LocalUser != nil {
+		return badRequest("embedded mode needs no refresh")
+	}
 	var req api.RefreshRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
