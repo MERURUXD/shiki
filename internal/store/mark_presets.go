@@ -178,20 +178,23 @@ func writeLegacyPresetMark(ctx context.Context, tx *sql.Tx, uid model.UserID, k 
 // presetMarkTimes reads the join times of the mark presets, of the given
 // manga or, for nil, all of them.
 func presetMarkTimes(ctx context.Context, q querier, uid model.UserID, manga []model.MangaID) (map[model.MangaID]map[string]int64, error) {
-	query := `SELECT x.manga_id, c.preset_key, x.added_at FROM (
-			SELECT category_id, manga_id, added_at FROM category_manga WHERE user_id = ?1
-			UNION ALL SELECT category_id, manga_id, added_at FROM category_external_manga WHERE user_id = ?1) x
-		JOIN category c ON c.user_id = ?1 AND c.id = x.category_id
-		WHERE c.preset_key IN ('favorite', 'later')`
 	args := []any{uid}
+	filter := ""
 	if manga != nil {
 		list, err := json.Marshal(manga)
 		if err != nil {
 			return nil, err
 		}
-		query += ` AND x.manga_id IN (SELECT value FROM json_each(?2))`
+		filter = ` AND x.manga_id IN (SELECT value FROM json_each(?2))`
 		args = append(args, string(list))
 	}
+	// Start from the two presets, so only their members are read.
+	part := func(table string) string {
+		return `SELECT x.manga_id, c.preset_key, x.added_at FROM category c
+			JOIN ` + table + ` x ON x.user_id = c.user_id AND x.category_id = c.id
+			WHERE c.user_id = ?1 AND c.preset_key IN ('favorite', 'later')` + filter
+	}
+	query := part("category_manga") + " UNION ALL " + part("category_external_manga")
 	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -312,23 +315,24 @@ func workMemberLists(ctx context.Context, q querier, uid model.UserID, manga []m
 	return out, rows.Err()
 }
 
-// importMarkPreset maps a backup category under a mark preset's default
-// name to that preset, creating it when the account has none. A category
-// of the user's own under that name keeps it.
-func importMarkPreset(ctx context.Context, tx *sql.Tx, uid model.UserID, name string) (model.CategoryID, bool, error) {
-	for _, f := range presetMarkFeatures {
-		if name != presetMarkNames[f] {
-			continue
-		}
-		var own bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM category WHERE user_id = ? AND name = ? AND preset_key <> ?)`,
-			uid, name, f).Scan(&own); err != nil || own {
-			return 0, false, err
-		}
-		id, err := ensureMarkPreset(ctx, tx, uid, f)
-		return id, err == nil, err
+// presetCategoryKey is the category meta a Shiki backup carries to name a
+// favorite or later preset, since a category's name is the user's to
+// change. It is never stored: preset_key holds it.
+const presetCategoryKey = "shiki.preset"
+
+// importPresetCategory finds the preset a backup category stands for: a
+// favorite or later preset by its backup key, created when missing, or the
+// discarded preset by the client's marker when the account has one. It
+// returns 0 for an ordinary category.
+func importPresetCategory(ctx context.Context, tx *sql.Tx, uid model.UserID, meta map[string]string) (model.CategoryID, error) {
+	if f := meta[presetCategoryKey]; isPresetMark(f) {
+		return ensureMarkPreset(ctx, tx, uid, f)
 	}
-	return 0, false, nil
+	if _, ok := meta[shelfCategoryKey]; ok {
+		id, _, err := markPreset(ctx, tx, uid, "discarded")
+		return id, err
+	}
+	return 0, nil
 }
 
 // keepWorkPresetMarks keeps a work's favorite and later marks on its

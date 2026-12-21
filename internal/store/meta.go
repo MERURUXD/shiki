@@ -19,6 +19,8 @@ func validMetaKey(k model.MetaKey) error {
 		return fmt.Errorf("%w: reserved work mark key", model.ErrInvalid)
 	case k.Key == "":
 		return fmt.Errorf("%w: empty meta key", model.ErrInvalid)
+	case k.Scope == model.MetaCategory && k.Key == presetCategoryKey:
+		return fmt.Errorf("%w: reserved preset key", model.ErrInvalid)
 	case (k.Scope == model.MetaGlobal) != (k.TargetID == 0):
 		return fmt.Errorf("%w: global meta has no target and scoped meta needs one", model.ErrInvalid)
 	}

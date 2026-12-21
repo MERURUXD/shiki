@@ -313,9 +313,10 @@ func TestPluginTakeoverKeepsSurvivingWorkMarks(t *testing.T) {
 	}
 }
 
-// A backup's shelf under the default name joins a renamed preset instead of
-// becoming a second shelf.
-func TestImportCategoriesMapsDefaultNameToRenamedPreset(t *testing.T) {
+// A backup names its mark presets by key, not by their changeable name:
+// a renamed preset receives its shelf with the shelf's meta, and an ordinary
+// category under the default name stays ordinary.
+func TestImportCategoriesMatchesPresetsByKey(t *testing.T) {
 	f := newFixture(t)
 	ctx := t.Context()
 	if _, err := f.db.SetWorkMarks(ctx, f.alice, []WorkMarkEdit{{MangaID: f.manga, Feature: "favorite", Value: "5"}}); err != nil {
@@ -329,12 +330,29 @@ func TestImportCategoriesMapsDefaultNameToRenamedPreset(t *testing.T) {
 	if _, err := f.db.UpdateCategory(ctx, f.alice, id, CategoryPatch{Name: &name}); err != nil {
 		t.Fatal(err)
 	}
-	ids, err := f.db.ImportCategories(ctx, f.alice, []ImportCategory{{Name: "特别关心"}}, 1<<20, nil)
-	if err != nil || ids["特别关心"] != id {
-		t.Fatalf("imported ids = %v, %v; want the preset %d", ids, err, id)
+	export, err := f.db.ExportUser(ctx, f.alice)
+	if err != nil || len(export.Categories) != 1 || export.Categories[0].Meta[presetCategoryKey] != "favorite" {
+		t.Fatalf("exported categories = %+v, %v", export.Categories, err)
 	}
-	if cats := mustCategories(t, f.db, f.alice); len(cats) != 1 {
+	ids, err := f.db.ImportCategories(ctx, f.alice, []ImportCategory{
+		{Name: "旧名", Meta: map[string]string{presetCategoryKey: "favorite", "sukimi.color": "red"}},
+		{Name: "特别关心"},
+	}, 1<<20, nil)
+	if err != nil || ids["旧名"] != id || ids["特别关心"] == id {
+		t.Fatalf("imported ids = %v, %v; want only the keyed shelf in preset %d", ids, err, id)
+	}
+	cats := mustCategories(t, f.db, f.alice)
+	if len(cats) != 2 || cats[0].Name != "必看" || cats[1].Name != "特别关心" || cats[1].Preset != "" {
 		t.Fatalf("categories after import = %+v", cats)
+	}
+	target := int64(id)
+	meta, err := f.db.ListMeta(ctx, f.alice, MetaFilter{Scope: model.MetaCategory, Target: &target})
+	if err != nil || !maps.Equal(meta, map[model.MetaKey]string{{Scope: model.MetaCategory, TargetID: target, Key: "sukimi.color"}: "red"}) {
+		t.Fatalf("preset meta after import = %v, %v", meta, err)
+	}
+	reserved := model.MetaKey{Scope: model.MetaCategory, TargetID: target, Key: presetCategoryKey}
+	if err := f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{reserved: "later"}); !errors.Is(err, model.ErrInvalid) {
+		t.Fatalf("writing the reserved key = %v", err)
 	}
 }
 
