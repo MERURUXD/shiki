@@ -10,6 +10,11 @@ name: OpenCodeReview OCR
 #   added with GITHUB_TOKEN does not start another workflow run. Adding the
 #   label by hand starts a review; removing it stops later pushes from being
 #   reviewed. Pushes are reviewed incrementally.
+# - manual run: Actions -> OpenCodeReview OCR -> Run workflow, from the default
+#   branch, with a pull request number. It reviews that open pull request
+#   whoever opened it, with the same settings and rules as the automatic
+#   review, and needs no label. "full review" ignores the last checkpoint and
+#   reviews the whole pull request again.
 #
 # Model settings (Settings -> Secrets and variables -> Actions):
 #   secret    OCR_LLM_URL            API base URL of the model provider
@@ -26,6 +31,17 @@ name: OpenCodeReview OCR
 on:
   pull_request:
     types: [opened, reopened, synchronize, labeled]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Number of the pull request to review
+        required: true
+        type: string
+      full_review:
+        description: Review the whole pull request instead of only the commits since the last review
+        required: false
+        type: boolean
+        default: false
 
 # Each job asks for what it needs.
 permissions: {}
@@ -55,8 +71,10 @@ jobs:
     # Same-repository pull requests only: a fork never gets the API key.
     # A `labeled` event counts only for the review label, so labelling a
     # pull request for anything else does not start another review.
+    # A manual run is checked by the "Resolve the pull request" step.
     if: >-
-      github.event.pull_request.head.repo.full_name == github.repository
+      github.event_name == 'workflow_dispatch'
+      || github.event.pull_request.head.repo.full_name == github.repository
       && (github.event.action != 'labeled' || github.event.label.name == 'stitch-generated')
       && (
         contains(github.event.pull_request.labels.*.name, 'stitch-generated')
@@ -70,13 +88,15 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-    # A newer push to the same pull request cancels the review still running.
-    # Adding some other label lands in a group of its own, so it cannot cancel
-    # a running review.
+    # A newer push to the same pull request cancels the review still running,
+    # and so does a manual run for it. Adding some other label lands in a group
+    # of its own, so it cannot cancel a running review.
     concurrency:
       group: >-
         ${{
-          (github.event.action != 'labeled' || github.event.label.name == 'stitch-generated')
+          github.event_name == 'workflow_dispatch'
+          && format('ocr-review-{0}', inputs.pr_number)
+          || (github.event.action != 'labeled' || github.event.label.name == 'stitch-generated')
           && format('ocr-review-{0}', github.event.pull_request.number)
           || format('ocr-review-noop-{0}', github.run_id)
         }}
@@ -84,6 +104,54 @@ jobs:
     env:
       HAS_MODEL: ${{ secrets.OCR_LLM_URL != '' && secrets.OCR_LLM_AUTH_TOKEN != '' && vars.OCR_LLM_MODEL != '' }}
     steps:
+      # A manual run carries no pull request in its event, so look it up and
+      # stop before any review work unless it is an open pull request whose
+      # head branch lives in this repository. The run must start from the
+      # default branch, because the workflow and .opencodereview/rule.json it
+      # reviews with come from the branch it starts on.
+      - name: Resolve the pull request
+        id: pr
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/${DEFAULT_BRANCH}" ]; then
+            echo "::error::Run this workflow from ${DEFAULT_BRANCH}, not ${GITHUB_REF}."
+            exit 1
+          fi
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::pr_number must be a pull request number, got '${PR_NUMBER}'."
+            exit 1
+          fi
+          if ! pr="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"; then
+            echo "::error::Could not read pull request #${PR_NUMBER} in ${GITHUB_REPOSITORY}; check the number."
+            exit 1
+          fi
+          state="$(jq -r '.state' <<<"$pr")"
+          head_repo="$(jq -r '.head.repo.full_name // ""' <<<"$pr")"
+          if [ "$state" != open ]; then
+            echo "::error::Pull request #${PR_NUMBER} is ${state}; only open pull requests are reviewed."
+            exit 1
+          fi
+          if [ "$head_repo" != "$GITHUB_REPOSITORY" ]; then
+            echo "::error::Pull request #${PR_NUMBER} comes from another repository; only same-repository pull requests are reviewed."
+            exit 1
+          fi
+          {
+            echo "number=${PR_NUMBER}"
+            echo "base_ref=$(jq -r '.base.ref' <<<"$pr")"
+            echo "head_sha=$(jq -r '.head.sha' <<<"$pr")"
+            # The title is free text, so write it with a delimiter that cannot
+            # appear in it.
+            delimiter="title_$(openssl rand -hex 16)"
+            echo "title<<${delimiter}"
+            jq -r '.title' <<<"$pr"
+            echo "${delimiter}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Reviewing pull request #${PR_NUMBER} at $(jq -r '.head.sha' <<<"$pr")."
+
       - name: Check model settings
         if: env.HAS_MODEL != 'true'
         run: echo "::warning::Skipping review because OCR_LLM_URL, OCR_LLM_AUTH_TOKEN or OCR_LLM_MODEL is not set."
@@ -104,7 +172,11 @@ jobs:
           # OpenAI-compatible APIs reject, so send none unless one is configured.
           llm_extra_body: ${{ vars.OCR_LLM_EXTRA_BODY || '{}' }}
           language: Chinese
-          background: ${{ github.event.pull_request.title }}
+          # Empty on pull_request events, where the action reads the event.
+          pr_number: ${{ steps.pr.outputs.number }}
+          base_ref: ${{ steps.pr.outputs.base_ref }}
+          head_sha: ${{ steps.pr.outputs.head_sha }}
+          background: ${{ github.event.pull_request.title || steps.pr.outputs.title }}
           effort: high
           max_tokens_budget: '10000000'
           sticky_summary: 'true'
@@ -114,6 +186,7 @@ jobs:
           # Any doubt (base moved, settings or rules changed) falls back to the
           # full range.
           checkpoint_range: 'true'
+          full_review: ${{ inputs.full_review && 'true' || 'false' }}
           # Low-severity findings go to the summary instead of inline threads.
           route_severity_below: low
           upload_artifacts: 'true'
