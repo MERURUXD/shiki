@@ -89,6 +89,8 @@ type Error struct {
 	Message string
 	// KeyChange is set with api.CodeKeyChanged.
 	KeyChange *api.KeyChange
+	// RetryAfter is the parsed Retry-After header when present and valid.
+	RetryAfter time.Duration
 }
 
 func (e *Error) Error() string { return fmt.Sprintf("shiki: %d %s: %s", e.Status, e.Code, e.Message) }
@@ -278,10 +280,80 @@ func (c *Client) do(ctx context.Context, method, path, token string, in body) (*
 		if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest {
 			ae.Code, ae.Message = api.CodeInternal, redirectErrorMessage(resp)
 		} else {
-			ae.Code, ae.Message = api.CodeInternal, strings.TrimSpace(string(data))
+			ae.Code, ae.Message = fallbackErrorCode(resp.StatusCode), strings.TrimSpace(string(data))
 		}
 	}
-	return nil, &Error{Status: resp.StatusCode, Code: ae.Code, Message: ae.Message, KeyChange: ae.KeyChange}
+	return nil, &Error{
+		Status:     resp.StatusCode,
+		Code:       ae.Code,
+		Message:    ae.Message,
+		KeyChange:  ae.KeyChange,
+		RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), c.clock),
+	}
+}
+
+// maxRetryAfter bounds parsed Retry-After values so malformed or huge headers
+// cannot overflow time.Duration.
+const maxRetryAfter = 365 * 24 * time.Hour
+
+func fallbackErrorCode(status int) string {
+	switch status {
+	case http.StatusBadRequest:
+		return api.CodeInvalid
+	case http.StatusUnauthorized:
+		return api.CodeUnauthorized
+	case http.StatusForbidden:
+		return api.CodeForbidden
+	case http.StatusNotFound:
+		return api.CodeNotFound
+	case http.StatusConflict:
+		return api.CodeConflict
+	case http.StatusRequestEntityTooLarge:
+		return api.CodeTooLarge
+	case http.StatusTooManyRequests:
+		return api.CodeTooManyRequests
+	case http.StatusBadGateway, http.StatusGatewayTimeout:
+		return api.CodeUpstream
+	case http.StatusServiceUnavailable:
+		return api.CodeUnavailable
+	default:
+		return api.CodeInternal
+	}
+}
+
+func parseRetryAfter(raw string, now func() time.Time) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if isASCIIDigits(raw) {
+		secs, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil || secs > uint64(maxRetryAfter/time.Second) {
+			return maxRetryAfter
+		}
+		return time.Duration(secs) * time.Second
+	}
+	t, err := http.ParseTime(raw)
+	if err != nil {
+		return 0
+	}
+	d := t.Sub(now())
+	if d <= 0 {
+		return 0
+	}
+	return min(d, maxRetryAfter)
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func redirectErrorMessage(resp *http.Response) string {
