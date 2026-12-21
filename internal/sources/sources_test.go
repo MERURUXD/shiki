@@ -567,6 +567,67 @@ func TestSettingsPatchAfterSourceRename(t *testing.T) {
 	}
 }
 
+func TestInstallUpgradePrunesOrphanedSettings(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.m.InstallFile(e.ctx, plugintest.Fiction(t, map[string]string{"mihonIDs": "42", "version": "1.0.0"})); err != nil {
+		t.Fatal(err)
+	}
+	src := e.sourceID(t, "fiction")
+	if err := e.m.SetSettings(e.ctx, src, map[string]*string{
+		"mirror": ptr("b"),
+		"token":  ptr("synthetic-secret-v1"),
+		"langs":  ptr(`["en"]`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// v2 removes mirror and secret token, keeping only langs.
+	if _, err := e.m.InstallFile(e.ctx, plugintest.Fiction(t, map[string]string{
+		"mihonIDs": "42", "version": "1.1.0", "prefs": "langs",
+	})); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := e.db.SourceSettings(e.ctx, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != 1 || stored["langs"] != `["en"]` {
+		t.Fatalf("stored settings after v1->v2 = %v, want only langs", stored)
+	}
+
+	// v3 re-declares mirror and token; old values must not resurrect.
+	if _, err := e.m.InstallFile(e.ctx, plugintest.Fiction(t, map[string]string{
+		"mihonIDs": "42", "version": "1.2.0",
+	})); err != nil {
+		t.Fatal(err)
+	}
+	got, err := e.m.Settings(e.ctx, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 || got[0].Set || got[0].Value != "a" || got[1].Set || !got[2].Set || got[2].Value != `["en"]` {
+		t.Fatalf("settings after v2->v3 = %+v, want mirror/token unset and langs kept", got)
+	}
+
+	// Rename source while dropping all preferences: migrated settings must be cleared.
+	if err := e.m.SetSettings(e.ctx, src, map[string]*string{"token": ptr("synthetic-secret-v3")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.m.InstallFile(e.ctx, plugintest.Fiction(t, map[string]string{
+		"mihonIDs": "42", "version": "1.3.0", "sourceKey": "renamed", "prefs": "none",
+	})); err != nil {
+		t.Fatal(err)
+	}
+	renamed := e.sourceID(t, "renamed")
+	stored, err = e.db.SourceSettings(e.ctx, renamed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != 0 {
+		t.Fatalf("stored settings after rename with no preferences = %v, want empty", stored)
+	}
+}
+
 func ptr[T any](v T) *T { return &v }
 
 func sha(b []byte) string {
