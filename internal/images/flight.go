@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // ErrStopped is returned for a call that could not start because the
@@ -18,9 +19,10 @@ var ErrStopped = errors.New("images: shutting down")
 // may give up through its context while the call goes on for the others.
 //
 // A caller that keeps the call (the reader, whose page fills the cache for
-// its next visit) lets it run to the end after leaving. A call that only
-// callers who do not keep it ever waited for (downloads, which a pause
-// cancels) is cancelled once the last of them leaves.
+// its next visit) lets it run to the end after leaving, up to MaxDetached
+// concurrent detached calls and DetachedTimeout per detached period. A call
+// that only callers who do not keep it ever waited for (downloads, which a
+// pause cancels) is cancelled once the last of them leaves.
 type Flight[T any] struct {
 	// Go starts a call; it reports false when calls may no longer start.
 	// The default is a plain go statement. Set it before the first Do.
@@ -29,18 +31,30 @@ type Flight[T any] struct {
 	// with their owner. The default is context.Background. Set it before
 	// the first Do.
 	Context context.Context
+	// MaxDetached bounds how many kept calls may keep running after their
+	// last caller leaves. Zero means unlimited. Set it before the first Do.
+	MaxDetached int
+	// DetachedTimeout, when positive, bounds how long a kept call may keep
+	// running after its last caller leaves before it is cancelled. Set it
+	// before the first Do.
+	DetachedTimeout time.Duration
 
-	mu    sync.Mutex
-	calls map[string]*flightCall[T]
+	mu       sync.Mutex
+	calls    map[string]*flightCall[T]
+	detached int
 }
 
 type flightCall[T any] struct {
-	done    chan struct{}
-	cancel  context.CancelFunc
-	waiting int         // callers still waiting
-	kept    atomic.Bool // some caller asked for the call to finish regardless
-	v       T
-	err     error
+	done        chan struct{}
+	cancel      context.CancelFunc
+	waiting     int         // callers still waiting
+	kept        atomic.Bool // some caller asked for the call to finish regardless
+	detached    bool        // currently occupying a detached slot (waiting == 0)
+	detachGen   uint64      // generation counter to ignore stale timeout callbacks
+	detachTimer *time.Timer // grace timeout while detached
+	finished    bool        // set once the background call finishes
+	v           T
+	err         error
 }
 
 type keptKey struct{}
@@ -75,6 +89,8 @@ func (g *Flight[T]) Do(ctx context.Context, key string, keep bool, fn func(conte
 			c.v, c.err = fn(callCtx)
 			cancel()
 			g.mu.Lock()
+			c.finished = true
+			g.releaseDetachedLocked(c)
 			g.forget(key, c)
 			g.mu.Unlock()
 			close(c.done)
@@ -88,6 +104,9 @@ func (g *Flight[T]) Do(ctx context.Context, key string, keep bool, fn func(conte
 		}
 		g.calls[key] = c
 	} else {
+		if c.detached {
+			g.releaseDetachedLocked(c)
+		}
 		c.join(keep)
 	}
 	g.mu.Unlock()
@@ -97,9 +116,28 @@ func (g *Flight[T]) Do(ctx context.Context, key string, keep bool, fn func(conte
 	case <-ctx.Done():
 		g.mu.Lock()
 		c.waiting--
-		if c.waiting == 0 && !c.kept.Load() {
-			c.cancel()
-			g.forget(key, c) // later callers start afresh, not on a dying call
+		if !c.finished && c.waiting == 0 {
+			if !c.kept.Load() || (g.MaxDetached > 0 && g.detached >= g.MaxDetached) {
+				c.cancel()
+				g.forget(key, c) // later callers start afresh, not on a dying call
+			} else {
+				c.detached = true
+				c.detachGen++
+				gen := c.detachGen
+				g.detached++
+				if g.DetachedTimeout > 0 {
+					c.detachTimer = time.AfterFunc(g.DetachedTimeout, func() {
+						g.mu.Lock()
+						defer g.mu.Unlock()
+						if !c.detached || c.detachGen != gen || c.finished {
+							return
+						}
+						g.releaseDetachedLocked(c)
+						c.cancel()
+						g.forget(key, c)
+					})
+				}
+			}
 		}
 		g.mu.Unlock()
 		return zero, ctx.Err()
@@ -111,6 +149,20 @@ func (c *flightCall[T]) join(keep bool) {
 	c.waiting++
 	if keep {
 		c.kept.Store(true)
+	}
+}
+
+// releaseDetachedLocked returns a detached call's slot and stops its grace
+// timer; g.mu must be held.
+func (g *Flight[T]) releaseDetachedLocked(c *flightCall[T]) {
+	if !c.detached {
+		return
+	}
+	c.detached = false
+	g.detached--
+	if c.detachTimer != nil {
+		c.detachTimer.Stop()
+		c.detachTimer = nil
 	}
 }
 

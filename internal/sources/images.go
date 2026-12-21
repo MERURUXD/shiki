@@ -34,6 +34,12 @@ const (
 	maxPageLists = 1000
 	// fetchTimeout bounds one shared fetch, whoever asked for it.
 	fetchTimeout = 2 * time.Minute
+	// detachedFetches bounds how many abandoned kept fetches may keep
+	// running in the background to populate the cache, matching prefetchSlots.
+	detachedFetches = 4
+	// detachedTimeout bounds how long an abandoned kept fetch may run
+	// after its last caller leaves.
+	detachedTimeout = 5 * time.Second
 	// prefetchAhead is how many following pages a page request warms.
 	prefetchAhead = 3
 )
@@ -287,7 +293,7 @@ func (m *Manager) sourcePage(ctx context.Context, id model.ChapterID, index int)
 		// and ended since the lookup above; the page is then read from the
 		// cache rather than fetched again. Only once, so a cache entry
 		// that cannot be read does not keep the page from the site.
-		f, err := m.fetches.Do(ctx, key, true, func(ctx context.Context) (fetched, error) {
+		f, err := m.fetches.Do(ctx, key, m.cache != nil, func(ctx context.Context) (fetched, error) {
 			if recheck && m.cache != nil && m.cache.Has(key) {
 				return fetched{cached: true}, nil
 			}
@@ -505,7 +511,7 @@ func (m *Manager) Cover(ctx context.Context, id model.MangaID) (*images.Image, e
 	if im := m.cached(key); im != nil {
 		return im, nil
 	}
-	f, err := m.fetches.Do(ctx, key, true, func(ctx context.Context) (fetched, error) {
+	f, err := m.fetches.Do(ctx, key, m.cache != nil, func(ctx context.Context) (fetched, error) {
 		ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 		defer cancel()
 		var header map[string]string

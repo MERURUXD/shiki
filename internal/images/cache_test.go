@@ -502,5 +502,209 @@ func TestFlightStopped(t *testing.T) {
 	}
 }
 
+func TestFlightMaxDetached(t *testing.T) {
+	g := Flight[int]{MaxDetached: 2}
+	release := make(chan struct{})
+	canceled := make(chan string, 4)
+	started := make(chan string, 4)
+
+	startAndCancel := func(key string) {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, err := g.Do(ctx, key, true, func(callCtx context.Context) (int, error) {
+				started <- key
+				select {
+				case <-callCtx.Done():
+					canceled <- key
+					return 0, callCtx.Err()
+				case <-release:
+					return 1, nil
+				}
+			})
+			done <- err
+		}()
+		<-started
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("%s: caller err = %v, want context.Canceled", key, err)
+		}
+	}
+
+	// First two calls occupy the two detached slots and keep running.
+	startAndCancel("k1")
+	startAndCancel("k2")
+	select {
+	case k := <-canceled:
+		t.Fatalf("detached call %s was cancelled while within MaxDetached", k)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	// Third call exceeds MaxDetached and must cancel immediately.
+	startAndCancel("k3")
+	select {
+	case k := <-canceled:
+		if k != "k3" {
+			t.Fatalf("cancelled %s, want k3", k)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("excess kept call k3 was not cancelled")
+	}
+
+	// k3 was forgotten immediately, so a new caller runs a fresh call.
+	v, err := g.Do(context.Background(), "k3", true, func(context.Context) (int, error) { return 42, nil })
+	if err != nil || v != 42 {
+		t.Fatalf("fresh k3 = %d, %v, want 42, nil", v, err)
+	}
+
+	close(release)
+	for deadline := time.Now().Add(time.Second); ; time.Sleep(time.Millisecond) {
+		g.mu.Lock()
+		d := g.detached
+		g.mu.Unlock()
+		if d == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("detached slots leaked: %d", d)
+		}
+	}
+}
+
+func TestFlightReentryReleasesDetachedSlotAndTimer(t *testing.T) {
+	g := Flight[int]{MaxDetached: 1, DetachedTimeout: 60 * time.Millisecond}
+	release1 := make(chan struct{})
+	started1 := make(chan struct{})
+	var canceled1 atomic.Bool
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan error, 1)
+	go func() {
+		_, err := g.Do(ctx1, "k1", true, func(callCtx context.Context) (int, error) {
+			close(started1)
+			select {
+			case <-callCtx.Done():
+				canceled1.Store(true)
+				return 0, callCtx.Err()
+			case <-release1:
+				return 99, nil
+			}
+		})
+		done1 <- err
+	}()
+	<-started1
+	cancel1()
+	if err := <-done1; !errors.Is(err, context.Canceled) {
+		t.Fatalf("first caller err = %v", err)
+	}
+
+	// Re-enter k1 while detached: releases its detached slot and stops its timer.
+	reentryRes := make(chan int, 1)
+	reentryErr := make(chan error, 1)
+	go func() {
+		v, err := g.Do(context.Background(), "k1", false, func(context.Context) (int, error) {
+			return 0, errors.New("should reuse existing call")
+		})
+		reentryRes <- v
+		reentryErr <- err
+	}()
+	for deadline := time.Now().Add(time.Second); ; time.Sleep(time.Millisecond) {
+		g.mu.Lock()
+		c := g.calls["k1"]
+		ok := c != nil && c.waiting == 1 && !c.detached && g.detached == 0
+		g.mu.Unlock()
+		if ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("re-entry did not release detached slot")
+		}
+	}
+
+	// Because k1 freed the slot, k2 can now detach without being cancelled.
+	release2 := make(chan struct{})
+	started2 := make(chan struct{})
+	canceled2 := make(chan struct{}, 1)
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan error, 1)
+	go func() {
+		_, err := g.Do(ctx2, "k2", true, func(callCtx context.Context) (int, error) {
+			close(started2)
+			select {
+			case <-callCtx.Done():
+				canceled2 <- struct{}{}
+				return 0, callCtx.Err()
+			case <-release2:
+				return 2, nil
+			}
+		})
+		done2 <- err
+	}()
+	<-started2
+	cancel2()
+	<-done2
+
+	// Wait past k1's original DetachedTimeout; k1 must still be alive because it has a waiter.
+	time.Sleep(100 * time.Millisecond)
+	if canceled1.Load() {
+		t.Fatal("k1 was cancelled by stale detach timer after re-entry")
+	}
+
+	// Meanwhile k2's DetachedTimeout should have expired and cancelled k2.
+	select {
+	case <-canceled2:
+	case <-time.After(time.Second):
+		t.Fatal("k2 was not cancelled after DetachedTimeout")
+	}
+
+	close(release1)
+	if err := <-reentryErr; err != nil {
+		t.Fatalf("reentry err = %v", err)
+	}
+	if v := <-reentryRes; v != 99 {
+		t.Fatalf("reentry got %d, want 99", v)
+	}
+	close(release2)
+}
+
+func TestFlightDetachedTimeout(t *testing.T) {
+	g := Flight[int]{MaxDetached: 2, DetachedTimeout: 40 * time.Millisecond}
+	started := make(chan struct{})
+	ended := make(chan error, 1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := g.Do(ctx, "k", true, func(callCtx context.Context) (int, error) {
+			close(started)
+			<-callCtx.Done()
+			ended <- callCtx.Err()
+			return 0, callCtx.Err()
+		})
+		done <- err
+	}()
+	<-started
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("caller err = %v", err)
+	}
+
+	select {
+	case err := <-ended:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("call ended with %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("detached call did not cancel after DetachedTimeout")
+	}
+
+	g.mu.Lock()
+	detached, calls := g.detached, len(g.calls)
+	g.mu.Unlock()
+	if detached != 0 || calls != 0 {
+		t.Fatalf("after timeout: detached=%d calls=%d, want 0, 0", detached, calls)
+	}
+}
+
 // TestCapLoweredDuringEvictionIsMet: an eviction already under way may aim
 // at the old cap, so a lower one set meanwhile gets another pass.
