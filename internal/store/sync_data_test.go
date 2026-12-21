@@ -75,6 +75,7 @@ func TestSyncDataPersonalProjection(t *testing.T) {
 func TestSyncDataAuthoritativeEdits(t *testing.T) {
 	ctx := t.Context()
 	f := newFixture(t)
+	clearSyncPresets(t, f)
 	cat, err := f.db.CreateCategory(ctx, f.alice, "Fiction")
 	if err != nil {
 		t.Fatal(err)

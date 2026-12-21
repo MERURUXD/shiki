@@ -143,13 +143,20 @@ func (db *DB) ImportCategories(ctx context.Context, uid model.UserID, cats []Imp
 			// Legacy data may exceed the budget. Allow zero-growth imports.
 			remaining = int(max(0, int64(residueLimit)-stored))
 		}
+		// When a backup identifies discarded explicitly, a legacy marker
+		// on another category belongs to that ordinary category.
+		keyedDiscard := slices.ContainsFunc(cats, func(c ImportCategory) bool {
+			return c.Name != "" && c.Meta[presetCategoryKey] == "discarded"
+		})
 		for _, c := range cats {
 			if c.Name == "" {
 				continue
 			}
 			// A backup's preset shelf lands in the account's preset, whatever
 			// either is called, keeping its meta and residue.
-			preset, err := importPresetCategory(ctx, tx, uid, c.Meta)
+			_, marked := c.Meta[shelfCategoryKey]
+			legacyDiscard := marked && !keyedDiscard
+			preset, err := importPresetCategory(ctx, tx, uid, c.Meta[presetCategoryKey], legacyDiscard)
 			if err != nil {
 				return err
 			}
@@ -205,7 +212,7 @@ func (db *DB) ImportCategories(ctx context.Context, uid model.UserID, cats []Imp
 			if err := setMetaTx(ctx, tx, uid, model.MetaCategory, int64(id), meta); err != nil {
 				return err
 			}
-			if _, ok := c.Meta[shelfCategoryKey]; ok && preset == 0 {
+			if legacyDiscard && preset == 0 {
 				if err := promoteShelfCategory(ctx, tx, uid, id); err != nil {
 					return err
 				}

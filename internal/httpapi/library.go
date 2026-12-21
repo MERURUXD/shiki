@@ -30,6 +30,7 @@ func (s *server) libraryRoutes(user route) {
 
 	user("GET /api/v1/categories", s.categories)
 	user("POST /api/v1/categories", s.createCategory)
+	user("POST /api/v1/categories/presets/restore", s.restorePresets)
 	user("PUT /api/v1/categories/order", s.reorderCategories)
 	user("PATCH /api/v1/categories/{id}", s.updateCategory)
 	user("DELETE /api/v1/categories/{id}", s.deleteCategory)
@@ -291,13 +292,23 @@ func (s *server) categories(w http.ResponseWriter, r *http.Request) error {
 	return writeJSON(w, http.StatusOK, toAPICategories(cats))
 }
 
+func (s *server) restorePresets(w http.ResponseWriter, r *http.Request) error {
+	uid := currentUser(r).ID
+	cats, err := s.DB.RestorePresets(r.Context(), uid)
+	if err != nil {
+		return err
+	}
+	s.changed(uid, nil, api.EventLibrary)
+	return writeJSON(w, http.StatusOK, toAPICategories(cats))
+}
+
 func (s *server) createCategory(w http.ResponseWriter, r *http.Request) error {
 	var req api.CategoryRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
 	}
 	uid := currentUser(r).ID
-	c, err := s.DB.CreateCategory(r.Context(), uid, req.Name)
+	c, err := s.DB.CreateCategoryWithIcon(r.Context(), uid, req.Name, req.Icon)
 	if err != nil {
 		return err
 	}
@@ -314,7 +325,7 @@ func (s *server) updateCategory(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
 	}
-	p := store.CategoryPatch{Name: req.Name, Flags: req.Flags,
+	p := store.CategoryPatch{Name: req.Name, Icon: req.Icon, Flags: req.Flags,
 		InUpdate: (*model.Inclusion)(req.IncludeInUpdate), InDownload: (*model.Inclusion)(req.IncludeInDownload),
 		ShowInBar: req.ShowInBar, AllowOutsideLibrary: req.AllowOutsideLibrary,
 		ShelfPolicy: req.ShelfPolicy, Revision: req.Revision}

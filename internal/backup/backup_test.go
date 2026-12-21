@@ -180,14 +180,26 @@ func TestImportContinuesAfterSourceResolutionFails(t *testing.T) {
 	}
 }
 
+func defaultCategories() []mihon.Category {
+	return []mihon.Category{
+		{Name: "特别关心", Order: 0, Meta: map[string]string{"shiki.preset": "favorite"}},
+		{Name: "稍后再看", Order: 1, Meta: map[string]string{"shiki.preset": "later"}},
+		{Name: "弃置", Order: 2, Meta: map[string]string{"shiki.preset": "discarded", "sukimi.shelf": "1"}},
+	}
+}
+
 // expected is what a lossless round trip must give back: the input with
 // categories renumbered the way Shiki stores them (0, 1, ... in order) and
 // history reduced to one entry per listed chapter.
 func expected() *mihon.Backup {
 	b := fictionalBackup()
-	b.Categories[0], b.Categories[1] = b.Categories[1], b.Categories[0]
-	b.Categories[0].Order, b.Categories[1].Order = 0, 1
-	b.Manga[0].Categories = []int64{0, 1}
+	// The legacy marker maps Reading onto the account's discarded shelf.
+	cats := defaultCategories()
+	cats[2].Meta["sukimi.shelf"] = "1"
+	cats[2].Unknown = b.Categories[1].Unknown
+	b.Categories[0].Order = 3
+	b.Categories = append(cats, b.Categories[0])
+	b.Manga[0].Categories = []int64{2, 3}
 	b.Manga[0].History = b.Manga[0].History[:2]
 	// The backup's only Suwayomi account becomes the user's own.
 	b.Manga[0].Chapters[0].Meta = map[string]string{"sukimi.pageBookmarks.1": "3", "sukimi.pageBookmarks": "3"}
@@ -349,7 +361,7 @@ func TestUsersImportIndependently(t *testing.T) {
 	e.mustImport(t, e.bob, other)
 
 	bob := e.mustExport(t, e.bob)
-	if len(bob.Manga) != 1 || len(bob.Categories) != 0 || bob.Meta != nil || bob.Unknown != nil {
+	if len(bob.Manga) != 1 || !reflect.DeepEqual(bob.Categories, defaultCategories()) || bob.Meta != nil || bob.Unknown != nil {
 		t.Fatalf("bob sees alice's data: %+v", bob)
 	}
 	m := byKey(bob)[[2]any{int64(copyID), "/comic/fiction"}]
@@ -508,4 +520,38 @@ func TestImportKeepsOnlyLegacyMarksOfItsManga(t *testing.T) {
 	if !reflect.DeepEqual(keys, want) {
 		t.Fatalf("imported global meta = %v, want %v", keys, want)
 	}
+}
+
+func TestMarkedOrdinaryShelfSurvivesPresetRestoreAndBackup(t *testing.T) {
+	e := newEnv(t)
+	cats, err := e.db.Categories(e.ctx, e.alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cat := range cats {
+		if cat.Preset == "discarded" {
+			if err := e.db.DeleteCategory(e.ctx, e.alice, cat.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	e.mustImport(t, e.alice, &mihon.Backup{
+		Categories: []mihon.Category{{Name: "Paused", Order: 1, Meta: map[string]string{"sukimi.shelf": "1"}}},
+		Manga:      []mihon.Manga{{Source: copyID, URL: "/fiction", Title: "Fiction", Favorite: true, Categories: []int64{1}}},
+	})
+	if _, err := e.db.RestorePresets(e.ctx, e.alice); err != nil {
+		t.Fatal(err)
+	}
+	file := throughMihonWire(t, e.mustExport(t, e.alice))
+	e.mustImport(t, e.bob, file)
+	out := e.mustExport(t, e.bob)
+	if len(out.Categories) != 4 || len(out.Manga) != 1 || len(out.Manga[0].Categories) != 1 {
+		t.Fatalf("restored backup = %+v", out)
+	}
+	for _, cat := range out.Categories {
+		if cat.Order == out.Manga[0].Categories[0] && cat.Name == "Paused" && cat.Meta["sukimi.shelf"] == "1" && cat.Meta["shiki.preset"] == "" {
+			return
+		}
+	}
+	t.Fatalf("ordinary shelf membership lost: %+v", out)
 }

@@ -126,8 +126,8 @@ func TestWorkBackupsRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The favorite preset exports as a third category.
-	if len(portable.Manga) != 2 || len(portable.Categories) != 3 {
+	// Only the favorite preset and the two ordinary categories have members.
+	if len(portable.Manga) != 2 || len(portable.Categories) != 5 {
 		t.Fatalf("Mihon export = %+v", portable)
 	}
 	for key := range portable.Meta {
@@ -135,8 +135,15 @@ func TestWorkBackupsRoundTrip(t *testing.T) {
 			t.Fatalf("Mihon export leaked non-portable metadata key %q", key)
 		}
 	}
+	var memberships []int64
+	for _, cat := range portable.Categories {
+		switch cat.Name {
+		case "特别关心", "Extra", input.Categories[0].Name:
+			memberships = append(memberships, cat.Order)
+		}
+	}
 	original, alternate := portable.Manga[0], portable.Manga[1]
-	if original.Source != input.Manga[0].Source || !original.Favorite || !slices.Equal(original.Categories, []int64{0, 1, 2}) ||
+	if original.Source != input.Manga[0].Source || !original.Favorite || len(memberships) != 3 || !slices.Equal(original.Categories, memberships) ||
 		alternate.Source != input.Manga[1].Source || alternate.Favorite || !bytes.Equal(alternate.Unknown, tracking) ||
 		len(alternate.Chapters) != 1 || alternate.Chapters[0].LastPageRead != 3 ||
 		len(alternate.History) != 1 || alternate.History[0].LastRead != input.Manga[1].History[0].LastRead {

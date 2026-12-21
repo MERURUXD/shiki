@@ -238,6 +238,11 @@ func (db *DB) migrate(ctx context.Context) error {
 					return err
 				}
 			}
+			if m.name == "0043_uniform_presets.sql" {
+				if err := backfillPresets(ctx, tx); err != nil {
+					return err
+				}
+			}
 			_, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, m.version, now())
 			return err
 		})

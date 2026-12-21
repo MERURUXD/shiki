@@ -8,9 +8,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/MERURUXD/shiki/internal/backup/mihon"
+	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/syncyomi"
 )
 
@@ -73,24 +73,6 @@ func (r *SyncRound) categories(ctx context.Context, s SyncTx, local, remote *mih
 	byLegacyName := make(map[string][]int64)
 	localHasUID := make(map[int64]bool, len(local.Categories))
 
-	// A remote deletion of a preset only clears its members, so a preset is
-	// never treated as deleted while names and rows are planned.
-	presets := map[int64]bool{}
-	presetRows, err := s.tx.QueryContext(ctx, `SELECT id FROM category WHERE user_id = ? AND preset_key <> ''`, s.userID)
-	if err != nil {
-		return err
-	}
-	for presetRows.Next() {
-		var id int64
-		if err := presetRows.Scan(&id); err != nil {
-			presetRows.Close()
-			return err
-		}
-		presets[id] = true
-	}
-	if err := presetRows.Close(); err != nil {
-		return err
-	}
 	for i, c := range local.Categories {
 		id := c.Order
 		c.Order = int64(i)
@@ -98,7 +80,7 @@ func (r *SyncRound) categories(ctx context.Context, s SyncTx, local, remote *mih
 		if stamp.Value != categoryValue(c) {
 			return errSyncConflict
 		}
-		locals[i] = localCat{id: id, name: c.Name, uid: stamp.UID, deleted: stamp.Deleted && !presets[id]}
+		locals[i] = localCat{id: id, name: c.Name, uid: stamp.UID, deleted: stamp.Deleted}
 		if stamp.UID != "" {
 			byUID[stamp.UID] = id
 			localHasUID[id] = true
@@ -246,28 +228,7 @@ func (r *SyncRound) categories(ctx context.Context, s SyncTx, local, remote *mih
 			r.sent["k"+ids[c.Order]] = st
 			continue
 		}
-		if presets[c.Order] {
-			// A preset is part of the server contract: keep its row, name and
-			// policy, and clear only its members. Consume the tombstone and
-			// bump the version so this side wins and the other device gets the
-			// preset back instead of resending the deletion.
-			if _, err = s.tx.ExecContext(ctx, `DELETE FROM category_manga WHERE user_id=? AND category_id=?`, s.userID, c.Order); err != nil {
-				return err
-			}
-			if _, err = s.tx.ExecContext(ctx, `DELETE FROM category_external_manga WHERE user_id=? AND category_id=?`, s.userID, c.Order); err != nil {
-				return err
-			}
-			st.Deleted = false
-			st.Replaced = ""
-			st.Version++
-			st.Modified = time.Now().Unix()
-			r.sent["k"+ids[c.Order]] = st
-			continue
-		}
-		if _, err = s.tx.ExecContext(ctx, "DELETE FROM category WHERE user_id=? AND id=?", s.userID, c.Order); err != nil {
-			return err
-		}
-		if _, err = s.tx.ExecContext(ctx, "DELETE FROM user_meta WHERE user_id=? AND scope='category' AND target_id=?", s.userID, c.Order); err != nil {
+		if err := deleteCategoryTx(ctx, s.tx, s.userID, model.CategoryID(c.Order)); err != nil {
 			return err
 		}
 		delete(r.sent, "k"+ids[c.Order])

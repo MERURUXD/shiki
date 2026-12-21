@@ -431,9 +431,19 @@ func (c *Client) Categories(ctx context.Context) ([]api.Category, error) {
 	return v, c.get(ctx, "/api/v1/categories", &v)
 }
 
+// RestorePresets recreates missing default categories and returns all categories.
+func (c *Client) RestorePresets(ctx context.Context) ([]api.Category, error) {
+	var v []api.Category
+	return v, c.call(ctx, "POST", "/api/v1/categories/presets/restore", body{}, &v)
+}
+
 func (c *Client) CreateCategory(ctx context.Context, name string) (api.Category, error) {
+	return c.CreateCategoryWithIcon(ctx, name, "")
+}
+
+func (c *Client) CreateCategoryWithIcon(ctx context.Context, name, icon string) (api.Category, error) {
 	var v api.Category
-	return v, c.call(ctx, "POST", "/api/v1/categories", jsonBody(api.CategoryRequest{Name: name}), &v)
+	return v, c.call(ctx, "POST", "/api/v1/categories", jsonBody(api.CategoryRequest{Name: name, Icon: icon}), &v)
 }
 
 func (c *Client) UpdateCategory(ctx context.Context, id int64, p api.CategoryPatch) (api.Category, error) {

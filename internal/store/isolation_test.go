@@ -71,7 +71,7 @@ func TestCategoriesAreIsolated(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if cats, _ := f.db.Categories(ctx, f.bob); len(cats) != 0 {
+	if cats, _ := f.db.Categories(ctx, f.bob); len(cats) != 3 || slices.ContainsFunc(cats, func(c model.Category) bool { return c.Preset == "" || c.ID == fav.ID }) {
 		t.Fatalf("bob sees categories %v", cats)
 	}
 	lib, err := f.db.Library(ctx, f.bob)

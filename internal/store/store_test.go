@@ -304,7 +304,7 @@ func TestUpgradeKeepsCategories(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cats) != 1 || cats[0].InUpdate != model.InclusionExclude || cats[0].InDownload != model.InclusionUnset {
+	if len(cats) != 4 || cats[0].InUpdate != model.InclusionExclude || cats[0].InDownload != model.InclusionUnset {
 		t.Fatalf("categories after upgrade = %+v", cats)
 	}
 }

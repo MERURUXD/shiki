@@ -13,6 +13,7 @@ import (
 type Shelf struct {
 	ID, Revision    int64
 	Name, System    string
+	Icon            *string // nil preserves the stored icon on update.
 	Position        int
 	Match           string
 	Rules           []ShelfRule
@@ -53,6 +54,8 @@ func smartShelfPolicy(raw []byte) (map[string]bool, error) {
 		return nil, err
 	}
 	return map[string]bool{
+		"quickButton":         p.QuickButton,
+		"pinFirst":            p.PinFirst,
 		"updateNotification":  p.UpdateNotification,
 		"showOnHome":          p.ShowOnHome,
 		"showContinueReading": p.ShowContinueReading,
@@ -65,6 +68,11 @@ func smartShelfPolicy(raw []byte) (map[string]bool, error) {
 func (db *DB) SaveShelf(ctx context.Context, uid model.UserID, shelf Shelf) (Shelf, error) {
 	if err := validateShelf(shelf); err != nil {
 		return Shelf{}, err
+	}
+	if shelf.Icon != nil {
+		if err := validateShelfIcon(*shelf.Icon); err != nil {
+			return Shelf{}, err
+		}
 	}
 	rules, err := json.Marshal(shelf.Rules)
 	if err != nil {
@@ -90,7 +98,7 @@ func (db *DB) SaveShelf(ctx context.Context, uid model.UserID, shelf Shelf) (She
 	err = db.tx(ctx, func(tx *sql.Tx) error {
 		scan := func(row *sql.Row) error {
 			var stored []byte
-			if err := row.Scan(&shelf.ID, &shelf.Revision, &stored); err != nil {
+			if err := row.Scan(&shelf.ID, &shelf.Revision, &stored, &shelf.Icon); err != nil {
 				return err
 			}
 			p, err := smartShelfPolicy(stored)
@@ -110,9 +118,10 @@ func (db *DB) SaveShelf(ctx context.Context, uid model.UserID, shelf Shelf) (She
 				if shelf.Match != "all" || len(shelf.Rules) != 1 || shelf.Rules[0] != (ShelfRule{Field: "nsfw", Op: "is"}) {
 					return fmt.Errorf("%w: fixed system shelf rules", model.ErrInvalid)
 				}
-				return scan(tx.QueryRowContext(ctx, `UPDATE smart_shelf SET name = ?, position = ?, policy = coalesce(?, policy), revision = revision + 1
-					WHERE user_id = ? AND id = ? RETURNING id, revision, policy`,
-					shelf.Name, shelf.Position, policy, uid, shelf.ID))
+				return scan(tx.QueryRowContext(ctx, `UPDATE smart_shelf SET name = ?, position = ?,
+					policy = coalesce(?, policy), icon = coalesce(?, icon), revision = revision + 1
+					WHERE user_id = ? AND id = ? RETURNING id, revision, policy, icon`,
+					shelf.Name, shelf.Position, policy, shelf.Icon, uid, shelf.ID))
 			}
 		}
 		var missing bool
@@ -127,18 +136,18 @@ func (db *DB) SaveShelf(ctx context.Context, uid model.UserID, shelf Shelf) (She
 			return fmt.Errorf("%w: shelf category", model.ErrNotFound)
 		}
 		if create {
-			err := scan(tx.QueryRowContext(ctx, `INSERT INTO smart_shelf (user_id, name, position, match_mode, rules, policy)
-				VALUES (?, ?, ?, ?, ?, coalesce(?, '{}')) RETURNING id, revision, policy`,
-				uid, shelf.Name, shelf.Position, shelf.Match, string(rules), policy))
+			err := scan(tx.QueryRowContext(ctx, `INSERT INTO smart_shelf (user_id, name, position, match_mode, rules, policy, icon)
+				VALUES (?, ?, ?, ?, ?, coalesce(?, '{}'), coalesce(?, '')) RETURNING id, revision, policy, icon`,
+				uid, shelf.Name, shelf.Position, shelf.Match, string(rules), policy, shelf.Icon))
 			if isForeignKeyViolation(err) {
 				return fmt.Errorf("%w: user %d", model.ErrNotFound, uid)
 			}
 			return err
 		}
 		return scan(tx.QueryRowContext(ctx, `UPDATE smart_shelf SET name = ?, position = ?, match_mode = ?, rules = ?,
-			policy = coalesce(?, policy), invalid_category = 0, revision = revision + 1
-			WHERE user_id = ? AND id = ? RETURNING id, revision, policy`,
-			shelf.Name, shelf.Position, shelf.Match, string(rules), policy, uid, shelf.ID))
+			policy = coalesce(?, policy), icon = coalesce(?, icon), invalid_category = 0, revision = revision + 1
+			WHERE user_id = ? AND id = ? RETURNING id, revision, policy, icon`,
+			shelf.Name, shelf.Position, shelf.Match, string(rules), policy, shelf.Icon, uid, shelf.ID))
 	})
 	if err != nil {
 		return Shelf{}, err
@@ -162,7 +171,7 @@ func (db *DB) DeleteShelf(ctx context.Context, uid model.UserID, id, revision in
 }
 
 func listShelves(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]Shelf, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id, revision, name, position, match_mode, rules, invalid_category, coalesce(system_key, ''), policy
+	rows, err := tx.QueryContext(ctx, `SELECT id, revision, name, position, match_mode, rules, invalid_category, coalesce(system_key, ''), policy, icon
 		FROM smart_shelf WHERE user_id = ? ORDER BY position, id`, uid)
 	if err != nil {
 		return nil, err
@@ -172,7 +181,7 @@ func listShelves(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]Shelf, er
 	for rows.Next() {
 		var s Shelf
 		var rules, policy []byte
-		if err := rows.Scan(&s.ID, &s.Revision, &s.Name, &s.Position, &s.Match, &rules, &s.InvalidCategory, &s.System, &policy); err != nil {
+		if err := rows.Scan(&s.ID, &s.Revision, &s.Name, &s.Position, &s.Match, &rules, &s.InvalidCategory, &s.System, &policy, &s.Icon); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(rules, &s.Rules); err != nil {

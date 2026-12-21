@@ -166,11 +166,12 @@ type ChapterState struct {
 type Category struct {
 	ID    CategoryID
 	Name  string
+	Icon  string
 	Sort  int
 	Flags int64
 	// Preset is empty for a user-created shelf, else "discarded",
-	// "favorite" or "later". Presets cannot be deleted. Favorite and later
-	// hold those work marks and always keep members outside the library.
+	// "favorite" or "later". Favorite and later hold those work marks
+	// and always keep members outside the library.
 	Preset string
 	// ShowInBar controls whether the shelf is offered in the category bar.
 	ShowInBar bool
@@ -198,6 +199,8 @@ type ShelfPolicy struct {
 	BlurCovers          bool `json:"blurCovers"`
 	HideFromHome        bool `json:"hideFromHome"`
 	RemoveAfterRead     bool `json:"removeAfterRead"`
+	QuickButton         bool `json:"quickButton"`
+	PinFirst            bool `json:"pinFirst"`
 }
 
 // Inclusion says whether a category's manga take part in something: if any

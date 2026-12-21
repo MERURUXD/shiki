@@ -33,7 +33,11 @@ func TestShelvesOverAPI(t *testing.T) {
 		t.Fatal(job.State)
 	}
 	lib := must[api.Library](t)(c.Library(ctx))
-	cat := lib.Categories[0]
+	i := slices.IndexFunc(lib.Categories, func(c api.Category) bool { return c.Name == "收藏" })
+	if i < 0 {
+		t.Fatal(lib.Categories)
+	}
+	cat := lib.Categories[i]
 	req := api.SaveShelf{Name: "Catch up", Match: "all", Rules: []api.ShelfRule{{Field: "unread", Op: "gte", Number: 2}, {Field: "category", Op: "is", Number: cat.ID}}}
 	s := must[api.Shelf](t)(c.CreateShelf(ctx, req))
 	list := func() api.ShelfResult {
@@ -133,9 +137,13 @@ func TestNSFWShelfOverAPI(t *testing.T) {
 	}
 	s := list()
 	req := s.SaveShelf
+	if s.Icon == nil || *s.Icon != "eye-off" {
+		t.Fatalf("system icon = %v", s.Icon)
+	}
 	req.Name = "Private"
+	req.Icon = ptr("lock")
 	saved := must[api.Shelf](t)(c.ReplaceShelf(ctx, s.ID, req))
-	if saved.System != "nsfw" || saved.Name != req.Name {
+	if saved.System != "nsfw" || saved.Name != req.Name || saved.Icon == nil || *saved.Icon != "lock" {
 		t.Fatal(saved)
 	}
 	if err := c.DeleteShelf(ctx, s.ID, saved.Revision); !client.IsCode(err, api.CodeInvalid) {
@@ -157,7 +165,7 @@ func TestSmartShelfPolicyOverAPI(t *testing.T) {
 	ctx := t.Context()
 	srv, _ := newServer(t, true)
 	c := client.NewInProcess(srv.Handler())
-	if info := must[api.ServerInfo](t)(c.Info(ctx)); info.APILevel < 23 {
+	if info := must[api.ServerInfo](t)(c.Info(ctx)); info.APILevel < 24 {
 		t.Fatal(info.APILevel)
 	}
 	list := func() api.Shelf {
@@ -170,6 +178,7 @@ func TestSmartShelfPolicyOverAPI(t *testing.T) {
 	}
 	s := list()
 	want := map[string]bool{
+		"quickButton": false, "pinFirst": false,
 		"updateNotification": false, "showOnHome": false, "showContinueReading": false,
 		"showUnreadCount": false, "blurCovers": true, "hideFromHome": true,
 	}
@@ -177,10 +186,12 @@ func TestSmartShelfPolicyOverAPI(t *testing.T) {
 		t.Fatalf("default policy = %v", s.Policy)
 	}
 	want["blurCovers"] = false
-	for _, policy := range []map[string]bool{{"blurCovers": false, "hideFromHome": true}, nil} {
+	want["quickButton"], want["pinFirst"] = true, true
+	s.Icon = nil
+	for _, policy := range []map[string]bool{{"blurCovers": false, "hideFromHome": true, "quickButton": true, "pinFirst": true}, nil} {
 		s.Policy = policy
 		s = must[api.Shelf](t)(c.ReplaceShelf(ctx, s.ID, s.SaveShelf))
-		if got := list(); !maps.Equal(s.Policy, want) || !maps.Equal(got.Policy, want) {
+		if got := list(); !maps.Equal(s.Policy, want) || !maps.Equal(got.Policy, want) || got.Icon == nil || *got.Icon != "eye-off" {
 			t.Fatalf("PUT %v: saved %v, listed %v", policy, s.Policy, got.Policy)
 		}
 	}
@@ -188,5 +199,42 @@ func TestSmartShelfPolicyOverAPI(t *testing.T) {
 	_, err := c.ReplaceShelf(ctx, s.ID, s.SaveShelf)
 	if e, ok := errors.AsType[*client.Error](err); !ok || e.Status != http.StatusBadRequest || e.Code != api.CodeInvalid {
 		t.Fatalf("removeAfterRead: %v", err)
+	}
+}
+
+func categoryIDs(cats []api.Category) []int64 {
+	ids := make([]int64, len(cats))
+	for i, c := range cats {
+		ids[i] = c.ID
+	}
+	return ids
+}
+
+func TestRestorePresetsOverAPI(t *testing.T) {
+	ctx := t.Context()
+	srv, _ := newServer(t, true)
+	c := client.NewInProcess(srv.Handler())
+	cat := must[api.Category](t)(c.CreateCategoryWithIcon(ctx, "Night reading", "moon"))
+	if cat.Icon != "moon" || cat.Preset != "" {
+		t.Fatal(cat)
+	}
+	cat = must[api.Category](t)(c.UpdateCategory(ctx, cat.ID, api.CategoryPatch{
+		Icon: ptr("moon-star"), Revision: &cat.Revision, ShelfPolicy: map[string]bool{"quickButton": true, "pinFirst": true},
+	}))
+	for _, p := range must[[]api.Category](t)(c.Categories(ctx)) {
+		if p.Preset != "" {
+			if err := c.DeleteCategory(ctx, p.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if got := must[[]api.Category](t)(c.Categories(ctx)); len(got) != 1 || got[0].ID != cat.ID {
+		t.Fatal(got)
+	}
+	restored := must[[]api.Category](t)(c.RestorePresets(ctx))
+	if len(restored) != 4 || !slices.ContainsFunc(restored, func(p api.Category) bool {
+		return p.ID == cat.ID && p.Icon == "moon-star" && p.ShelfPolicy["quickButton"] && p.ShelfPolicy["pinFirst"]
+	}) {
+		t.Fatalf("restored categories = %+v", restored)
 	}
 }

@@ -167,7 +167,7 @@ func TestContract(t *testing.T) {
 		}
 
 		lib := must[api.Library](t)(c.Library(ctx))
-		if len(lib.Entries) != 2 || len(lib.Categories) != 1 {
+		if len(lib.Entries) != 2 || len(lib.Categories) != 4 {
 			t.Fatalf("library = %+v", lib)
 		}
 		first := lib.Entries[0] // newest first: 乙
@@ -177,14 +177,14 @@ func TestContract(t *testing.T) {
 
 		cat := must[api.Category](t)(c.CreateCategory(ctx, "新分类"))
 		must[api.Category](t)(c.UpdateCategory(ctx, cat.ID, api.CategoryPatch{Name: ptr("改名")}))
-		if err := c.ReorderCategories(ctx, []int64{cat.ID, lib.Categories[0].ID}); err != nil {
+		if err := c.ReorderCategories(ctx, append([]int64{cat.ID}, categoryIDs(lib.Categories)...)); err != nil {
 			t.Fatal(err)
 		}
 		if err := c.SetMangaCategories(ctx, first.Manga.ID, []int64{cat.ID}); err != nil {
 			t.Fatal(err)
 		}
 		cats := must[[]api.Category](t)(c.Categories(ctx))
-		if len(cats) != 2 || cats[0].Name != "改名" {
+		if len(cats) != 5 || cats[0].Name != "改名" {
 			t.Fatalf("categories = %+v", cats)
 		}
 
@@ -397,7 +397,9 @@ func TestSettings(t *testing.T) {
 				t.Fatalf("bad inclusion: %v", err)
 			}
 		}
-		if cats := must[[]api.Category](t)(c.Categories(ctx)); len(cats) != 1 || cats[0].IncludeInUpdate != "exclude" || cats[0].IncludeInDownload != "include" {
+		if cats := must[[]api.Category](t)(c.Categories(ctx)); len(cats) != 4 || !slices.ContainsFunc(cats, func(c api.Category) bool {
+			return c.ID == cat.ID && c.IncludeInUpdate == "exclude" && c.IncludeInDownload == "include"
+		}) {
 			t.Fatalf("categories = %+v", cats)
 		}
 

@@ -151,6 +151,7 @@ func TestSmartShelfPolicy(t *testing.T) {
 	f := newFixture(t)
 	ctx := t.Context()
 	empty := map[string]bool{
+		"quickButton": false, "pinFirst": false,
 		"updateNotification": false, "showOnHome": false, "showContinueReading": false,
 		"showUnreadCount": false, "blurCovers": false, "hideFromHome": false,
 	}
