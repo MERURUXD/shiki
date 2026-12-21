@@ -12,7 +12,7 @@ import (
 
 type Shelf struct {
 	ID, Revision    int64
-	Name            string
+	Name, System    string
 	Position        int
 	Match           string
 	Rules           []ShelfRule
@@ -27,22 +27,23 @@ type ShelfRule struct {
 }
 
 // The immediate write transaction holds the revision stable until commit.
-func checkShelfRevision(ctx context.Context, tx *sql.Tx, uid model.UserID, id, revision int64) error {
+func checkShelfRevision(ctx context.Context, tx *sql.Tx, uid model.UserID, id, revision int64) (string, error) {
 	if id <= 0 || revision <= 0 {
-		return fmt.Errorf("%w: expected positive shelf ID and revision", model.ErrInvalid)
+		return "", fmt.Errorf("%w: expected positive shelf ID and revision", model.ErrInvalid)
 	}
 	var current int64
-	err := tx.QueryRowContext(ctx, "SELECT revision FROM smart_shelf WHERE user_id = ? AND id = ?", uid, id).Scan(&current)
+	var system string
+	err := tx.QueryRowContext(ctx, "SELECT revision, coalesce(system_key, '') FROM smart_shelf WHERE user_id = ? AND id = ?", uid, id).Scan(&current, &system)
 	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("%w: shelf %d", model.ErrNotFound, id)
+		return "", fmt.Errorf("%w: shelf %d", model.ErrNotFound, id)
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
 	if current != revision {
-		return fmt.Errorf("%w: shelf %d changed", model.ErrConflict, id)
+		return "", fmt.Errorf("%w: shelf %d changed", model.ErrConflict, id)
 	}
-	return nil
+	return system, nil
 }
 
 func (db *DB) SaveShelf(ctx context.Context, uid model.UserID, shelf Shelf) (Shelf, error) {
@@ -54,10 +55,26 @@ func (db *DB) SaveShelf(ctx context.Context, uid model.UserID, shelf Shelf) (She
 		return Shelf{}, err
 	}
 	create := shelf.ID == 0 && shelf.Revision == 0
+	if create && shelf.System != "" {
+		return Shelf{}, fmt.Errorf("%w: system shelf", model.ErrInvalid)
+	}
 	err = db.tx(ctx, func(tx *sql.Tx) error {
 		if !create {
-			if err := checkShelfRevision(ctx, tx, uid, shelf.ID, shelf.Revision); err != nil {
+			system, err := checkShelfRevision(ctx, tx, uid, shelf.ID, shelf.Revision)
+			if err != nil {
 				return err
+			}
+			if shelf.System != "" && shelf.System != system {
+				return fmt.Errorf("%w: system shelf", model.ErrInvalid)
+			}
+			shelf.System = system
+			if system != "" {
+				if shelf.Match != "all" || len(shelf.Rules) != 1 || shelf.Rules[0] != (ShelfRule{Field: "nsfw", Op: "is"}) {
+					return fmt.Errorf("%w: fixed system shelf rules", model.ErrInvalid)
+				}
+				return tx.QueryRowContext(ctx, `UPDATE smart_shelf SET name = ?, position = ?, revision = revision + 1
+					WHERE user_id = ? AND id = ? RETURNING revision`,
+					shelf.Name, shelf.Position, uid, shelf.ID).Scan(&shelf.Revision)
 			}
 		}
 		var missing bool
@@ -92,16 +109,20 @@ func (db *DB) SaveShelf(ctx context.Context, uid model.UserID, shelf Shelf) (She
 
 func (db *DB) DeleteShelf(ctx context.Context, uid model.UserID, id, revision int64) error {
 	return db.tx(ctx, func(tx *sql.Tx) error {
-		if err := checkShelfRevision(ctx, tx, uid, id, revision); err != nil {
+		system, err := checkShelfRevision(ctx, tx, uid, id, revision)
+		if err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, "DELETE FROM smart_shelf WHERE user_id = ? AND id = ?", uid, id)
+		if system != "" {
+			return fmt.Errorf("%w: cannot delete system shelf", model.ErrInvalid)
+		}
+		_, err = tx.ExecContext(ctx, "DELETE FROM smart_shelf WHERE user_id = ? AND id = ?", uid, id)
 		return err
 	})
 }
 
 func listShelves(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]Shelf, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id, revision, name, position, match_mode, rules, invalid_category
+	rows, err := tx.QueryContext(ctx, `SELECT id, revision, name, position, match_mode, rules, invalid_category, coalesce(system_key, '')
 		FROM smart_shelf WHERE user_id = ? ORDER BY position, id`, uid)
 	if err != nil {
 		return nil, err
@@ -111,7 +132,7 @@ func listShelves(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]Shelf, er
 	for rows.Next() {
 		var s Shelf
 		var rules []byte
-		if err := rows.Scan(&s.ID, &s.Revision, &s.Name, &s.Position, &s.Match, &rules, &s.InvalidCategory); err != nil {
+		if err := rows.Scan(&s.ID, &s.Revision, &s.Name, &s.Position, &s.Match, &rules, &s.InvalidCategory, &s.System); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(rules, &s.Rules); err != nil {

@@ -1,10 +1,23 @@
 package client_test
 
 import (
+	"slices"
+	"testing"
+
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/client"
-	"testing"
 )
+
+func customShelves(t *testing.T, c *client.Client) []api.ShelfResult {
+	t.Helper()
+	var custom []api.ShelfResult
+	for _, s := range must[[]api.ShelfResult](t)(c.Shelves(t.Context())) {
+		if s.System == "" {
+			custom = append(custom, s)
+		}
+	}
+	return custom
+}
 
 func TestShelvesOverAPI(t *testing.T) {
 	ctx := t.Context()
@@ -22,7 +35,7 @@ func TestShelvesOverAPI(t *testing.T) {
 	s := must[api.Shelf](t)(c.CreateShelf(ctx, req))
 	list := func() api.ShelfResult {
 		t.Helper()
-		shelves := must[[]api.ShelfResult](t)(c.Shelves(ctx))
+		shelves := customShelves(t, c)
 		if len(shelves) != 1 || shelves[0].ID != s.ID {
 			t.Fatalf("shelves = %+v", shelves)
 		}
@@ -82,7 +95,7 @@ func TestShelfOverridesOverAPI(t *testing.T) {
 	if err := c.SetShelfOverrides(ctx, s.ID, api.ShelfOverrides{MangaIDs: []int64{id}, Mode: "include"}); err != nil {
 		t.Fatal(err)
 	}
-	shelves := must[[]api.ShelfResult](t)(c.Shelves(ctx))
+	shelves := customShelves(t, c)
 	if len(shelves) != 1 || len(shelves[0].Matched) != 1 || shelves[0].Matched[0] != id || len(shelves[0].Included) != 1 {
 		t.Fatalf("shelves = %+v", shelves)
 	}
@@ -92,7 +105,47 @@ func TestShelfOverridesOverAPI(t *testing.T) {
 	if err := c.SetShelfOverrides(ctx, s.ID, api.ShelfOverrides{MangaIDs: []int64{id}, Mode: "clear"}); err != nil {
 		t.Fatal(err)
 	}
-	if got := must[[]api.ShelfResult](t)(c.Shelves(ctx)); len(got[0].Matched) != 0 || len(got[0].Included) != 0 {
+	if got := customShelves(t, c); len(got[0].Matched) != 0 || len(got[0].Included) != 0 {
 		t.Fatalf("after clear = %+v", got)
+	}
+}
+
+func TestNSFWShelfOverAPI(t *testing.T) {
+	ctx := t.Context()
+	srv, _ := newServer(t, true)
+	c := client.NewInProcess(srv.Handler())
+	if info := must[api.ServerInfo](t)(c.Info(ctx)); info.APILevel < 22 {
+		t.Fatal(info.APILevel)
+	}
+	if job := waitJob(t, c, must[api.Job](t)(c.ImportBackup(ctx, fictionalBackup(t)))); job.State != api.JobSucceeded {
+		t.Fatal(job.State)
+	}
+	list := func() api.ShelfResult {
+		t.Helper()
+		all := must[[]api.ShelfResult](t)(c.Shelves(ctx))
+		if len(all) != 1 || all[0].System != "nsfw" || all[0].BackgroundBlock != "" {
+			t.Fatalf("shelves = %+v", all)
+		}
+		return all[0]
+	}
+	s := list()
+	req := s.SaveShelf
+	req.Name = "Private"
+	saved := must[api.Shelf](t)(c.ReplaceShelf(ctx, s.ID, req))
+	if saved.System != "nsfw" || saved.Name != req.Name {
+		t.Fatal(saved)
+	}
+	if err := c.DeleteShelf(ctx, s.ID, saved.Revision); !client.IsCode(err, api.CodeInvalid) {
+		t.Fatalf("delete: %v", err)
+	}
+	id := must[api.Library](t)(c.Library(ctx)).Entries[0].Manga.ID
+	for _, mode := range []string{"include", "exclude", "clear"} {
+		if err := c.SetShelfOverrides(ctx, s.ID, api.ShelfOverrides{MangaIDs: []int64{id}, Mode: mode}); err != nil {
+			t.Fatal(err)
+		}
+		got := list()
+		if slices.Contains(got.Included, id) != (mode == "include") || slices.Contains(got.Excluded, id) != (mode == "exclude") || mode != "clear" && slices.Contains(got.Matched, id) != (mode == "include") {
+			t.Fatalf("%s: %+v", mode, got)
+		}
 	}
 }

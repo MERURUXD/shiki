@@ -1,6 +1,6 @@
 package api
 
-// ShelfRule supports is/isNot for flags (started, favorite, later),
+// ShelfRule supports is/isNot for flags (started, favorite, later, nsfw),
 // positive IDs (category, source) and text (author, genre, tag).
 // Counts (unread, downloaded, downloadedUnread), elapsed 24-hour periods
 // (lastReadDays, updatedDays) and client-only estimatedMinutes use
@@ -25,6 +25,8 @@ type SaveShelf struct {
 type Shelf struct {
 	SaveShelf
 	ID int64 `json:"id"`
+	// System identifies a built-in shelf ("nsfw"). Only its name and position are editable.
+	System string `json:"system,omitempty"`
 	// Nonempty disables automatic downloads for the entire shelf.
 	BackgroundBlock string `json:"backgroundBlock,omitempty"`
 }
@@ -45,7 +47,7 @@ type ShelfResult struct {
 // "exclude" or "clear", which returns the manga to the rules. It applies to
 // every member of the manga's works, like a category edit, and needs no
 // shelf revision. Overrides of manga outside the library wait until they
-// return to it.
+// return to it. On the NSFW system shelf edits set or clear the NSFW mark.
 type ShelfOverrides struct {
 	MangaIDs []int64 `json:"mangaIds"`
 	Mode     string  `json:"mode"`

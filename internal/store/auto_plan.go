@@ -71,6 +71,12 @@ func (db *DB) DownloadWork(ctx context.Context, uid model.UserID, mid model.Mang
 
 func downloadMarks(ctx context.Context, tx *sql.Tx, uid model.UserID, f shelfFacts) (map[string]string, error) {
 	keys := []string{workMarkKey(f.Work)}
+	for _, id := range f.Categories {
+		keys = append(keys, nsfwKey("c", int64(id)))
+	}
+	for _, id := range f.Sources {
+		keys = append(keys, nsfwKey("s", int64(id)))
+	}
 	for _, mid := range f.Members {
 		for _, feature := range workMarkFeatures {
 			keys = append(keys, legacyWorkMarkKey(feature, mid))

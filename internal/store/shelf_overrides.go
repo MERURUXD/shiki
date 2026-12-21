@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -29,12 +30,13 @@ func (db *DB) SetShelfOverrides(ctx context.Context, uid model.UserID, shelf int
 		return fmt.Errorf("%w: no manga to change", model.ErrInvalid)
 	}
 	return db.tx(ctx, func(tx *sql.Tx) error {
-		var exists bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM smart_shelf WHERE user_id = ? AND id = ?)`, uid, shelf).Scan(&exists); err != nil {
-			return err
-		}
-		if !exists {
+		var system string
+		err := tx.QueryRowContext(ctx, `SELECT coalesce(system_key, '') FROM smart_shelf WHERE user_id = ? AND id = ?`, uid, shelf).Scan(&system)
+		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: shelf %d", model.ErrNotFound, shelf)
+		}
+		if err != nil {
+			return err
 		}
 		members, err := expandWorkMembers(ctx, tx, uid, manga)
 		if err != nil {
@@ -43,6 +45,16 @@ func (db *DB) SetShelfOverrides(ctx context.Context, uid model.UserID, shelf int
 		list, err := json.Marshal(members)
 		if err != nil {
 			return err
+		}
+		if system == "nsfw" {
+			value := ""
+			switch mode {
+			case ShelfInclude:
+				value = "1"
+			case ShelfExclude:
+				value = "0"
+			}
+			return setShelfNSFW(ctx, tx, uid, string(list), value)
 		}
 		if mode == "" {
 			_, err = tx.ExecContext(ctx, `DELETE FROM smart_shelf_override WHERE user_id = ?1 AND shelf_id = ?2
@@ -55,6 +67,65 @@ func (db *DB) SetShelfOverrides(ctx context.Context, uid model.UserID, shelf int
 			WHERE mode <> excluded.mode`, uid, shelf, string(list), mode, now())
 		return err
 	})
+}
+
+// setShelfNSFW writes the NSFW mark the way SetWorkMarks does: on the work
+// record for grouped manga, once per work, and on the legacy key otherwise.
+// The members are already expanded to whole works.
+func setShelfNSFW(ctx context.Context, tx *sql.Tx, uid model.UserID, list, value string) error {
+	var ids []model.MangaID
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM manga WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id`, list)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id model.MangaID
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	meta, err := globalMarks(ctx, tx, uid)
+	if err != nil {
+		return err
+	}
+	done := map[model.WorkID]bool{}
+	for _, mid := range ids {
+		work, err := workForManga(ctx, tx, uid, mid)
+		if errors.Is(err, model.ErrNotFound) {
+			if err := setLegacyWorkMark(ctx, tx, uid, mid, "nsfw", value, meta); err != nil {
+				return err
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if done[work.ID] {
+			continue
+		}
+		done[work.ID] = true
+		values, err := ensureWorkMarks(ctx, tx, uid, work, meta)
+		if err != nil {
+			return err
+		}
+		if current, explicit := values["nsfw"]; explicit && current == value {
+			continue
+		}
+		values["nsfw"] = value
+		if err := deleteGlobalMark(ctx, tx, uid, workLinkKey(work.ID)); err != nil {
+			return err
+		}
+		if err := putWorkMarkValues(ctx, tx, uid, work.ID, values); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // loadShelfOverrides gives each card its override per shelf, exclude from
@@ -86,6 +157,19 @@ func (q shelfQuery) loadShelfOverrides(ctx context.Context, tx *sql.Tx, uid mode
 		}
 	}
 	return rows.Err()
+}
+
+func (s Shelf) overrideMode(f *shelfFacts) string {
+	if s.System != "nsfw" {
+		return f.Overrides[s.ID]
+	}
+	switch f.NSFWMark {
+	case "1":
+		return ShelfInclude
+	case "0":
+		return ShelfExclude
+	}
+	return ""
 }
 
 // decide is a card's place on the shelf: its override, else the rules.
