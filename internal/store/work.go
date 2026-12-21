@@ -132,6 +132,12 @@ func (db *DB) SaveWork(ctx context.Context, uid model.UserID, id model.WorkID, r
 			if err := detachWorkMarks(ctx, tx, uid, current, members, meta, previous); err != nil {
 				return err
 			}
+			kept := slices.DeleteFunc(slices.Clone(members), func(id model.MangaID) bool {
+				return !slices.Contains(current.MangaIDs, id)
+			})
+			if err := keepWorkPresetMarks(ctx, tx, uid, kept, previous); err != nil {
+				return err
+			}
 		}
 
 		work = Work{ID: id, Revision: current.Revision + 1, PrimaryMangaID: primary, MangaIDs: members}

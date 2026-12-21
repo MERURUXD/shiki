@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"time"
@@ -146,18 +147,11 @@ func (db *DB) ImportCategories(ctx context.Context, uid model.UserID, cats []Imp
 			if c.Name == "" {
 				continue
 			}
-			// A backup's discard shelf lands in the account's preset when it
-			// has one, instead of becoming a second marked category.
-			if _, ok := c.Meta[shelfCategoryKey]; ok {
-				var preset model.CategoryID
-				err := tx.QueryRowContext(ctx, `SELECT id FROM category WHERE user_id = ? AND preset_key = 'discarded'`, uid).Scan(&preset)
-				if err == nil {
-					ids[c.Name] = preset
-					continue
-				}
-				if !errors.Is(err, sql.ErrNoRows) {
-					return err
-				}
+			// A backup's preset shelf lands in the account's preset, whatever
+			// either is called, keeping its meta and residue.
+			preset, err := importPresetCategory(ctx, tx, uid, c.Meta)
+			if err != nil {
+				return err
 			}
 			residue := c.Residue
 			if len(residue) > 0 {
@@ -167,8 +161,8 @@ func (db *DB) ImportCategories(ctx context.Context, uid model.UserID, cats []Imp
 				// Bound the total bytes loaded for comparisons as well.
 				err := tx.QueryRowContext(ctx, `SELECT coalesce(length(residue), 0),
 					CASE WHEN length(residue) <= ? THEN residue END
-					FROM category WHERE user_id = ? AND name = ?`,
-					readRemaining, uid, c.Name).Scan(&size, &existing)
+					FROM category WHERE user_id = ? AND (id = ? OR ? = 0 AND name = ?)`,
+					readRemaining, uid, preset, preset, c.Name).Scan(&size, &existing)
 				if err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return err
 				}
@@ -186,13 +180,19 @@ func (db *DB) ImportCategories(ctx context.Context, uid model.UserID, cats []Imp
 					residue = nil
 				}
 			}
-			var id model.CategoryID
-			err := tx.QueryRowContext(ctx, `INSERT INTO category (user_id, name, sort, flags, residue)
-				VALUES (?1, ?2, (SELECT coalesce(max(sort), -1) + 1 FROM category WHERE user_id = ?1), ?3, ?4)
-				ON CONFLICT (user_id, name) DO UPDATE SET
-					flags = CASE WHEN flags = 0 THEN excluded.flags ELSE flags END,
-					residue = coalesce(excluded.residue, residue)
-				RETURNING id`, uid, c.Name, c.Flags, nilIfEmpty(residue)).Scan(&id)
+			id := preset
+			if id != 0 {
+				_, err = tx.ExecContext(ctx, `UPDATE category SET
+					flags = CASE WHEN flags = 0 THEN ?3 ELSE flags END, residue = coalesce(?4, residue)
+					WHERE user_id = ?1 AND id = ?2`, uid, id, c.Flags, nilIfEmpty(residue))
+			} else {
+				err = tx.QueryRowContext(ctx, `INSERT INTO category (user_id, name, sort, flags, residue)
+					VALUES (?1, ?2, (SELECT coalesce(max(sort), -1) + 1 FROM category WHERE user_id = ?1), ?3, ?4)
+					ON CONFLICT (user_id, name) DO UPDATE SET
+						flags = CASE WHEN flags = 0 THEN excluded.flags ELSE flags END,
+						residue = coalesce(excluded.residue, residue)
+					RETURNING id`, uid, c.Name, c.Flags, nilIfEmpty(residue)).Scan(&id)
+			}
 			if isForeignKeyViolation(err) {
 				return fmt.Errorf("%w: user %d", model.ErrNotFound, uid)
 			}
@@ -200,10 +200,12 @@ func (db *DB) ImportCategories(ctx context.Context, uid model.UserID, cats []Imp
 				return err
 			}
 			ids[c.Name] = id
-			if err := setMetaTx(ctx, tx, uid, model.MetaCategory, int64(id), c.Meta); err != nil {
+			meta := maps.Clone(c.Meta)
+			delete(meta, presetCategoryKey)
+			if err := setMetaTx(ctx, tx, uid, model.MetaCategory, int64(id), meta); err != nil {
 				return err
 			}
-			if _, ok := c.Meta[shelfCategoryKey]; ok {
+			if _, ok := c.Meta[shelfCategoryKey]; ok && preset == 0 {
 				if err := promoteShelfCategory(ctx, tx, uid, id); err != nil {
 					return err
 				}
@@ -524,6 +526,13 @@ func (db *DB) ImportGlobalMeta(ctx context.Context, uid model.UserID, entries ma
 				if !match {
 					continue
 				}
+			}
+			if handled, err := writeLegacyPresetMark(ctx, tx, uid, k, v); handled {
+				// An unreadable mark time is dropped like an unknown manga.
+				if err != nil && !errors.Is(err, model.ErrInvalid) {
+					return err
+				}
+				continue
 			}
 			var err error
 			if k.Scope == model.MetaChapter && k.Key == pageBookmarkMetaKey {

@@ -168,8 +168,9 @@ type Category struct {
 	Name  string
 	Sort  int
 	Flags int64
-	// Preset is empty for a user-created shelf. Only "discarded" is in use;
-	// "favorite" and "later" are reserved. Presets cannot be deleted.
+	// Preset is empty for a user-created shelf, else "discarded",
+	// "favorite" or "later". Presets cannot be deleted. Favorite and later
+	// hold those work marks and always keep members outside the library.
 	Preset string
 	// ShowInBar controls whether the shelf is offered in the category bar.
 	ShowInBar bool

@@ -54,12 +54,16 @@ func TestLegacyWorkMarksLifecycle(t *testing.T) {
 	if changed, err := f.db.SetWorkMarks(ctx, f.alice, edits); err != nil || changed {
 		t.Fatalf("retry clear = %v, %v", changed, err)
 	}
-	meta(f.alice, a, "favorite", "1000") // Legacy client keeps writing at Manga ID.
+	want["favorite"] = ""
+	snapshot(want)
+	// A legacy client writing at a member's ID marks that member, and with it
+	// the work.
+	meta(f.alice, a, "favorite", "1000")
 	got, _, err := f.db.SaveWork(ctx, f.alice, work.ID, work.Revision, b, []model.MangaID{a, b, c})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want["favorite"] = ""
+	want["favorite"] = "1000"
 	snapshot(want)
 	partial := []WorkMarkEdit{
 		{MangaID: c, WorkID: work.ID, Feature: "later", Value: "100"},
@@ -82,7 +86,7 @@ func TestLegacyWorkMarksLifecycle(t *testing.T) {
 		t.Fatalf("dissolved work = %+v, %v", groups, err)
 	}
 	for _, id := range []model.MangaID{a, b, c} {
-		if legacy[legacyWorkMarkKey("favorite", id)] != "" || legacy[legacyWorkMarkKey("nsfw", id)] != "1" {
+		if legacy[legacyWorkMarkKey("favorite", id)] != "1000" || legacy[legacyWorkMarkKey("nsfw", id)] != "1" {
 			t.Fatalf("detached manga %d inherited the wrong marks: %+v", id, legacy)
 		}
 	}
@@ -96,7 +100,9 @@ func TestLegacyWorkMarksLifecycle(t *testing.T) {
 	}
 }
 
-func TestMergeWorksPreservesExplicitClear(t *testing.T) {
+// A cleared work merged with a marked one is marked: the mark is
+// membership, and the other work's members keep theirs.
+func TestMergeWorksUnitesPresetMarks(t *testing.T) {
 	f := newFixture(t)
 	ctx := t.Context()
 	source := mustManga(t, f.db, f.manga).SourceID
@@ -121,7 +127,7 @@ func TestMergeWorksPreservesExplicitClear(t *testing.T) {
 		t.Fatalf("merged = %+v, %v", got, err)
 	}
 	groups, _, err := f.db.WorkMarks(ctx, f.alice)
-	if err != nil || len(groups) != 1 || !maps.Equal(groups[0].Values, workMarkValues{"favorite": "", "later": "34"}) {
+	if err != nil || len(groups) != 1 || !maps.Equal(groups[0].Values, workMarkValues{"favorite": "12", "later": "34"}) {
 		t.Fatalf("merged marks = %+v, %v", groups, err)
 	}
 	if _, err := f.db.SetWorkMarks(ctx, f.alice, edits[1:2]); !errors.Is(err, model.ErrConflict) {

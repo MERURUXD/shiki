@@ -332,11 +332,15 @@ func (db *DB) UpdateCategory(ctx context.Context, uid model.UserID, id model.Cat
 	var show, outside int
 	err = db.tx(ctx, func(tx *sql.Tx) error {
 		var current int64
-		if err := tx.QueryRowContext(ctx, `SELECT revision FROM category WHERE user_id=? AND id=?`, uid, id).Scan(&current); err != nil {
+		var presetKey string
+		if err := tx.QueryRowContext(ctx, `SELECT revision, preset_key FROM category WHERE user_id=? AND id=?`, uid, id).Scan(&current, &presetKey); err != nil {
 			return err
 		}
 		if p.Revision != nil && *p.Revision != current {
 			return model.ErrConflict
+		}
+		if isPresetMark(presetKey) && p.AllowOutsideLibrary != nil && !*p.AllowOutsideLibrary {
+			return fmt.Errorf("%w: the %s shelf keeps manga outside the library", model.ErrInvalid, presetKey)
 		}
 		if p.AllowOutsideLibrary != nil && !*p.AllowOutsideLibrary {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM category_external_manga WHERE user_id=? AND category_id=?`, uid, id); err != nil {

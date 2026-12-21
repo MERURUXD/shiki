@@ -35,8 +35,8 @@ func TestUnifiedShelfMigrationPromotesDiscardShelf(t *testing.T) {
 	if c := byID[11]; c.Preset != "" {
 		t.Fatalf("second marked category = %+v, want an ordinary category", c)
 	}
-	if len(byID) != 2 {
-		t.Fatalf("alice categories = %+v, want no new presets", byID)
+	if len(byID) != 4 {
+		t.Fatalf("alice categories = %+v, want the mark presets added", byID)
 	}
 	var n int
 	if err := db.r.QueryRow(`SELECT count(*) FROM category_manga WHERE user_id=1 AND category_id=10`).Scan(&n); err != nil || n != 2 {
@@ -45,8 +45,8 @@ func TestUnifiedShelfMigrationPromotesDiscardShelf(t *testing.T) {
 	if err := db.r.QueryRow(`SELECT count(*) FROM category_manga WHERE user_id=1 AND category_id=11`).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("second marked category members = %d, %v", n, err)
 	}
-	// Work marks stay where they are until they move onto shelves separately.
-	if err := db.r.QueryRow(`SELECT count(*) FROM user_meta WHERE user_id=1 AND scope='global' AND key IN ('sukimi.favorite.2','sukimi.later.1')`).Scan(&n); err != nil || n != 2 {
+	// Migration 39 moves the legacy marks onto their presets.
+	if err := db.r.QueryRow(`SELECT count(*) FROM user_meta WHERE user_id=1 AND scope='global' AND key IN ('sukimi.favorite.2','sukimi.later.1')`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("legacy work marks = %d, %v", n, err)
 	}
 	if err := db.r.QueryRow(`SELECT count(*) FROM category_external_manga`).Scan(&n); err != nil || n != 0 {

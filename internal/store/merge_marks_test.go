@@ -114,7 +114,9 @@ func TestPluginTakeoverKeepsLegacyWorkMarks(t *testing.T) {
 	if err != nil || len(groups) != 1 || groups[0].ID != daveWork.ID {
 		t.Fatalf("dave works = %+v, %v", groups, err)
 	}
-	if got := groups[0].Values; got["favorite"] != "30" || got["later"] != "9" || got["nsfw"] != "" {
-		t.Fatalf("dave work marks = %v; want favorite 30, later 9, nsfw inherited", got)
+	// Favorite and later are memberships now; the folded manga's later mark
+	// time wins as it does between ungrouped manga.
+	if got := groups[0].Values; got["favorite"] != "70" || got["later"] != "9" || got["nsfw"] != "" {
+		t.Fatalf("dave work marks = %v; want favorite 70, later 9, nsfw inherited", got)
 	}
 }

@@ -94,6 +94,15 @@ func (db *DB) ExportUserWithin(ctx context.Context, uid model.UserID, budget int
 		return nil, err
 	}
 	out.GlobalMeta = meta[metaTarget{model.MetaGlobal, 0}]
+	// Legacy keys carry marks of exported manga outside the library.
+	global := map[string]string{}
+	maps.Copy(global, out.GlobalMeta)
+	if err := overlayPresetMarks(ctx, tx, uid, global, nil); err != nil {
+		return nil, err
+	}
+	if out.GlobalMeta != nil || len(global) > 0 {
+		out.GlobalMeta = global
+	}
 	if err := excludeGroupedLegacyMarks(ctx, tx, uid, out.GlobalMeta); err != nil {
 		return nil, err
 	}
@@ -110,17 +119,25 @@ func (db *DB) ExportUserWithin(ctx context.Context, uid model.UserID, budget int
 		return nil, err
 	}
 
-	rows, err := tx.QueryContext(ctx, `SELECT id, name, sort, flags, residue FROM category WHERE user_id = ? ORDER BY sort, id`, uid)
+	rows, err := tx.QueryContext(ctx, `SELECT id, name, sort, flags, residue, preset_key FROM category WHERE user_id = ? ORDER BY sort, id`, uid)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var c ExportCategory
-		if err := rows.Scan(&c.ID, &c.Name, &c.Sort, &c.Flags, &c.Residue); err != nil {
+		if err := rows.Scan(&c.ID, &c.Name, &c.Sort, &c.Flags, &c.Residue, &c.Preset); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		c.Meta = meta[metaTarget{model.MetaCategory, int64(c.ID)}]
+		// The name is the user's; the key tells an import which preset this is.
+		if isPresetMark(c.Preset) {
+			c.Meta = maps.Clone(c.Meta)
+			if c.Meta == nil {
+				c.Meta = map[string]string{}
+			}
+			c.Meta[presetCategoryKey] = c.Preset
+		}
 		out.Categories = append(out.Categories, c)
 	}
 	rows.Close()

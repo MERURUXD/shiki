@@ -35,7 +35,17 @@ func workMarkKey(id model.WorkID) string {
 	return WorkMarkPrefix + strconv.FormatInt(int64(id), 10)
 }
 
+// globalMarks reads the user's Sukimi global meta with favorite and later
+// taken from the presets.
 func globalMarks(ctx context.Context, q querier, uid model.UserID) (map[string]string, error) {
+	values, err := storedGlobalMarks(ctx, q, uid)
+	if err != nil {
+		return nil, err
+	}
+	return values, overlayPresetMarks(ctx, q, uid, values, nil)
+}
+
+func storedGlobalMarks(ctx context.Context, q querier, uid model.UserID) (map[string]string, error) {
 	rows, err := listMeta(ctx, q, uid, MetaFilter{Scope: model.MetaGlobal, Prefix: "sukimi."})
 	if err != nil {
 		return nil, err
@@ -59,7 +69,7 @@ func deleteGlobalMark(ctx context.Context, tx *sql.Tx, uid model.UserID, key str
 }
 
 func putWorkMarkValues(ctx context.Context, tx *sql.Tx, uid model.UserID, id model.WorkID, values workMarkValues) error {
-	data, err := json.Marshal(values)
+	data, err := json.Marshal(storedWorkMarks(values))
 	if err != nil {
 		return err
 	}
@@ -179,6 +189,17 @@ func (db *DB) WorkMarks(ctx context.Context, uid model.UserID) ([]WorkMarkGroup,
 
 func setLegacyWorkMark(ctx context.Context, tx *sql.Tx, uid model.UserID, mid model.MangaID, feature, value string, meta map[string]string) error {
 	key := legacyWorkMarkKey(feature, mid)
+	if isPresetMark(feature) {
+		if err := setPresetMark(ctx, tx, uid, feature, []model.MangaID{mid}, value); err != nil {
+			return err
+		}
+		delete(meta, key)
+		if value != "" {
+			at, _ := presetMarkTime(value)
+			meta[key] = strconv.FormatInt(at, 10)
+		}
+		return nil
+	}
 	for k := range meta {
 		f, id, ok := parseLegacyWorkMarkKey(k)
 		if ok && f == feature && id == mid && (k != key || value == "") {
@@ -246,7 +267,17 @@ func (db *DB) SetWorkMarks(ctx context.Context, uid model.UserID, edits []WorkMa
 				return fmt.Errorf("%w: work mark changed", model.ErrConflict)
 			}
 			if work.ID != 0 {
-				values[edit.Feature] = edit.Value
+				value := edit.Value
+				if isPresetMark(edit.Feature) {
+					if err := setPresetMark(ctx, tx, uid, edit.Feature, work.MangaIDs, value); err != nil {
+						return err
+					}
+					if value != "" {
+						at, _ := presetMarkTime(value)
+						value = strconv.FormatInt(at, 10)
+					}
+				}
+				values[edit.Feature] = value
 				dirty[work.ID] = true
 			} else if err := setLegacyWorkMark(ctx, tx, uid, edit.MangaID, edit.Feature, edit.Value, meta); err != nil {
 				return err
