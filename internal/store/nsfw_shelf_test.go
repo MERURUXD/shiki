@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"testing"
 
@@ -19,6 +20,9 @@ func initialNSFWShelf(t *testing.T, db *DB, uid model.UserID) Shelf {
 	if s.System != "nsfw" || s.Name != "NSFW" || s.Position != 0 || s.Match != "all" || !slices.Equal(s.Rules, []ShelfRule{{Field: "nsfw", Op: "is"}}) || s.BackgroundBlock() != "" {
 		t.Fatalf("initial shelf = %+v", s)
 	}
+	if !s.Policy["blurCovers"] || !s.Policy["hideFromHome"] {
+		t.Fatalf("initial policy = %v", s.Policy)
+	}
 	return s
 }
 
@@ -33,17 +37,37 @@ func TestNSFWShelfMigration(t *testing.T) {
 	}
 }
 
+func TestNSFWShelfPolicyMigration(t *testing.T) {
+	db := upgradeFrom(t, 41, `INSERT INTO users(id,name,role,created_at) VALUES (1,'alice','user',0)`)
+	u, err := db.CreateUser(t.Context(), "bob", model.RoleUser, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := marshalShelfPolicy(map[string]bool{"blurCovers": true, "hideFromHome": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, uid := range []model.UserID{1, u.ID} {
+		s := initialNSFWShelf(t, db, uid)
+		var raw string
+		if err := db.r.QueryRowContext(t.Context(), "SELECT policy FROM smart_shelf WHERE id = ?", s.ID).Scan(&raw); err != nil || raw != string(want) {
+			t.Fatalf("user %d policy = %q, %v, want %s", uid, raw, err, want)
+		}
+	}
+}
+
 func TestNSFWShelfDefinition(t *testing.T) {
 	f := newFixture(t)
 	ctx := t.Context()
 	s := initialNSFWShelf(t, f.db, f.alice)
 	s.Name, s.Position = "Private", 3
+	s.Policy = map[string]bool{"blurCovers": true}
 	saved, err := f.db.SaveShelf(ctx, f.alice, s)
 	if err != nil || saved.Revision != s.Revision+1 {
 		t.Fatalf("rename = %+v, %v", saved, err)
 	}
 	got := shelfResult(t, f.db, f.alice, s.ID)
-	if got.Name != s.Name || got.Position != 3 || got.System != "nsfw" {
+	if got.Name != s.Name || got.Position != 3 || got.System != "nsfw" || !maps.Equal(got.Policy, saved.Policy) || !got.Policy["blurCovers"] || got.Policy["hideFromHome"] {
 		t.Fatal(got)
 	}
 	match, rules, create := saved, saved, saved

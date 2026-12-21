@@ -187,7 +187,8 @@ type Category struct {
 	InDownload Inclusion
 }
 
-// ShelfPolicy is the fixed client-side policy payload stored on a category.
+// ShelfPolicy holds client-side settings for categories and smart shelves.
+// HideFromHome keeps works off home regardless of other shelves.
 // Server-side update and download inclusion remains in the category columns.
 type ShelfPolicy struct {
 	UpdateNotification  bool `json:"updateNotification"`
@@ -195,6 +196,7 @@ type ShelfPolicy struct {
 	ShowContinueReading bool `json:"showContinueReading"`
 	ShowUnreadCount     bool `json:"showUnreadCount"`
 	BlurCovers          bool `json:"blurCovers"`
+	HideFromHome        bool `json:"hideFromHome"`
 	RemoveAfterRead     bool `json:"removeAfterRead"`
 }
 

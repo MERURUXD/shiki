@@ -377,6 +377,7 @@ func marshalShelfPolicy(raw map[string]bool) ([]byte, error) {
 		"showContinueReading": func(p *model.ShelfPolicy) { p.ShowContinueReading = raw["showContinueReading"] },
 		"showUnreadCount":     func(p *model.ShelfPolicy) { p.ShowUnreadCount = raw["showUnreadCount"] },
 		"blurCovers":          func(p *model.ShelfPolicy) { p.BlurCovers = raw["blurCovers"] },
+		"hideFromHome":        func(p *model.ShelfPolicy) { p.HideFromHome = raw["hideFromHome"] },
 		"removeAfterRead":     func(p *model.ShelfPolicy) { p.RemoveAfterRead = raw["removeAfterRead"] },
 		// The allow_outside_library column holds this one; UpdateCategory moves it there.
 		"allowOutsideLibrary": func(*model.ShelfPolicy) {},
