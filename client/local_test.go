@@ -202,3 +202,121 @@ func TestLocalComicsOverAPI(t *testing.T) {
 		})
 	}
 }
+
+func TestLocalComicMediaErrorContract(t *testing.T) {
+	for _, embedded := range []bool{true, false} {
+		name := "server"
+		if embedded {
+			name = "embedded"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			base := t.TempDir()
+			root := filepath.Join(base, "Shelf")
+			folder := filepath.Join(root, "FictionalBook", "Ch01")
+			if err := os.MkdirAll(folder, 0700); err != nil {
+				t.Fatal(err)
+			}
+			var data bytes.Buffer
+			if err := png.Encode(&data, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(folder, "1.png"), data.Bytes(), 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			srv, err := shiki.New(ctx, shiki.Options{DataDir: dir, Embedded: embedded, LocalRoots: []string{root}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer srv.Close()
+
+			c := client.NewInProcess(srv.Handler())
+			if !embedded {
+				tcp := httptest.NewServer(srv.Handler())
+				defer tcp.Close()
+				c = client.New(tcp.URL, nil)
+				token := must[[]byte](t)(os.ReadFile(filepath.Join(dir, shiki.SetupTokenFile)))
+				must[api.Session](t)(c.Setup(ctx, "admin", "admin-pass-1", strings.TrimSpace(string(token))))
+			}
+
+			r := must[api.LocalRoot](t)(c.AddLocalRoot(ctx, root))
+			j := waitJob(t, c, must[api.Job](t)(c.ScanLocalRoot(ctx, r.ID)))
+			if j.State != api.JobSucceeded {
+				t.Fatalf("scan = %+v", j)
+			}
+			var source int64
+			for _, src := range must[[]api.Source](t)(c.Sources(ctx)) {
+				if src.Kind == "local" && src.Available {
+					source = src.ID
+				}
+			}
+			if source == 0 {
+				t.Fatal("local source missing")
+			}
+			books := must[api.BrowsePage](t)(c.Browse(ctx, source, api.BrowseRequest{Listing: api.ListingPopular, Page: 1}))
+			if len(books.Manga) != 1 {
+				t.Fatalf("books = %+v", books)
+			}
+			mid := books.Manga[0].ID
+			d := must[api.MangaDetail](t)(c.Manga(ctx, mid))
+			if len(d.Chapters) != 1 {
+				t.Fatalf("chapters = %+v", d.Chapters)
+			}
+			ch := d.Chapters[0].ID
+			pages := must[[]api.Page](t)(c.Pages(ctx, ch))
+			if len(pages) != 1 {
+				t.Fatalf("pages = %+v", pages)
+			}
+
+			// Normal page -> 200 OK.
+			resp, err := c.Open(ctx, pages[0].URL, "")
+			if err != nil {
+				t.Fatalf("page 0: %v", err)
+			}
+			resp.Body.Close()
+
+			// Negative page -> 400 invalid.
+			negURL := strings.TrimSuffix(pages[0].URL, "/0") + "/-1"
+			if _, err := c.Open(ctx, negURL, ""); !client.IsCode(err, api.CodeInvalid) {
+				t.Fatalf("page -1: got %v, want %s", err, api.CodeInvalid)
+			}
+
+			// Out-of-range page -> 404 not_found.
+			oobURL := strings.TrimSuffix(pages[0].URL, "/0") + "/99"
+			if _, err := c.Open(ctx, oobURL, ""); !client.IsCode(err, api.CodeNotFound) {
+				t.Fatalf("page 99: got %v, want %s", err, api.CodeNotFound)
+			}
+
+			// Offline root -> 503 unavailable.
+			offline := filepath.Join(base, "ShelfOffline")
+			if err := os.Rename(root, offline); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Open(ctx, pages[0].URL, ""); !client.IsCode(err, api.CodeUnavailable) {
+				t.Fatalf("offline page 0: got %v, want %s", err, api.CodeUnavailable)
+			}
+			if _, err := c.Pages(ctx, ch); !client.IsCode(err, api.CodeUnavailable) {
+				t.Fatalf("offline pages: got %v, want %s", err, api.CodeUnavailable)
+			}
+			if _, err := c.Open(ctx, d.Manga.Cover, ""); !client.IsCode(err, api.CodeUnavailable) {
+				t.Fatalf("offline cover: got %v, want %s", err, api.CodeUnavailable)
+			}
+			if err := os.Rename(offline, root); err != nil {
+				t.Fatal(err)
+			}
+
+			// Removed root -> 404 not_found.
+			if err := c.RemoveLocalRoot(ctx, r.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Open(ctx, pages[0].URL, ""); !client.IsCode(err, api.CodeNotFound) {
+				t.Fatalf("removed root page 0: got %v, want %s", err, api.CodeNotFound)
+			}
+			if _, err := c.Open(ctx, d.Manga.Cover, ""); !client.IsCode(err, api.CodeNotFound) {
+				t.Fatalf("removed root cover: got %v, want %s", err, api.CodeNotFound)
+			}
+		})
+	}
+}
