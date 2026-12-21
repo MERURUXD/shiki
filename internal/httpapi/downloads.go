@@ -218,9 +218,12 @@ func (s *server) deleteDownloads(w http.ResponseWriter, r *http.Request) error {
 	if len(chapters) == 0 {
 		return writeJSON(w, http.StatusOK, out)
 	}
-	manga, err := m.DeleteDownloads(r.Context(), chapters)
+	manga, changed, err := m.DeleteDownloads(r.Context(), chapters)
 	if err != nil {
 		return err
+	}
+	if len(changed) > 0 {
+		s.sharedMangaChanged(changed)
 	}
 	for _, m := range manga {
 		out.Manga = append(out.Manga, api.MangaDownloads{ID: int64(m.ID),
@@ -251,10 +254,14 @@ func (s *server) deleteReadDownloads(ctx context.Context, uid model.UserID, chap
 		s.log.Warn("deleting read downloads failed", "err", err)
 		return
 	}
+	if len(manga) == 0 {
+		return
+	}
 	// The reader hears of its manga from the read itself.
-	byUser, err := s.DB.FollowedManga(ctx, manga)
+	byUser, err := s.DB.CatalogMangaAudience(ctx, manga)
 	if err != nil {
 		s.log.Warn("could not tell followers about deleted downloads", "err", err)
+		s.bus.Broadcast(changeEvent(api.EventManga, nil))
 		return
 	}
 	for other, ids := range byUser {
