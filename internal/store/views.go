@@ -142,6 +142,11 @@ var libraryItemsQuery = summaryQuery(``,
 	`, t.added_at, m.source_id IN (SELECT id FROM source WHERE key=?2)`,
 	` ORDER BY t.added_at DESC, t.manga_id`)
 
+var libraryItemsByIDsQuery = summaryQuery(``,
+	`SELECT e.manga_id, e.added_at FROM json_each(?3) w JOIN library_entry e ON e.user_id = ?1 AND e.manga_id = w.value`,
+	`, t.added_at, m.source_id IN (SELECT id FROM source WHERE key=?2)`,
+	` ORDER BY t.added_at DESC, t.manga_id`)
+
 var mangaSummariesQuery = summaryQuery(``,
 	`SELECT m.id AS manga_id, w.key AS pos FROM json_each(?2) w JOIN manga m ON m.id = w.value`,
 	`, t.pos`,
@@ -171,47 +176,86 @@ func scanSummary(row interface{ Scan(...any) error }, sum *MangaSummary, extra .
 	return nil
 }
 
+func queryLibraryItems(ctx context.Context, tx *sql.Tx, itemQuery string, itemArgs []any, linkQuery string, linkArgs []any) ([]LibraryItem, error) {
+	rows, err := tx.QueryContext(ctx, itemQuery, itemArgs...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []LibraryItem
+	index := map[model.MangaID]int{}
+	for rows.Next() {
+		var it LibraryItem
+		var added int64
+		if err := scanSummary(rows, &it.MangaSummary, &added, &it.Local); err != nil {
+			return nil, err
+		}
+		it.MangaID, it.AddedAt = it.Manga.ID, fromMillis(added)
+		if _, exists := index[it.MangaID]; exists {
+			continue
+		}
+		index[it.MangaID] = len(out)
+		out = append(out, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return out, nil
+	}
+	links, err := tx.QueryContext(ctx, linkQuery, linkArgs...)
+	if err != nil {
+		return nil, err
+	}
+	defer links.Close()
+	for links.Next() {
+		var mid model.MangaID
+		var cid model.CategoryID
+		if err := links.Scan(&mid, &cid); err != nil {
+			return nil, err
+		}
+		if i, ok := index[mid]; ok {
+			out[i].Categories = append(out[i].Categories, cid)
+		}
+	}
+	return out, links.Err()
+}
+
 // LibraryItems lists the user's library, newest first.
 func (db *DB) LibraryItems(ctx context.Context, uid model.UserID) ([]LibraryItem, error) {
 	var out []LibraryItem
 	err := db.readTx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, libraryItemsQuery, uid, model.LocalSourceKey)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		index := map[model.MangaID]int{}
-		for rows.Next() {
-			var it LibraryItem
-			var added int64
-			if err := scanSummary(rows, &it.MangaSummary, &added, &it.Local); err != nil {
-				return err
-			}
-			it.MangaID, it.AddedAt = it.Manga.ID, fromMillis(added)
-			index[it.MangaID] = len(out)
-			out = append(out, it)
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		links, err := tx.QueryContext(ctx, `SELECT cm.manga_id, cm.category_id
-			FROM category_manga cm JOIN category c ON c.id = cm.category_id
-			WHERE cm.user_id = ? ORDER BY c.sort, c.id`, uid)
-		if err != nil {
-			return err
-		}
-		defer links.Close()
-		for links.Next() {
-			var mid model.MangaID
-			var cid model.CategoryID
-			if err := links.Scan(&mid, &cid); err != nil {
-				return err
-			}
-			if i, ok := index[mid]; ok {
-				out[i].Categories = append(out[i].Categories, cid)
-			}
-		}
-		return links.Err()
+		var err error
+		out, err = queryLibraryItems(ctx, tx,
+			libraryItemsQuery, []any{uid, model.LocalSourceKey},
+			`SELECT cm.manga_id, cm.category_id
+				FROM category_manga cm JOIN category c ON c.id = cm.category_id
+				WHERE cm.user_id = ?1 ORDER BY c.sort, c.id`, []any{uid})
+		return err
+	})
+	return out, err
+}
+
+// LibraryItemsByIDs lists the user's library entries matching ids, newest first.
+func (db *DB) LibraryItemsByIDs(ctx context.Context, uid model.UserID, ids []model.MangaID) ([]LibraryItem, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	list, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	raw := string(list)
+	var out []LibraryItem
+	err = db.readTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		out, err = queryLibraryItems(ctx, tx,
+			libraryItemsByIDsQuery, []any{uid, model.LocalSourceKey, raw},
+			`SELECT cm.manga_id, cm.category_id
+				FROM category_manga cm JOIN category c ON c.id = cm.category_id
+				WHERE cm.user_id = ?1 AND cm.manga_id IN (SELECT value FROM json_each(?2))
+				ORDER BY c.sort, c.id`, []any{uid, raw})
+		return err
 	})
 	return out, err
 }
