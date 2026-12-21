@@ -278,7 +278,7 @@ func TestLegacySignedRatings(t *testing.T) {
 		t.Fatal(err)
 	}
 	const manifest = `{"id":"fiction","version":"1.0.0","sources":[{"key":"fiction","nsfw":true}]}`
-	data := []byte(`{"format":1,"plugins":[` + manifest + `]}`)
+	data := []byte(`{"format":1,"plugins":[{"id":"fiction","version":"1.0.0","url":"fiction-1.0.0.wasm","sources":[{"key":"fiction","nsfw":true}]}]}`)
 	sig := []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(key, data)))
 	ix, err := sources.VerifyIndex(pub, data, sig)
 	if err != nil {

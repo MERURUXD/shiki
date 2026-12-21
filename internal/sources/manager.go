@@ -12,11 +12,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -199,7 +201,11 @@ func (m *Manager) RepoIcon(ctx context.Context, repoID int64, pluginID string) (
 	if err != nil {
 		return nil, err
 	}
-	b, err := fetch(ctx, m.cfg.HTTP, u, plugin.MaxIconSize)
+	client, err := sameOriginClient(m.cfg.HTTP, repo.URL)
+	if err != nil {
+		return nil, err
+	}
+	b, err := fetch(ctx, client, u, plugin.MaxIconSize)
 	if err != nil {
 		return nil, err
 	}
@@ -399,7 +405,11 @@ func (m *Manager) InstallFromRepo(ctx context.Context, repoID int64, pluginID st
 	if err != nil {
 		return Installed{}, err
 	}
-	wasm, err := fetch(ctx, m.cfg.HTTP, u, maxModuleSize)
+	client, err := sameOriginClient(m.cfg.HTTP, repo.URL)
+	if err != nil {
+		return Installed{}, err
+	}
+	wasm, err := fetch(ctx, client, u, maxModuleSize)
 	if err != nil {
 		return Installed{}, err
 	}
@@ -561,8 +571,43 @@ type FetchError struct {
 	Err error
 }
 
-func (e *FetchError) Error() string { return fmt.Sprintf("fetch %s: %v", e.URL, e.Err) }
+func (e *FetchError) Error() string {
+	return fmt.Sprintf("fetch %s: %s", redactURL(e.URL), fetchErrReason(e.Err))
+}
 func (e *FetchError) Unwrap() error { return e.Err }
+
+func redactURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
+func fetchErrReason(err error) string {
+	if err == nil {
+		return "failed"
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		err = ue.Err
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "host lookup failed"
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		if opErr.Timeout() {
+			return "request timed out"
+		}
+		return "connection failed"
+	}
+	return err.Error()
+}
 
 func fetch(ctx context.Context, c *http.Client, u string, limit int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -571,6 +616,10 @@ func fetch(ctx context.Context, c *http.Client, u string, limit int64) ([]byte, 
 	}
 	resp, err := c.Do(req)
 	if err != nil {
+		var ue *url.Error
+		if errors.As(err, &ue) && ue.Err != nil {
+			err = ue.Err
+		}
 		return nil, &FetchError{URL: u, Err: err}
 	}
 	defer resp.Body.Close()
@@ -587,16 +636,49 @@ func fetch(ctx context.Context, c *http.Client, u string, limit int64) ([]byte, 
 	return b, nil
 }
 
+func isHTTPOrigin(u *url.URL) bool {
+	if u == nil || u.Host == "" || u.Hostname() == "" {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	if strings.EqualFold(u.Scheme, "http") {
+		return "80"
+	}
+	return ""
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if !isHTTPOrigin(a) || !isHTTPOrigin(b) {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		effectivePort(a) == effectivePort(b)
+}
+
 func resolve(base, ref string) (string, error) {
 	b, err := url.Parse(base)
+	if err != nil || !isHTTPOrigin(b) {
+		return "", fmt.Errorf("%w: repository URL must be http(s)", model.ErrInvalid)
+	}
+	r, err := parseRelativeRef(ref)
 	if err != nil {
 		return "", err
 	}
-	r, err := url.Parse(ref)
-	if err != nil {
-		return "", fmt.Errorf("%w: bad module URL %q", model.ErrInvalid, ref)
+	u := b.ResolveReference(r)
+	if !sameOrigin(b, u) {
+		return "", fmt.Errorf("%w: URL must stay on the repository origin", model.ErrInvalid)
 	}
-	return b.ResolveReference(r).String(), nil
+	return u.String(), nil
 }
 
 // Manifest returns the stored manifest of an installed plugin.
