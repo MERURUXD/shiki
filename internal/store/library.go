@@ -21,9 +21,10 @@ const shelfCategoryKey = "sukimi.shelf"
 // one. The preset keeps the marker so older clients still recognize it, and
 // it is excluded from library updates and automatic downloads.
 func promoteShelfCategory(ctx context.Context, tx *sql.Tx, uid model.UserID, id model.CategoryID) error {
-	_, err := tx.ExecContext(ctx, `UPDATE category SET preset_key = 'discarded', in_update = 'exclude', in_download = 'exclude',
+	_, err := tx.ExecContext(ctx, `UPDATE category SET preset_key = 'discarded', icon = 'archive', in_update = 'exclude', in_download = 'exclude',
 			revision = revision + 1
 		WHERE user_id = ?1 AND id = ?2 AND preset_key = ''
+		  AND NOT EXISTS (SELECT 1 FROM preset_dismissed WHERE user_id = ?1 AND preset_key = 'discarded')
 		  AND NOT EXISTS (SELECT 1 FROM category WHERE user_id = ?1 AND preset_key = 'discarded')`, uid, id)
 	return err
 }
@@ -90,14 +91,21 @@ func (db *DB) Library(ctx context.Context, uid model.UserID) ([]model.LibraryEnt
 
 // CreateCategory appends a category after the user's existing ones.
 func (db *DB) CreateCategory(ctx context.Context, uid model.UserID, name string) (model.Category, error) {
+	return db.CreateCategoryWithIcon(ctx, uid, name, "")
+}
+
+func (db *DB) CreateCategoryWithIcon(ctx context.Context, uid model.UserID, name, icon string) (model.Category, error) {
+	if err := validateShelfIcon(icon); err != nil {
+		return model.Category{}, err
+	}
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return model.Category{}, fmt.Errorf("%w: category name is required", model.ErrInvalid)
 	}
-	c := model.Category{Name: name, ShowInBar: true, Revision: 1, ShelfPolicy: "{}", InUpdate: model.InclusionUnset, InDownload: model.InclusionUnset}
-	err := db.w.QueryRowContext(ctx, `INSERT INTO category (user_id, name, sort)
-		VALUES (?1, ?2, (SELECT coalesce(max(sort), -1) + 1 FROM category WHERE user_id = ?1))
-		RETURNING id, sort`, uid, name).Scan(&c.ID, &c.Sort)
+	c := model.Category{Icon: icon, Name: name, ShowInBar: true, Revision: 1, ShelfPolicy: "{}", InUpdate: model.InclusionUnset, InDownload: model.InclusionUnset}
+	err := db.w.QueryRowContext(ctx, `INSERT INTO category (user_id, name, icon, sort)
+		VALUES (?1, ?2, ?3, (SELECT coalesce(max(sort), -1) + 1 FROM category WHERE user_id = ?1))
+		RETURNING id, sort`, uid, name, icon).Scan(&c.ID, &c.Sort)
 	switch {
 	case isUniqueViolation(err):
 		return model.Category{}, fmt.Errorf("%w: category %q exists", model.ErrConflict, name)
@@ -108,7 +116,11 @@ func (db *DB) CreateCategory(ctx context.Context, uid model.UserID, name string)
 }
 
 func (db *DB) Categories(ctx context.Context, uid model.UserID) ([]model.Category, error) {
-	rows, err := db.r.QueryContext(ctx, `SELECT id, name, sort, flags, in_update, in_download,
+	return listCategories(ctx, db.r, uid)
+}
+
+func listCategories(ctx context.Context, q querier, uid model.UserID) ([]model.Category, error) {
+	rows, err := q.QueryContext(ctx, `SELECT id, name, icon, sort, flags, in_update, in_download,
 		preset_key, show_in_bar, allow_outside_library, shelf_policy, revision
 		FROM category WHERE user_id = ? ORDER BY sort, id`, uid)
 	if err != nil {
@@ -120,7 +132,7 @@ func (db *DB) Categories(ctx context.Context, uid model.UserID) ([]model.Categor
 		var c model.Category
 		var preset, raw string
 		var show, outside int
-		if err := rows.Scan(&c.ID, &c.Name, &c.Sort, &c.Flags, &c.InUpdate, &c.InDownload,
+		if err := rows.Scan(&c.ID, &c.Name, &c.Icon, &c.Sort, &c.Flags, &c.InUpdate, &c.InDownload,
 			&preset, &show, &outside, &raw, &c.Revision); err != nil {
 			return nil, err
 		}
@@ -134,26 +146,26 @@ func (db *DB) Categories(ctx context.Context, uid model.UserID) ([]model.Categor
 // its meta. The manga stay in the library.
 func (db *DB) DeleteCategory(ctx context.Context, uid model.UserID, id model.CategoryID) error {
 	return db.tx(ctx, func(tx *sql.Tx) error {
-		var preset string
-		if err := tx.QueryRowContext(ctx, `SELECT preset_key FROM category WHERE user_id=? AND id=?`, uid, id).Scan(&preset); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("%w: category %d", model.ErrNotFound, id)
-			}
-			return err
-		}
-		if preset != "" {
-			return fmt.Errorf("%w: preset category cannot be deleted", model.ErrInvalid)
-		}
-		res, err := tx.ExecContext(ctx, `DELETE FROM category WHERE user_id = ? AND id = ?`, uid, id)
-		if err != nil {
-			return err
-		}
-		if err := requireAffected(res); err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `DELETE FROM user_meta WHERE user_id = ? AND scope = 'category' AND target_id = ?`, uid, id)
-		return err
+		return deleteCategoryTx(ctx, tx, uid, id)
 	})
+}
+
+func deleteCategoryTx(ctx context.Context, tx *sql.Tx, uid model.UserID, id model.CategoryID) error {
+	var preset string
+	err := tx.QueryRowContext(ctx, `DELETE FROM category WHERE user_id = ? AND id = ? RETURNING preset_key`, uid, id).Scan(&preset)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: category %d", model.ErrNotFound, id)
+	}
+	if err != nil {
+		return err
+	}
+	if preset != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO preset_dismissed (user_id, preset_key) VALUES (?, ?) ON CONFLICT DO NOTHING`, uid, preset); err != nil {
+			return err
+		}
+	}
+	_, err = tx.ExecContext(ctx, `DELETE FROM user_meta WHERE user_id = ? AND scope = 'category' AND target_id = ?`, uid, id)
+	return err
 }
 
 // SetMangaCategories replaces the categories of a manga in the user's
@@ -276,6 +288,7 @@ func anySlice[T any](s []T) []any {
 
 // CategoryPatch changes the given fields of a category; nil fields stay.
 type CategoryPatch struct {
+	Icon                *string
 	Name                *string
 	Flags               *int64
 	InUpdate            *model.Inclusion
@@ -287,6 +300,11 @@ type CategoryPatch struct {
 }
 
 func (db *DB) UpdateCategory(ctx context.Context, uid model.UserID, id model.CategoryID, p CategoryPatch) (model.Category, error) {
+	if p.Icon != nil {
+		if err := validateShelfIcon(*p.Icon); err != nil {
+			return model.Category{}, err
+		}
+	}
 	var name any
 	if p.Name != nil {
 		n := strings.TrimSpace(*p.Name)
@@ -347,13 +365,13 @@ func (db *DB) UpdateCategory(ctx context.Context, uid model.UserID, id model.Cat
 				return err
 			}
 		}
-		return tx.QueryRowContext(ctx, `UPDATE category SET name=coalesce(?,name), flags=coalesce(?,flags),
+		return tx.QueryRowContext(ctx, `UPDATE category SET name=coalesce(?,name), icon=coalesce(?,icon), flags=coalesce(?,flags),
 			in_update=coalesce(?,in_update), in_download=coalesce(?,in_download),
 			show_in_bar=coalesce(?,show_in_bar), allow_outside_library=coalesce(?,allow_outside_library),
 			shelf_policy=coalesce(?,shelf_policy), revision=revision+1
-			WHERE user_id=? AND id=? RETURNING name,sort,flags,in_update,in_download,preset_key,show_in_bar,allow_outside_library,shelf_policy,revision`,
-			name, flags, inUpdate, inDownload, boolArg(p.ShowInBar), boolArg(p.AllowOutsideLibrary), policyValue,
-			uid, id).Scan(&c.Name, &c.Sort, &c.Flags, &c.InUpdate, &c.InDownload, &preset, &show, &outside, &raw, &c.Revision)
+			WHERE user_id=? AND id=? RETURNING name,icon,sort,flags,in_update,in_download,preset_key,show_in_bar,allow_outside_library,shelf_policy,revision`,
+			name, p.Icon, flags, inUpdate, inDownload, boolArg(p.ShowInBar), boolArg(p.AllowOutsideLibrary), policyValue,
+			uid, id).Scan(&c.Name, &c.Icon, &c.Sort, &c.Flags, &c.InUpdate, &c.InDownload, &preset, &show, &outside, &raw, &c.Revision)
 	})
 	if err == nil {
 		categoryFromRow(&c, preset, show != 0, outside != 0, raw, c.Revision)
@@ -372,6 +390,8 @@ func marshalShelfPolicy(raw map[string]bool) ([]byte, error) {
 		return nil, nil
 	}
 	allowed := map[string]func(*model.ShelfPolicy){
+		"quickButton":         func(p *model.ShelfPolicy) { p.QuickButton = raw["quickButton"] },
+		"pinFirst":            func(p *model.ShelfPolicy) { p.PinFirst = raw["pinFirst"] },
 		"updateNotification":  func(p *model.ShelfPolicy) { p.UpdateNotification = raw["updateNotification"] },
 		"showOnHome":          func(p *model.ShelfPolicy) { p.ShowOnHome = raw["showOnHome"] },
 		"showContinueReading": func(p *model.ShelfPolicy) { p.ShowContinueReading = raw["showContinueReading"] },

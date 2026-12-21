@@ -46,6 +46,7 @@ func TestChangeEvents(t *testing.T) {
 	readerEvents := must[<-chan api.Event](t)(reader.Events(evCtx))
 	adminEvents := must[<-chan api.Event](t)(admin.Events(evCtx))
 
+	presets := categoryIDs(must[[]api.Category](t)(reader.Categories(ctx)))
 	var cat api.Category
 	var chapters []api.Chapter
 	at := time.Date(2026, 7, 1, 8, 0, 0, 0, time.UTC)
@@ -68,7 +69,7 @@ func TestChangeEvents(t *testing.T) {
 			_, err := reader.UpdateCategory(ctx, cat.ID, api.CategoryPatch{Name: ptr("改名")})
 			return err
 		}, api.EventLibrary, nil},
-		{"reorder categories", func() error { return reader.ReorderCategories(ctx, []int64{cat.ID}) }, api.EventLibrary, nil},
+		{"reorder categories", func() error { return reader.ReorderCategories(ctx, append([]int64{cat.ID}, presets...)) }, api.EventLibrary, nil},
 		{"set categories", func() error { return reader.SetMangaCategories(ctx, manga, []int64{cat.ID}) }, api.EventLibrary, []int64{manga}},
 		{"change categories", func() error {
 			return reader.ChangeCategories(ctx, api.ChangeCategories{MangaIDs: []int64{manga}, Remove: []int64{cat.ID}})
@@ -97,6 +98,8 @@ func TestChangeEvents(t *testing.T) {
 			return err
 		}, "", nil},
 		{"delete category", func() error { return reader.DeleteCategory(ctx, cat.ID) }, api.EventLibrary, nil},
+		{"delete preset", func() error { return reader.DeleteCategory(ctx, presets[0]) }, api.EventLibrary, nil},
+		{"restore presets", func() error { _, err := reader.RestorePresets(ctx); return err }, api.EventLibrary, nil},
 		{"remove from library", func() error { return reader.RemoveFromLibrary(ctx, manga) }, api.EventLibrary, []int64{manga}},
 		{"add again", func() error { return reader.AddToLibrary(ctx, manga) }, api.EventLibrary, []int64{manga}},
 		{"remove many", func() error { return reader.RemoveManyFromLibrary(ctx, manga) }, api.EventLibrary, []int64{manga}},

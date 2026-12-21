@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -43,15 +44,16 @@ func TestNSFWShelfPolicyMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := marshalShelfPolicy(map[string]bool{"blurCovers": true, "hideFromHome": true})
-	if err != nil {
-		t.Fatal(err)
-	}
+	want := model.ShelfPolicy{BlurCovers: true, HideFromHome: true}
 	for _, uid := range []model.UserID{1, u.ID} {
 		s := initialNSFWShelf(t, db, uid)
-		var raw string
-		if err := db.r.QueryRowContext(t.Context(), "SELECT policy FROM smart_shelf WHERE id = ?", s.ID).Scan(&raw); err != nil || raw != string(want) {
-			t.Fatalf("user %d policy = %q, %v, want %s", uid, raw, err, want)
+		var raw []byte
+		if err := db.r.QueryRowContext(t.Context(), "SELECT policy FROM smart_shelf WHERE id = ?", s.ID).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		var got model.ShelfPolicy
+		if err := json.Unmarshal(raw, &got); err != nil || got != want {
+			t.Fatalf("user %d policy = %s, %v, want %+v", uid, raw, err, want)
 		}
 	}
 }

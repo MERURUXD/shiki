@@ -15,6 +15,8 @@ type ShelfRule struct {
 // SaveShelf sets the shelf definition. Omit Revision on creation.
 // Match is "all" or "any". Position sorts ascending with ID as tiebreaker.
 type SaveShelf struct {
+	// Omit Icon on PUT to keep it. An empty string clears it.
+	Icon     *string     `json:"icon,omitempty"`
 	Revision int64       `json:"revision,omitempty"`
 	Name     string      `json:"name"`
 	Position int         `json:"position"`
@@ -24,7 +26,9 @@ type SaveShelf struct {
 	// missing keys set to false. Send explicit false values to clear
 	// settings since an empty Go map is omitted.
 	// Responses always include updateNotification, showOnHome,
-	// showContinueReading, showUnreadCount, blurCovers and hideFromHome.
+	// showContinueReading, showUnreadCount, blurCovers, hideFromHome,
+	// quickButton and pinFirst. The quick button adds a manual include
+	// override. Pinned members sort first in the library.
 	// Clients apply blurCovers and hideFromHome over other shelves' display
 	// settings. Unknown keys, allowOutsideLibrary and removeAfterRead return 400.
 	Policy map[string]bool `json:"policy,omitempty"`
@@ -33,7 +37,7 @@ type SaveShelf struct {
 type Shelf struct {
 	SaveShelf
 	ID int64 `json:"id"`
-	// System identifies a built-in shelf ("nsfw"). Only its name, position and policy are editable.
+	// System identifies a built-in shelf ("nsfw"). Only its name, icon, position and policy are editable.
 	System string `json:"system,omitempty"`
 	// Nonempty disables automatic downloads for the entire shelf.
 	BackgroundBlock string `json:"backgroundBlock,omitempty"`

@@ -131,7 +131,7 @@ func (db *DB) ExportUserWithin(ctx context.Context, uid model.UserID, budget int
 		}
 		c.Meta = meta[metaTarget{model.MetaCategory, int64(c.ID)}]
 		// The name is the user's; the key tells an import which preset this is.
-		if isPresetMark(c.Preset) {
+		if c.Preset != "" {
 			c.Meta = maps.Clone(c.Meta)
 			if c.Meta == nil {
 				c.Meta = map[string]string{}

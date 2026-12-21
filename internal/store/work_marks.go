@@ -246,6 +246,15 @@ func (db *DB) SetWorkMarks(ctx context.Context, uid model.UserID, edits []WorkMa
 			if work.ID != edit.WorkID {
 				return fmt.Errorf("%w: manga changed works", model.ErrConflict)
 			}
+			if isPresetMark(edit.Feature) {
+				dismissed, err := presetDismissed(ctx, tx, uid, edit.Feature)
+				if err != nil {
+					return err
+				}
+				if dismissed {
+					continue
+				}
+			}
 			var values workMarkValues
 			if work.ID == 0 {
 				values = fuseLegacyWorkMarks([]model.MangaID{edit.MangaID}, meta)

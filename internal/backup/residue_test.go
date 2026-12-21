@@ -182,9 +182,10 @@ func TestMihonDuplicateCategoryNamesRoundTrip(t *testing.T) {
 		},
 	})
 	want := []mihon.Category{
-		{Name: "Reading", Order: 0, Flags: 64, Unknown: slices.Concat(first, second), Meta: map[string]string{"shared": "last", "first": "1", "second": "2"}},
-		{Name: "Later", Order: 1},
+		{Name: "Reading", Order: 3, Flags: 64, Unknown: slices.Concat(first, second), Meta: map[string]string{"shared": "last", "first": "1", "second": "2"}},
+		{Name: "Later", Order: 4},
 	}
+	want = append(defaultCategories(), want...)
 	check := func(out *mihon.Backup) {
 		t.Helper()
 		if !reflect.DeepEqual(out.Categories, want) {
@@ -193,8 +194,8 @@ func TestMihonDuplicateCategoryNamesRoundTrip(t *testing.T) {
 		byURL := byKey(out)
 		for _, url := range []string{"first", "second"} {
 			m := byURL[[2]any{int64(copyID), url}]
-			if !slices.Equal(m.Categories, []int64{0}) {
-				t.Errorf("%s categories = %v, want [0]", url, m.Categories)
+			if !slices.Equal(m.Categories, []int64{3}) {
+				t.Errorf("%s categories = %v, want [3]", url, m.Categories)
 			}
 		}
 	}
@@ -240,10 +241,10 @@ func TestMihonExistingCategoryImportRoundTrip(t *testing.T) {
 		t.Run(step.name, func(t *testing.T) {
 			e.mustImport(t, e.alice, step.in)
 			out := throughMihonWire(t, e.mustExport(t, e.alice))
-			if len(out.Categories) != 1 || out.Categories[0].Name != "Reading" {
+			if len(out.Categories) != 4 || out.Categories[3].Name != "Reading" {
 				t.Fatalf("categories = %+v, want one Reading category", out.Categories)
 			}
-			got := out.Categories[0]
+			got := out.Categories[3]
 			if got.Flags != 64 {
 				t.Errorf("flags = %d, want 64", got.Flags)
 			}
@@ -299,7 +300,7 @@ func TestMihonCategoryResidueBudget(t *testing.T) {
 		t.Fatalf("decode export at the category residue limit: %v", err)
 	}
 	before := roundTrip.Categories
-	if len(before) != 2 || !bytes.Equal(before[0].Unknown, first) || !bytes.Equal(before[1].Unknown, second) {
+	if len(before) != 5 || !bytes.Equal(before[3].Unknown, first) || !bytes.Equal(before[4].Unknown, second) {
 		t.Fatal("export at the limit did not preserve all category fields")
 	}
 
@@ -320,7 +321,7 @@ func TestMihonCategoryResidueBudget(t *testing.T) {
 
 	e.mustImport(t, e.bob, &mihon.Backup{Categories: []mihon.Category{{Name: "Reading", Unknown: third}}})
 	out := e.mustExport(t, e.bob)
-	if len(out.Categories) != 1 || !bytes.Equal(out.Categories[0].Unknown, third) {
+	if len(out.Categories) != 4 || !bytes.Equal(out.Categories[3].Unknown, third) {
 		t.Fatal("another user's residue budget was affected")
 	}
 }
@@ -354,7 +355,7 @@ func TestMihonCategoryResidueMergeScratchBudget(t *testing.T) {
 		t.Fatalf("merge error = %v, want size limit for the field index", err)
 	}
 	out := e.mustExport(t, e.alice)
-	if len(out.Categories) != 1 || !bytes.Equal(out.Categories[0].Unknown, dense) {
+	if len(out.Categories) != 4 || !bytes.Equal(out.Categories[3].Unknown, dense) {
 		t.Fatal("rejected merge changed stored residue")
 	}
 	e.mustImport(t, e.alice, fill)

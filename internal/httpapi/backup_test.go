@@ -183,7 +183,7 @@ func TestBackupImportAndExport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(out.Manga) != 1 || out.Manga[0].Source != 1234567 || out.Manga[0].Title != "虚构漫画" || len(out.Categories) != 1 {
+	if len(out.Manga) != 1 || out.Manga[0].Source != 1234567 || out.Manga[0].Title != "虚构漫画" || len(out.Categories) != 4 {
 		t.Fatalf("exported = %+v", out)
 	}
 	read := map[string]bool{}

@@ -58,7 +58,7 @@ func TestUnifiedShelfMigrationPromotesDiscardShelf(t *testing.T) {
 		t.Fatalf("smart shelf changed = %q, %v", smartName, err)
 	}
 	bob := mustCategories(t, db, 2)
-	if len(bob) != 1 || bob[0].Preset != "" || bob[0].InUpdate == model.InclusionExclude {
+	if len(bob) != 4 || bob[0].Preset != "" || bob[0].InUpdate == model.InclusionExclude {
 		t.Fatalf("bob categories = %+v", bob)
 	}
 }
@@ -75,6 +75,7 @@ func mustCategories(t *testing.T, db *DB, uid model.UserID) []model.Category {
 func TestUnifiedShelfMarkerPromotesOnlyTheFirstShelf(t *testing.T) {
 	f := newFixture(t)
 	ctx := t.Context()
+	removeDiscardedFixture(t, f.db, f.alice)
 	first, err := f.db.CreateCategory(ctx, f.alice, "搁置")
 	if err != nil {
 		t.Fatal(err)
@@ -100,9 +101,6 @@ func TestUnifiedShelfMarkerPromotesOnlyTheFirstShelf(t *testing.T) {
 	if c := byID[second.ID]; c.Preset != "" {
 		t.Fatalf("second marked category = %+v", c)
 	}
-	if err := f.db.DeleteCategory(ctx, f.alice, first.ID); !errors.Is(err, model.ErrInvalid) {
-		t.Fatalf("delete preset = %v", err)
-	}
 	name := "弃置"
 	if _, err := f.db.UpdateCategory(ctx, f.alice, first.ID, CategoryPatch{Name: &name}); err != nil {
 		t.Fatalf("rename preset = %v", err)
@@ -110,11 +108,11 @@ func TestUnifiedShelfMarkerPromotesOnlyTheFirstShelf(t *testing.T) {
 	if err := f.db.DeleteCategory(ctx, f.alice, second.ID); err != nil {
 		t.Fatalf("delete ordinary category = %v", err)
 	}
-	other, err := f.db.CreateCategory(ctx, f.bob, "搁置")
+	other, err := f.db.CreateCategory(ctx, f.bob, "Archive")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := mustCategories(t, f.db, f.bob); len(got) != 1 || got[0].ID != other.ID || got[0].Preset != "" {
+	if got := mustCategories(t, f.db, f.bob); len(got) != 4 || got[3].ID != other.ID || got[3].Preset != "" {
 		t.Fatalf("bob categories = %+v", got)
 	}
 }
@@ -393,15 +391,7 @@ func TestUnifiedShelfLeavingLibraryToleratesStrayOutsideRow(t *testing.T) {
 func TestUnifiedShelfImportRoutesDiscardShelfToPreset(t *testing.T) {
 	f := newFixture(t)
 	ctx := t.Context()
-	shelf, err := f.db.CreateCategory(ctx, f.alice, "弃置")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{
-		{Scope: model.MetaCategory, TargetID: int64(shelf.ID), Key: "sukimi.shelf"}: "1",
-	}); err != nil {
-		t.Fatal(err)
-	}
+	shelf := mustCategories(t, f.db, f.alice)[2]
 	ids, err := f.db.ImportCategories(ctx, f.alice, []ImportCategory{{Name: "搁置", Meta: map[string]string{"sukimi.shelf": "1"}}}, 1<<20,
 		func(existing, incoming []byte, _ int) ([]byte, error) { return existing, nil })
 	if err != nil {
@@ -410,7 +400,7 @@ func TestUnifiedShelfImportRoutesDiscardShelfToPreset(t *testing.T) {
 	if ids["搁置"] != shelf.ID {
 		t.Fatalf("imported discard shelf = %d, want preset %d", ids["搁置"], shelf.ID)
 	}
-	if got := mustCategories(t, f.db, f.alice); len(got) != 1 {
+	if got := mustCategories(t, f.db, f.alice); len(got) != 3 {
 		t.Fatalf("categories after import = %+v", got)
 	}
 }
@@ -419,6 +409,7 @@ func TestUnifiedShelfMarkerBatchPromotesLowestID(t *testing.T) {
 	for range 20 {
 		f := newFixture(t)
 		ctx := t.Context()
+		removeDiscardedFixture(t, f.db, f.alice)
 		a, err := f.db.CreateCategory(ctx, f.alice, "A")
 		if err != nil {
 			t.Fatal(err)
@@ -438,5 +429,13 @@ func TestUnifiedShelfMarkerBatchPromotesLowestID(t *testing.T) {
 				t.Fatalf("promoted %+v, want category %d", c, a.ID)
 			}
 		}
+	}
+}
+
+// Simulate an account missing the preset without an explicit dismissal.
+func removeDiscardedFixture(t *testing.T, db *DB, uid model.UserID) {
+	t.Helper()
+	if _, err := db.w.Exec(`DELETE FROM category WHERE user_id=? AND preset_key='discarded'`, uid); err != nil {
+		t.Fatal(err)
 	}
 }

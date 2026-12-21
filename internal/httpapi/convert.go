@@ -82,15 +82,15 @@ func toAPIChapter(c model.Chapter, st model.ChapterState) api.Chapter {
 }
 
 func toAPICategory(c model.Category) api.Category {
-	return api.Category{ID: int64(c.ID), Name: c.Name, Sort: c.Sort, Flags: c.Flags, Preset: c.Preset,
+	return api.Category{ID: int64(c.ID), Name: c.Name, Sort: c.Sort, Flags: c.Flags, Preset: c.Preset, Icon: c.Icon,
 		ShowInBar: c.ShowInBar, AllowOutsideLibrary: c.AllowOutsideLibrary, Revision: c.Revision,
 		ShelfPolicy: shelfPolicyMap(c.ShelfPolicy, c.AllowOutsideLibrary), IncludeInUpdate: string(c.InUpdate), IncludeInDownload: string(c.InDownload)}
 }
 
 func shelfPolicyMap(raw string, allowOutside bool) map[string]bool {
-	var out map[string]bool
-	if json.Unmarshal([]byte(raw), &out) != nil || len(out) == 0 {
-		out = map[string]bool{}
+	out := map[string]bool{"quickButton": false, "pinFirst": false}
+	if json.Unmarshal([]byte(raw), &out) != nil || out == nil {
+		out = map[string]bool{"quickButton": false, "pinFirst": false}
 	}
 	// The column is the only stored copy; report it in the policy too.
 	out["allowOutsideLibrary"] = allowOutside

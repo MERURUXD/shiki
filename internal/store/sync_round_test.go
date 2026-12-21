@@ -83,6 +83,7 @@ func TestSyncAliasRaceAndTombstones(t *testing.T) {
 func TestSyncQueueAndAtomicCursor(t *testing.T) {
 	ctx := t.Context()
 	f, prepare := syncFixture(t)
+	clearSyncPresets(t, f)
 	if err := f.db.PatchChapterStates(ctx, f.alice, f.chapters[:1], StatePatch{ReadAt: time.Unix(1700000000, 0)}); err != nil {
 		t.Fatal(err)
 	}
@@ -148,6 +149,7 @@ func TestSyncQueueAndAtomicCursor(t *testing.T) {
 
 func TestSyncRenameCycle(t *testing.T) {
 	f, prepare := syncFixture(t)
+	clearSyncPresets(t, f)
 	ctx := t.Context()
 	a, err := f.db.CreateCategory(ctx, f.alice, "A")
 	if err != nil {
@@ -242,6 +244,7 @@ func syncStatus(t *testing.T, db *DB, user model.UserID) (cursor int64, pending 
 func TestSyncCategoryDuplicateNamesConvergence(t *testing.T) {
 	ctx := t.Context()
 	f, prepare := syncFixture(t)
+	clearSyncPresets(t, f)
 	localCat, err := f.db.CreateCategory(ctx, f.alice, "Reading")
 	if err != nil {
 		t.Fatal(err)
@@ -338,6 +341,7 @@ func TestSyncCategoryDuplicateNamesConvergence(t *testing.T) {
 func TestSyncCategoryReplayIdempotency(t *testing.T) {
 	ctx := t.Context()
 	f, prepare := syncFixture(t)
+	clearSyncPresets(t, f)
 	if _, err := f.db.CreateCategory(ctx, f.alice, "Reading"); err != nil {
 		t.Fatal(err)
 	}
@@ -398,6 +402,7 @@ func TestSyncCategoryReplayIdempotency(t *testing.T) {
 func TestSyncCategoryRenameCollisionAndSwap(t *testing.T) {
 	ctx := t.Context()
 	f, prepare := syncFixture(t)
+	clearSyncPresets(t, f)
 	action, err := f.db.CreateCategory(ctx, f.alice, "Action")
 	if err != nil {
 		t.Fatal(err)
@@ -477,6 +482,7 @@ func TestSyncCategoryRenameCollisionAndSwap(t *testing.T) {
 func TestSyncCategoryTombstonesAndLegacy(t *testing.T) {
 	ctx := t.Context()
 	f, prepare := syncFixture(t)
+	clearSyncPresets(t, f)
 	keep, err := f.db.CreateCategory(ctx, f.alice, "Reading")
 	if err != nil {
 		t.Fatal(err)
@@ -535,6 +541,7 @@ func TestSyncCategoryTombstonesAndLegacy(t *testing.T) {
 func TestSyncCategoryPendingRecoveryAndAccountIsolation(t *testing.T) {
 	ctx := t.Context()
 	f, prepare := syncFixture(t)
+	clearSyncPresets(t, f)
 	aliceCat, err := f.db.CreateCategory(ctx, f.alice, "Reading")
 	if err != nil {
 		t.Fatal(err)
@@ -597,56 +604,85 @@ func TestSyncCategoryPendingRecoveryAndAccountIsolation(t *testing.T) {
 	}
 }
 
-func TestSyncTombstoneOnPresetClearsOnlyMembers(t *testing.T) {
-	ctx := t.Context()
-	f, prepare := syncFixture(t)
-	shelf, err := f.db.CreateCategory(ctx, f.alice, "搁置")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{
-		{Scope: model.MetaCategory, TargetID: int64(shelf.ID), Key: "sukimi.shelf"}: "1",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.db.AddToLibrary(ctx, f.alice, f.manga); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.db.SetMangaCategories(ctx, f.alice, f.manga, []model.CategoryID{shelf.ID}); err != nil {
-		t.Fatal(err)
-	}
-	members := func() int {
-		t.Helper()
-		var n int
-		if err := f.db.r.QueryRow(`SELECT count(*) FROM category_manga WHERE user_id=? AND category_id=?`, f.alice, shelf.ID).Scan(&n); err != nil {
+func clearSyncPresets(t *testing.T, f fixture) {
+	t.Helper()
+	for _, user := range []model.UserID{f.alice, f.bob} {
+		cats, err := f.db.Categories(t.Context(), user)
+		if err != nil {
 			t.Fatal(err)
 		}
-		return n
+		for _, cat := range cats {
+			if cat.Preset != "" {
+				if err := f.db.DeleteCategory(t.Context(), user, cat.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
 	}
+}
 
-	r := prepare()
-	_, _, uid := mihon.SyncVersion(r.Request.Backup.Categories[0].Unknown, "category")
-	reply := &mihon.SyncBackup{Deletions: []mihon.Deletion{{Kind: "category", Key: "uid:" + uid}}}
-	if err := f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 2, Backup: reply}); err != nil {
-		t.Fatal(err)
-	}
-	cats, err := f.db.Categories(ctx, f.alice)
-	if err != nil || len(cats) != 1 || cats[0].ID != shelf.ID || cats[0].Preset != "discarded" || cats[0].Name != "搁置" {
-		t.Fatalf("preset after tombstone = %+v, %v", cats, err)
-	}
-	if n := members(); n != 0 {
-		t.Fatalf("preset members after tombstone = %d", n)
-	}
-
-	// Later rounds must not keep replaying the tombstone onto new members.
-	if err := f.db.SetMangaCategories(ctx, f.alice, f.manga, []model.CategoryID{shelf.ID}); err != nil {
-		t.Fatal(err)
-	}
-	r = prepare()
-	if err := f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 3, Backup: &mihon.SyncBackup{}}); err != nil {
-		t.Fatal(err)
-	}
-	if n := members(); n != 1 {
-		t.Fatalf("preset members after a later round = %d", n)
+func TestSyncFavoritePresetDeletion(t *testing.T) {
+	for _, direction := range []string{"remote", "local"} {
+		t.Run(direction, func(t *testing.T) {
+			ctx := t.Context()
+			f, prepare := syncFixture(t)
+			key := model.MetaKey{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("favorite", f.manga)}
+			if err := f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{key: "42"}); err != nil {
+				t.Fatal(err)
+			}
+			r := prepare()
+			b := r.Request.Backup
+			if len(b.Categories) != 3 || len(b.Manga) != 1 || len(b.Manga[0].Categories) != 1 {
+				t.Fatalf("initial snapshot: %+v", b)
+			}
+			var uid string
+			for _, c := range b.Categories {
+				if c.Order == b.Manga[0].Categories[0] {
+					_, _, uid = mihon.SyncVersion(c.Unknown, "category")
+				}
+			}
+			if uid == "" {
+				t.Fatal("missing favorite category UID")
+			}
+			deletion := mihon.Deletion{Kind: "category", Key: "uid:" + uid}
+			reply := &mihon.SyncBackup{}
+			if direction == "remote" {
+				reply.Deletions = []mihon.Deletion{deletion}
+			}
+			if err := f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 2, Backup: reply}); err != nil {
+				t.Fatal(err)
+			}
+			if direction == "local" {
+				cats, err := f.db.Categories(ctx, f.alice)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, c := range cats {
+					if c.Preset == "favorite" {
+						if err := f.db.DeleteCategory(ctx, f.alice, c.ID); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+			}
+			if err := f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{key: "43"}); err != nil {
+				t.Fatal(err)
+			}
+			next := prepare().Request
+			if len(next.Backup.Categories) != len(b.Categories)-1 {
+				t.Fatalf("categories after deletion: %+v", next.Backup.Categories)
+			}
+			if direction == "local" {
+				if len(next.Deletions) != 1 || next.Deletions[0].Kind != deletion.Kind || next.Deletions[0].Key != deletion.Key {
+					t.Fatalf("outgoing deletions: %+v", next.Deletions)
+				}
+			} else if len(next.Deletions) != 0 {
+				t.Fatalf("echoed remote deletion: %+v", next.Deletions)
+			}
+			// Mihon Favorite represents library membership independently of the preset.
+			if len(next.Backup.Manga) != 1 || !next.Backup.Manga[0].Favorite || len(next.Backup.Manga[0].Categories) != 0 {
+				t.Fatalf("library after deletion: %+v", next.Backup.Manga)
+			}
+		})
 	}
 }

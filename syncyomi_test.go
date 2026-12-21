@@ -62,7 +62,7 @@ func TestSyncYomiRoundTrip(t *testing.T) {
 		if full != (n == 1 || n == 4 || n == 6) {
 			t.Errorf("request %d full=%v", n, full)
 		}
-		if n > 1 && len(b.Categories) != 1 {
+		if n > 1 && len(b.Categories) != 4 {
 			t.Error("missing category")
 		}
 		w.Header().Set("X-Sync-Cursor", "12")
@@ -115,7 +115,7 @@ func TestSyncYomiRoundTrip(t *testing.T) {
 	}
 	cfg.Confirm = false
 	cov, err := s.PreviewSyncYomi(ctx)
-	if err != nil || cov != (SyncYomiCoverage{Manga: 1, Categories: 1}) {
+	if err != nil || cov != (SyncYomiCoverage{Manga: 1, Categories: 4}) {
 		t.Fatal(cov, err)
 	}
 	uid := s.syncHost.user

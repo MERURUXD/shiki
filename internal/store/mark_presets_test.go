@@ -87,8 +87,8 @@ func TestMarkPresetsMigrationMovesMarks(t *testing.T) {
 	if legacy[legacyWorkMarkKey("favorite", 1)] != "1700" || legacy[legacyWorkMarkKey("later", 4)] != "16" {
 		t.Fatalf("legacy view = %v", legacy)
 	}
-	if bob := mustCategories(t, db, 2); len(bob) != 0 {
-		t.Fatalf("bob got presets without marks: %+v", bob)
+	if bob := mustCategories(t, db, 2); len(bob) != 3 {
+		t.Fatalf("bob presets: %+v", bob)
 	}
 }
 
@@ -186,12 +186,12 @@ func TestPresetMarkSurvivesLeavingTheLibrary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := mustCategories(t, f.db, f.alice)[0]
+	c := mustCategories(t, f.db, f.alice)[1]
 	off := false
 	if _, err := f.db.UpdateCategory(ctx, f.alice, id, CategoryPatch{AllowOutsideLibrary: &off, Revision: &c.Revision}); !errors.Is(err, model.ErrInvalid) {
 		t.Fatalf("turning off outside members of the later shelf = %v", err)
 	}
-	if err := f.db.DeleteCategory(ctx, f.alice, id); !errors.Is(err, model.ErrInvalid) {
+	if err := f.db.DeleteCategory(ctx, f.alice, id); err != nil {
 		t.Fatalf("deleting the later shelf = %v", err)
 	}
 }
@@ -331,7 +331,7 @@ func TestImportCategoriesMatchesPresetsByKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	export, err := f.db.ExportUser(ctx, f.alice)
-	if err != nil || len(export.Categories) != 1 || export.Categories[0].Meta[presetCategoryKey] != "favorite" {
+	if err != nil || len(export.Categories) != 3 || export.Categories[0].Meta[presetCategoryKey] != "favorite" {
 		t.Fatalf("exported categories = %+v, %v", export.Categories, err)
 	}
 	ids, err := f.db.ImportCategories(ctx, f.alice, []ImportCategory{
@@ -342,7 +342,7 @@ func TestImportCategoriesMatchesPresetsByKey(t *testing.T) {
 		t.Fatalf("imported ids = %v, %v; want only the keyed shelf in preset %d", ids, err, id)
 	}
 	cats := mustCategories(t, f.db, f.alice)
-	if len(cats) != 2 || cats[0].Name != "必看" || cats[1].Name != "特别关心" || cats[1].Preset != "" {
+	if len(cats) != 4 || cats[0].Name != "必看" || cats[3].Name != "特别关心" || cats[3].Preset != "" {
 		t.Fatalf("categories after import = %+v", cats)
 	}
 	target := int64(id)

@@ -24,10 +24,6 @@ import (
 // tell a cleared work from one that never had the mark.
 var presetMarkFeatures = []string{"favorite", "later"}
 
-// presetMarkNames are the names a preset gets when it is first needed. The
-// user can rename it; a taken name gets a number.
-var presetMarkNames = map[string]string{"favorite": "特别关心", "later": "稍后再看"}
-
 func isPresetMark(feature string) bool { return feature == "favorite" || feature == "later" }
 
 // presetMarkKey reports whether a global meta key is a view the preset
@@ -72,23 +68,15 @@ func markPreset(ctx context.Context, q querier, uid model.UserID, feature string
 	return id, err == nil, err
 }
 
-// ensureMarkPreset returns the preset for a mark, creating it at the end of
-// the user's categories. Mark presets keep members outside the library, as
-// the marks always did.
-func ensureMarkPreset(ctx context.Context, tx *sql.Tx, uid model.UserID, feature string) (model.CategoryID, error) {
-	id, ok, err := markPreset(ctx, tx, uid, feature)
-	if ok || err != nil {
-		return id, err
-	}
-	base := presetMarkNames[feature]
-	for n := 1; n <= 100; n++ {
+// Migration 39 also needs numbered names, before icons and dismissals exist.
+func insertNamedPreset(ctx context.Context, tx *sql.Tx, uid model.UserID, feature, base, statement string) (model.CategoryID, error) {
+	var id model.CategoryID
+	for n := 1; ; n++ {
 		name := base
 		if n > 1 {
 			name = fmt.Sprintf("%s %d", base, n)
 		}
-		err := tx.QueryRowContext(ctx, `INSERT INTO category (user_id, name, sort, preset_key, allow_outside_library)
-			VALUES (?1, ?2, (SELECT coalesce(max(sort), -1) + 1 FROM category WHERE user_id = ?1), ?3, 1)
-			ON CONFLICT (user_id, name) DO NOTHING RETURNING id`, uid, name, feature).Scan(&id)
+		err := tx.QueryRowContext(ctx, statement, uid, name, feature).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
@@ -97,7 +85,6 @@ func ensureMarkPreset(ctx context.Context, tx *sql.Tx, uid model.UserID, feature
 		}
 		return id, err
 	}
-	return 0, fmt.Errorf("%w: no free name for the %s shelf", model.ErrConflict, feature)
 }
 
 // setPresetMark sets or, with an empty value, clears a mark on the manga.
@@ -105,34 +92,41 @@ func ensureMarkPreset(ctx context.Context, tx *sql.Tx, uid model.UserID, feature
 // it as each manga is in the library or not. Manga that no longer exist
 // are skipped, as legacy keys may name them.
 func setPresetMark(ctx context.Context, tx *sql.Tx, uid model.UserID, feature string, manga []model.MangaID, value string) error {
-	list, err := json.Marshal(manga)
+	var id model.CategoryID
+	var err error
+	if value == "" {
+		id, _, err = markPreset(ctx, tx, uid, feature)
+	} else {
+		id, err = ensureMarkPreset(ctx, tx, uid, feature)
+	}
+	if err != nil || id == 0 {
+		return err
+	}
+	return writePresetMembers(ctx, tx, uid, id, manga, value)
+}
+
+func writePresetMembers(ctx context.Context, tx *sql.Tx, uid model.UserID, id model.CategoryID, manga []model.MangaID, value string) error {
+	raw, err := json.Marshal(manga)
 	if err != nil {
 		return err
 	}
+	list := string(raw)
 	if value == "" {
-		id, ok, err := markPreset(ctx, tx, uid, feature)
-		if !ok || err != nil {
-			return err
-		}
-		return deletePresetMembers(ctx, tx, uid, id, string(list))
+		return deletePresetMembers(ctx, tx, uid, id, list)
 	}
 	at, err := presetMarkTime(value)
 	if err != nil {
 		return err
 	}
-	id, err := ensureMarkPreset(ctx, tx, uid, feature)
-	if err != nil {
-		return err
-	}
 	// A stray row in the other table must not outlive the new time.
-	if err := deletePresetMembers(ctx, tx, uid, id, string(list)); err != nil {
+	if err := deletePresetMembers(ctx, tx, uid, id, list); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO category_manga (user_id, category_id, manga_id, added_at)
 		SELECT ?1, ?2, m.value, ?4 FROM json_each(?3) m
 		WHERE EXISTS (SELECT 1 FROM library_entry l WHERE l.user_id = ?1 AND l.manga_id = m.value)
 		ON CONFLICT (user_id, category_id, manga_id) DO UPDATE SET added_at = excluded.added_at`,
-		uid, id, string(list), at); err != nil {
+		uid, id, list, at); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO category_external_manga (user_id, category_id, manga_id, added_at)
@@ -140,7 +134,7 @@ func setPresetMark(ctx context.Context, tx *sql.Tx, uid model.UserID, feature st
 		WHERE EXISTS (SELECT 1 FROM manga WHERE id = m.value)
 		  AND NOT EXISTS (SELECT 1 FROM library_entry l WHERE l.user_id = ?1 AND l.manga_id = m.value)
 		ON CONFLICT (user_id, category_id, manga_id) DO UPDATE SET added_at = excluded.added_at`,
-		uid, id, string(list), at)
+		uid, id, list, at)
 	return err
 }
 
@@ -315,20 +309,17 @@ func workMemberLists(ctx context.Context, q querier, uid model.UserID, manga []m
 	return out, rows.Err()
 }
 
-// presetCategoryKey is the category meta a Shiki backup carries to name a
-// favorite or later preset, since a category's name is the user's to
-// change. It is never stored: preset_key holds it.
+// Shiki backups identify presets independently of their editable names.
 const presetCategoryKey = "shiki.preset"
 
-// importPresetCategory finds the preset a backup category stands for: a
-// favorite or later preset by its backup key, created when missing, or the
-// discarded preset by the client's marker when the account has one. It
-// returns 0 for an ordinary category.
-func importPresetCategory(ctx context.Context, tx *sql.Tx, uid model.UserID, meta map[string]string) (model.CategoryID, error) {
-	if f := meta[presetCategoryKey]; isPresetMark(f) {
-		return ensureMarkPreset(ctx, tx, uid, f)
+func importPresetCategory(ctx context.Context, tx *sql.Tx, uid model.UserID, key string, legacyDiscard bool) (model.CategoryID, error) {
+	if isPresetMark(key) || key == "discarded" {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM preset_dismissed WHERE user_id = ? AND preset_key = ?`, uid, key); err != nil {
+			return 0, err
+		}
+		return ensureMarkPreset(ctx, tx, uid, key)
 	}
-	if _, ok := meta[shelfCategoryKey]; ok {
+	if legacyDiscard {
 		id, _, err := markPreset(ctx, tx, uid, "discarded")
 		return id, err
 	}
@@ -401,6 +392,18 @@ func backfillMarkPresets(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
+// Migration 39 must work against its original schema. Migration 43 fills
+// in the icons and policy of any presets created here.
+func migration39Preset(ctx context.Context, tx *sql.Tx, uid model.UserID, key string) (model.CategoryID, error) {
+	if id, ok, err := markPreset(ctx, tx, uid, key); ok || err != nil {
+		return id, err
+	}
+	names := map[string]string{"favorite": "特别关心", "later": "稍后再看"}
+	return insertNamedPreset(ctx, tx, uid, key, names[key], `INSERT INTO category (user_id, name, sort, preset_key, allow_outside_library)
+		VALUES (?1, ?2, (SELECT coalesce(max(sort), -1) + 1 FROM category WHERE user_id = ?1), ?3, 1)
+		ON CONFLICT (user_id, name) DO NOTHING RETURNING id`)
+}
+
 func backfillUserMarkPresets(ctx context.Context, tx *sql.Tx, uid model.UserID) error {
 	raw, err := storedGlobalMarks(ctx, tx, uid)
 	if err != nil {
@@ -411,13 +414,21 @@ func backfillUserMarkPresets(ctx context.Context, tx *sql.Tx, uid model.UserID) 
 		return err
 	}
 	grouped := map[model.MangaID]bool{}
+	ids := map[string]model.CategoryID{}
 	set := func(members []model.MangaID, values workMarkValues) error {
 		for _, f := range presetMarkFeatures {
 			v := values[f]
 			if v == "" || !validWorkMarkValue(f, v) {
 				continue
 			}
-			if err := setPresetMark(ctx, tx, uid, f, members, v); err != nil {
+			if ids[f] == 0 {
+				id, err := migration39Preset(ctx, tx, uid, f)
+				if err != nil {
+					return err
+				}
+				ids[f] = id
+			}
+			if err := writePresetMembers(ctx, tx, uid, ids[f], members, v); err != nil {
 				return err
 			}
 		}

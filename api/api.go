@@ -106,7 +106,8 @@ const (
 //	    ShelfResult.Included/Excluded
 //	22: NSFW system smart shelf (Shelf.System) and the nsfw rule field
 //	23: smart shelf display policy (Shelf.Policy) and the hideFromHome policy key
-const Level = 23
+//	24: deletable and restorable presets, shelf icons, quickButton and pinFirst
+const Level = 24
 
 type ServerInfo struct {
 	Name    string `json:"name"`
@@ -380,7 +381,11 @@ type Manga struct {
 	Initialized bool   `json:"initialized"`
 }
 
+// Category.Preset identifies a deletable default ("favorite", "later" or
+// "discarded"). ShelfPolicy.quickButton shows a detail-page shortcut and
+// pinFirst sorts members first in the library, regardless of preset.
 type Category struct {
+	Icon                string `json:"icon"`
 	ID                  int64  `json:"id"`
 	Name                string `json:"name"`
 	Sort                int    `json:"sort"`
@@ -404,6 +409,7 @@ type Category struct {
 // CategoryRequest creates a category. Set its shelf fields afterwards with a
 // CategoryPatch carrying the returned revision.
 type CategoryRequest struct {
+	Icon string `json:"icon,omitempty"`
 	Name string `json:"name"`
 }
 
@@ -415,6 +421,8 @@ type CategoryRequest struct {
 // is rejected with 400. Turning AllowOutsideLibrary off drops the category's
 // members outside the library.
 type CategoryPatch struct {
+	// Omit Icon to keep it or send an empty string to clear it.
+	Icon                *string         `json:"icon,omitempty"`
 	Name                *string         `json:"name,omitempty"`
 	Flags               *int64          `json:"flags,omitempty"`
 	IncludeInUpdate     *string         `json:"includeInUpdate,omitempty"`

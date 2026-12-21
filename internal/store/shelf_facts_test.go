@@ -74,7 +74,7 @@ func TestShelfFactsVersions(t *testing.T) {
 	if a.Work != w.ID || a.Primary != b ||
 		!slices.Equal(a.Members, []model.MangaID{f.manga, b}) ||
 		!slices.Equal(a.Sources, []model.SourceID{f.source, src}) ||
-		!slices.Equal(a.Categories, append([]model.CategoryID{cat.ID}, markPresetIDs(t, f.db, f.alice)...)) || !a.Favorite || !a.Later ||
+		!slices.Equal(a.Categories, append(markPresetIDs(t, f.db, f.alice), cat.ID)) || !a.Favorite || !a.Later ||
 		!slices.Contains(a.Authors, "Alice") ||
 		!slices.Contains(a.Genres, "Drama") ||
 		!slices.Contains(a.Tags, "Custom") ||

@@ -51,7 +51,7 @@ func TestImportCategoriesLegacyResidue(t *testing.T) {
 	}
 	for sort, c := range old {
 		if _, err := db.w.ExecContext(ctx, `INSERT INTO category (user_id, name, sort, residue)
-			VALUES (?, ?, ?, ?)`, user.ID, c.Name, sort, c.Residue); err != nil {
+			VALUES (?, ?, ?, ?)`, user.ID, c.Name, sort+3, c.Residue); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -82,6 +82,7 @@ func TestImportCategoriesLegacyResidue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	out.Categories = out.Categories[3:]
 	if len(out.Categories) != len(old) || out.Categories[0].Flags != 64 || out.Categories[1].Flags != 0 {
 		t.Fatalf("legacy categories after import: %+v", out.Categories)
 	}

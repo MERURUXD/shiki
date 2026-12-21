@@ -112,7 +112,7 @@ func TestLibraryAndProgress(t *testing.T) {
 
 	var lib api.Library
 	e.want(200, "GET", "/api/v1/library", reader, nil, &lib)
-	if len(lib.Categories) != 1 || len(lib.Entries) != 2 {
+	if len(lib.Categories) != 4 || len(lib.Entries) != 2 {
 		t.Fatalf("library = %+v", lib)
 	}
 	byID := map[int64]api.LibraryEntry{}
@@ -168,7 +168,7 @@ func TestLibraryAndProgress(t *testing.T) {
 
 	// Another user shares the catalog but none of the personal data.
 	e.want(200, "GET", "/api/v1/library", admin, nil, &lib)
-	if len(lib.Entries) != 0 || len(lib.Categories) != 0 {
+	if len(lib.Entries) != 0 || len(lib.Categories) != 3 || slices.ContainsFunc(lib.Categories, func(c api.Category) bool { return c.ID == fav.ID }) {
 		t.Fatalf("admin sees reader's library: %+v", lib)
 	}
 	e.want(200, "GET", fmt.Sprintf("/api/v1/manga/%d", a), admin, nil, &d)
@@ -211,6 +211,12 @@ func TestChapterPatchErrors(t *testing.T) {
 func TestCategories(t *testing.T) {
 	e := newEnv(t, nil)
 	_, tok := e.twoUsers()
+	var presets []api.Category
+	e.want(200, "GET", "/api/v1/categories", tok, nil, &presets)
+	var presetIDs []int64
+	for _, p := range presets {
+		presetIDs = append(presetIDs, p.ID)
+	}
 	var a, b, c api.Category
 	e.want(201, "POST", "/api/v1/categories", tok, api.CategoryRequest{Name: "A"}, &a)
 	e.want(201, "POST", "/api/v1/categories", tok, api.CategoryRequest{Name: "B"}, &b)
@@ -231,12 +237,12 @@ func TestCategories(t *testing.T) {
 	e.want(404, "PATCH", "/api/v1/categories/999", tok, api.CategoryPatch{Name: ptr("X")}, nil)
 
 	for _, bad := range [][]int64{{c.ID, a.ID}, {c.ID, a.ID, a.ID}, {c.ID, a.ID, 999}} {
-		e.want(400, "PUT", "/api/v1/categories/order", tok, api.CategoryOrder{IDs: bad}, nil)
+		e.want(400, "PUT", "/api/v1/categories/order", tok, api.CategoryOrder{IDs: append(bad, presetIDs...)}, nil)
 	}
-	e.want(204, "PUT", "/api/v1/categories/order", tok, api.CategoryOrder{IDs: []int64{c.ID, a.ID, b.ID}}, nil)
+	e.want(204, "PUT", "/api/v1/categories/order", tok, api.CategoryOrder{IDs: append([]int64{c.ID, a.ID, b.ID}, presetIDs...)}, nil)
 	var cats []api.Category
 	e.want(200, "GET", "/api/v1/categories", tok, nil, &cats)
-	if len(cats) != 3 || cats[0].ID != c.ID || cats[1].ID != a.ID || cats[2].ID != b.ID {
+	if len(cats) != 6 || cats[0].ID != c.ID || cats[1].ID != a.ID || cats[2].ID != b.ID {
 		t.Fatalf("order = %+v", cats)
 	}
 
@@ -549,5 +555,53 @@ func TestTimesPastJSONRange(t *testing.T) {
 	e.want(200, "GET", "/api/v1/history", tok, nil, &h)
 	if len(h.Entries) != 1 || h.Entries[0].Chapter.State.LastReadAt == nil || !h.Entries[0].Chapter.State.LastReadAt.Equal(last) {
 		t.Fatalf("history = %+v", h)
+	}
+}
+
+func TestDeleteAndRestorePreset(t *testing.T) {
+	e := newEnv(t, nil)
+	admin, reader := e.twoUsers()
+	const path = "/api/v1/categories"
+	const restore = path + "/presets/restore"
+	e.want(401, "POST", restore, "", nil, nil)
+	var cats []api.Category
+	e.want(200, "GET", path, reader, nil, &cats)
+	favorite := func(c api.Category) bool { return c.Preset == "favorite" }
+	i := slices.IndexFunc(cats, favorite)
+	if len(cats) != 3 || i < 0 {
+		t.Fatalf("initial categories = %+v", cats)
+	}
+	target := fmt.Sprintf("%s/%d", path, cats[i].ID)
+	e.want(404, "DELETE", target, admin, nil, nil)
+	e.want(204, "DELETE", target, reader, nil, nil)
+	e.want(200, "POST", restore, admin, nil, nil)
+	e.want(200, "GET", path, reader, nil, &cats)
+	if len(cats) != 2 || slices.ContainsFunc(cats, favorite) {
+		t.Fatalf("after deletion = %+v", cats)
+	}
+	var restored []api.Category
+	e.want(200, "POST", restore, reader, nil, &restored)
+	i = slices.IndexFunc(restored, favorite)
+	if len(restored) != 3 || i < 0 || restored[i].Icon != "star" || !restored[i].ShelfPolicy["quickButton"] || !restored[i].ShelfPolicy["pinFirst"] || !restored[i].ShelfPolicy["updateNotification"] {
+		t.Fatalf("restored categories = %+v", restored)
+	}
+}
+
+func TestCategoryIcon(t *testing.T) {
+	e := newEnv(t, nil)
+	_, tok := e.twoUsers()
+	const path = "/api/v1/categories"
+	e.want(400, "POST", path, tok, api.CategoryRequest{Name: "Night", Icon: "Bad!"}, nil)
+	var cat api.Category
+	e.want(201, "POST", path, tok, api.CategoryRequest{Name: "Night", Icon: "moon"}, &cat)
+	if cat.Icon != "moon" {
+		t.Fatal(cat)
+	}
+	target := fmt.Sprintf("%s/%d", path, cat.ID)
+	e.want(400, "PATCH", target, tok, api.CategoryPatch{Icon: ptr("bad--icon"), Revision: &cat.Revision}, nil)
+	var cleared api.Category
+	e.want(200, "PATCH", target, tok, api.CategoryPatch{Icon: ptr(""), Revision: &cat.Revision}, &cleared)
+	if cleared.Icon != "" {
+		t.Fatal(cleared)
 	}
 }
