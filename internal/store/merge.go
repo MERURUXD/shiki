@@ -428,8 +428,11 @@ func mergeLegacyWorkMarks(ctx context.Context, tx *sql.Tx, from, to model.MangaI
 		}
 		for _, feature := range workMarkFeatures {
 			// Favorite and later are preset memberships, which the category
-			// merge below moves.
+			// merge below moves; only a stray legacy key of from goes here.
 			if isPresetMark(feature) {
+				if err := deleteGlobalMark(ctx, tx, uid, legacyWorkMarkKey(feature, from)); err != nil {
+					return err
+				}
 				continue
 			}
 			if err := setLegacyWorkMark(ctx, tx, uid, from, feature, "", meta); err != nil {

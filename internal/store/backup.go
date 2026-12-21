@@ -159,22 +159,14 @@ func (db *DB) ImportCategories(ctx context.Context, uid model.UserID, cats []Imp
 					return err
 				}
 			}
-			// A backup's mark shelf under its default name becomes the preset
-			// on an account that has neither, instead of taking its name.
-			for _, f := range presetMarkFeatures {
-				if c.Name != presetMarkNames[f] {
-					continue
-				}
-				var taken bool
-				if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM category WHERE user_id = ?1
-					AND (name = ?2 OR preset_key = ?3))`, uid, c.Name, f).Scan(&taken); err != nil {
-					return err
-				}
-				if !taken {
-					if _, err := ensureMarkPreset(ctx, tx, uid, f); err != nil {
-						return err
-					}
-				}
+			// A backup's mark shelf under its default name lands in the
+			// preset, created when missing, unless one of the user's own
+			// categories has that name.
+			if preset, ok, err := importMarkPreset(ctx, tx, uid, c.Name); err != nil {
+				return err
+			} else if ok {
+				ids[c.Name] = preset
+				continue
 			}
 			residue := c.Residue
 			if len(residue) > 0 {

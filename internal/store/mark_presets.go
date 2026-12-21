@@ -114,13 +114,7 @@ func setPresetMark(ctx context.Context, tx *sql.Tx, uid model.UserID, feature st
 		if !ok || err != nil {
 			return err
 		}
-		for _, table := range []string{"category_manga", "category_external_manga"} {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE user_id = ?1 AND category_id = ?2
-				AND manga_id IN (SELECT value FROM json_each(?3))`, uid, id, string(list)); err != nil {
-				return err
-			}
-		}
-		return nil
+		return deletePresetMembers(ctx, tx, uid, id, string(list))
 	}
 	at, err := presetMarkTime(value)
 	if err != nil {
@@ -128,6 +122,10 @@ func setPresetMark(ctx context.Context, tx *sql.Tx, uid model.UserID, feature st
 	}
 	id, err := ensureMarkPreset(ctx, tx, uid, feature)
 	if err != nil {
+		return err
+	}
+	// A stray row in the other table must not outlive the new time.
+	if err := deletePresetMembers(ctx, tx, uid, id, string(list)); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO category_manga (user_id, category_id, manga_id, added_at)
@@ -144,6 +142,16 @@ func setPresetMark(ctx context.Context, tx *sql.Tx, uid model.UserID, feature st
 		ON CONFLICT (user_id, category_id, manga_id) DO UPDATE SET added_at = excluded.added_at`,
 		uid, id, string(list), at)
 	return err
+}
+
+func deletePresetMembers(ctx context.Context, tx *sql.Tx, uid model.UserID, id model.CategoryID, manga string) error {
+	for _, table := range []string{"category_manga", "category_external_manga"} {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE user_id = ?1 AND category_id = ?2
+			AND manga_id IN (SELECT value FROM json_each(?3))`, uid, id, manga); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // writeLegacyPresetMark applies a client's write of a legacy favorite or
@@ -200,7 +208,10 @@ func presetMarkTimes(ctx context.Context, q querier, uid model.UserID, manga []m
 		if out[mid] == nil {
 			out[mid] = map[string]int64{}
 		}
-		out[mid][feature] = at
+		// A stray row in both tables reads as its latest time.
+		if prev, ok := out[mid][feature]; !ok || at > prev {
+			out[mid][feature] = at
+		}
 	}
 	return out, rows.Err()
 }
@@ -241,6 +252,10 @@ func overlayPresetMarks(ctx context.Context, q querier, uid model.UserID, meta m
 	}
 	for id := range works {
 		key := workMarkKey(id)
+		// Without every member's times the record cannot be judged.
+		if manga != nil && slices.ContainsFunc(members[id], func(m model.MangaID) bool { return !slices.Contains(manga, m) }) {
+			continue
+		}
 		values, err := decodeWorkMarks(meta[key])
 		if err != nil {
 			// A broken record stays for its readers to report.
@@ -295,6 +310,25 @@ func workMemberLists(ctx context.Context, q querier, uid model.UserID, manga []m
 		out[w] = append(out[w], m)
 	}
 	return out, rows.Err()
+}
+
+// importMarkPreset maps a backup category under a mark preset's default
+// name to that preset, creating it when the account has none. A category
+// of the user's own under that name keeps it.
+func importMarkPreset(ctx context.Context, tx *sql.Tx, uid model.UserID, name string) (model.CategoryID, bool, error) {
+	for _, f := range presetMarkFeatures {
+		if name != presetMarkNames[f] {
+			continue
+		}
+		var own bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM category WHERE user_id = ? AND name = ? AND preset_key <> ?)`,
+			uid, name, f).Scan(&own); err != nil || own {
+			return 0, false, err
+		}
+		id, err := ensureMarkPreset(ctx, tx, uid, f)
+		return id, err == nil, err
+	}
+	return 0, false, nil
 }
 
 // keepWorkPresetMarks keeps a work's favorite and later marks on its
@@ -398,6 +432,11 @@ func backfillUserMarkPresets(ctx context.Context, tx *sql.Tx, uid model.UserID) 
 		}
 		values, err := decodeWorkMarks(record)
 		if err != nil {
+			// Readers reject a broken record; keep its members' legacy marks
+			// rather than drop them with the keys.
+			if err := set(g.MangaIDs, fuseLegacyWorkMarks(g.MangaIDs, raw)); err != nil {
+				return err
+			}
 			continue
 		}
 		if err := set(g.MangaIDs, values); err != nil {

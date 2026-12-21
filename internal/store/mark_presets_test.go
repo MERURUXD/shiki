@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
 	"maps"
 	"slices"
@@ -309,5 +310,121 @@ func TestPluginTakeoverKeepsSurvivingWorkMarks(t *testing.T) {
 	install("1.1.0", []int64{42})
 	if got := presetTimes(t, f.db, f.alice, "later", to, stays, partner); !maps.Equal(got, map[model.MangaID]int64{to: 60, stays: 60}) {
 		t.Fatalf("later after the takeover = %v", got)
+	}
+}
+
+// A backup's shelf under the default name joins a renamed preset instead of
+// becoming a second shelf.
+func TestImportCategoriesMapsDefaultNameToRenamedPreset(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	if _, err := f.db.SetWorkMarks(ctx, f.alice, []WorkMarkEdit{{MangaID: f.manga, Feature: "favorite", Value: "5"}}); err != nil {
+		t.Fatal(err)
+	}
+	id, _, err := markPreset(ctx, f.db.r, f.alice, "favorite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := "必看"
+	if _, err := f.db.UpdateCategory(ctx, f.alice, id, CategoryPatch{Name: &name}); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := f.db.ImportCategories(ctx, f.alice, []ImportCategory{{Name: "特别关心"}}, 1<<20, nil)
+	if err != nil || ids["特别关心"] != id {
+		t.Fatalf("imported ids = %v, %v; want the preset %d", ids, err, id)
+	}
+	if cats := mustCategories(t, f.db, f.alice); len(cats) != 1 {
+		t.Fatalf("categories after import = %+v", cats)
+	}
+}
+
+func TestSetPresetMarkReplacesStrayRow(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	if err := f.db.AddToLibrary(ctx, f.alice, f.manga); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.SetWorkMarks(ctx, f.alice, []WorkMarkEdit{{MangaID: f.manga, Feature: "later", Value: "10"}}); err != nil {
+		t.Fatal(err)
+	}
+	id, _, err := markPreset(ctx, f.db.r, f.alice, "later")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.w.ExecContext(ctx, `INSERT INTO category_external_manga (user_id, category_id, manga_id, added_at) VALUES (?, ?, ?, 99)`,
+		f.alice, id, f.manga); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.tx(ctx, func(tx *sql.Tx) error {
+		return setPresetMark(ctx, tx, f.alice, "later", []model.MangaID{f.manga}, "20")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := f.db.r.QueryRow(`SELECT count(*) FROM category_external_manga WHERE user_id = ? AND category_id = ?`, f.alice, id).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("stray outside rows = %d, %v", n, err)
+	}
+	if got := presetTimes(t, f.db, f.alice, "later", f.manga); !maps.Equal(got, map[model.MangaID]int64{f.manga: 20}) {
+		t.Fatalf("later = %v", got)
+	}
+}
+
+// A rewrite limited to some manga leaves records whose members it lacks.
+func TestOverlayPresetMarksSkipsPartlyLoadedWorks(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	b := addWorkManga(t, f.db, mustManga(t, f.db, f.manga).SourceID, "/overlay/b")
+	work := createTestWork(t, f.db, f.alice, f.manga, f.manga, b)
+	if _, err := f.db.SetWorkMarks(ctx, f.alice, []WorkMarkEdit{{MangaID: b, WorkID: work.ID, Feature: "favorite", Value: "8"}}); err != nil {
+		t.Fatal(err)
+	}
+	// Leave only b in the preset, so a rewrite that sees f.manga alone would
+	// think the work unmarked.
+	if err := f.db.tx(ctx, func(tx *sql.Tx) error {
+		return setPresetMark(ctx, tx, f.alice, "favorite", []model.MangaID{f.manga}, "")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	record := `{"favorite":"8"}`
+	meta := map[string]string{workMarkKey(work.ID): record}
+	if err := overlayPresetMarks(ctx, f.db.r, f.alice, meta, []model.MangaID{f.manga}); err != nil {
+		t.Fatal(err)
+	}
+	if meta[workMarkKey(work.ID)] != record {
+		t.Fatalf("partly loaded record = %s", meta[workMarkKey(work.ID)])
+	}
+}
+
+// A broken work record does not take its members' legacy marks with it.
+func TestMarkPresetsMigrationKeepsMarksOfBrokenRecords(t *testing.T) {
+	db := upgradeFrom(t, 38,
+		`INSERT INTO users(id,name,role,created_at) VALUES (1,'alice','user',0)`,
+		`INSERT INTO source(id,key,kind,name) VALUES (1,'fiction','plugin','Fiction')`,
+		`INSERT INTO manga(id,source_id,url,title,created_at) VALUES (1,1,'/one','One',0),(2,1,'/two','Two',0)`,
+		`INSERT INTO work(id,user_id,revision) VALUES (5,1,1)`,
+		`INSERT INTO work_member(user_id,work_id,manga_id,is_primary) VALUES (1,5,1,1),(1,5,2,0)`,
+		`INSERT INTO user_meta(user_id,scope,target_id,key,value) VALUES
+			(1,'global',0,'sukimi.work.5','null'),(1,'global',0,'sukimi.favorite.2','300')`,
+	)
+	if got := presetTimes(t, db, 1, "favorite", 1, 2); !maps.Equal(got, map[model.MangaID]int64{1: 300, 2: 300}) {
+		t.Fatalf("favorite after migration = %v", got)
+	}
+}
+
+func TestMetaFilterMayMatchPresetMarks(t *testing.T) {
+	for _, tc := range []struct {
+		f    MetaFilter
+		want bool
+	}{
+		{MetaFilter{}, true},
+		{MetaFilter{Prefix: "sukimi."}, true},
+		{MetaFilter{Prefix: "sukimi.later.12"}, true},
+		{MetaFilter{Prefix: "sukimi.reader."}, false},
+		{MetaFilter{Keys: []string{"sukimi.reader.mode"}}, false},
+		{MetaFilter{Keys: []string{"sukimi.reader.mode", "sukimi.work.3"}}, true},
+	} {
+		if got := tc.f.mayMatchPresetMarks(); got != tc.want {
+			t.Errorf("%+v may match = %v, want %v", tc.f, got, tc.want)
+		}
 	}
 }

@@ -109,7 +109,7 @@ type MetaFilter struct {
 // ListMeta lists meta entries. In global meta, legacy favorite and later
 // keys and work records show the preset membership they stand for.
 func (db *DB) ListMeta(ctx context.Context, uid model.UserID, f MetaFilter) (map[model.MetaKey]string, error) {
-	if f.Scope != model.MetaGlobal {
+	if f.Scope != model.MetaGlobal || !f.mayMatchPresetMarks() {
 		return listMeta(ctx, db.r, uid, f)
 	}
 	var out map[model.MetaKey]string
@@ -135,6 +135,20 @@ func (db *DB) ListMeta(ctx context.Context, uid model.UserID, f MetaFilter) (map
 		return nil
 	})
 	return out, err
+}
+
+// mayMatchPresetMarks reports whether the filter can select a legacy
+// favorite or later key or a work record, so other reads skip the overlay.
+func (f MetaFilter) mayMatchPresetMarks() bool {
+	if f.Keys != nil {
+		return slices.ContainsFunc(f.Keys, presetMarkKey)
+	}
+	for _, p := range []string{"sukimi.favorite.", "sukimi.later.", WorkMarkPrefix} {
+		if strings.HasPrefix(p, f.Prefix) || strings.HasPrefix(f.Prefix, p) {
+			return true
+		}
+	}
+	return false
 }
 
 func (f MetaFilter) matchesGlobal(key string) bool {
