@@ -772,7 +772,9 @@ type WorkTime struct {
 
 // MigrateRequest moves the caller's data on a manga to TargetID, usually
 // the same series on another source. The target's chapters are refreshed
-// first. RemoveOld takes the old manga out of the library, and its
+// first. RemoveOld takes the old manga out of the library, clears its
+// sukimi.favorite, sukimi.later, and sukimi.tags marks (while keeping
+// sukimi.nsfw so browse/search covers stay masked), and takes its
 // chapters whose data a target chapter took out of history, where they
 // would show twice; whether they are read, pages and bookmarks stay either
 // way.
@@ -781,8 +783,10 @@ type MigrateRequest struct {
 	RemoveOld bool  `json:"removeOld"`
 }
 
-// MigrateResult says how chapters matched by number. Global meta keys
-// that embed the old manga id are the client's to re-key.
+// MigrateResult says how chapters matched by number. The server migrates
+// and merges sukimi.favorite, sukimi.later, sukimi.tags, and sukimi.nsfw
+// global work marks automatically; any other global meta keys that embed
+// the old manga id remain the client's to re-key.
 type MigrateResult struct {
 	MangaID    int64 `json:"mangaId"`
 	TargetID   int64 `json:"targetId"`

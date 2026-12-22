@@ -187,8 +187,9 @@ func (db *DB) MigrateManga(ctx context.Context, uid model.UserID, from, to model
 }
 
 // migrateLegacyWorkMarks merges the user's standalone work marks from from
-// onto to inside the migration transaction, and clears from's marks when
-// removeOld is set.
+// onto to inside the migration transaction. When removeOld is set, it clears
+// from's favorite, later, and tags marks while preserving from's nsfw mark so
+// that browse/search results still mask its cover.
 func migrateLegacyWorkMarks(ctx context.Context, tx *sql.Tx, uid model.UserID, from, to model.MangaID, removeOld bool) error {
 	meta, err := globalMarks(ctx, tx, uid)
 	if err != nil {
@@ -207,7 +208,7 @@ func migrateLegacyWorkMarks(ctx context.Context, tx *sql.Tx, uid model.UserID, f
 				return err
 			}
 		}
-		if removeOld {
+		if removeOld && feature != "nsfw" {
 			if err := setLegacyWorkMark(ctx, tx, uid, from, feature, "", meta); err != nil {
 				return err
 			}
