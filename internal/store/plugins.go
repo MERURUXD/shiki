@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -90,6 +91,11 @@ type PluginSource struct {
 	ContentRating      string
 	MihonIDs           []int64
 	MihonImportAliases []MihonImportAlias
+	// PreferenceKeys lists the preference keys the source declares. When
+	// non-nil, InstallPlugin deletes stored source_setting rows whose key is
+	// not in this list (an empty non-nil slice clears all stored settings).
+	// A nil slice leaves existing settings untouched.
+	PreferenceKeys []string
 }
 
 type MihonImportAlias struct {
@@ -223,10 +229,34 @@ func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []Plu
 		if err := dropUnclaimedAliases(ctx, tx, rec.ID, claimed); err != nil {
 			return err
 		}
+		for _, s := range sources {
+			if err := pruneSourceSettings(ctx, tx, ids[s.Key], s.PreferenceKeys); err != nil {
+				return err
+			}
+		}
 		res.Record, err = getPlugin(ctx, tx, rec.ID)
 		return err
 	})
 	return res, err
+}
+
+// pruneSourceSettings deletes stored settings of source whose key is no
+// longer declared. A nil keys slice skips pruning; an empty non-nil slice
+// clears every stored setting of source.
+func pruneSourceSettings(ctx context.Context, tx *sql.Tx, source int64, keys []string) error {
+	if keys == nil {
+		return nil
+	}
+	if len(keys) == 0 {
+		_, err := tx.ExecContext(ctx, `DELETE FROM source_setting WHERE source_id = ?`, source)
+		return err
+	}
+	raw, err := json.Marshal(keys)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `DELETE FROM source_setting WHERE source_id = ? AND key NOT IN (SELECT value FROM json_each(?))`, source, string(raw))
+	return err
 }
 
 // droppedSources returns the id and key of the plugin's sources whose key

@@ -36,6 +36,9 @@ var (
 	loginBlank = ""
 	// initSleep, a duration, makes every instance that long to start.
 	initSleep = ""
+	// prefs, when non-empty, filters Preferences to the listed comma-separated
+	// keys ("none" declares no preferences).
+	prefs = ""
 )
 
 func init() {
@@ -56,6 +59,35 @@ func (source) Info() sdk.SourceInfo {
 			ids = append(ids, id)
 		}
 	}
+	allPrefs := []sdk.Field{
+		{Key: "mirror", Type: sdk.FieldSelect, Name: "线路", Options: []sdk.Option{{Value: "a", Name: "A"}, {Value: "b", Name: "B"}}},
+		{Key: "token", Type: sdk.FieldSecret, Name: "令牌"},
+		{Key: "langs", Type: sdk.FieldMulti, Name: "语言", Options: []sdk.Option{{Value: "zh", Name: "中文"}, {Value: "en", Name: "英文"}},
+			Default: sdk.FormatMulti("zh")},
+	}
+	var declaredPrefs []sdk.Field
+	switch prefs {
+	case "":
+		declaredPrefs = allPrefs
+	case "none":
+	default:
+		want := map[string]bool{}
+		for k := range strings.SplitSeq(prefs, ",") {
+			want[k] = true
+		}
+		for _, f := range allPrefs {
+			if want[f.Key] {
+				declaredPrefs = append(declaredPrefs, f)
+			}
+		}
+	}
+	var login []sdk.Field
+	for _, f := range declaredPrefs {
+		if f.Type == sdk.FieldSecret {
+			login = []sdk.Field{{Key: "user", Type: sdk.FieldText, Name: "用户名", Default: "alice"}, {Key: "password", Type: sdk.FieldSecret, Name: "密码"}}
+			break
+		}
+	}
 	return sdk.SourceInfo{
 		ContentRating: contentRating, NSFW: warning == "true",
 		Key: sourceKey, Name: "虚构漫画", Lang: "zh", MihonIDs: ids, Hosts: []string{"api.fiction.test"}, RateLimit: 50,
@@ -69,13 +101,8 @@ func (source) Info() sdk.SourceInfo {
 				{Key: "tags", Type: sdk.FieldMulti, Name: "标签", Options: []sdk.Option{{Value: "a", Name: "甲"}, {Value: "b", Name: "乙"}}},
 			}},
 		},
-		Preferences: []sdk.Field{
-			{Key: "mirror", Type: sdk.FieldSelect, Name: "线路", Options: []sdk.Option{{Value: "a", Name: "A"}, {Value: "b", Name: "B"}}},
-			{Key: "token", Type: sdk.FieldSecret, Name: "令牌"},
-			{Key: "langs", Type: sdk.FieldMulti, Name: "语言", Options: []sdk.Option{{Value: "zh", Name: "中文"}, {Value: "en", Name: "英文"}},
-				Default: sdk.FormatMulti("zh")},
-		},
-		Login: []sdk.Field{{Key: "user", Type: sdk.FieldText, Name: "用户名", Default: "alice"}, {Key: "password", Type: sdk.FieldSecret, Name: "密码"}},
+		Preferences: declaredPrefs,
+		Login:       login,
 	}
 }
 
