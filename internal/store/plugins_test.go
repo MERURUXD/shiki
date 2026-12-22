@@ -559,3 +559,136 @@ func TestRepoIndexSequenceMigration(t *testing.T) {
 		t.Fatal("stored a negative sequence")
 	}
 }
+
+func TestInstallPluginPrunesOrphanedSourceSettings(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("upgrade prunes removed regular and secret keys and prevents resurrection", func(t *testing.T) {
+		f := newFixture(t)
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.0.0"}, []PluginSource{
+			{Key: "site", Name: "站点", PreferenceKeys: []string{"mirror", "token", "langs"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		all, err := f.db.Sources(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var site model.SourceID
+		for _, s := range all {
+			if s.Key == "site" {
+				site = s.ID
+			}
+		}
+		for k, v := range map[string]string{
+			"mirror": "b",
+			"token":  "synthetic-secret-v1",
+			"langs":  `["en"]`,
+		} {
+			if _, err := f.db.w.ExecContext(ctx, `INSERT INTO source_setting (source_id, key, value) VALUES (?, ?, ?)`, site, k, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// v2 removes mirror and token, keeping only langs.
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.1.0"}, []PluginSource{
+			{Key: "site", Name: "站点", PreferenceKeys: []string{"langs"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := f.db.SourceSettings(ctx, site)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got["langs"] != `["en"]` {
+			t.Fatalf("settings after v1->v2 = %v, want only langs", got)
+		}
+
+		// v3 re-declares mirror and token; old v1 values must not resurrect.
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.2.0"}, []PluginSource{
+			{Key: "site", Name: "站点", PreferenceKeys: []string{"mirror", "token", "langs"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got, err = f.db.SourceSettings(ctx, site)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got["langs"] != `["en"]` {
+			t.Fatalf("settings after v2->v3 = %v, want only langs (no resurrection)", got)
+		}
+	})
+
+	t.Run("removing all preferences clears source_setting", func(t *testing.T) {
+		f := newFixture(t)
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.0.0"}, []PluginSource{
+			{Key: "site", Name: "站点", PreferenceKeys: []string{"mirror", "token"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		all, err := f.db.Sources(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var site model.SourceID
+		for _, s := range all {
+			if s.Key == "site" {
+				site = s.ID
+			}
+		}
+		for k, v := range map[string]string{"mirror": "b", "token": "synthetic-secret"} {
+			if _, err := f.db.w.ExecContext(ctx, `INSERT INTO source_setting (source_id, key, value) VALUES (?, ?, ?)`, site, k, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Explicit empty non-nil slice clears all stored settings.
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.1.0"}, []PluginSource{
+			{Key: "site", Name: "站点", PreferenceKeys: []string{}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := f.db.SourceSettings(ctx, site)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("settings after clearing preferences = %v, want empty", got)
+		}
+	})
+
+	t.Run("source rename migrates kept settings and prunes removed keys", func(t *testing.T) {
+		f := newFixture(t)
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.0.0"}, []PluginSource{
+			{Key: "old", Name: "旧", MihonIDs: []int64{42}, PreferenceKeys: []string{"mirror", "token"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		oldID, err := f.db.ResolveMihonSource(ctx, 42, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range map[string]string{"mirror": "keep-me", "token": "drop-me"} {
+			if _, err := f.db.w.ExecContext(ctx, `INSERT INTO source_setting (source_id, key, value) VALUES (?, ?, ?)`, oldID, k, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.1.0"}, []PluginSource{
+			{Key: "new", Name: "新", MihonIDs: []int64{42}, PreferenceKeys: []string{"mirror"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		newID, err := f.db.ResolveMihonSource(ctx, 42, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := f.db.SourceSettings(ctx, newID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got["mirror"] != "keep-me" {
+			t.Fatalf("settings after rename = %v, want only mirror=keep-me", got)
+		}
+	})
+}

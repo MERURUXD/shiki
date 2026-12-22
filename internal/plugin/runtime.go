@@ -820,10 +820,17 @@ func (p *Plugin) dropCompiledLocked() {
 }
 
 func (p *Plugin) acquire(ctx context.Context) (*instance, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	select {
 	case p.sem <- struct{}{}:
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		<-p.sem
+		return nil, err
 	}
 	in, err := p.take(ctx)
 	if err != nil {
@@ -838,6 +845,10 @@ func (p *Plugin) take(ctx context.Context) (*instance, error) {
 		if p.closed {
 			p.mu.Unlock()
 			return nil, ErrClosed
+		}
+		if err := ctx.Err(); err != nil {
+			p.mu.Unlock()
+			return nil, err
 		}
 		if n := len(p.idle); n > 0 {
 			in := p.idle[n-1]

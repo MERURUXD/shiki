@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -407,5 +408,74 @@ func TestHistoryPagesOneEntryPerManga(t *testing.T) {
 				t.Errorf("work %d, limit %d: history %v, want %v", scope, limit, got, want)
 			}
 		}
+	}
+}
+
+func TestLibraryItemsByIDs(t *testing.T) {
+	ctx := t.Context()
+	f := newFixture(t)
+
+	ms, err := f.db.AddBrowsedManga(ctx, f.source, []model.MangaInfo{
+		{URL: "/comic/by-id-2", Title: "Second"},
+		{URL: "/comic/by-id-3", Title: "Third"},
+		{URL: "/comic/by-id-uncollected", Title: "Uncollected"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2, m3, uncollected := ms[0].ID, ms[1].ID, ms[2].ID
+	for _, mid := range []model.MangaID{m2, m3} {
+		if err := f.db.AddToLibrary(ctx, f.alice, mid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	catA, err := f.db.CreateCategory(ctx, f.alice, "Reading")
+	if err != nil {
+		t.Fatal(err)
+	}
+	catB, err := f.db.CreateCategory(ctx, f.alice, "Favorites")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetMangaCategories(ctx, f.alice, f.manga, []model.CategoryID{catA.ID, catB.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetMangaCategories(ctx, f.alice, m2, []model.CategoryID{catB.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.SyncChapters(ctx, m2, []model.ChapterInfo{
+		{URL: "m2/1", Name: "第1话", Number: 1, SourceOrder: 1},
+		{URL: "m2/2", Name: "第2话", Number: 2, SourceOrder: 0},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if empty, err := f.db.LibraryItemsByIDs(ctx, f.alice, nil); err != nil || len(empty) != 0 {
+		t.Fatalf("LibraryItemsByIDs(nil) = %+v, %v", empty, err)
+	}
+	if empty, err := f.db.LibraryItemsByIDs(ctx, f.alice, []model.MangaID{uncollected, 999999}); err != nil || len(empty) != 0 {
+		t.Fatalf("LibraryItemsByIDs(non-library) = %+v, %v", empty, err)
+	}
+
+	all, err := f.db.LibraryItems(ctx, f.alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSet := map[model.MangaID]bool{f.manga: true, m2: true}
+	var want []LibraryItem
+	for _, it := range all {
+		if wantSet[it.MangaID] {
+			want = append(want, it)
+		}
+	}
+	got, err := f.db.LibraryItemsByIDs(ctx, f.alice, []model.MangaID{m2, f.manga, m2, uncollected, 999999})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("LibraryItemsByIDs mismatch:\ngot:  %+v\nwant: %+v", got, want)
+	}
+	if bobOnly, err := f.db.LibraryItemsByIDs(ctx, f.bob, []model.MangaID{m2}); err != nil || len(bobOnly) != 0 {
+		t.Fatalf("bob LibraryItemsByIDs(m2) = %+v, %v", bobOnly, err)
 	}
 }

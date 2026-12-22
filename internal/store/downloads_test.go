@@ -66,8 +66,8 @@ func TestDownloadLifecycle(t *testing.T) {
 	// starting again clears the wait.
 	f.db.StartDownload(ctx, c1)
 	again := time.Now().Add(time.Minute).Truncate(time.Millisecond)
-	if ok, _ := f.db.FailDownload(ctx, c1, "HTTP 503", again); !ok {
-		t.Fatal("fail")
+	if tr, err := f.db.FailDownload(ctx, c1, "HTTP 503", again); tr != DownloadUpdated || err != nil {
+		t.Fatalf("fail = %v, %v", tr, err)
 	}
 	if d, _ := f.db.Download(ctx, c1); d.State != DownloadQueued || d.Error != "HTTP 503" || d.Tries != 1 || !d.RetryAt.Equal(again) {
 		t.Fatalf("download to retry = %+v", d)
@@ -79,8 +79,8 @@ func TestDownloadLifecycle(t *testing.T) {
 	if d, _ := f.db.Download(ctx, c1); d.State != DownloadDownloading || d.Tries != 2 || !d.RetryAt.IsZero() {
 		t.Fatalf("retrying download = %+v", d)
 	}
-	if ok, _ := f.db.FailDownload(ctx, c1, "HTTP 403", time.Time{}); !ok {
-		t.Fatal("fail")
+	if tr, err := f.db.FailDownload(ctx, c1, "HTTP 403", time.Time{}); tr != DownloadUpdated || err != nil {
+		t.Fatalf("fail = %v, %v", tr, err)
 	}
 	if d, _ := f.db.Download(ctx, c1); d.State != DownloadFailed || d.Error != "HTTP 403" || d.Tries != 2 || !d.RetryAt.IsZero() {
 		t.Fatalf("failed download = %+v", d)
@@ -390,8 +390,8 @@ func TestMoveDownload(t *testing.T) {
 	}
 
 	f.db.StartDownload(ctx, c)
-	if ok, err := f.db.RequeueDownload(ctx, c); !ok || err != nil {
-		t.Fatalf("requeue = %v, %v", ok, err)
+	if tr, err := f.db.RequeueDownload(ctx, c); tr != DownloadUpdated || err != nil {
+		t.Fatalf("requeue = %v, %v", tr, err)
 	}
 	if dl, _ := f.db.Download(ctx, c); dl.State != DownloadQueued || dl.Tries != 0 {
 		t.Fatalf("requeued = %+v", dl)
@@ -399,8 +399,8 @@ func TestMoveDownload(t *testing.T) {
 	if got := queue(); !slices.Equal(got, []model.ChapterID{c, b, d, e}) {
 		t.Fatalf("requeue moved it: %v", got)
 	}
-	if ok, _ := f.db.RequeueDownload(ctx, c); ok {
-		t.Fatal("requeued a download that was not running")
+	if tr, err := f.db.RequeueDownload(ctx, c); tr != DownloadUnchanged || err != nil {
+		t.Fatalf("requeued a download that was not running: %v, %v", tr, err)
 	}
 }
 

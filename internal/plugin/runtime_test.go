@@ -1182,3 +1182,69 @@ func TestConcurrentCompileCacheRecordingAndPrune(t *testing.T) {
 		t.Fatalf("leftover .tmp file still exists: %v", err)
 	}
 }
+
+// TestCanceledContextPreservesIdleInstance checks that calls with an already
+// canceled or expired context fail fast without popping and destroying healthy
+// idle WASI instances from the pool.
+func TestCanceledContextPreservesIdleInstance(t *testing.T) {
+	p := load(t, newRuntime(t, plugin.Config{Transport: fictionSite(t, nil)}), nil)
+
+	if _, err := p.Popular(context.Background(), "fiction", nil, 1); err != nil {
+		t.Fatalf("warmup Popular: %v", err)
+	}
+	if live, idle := plugin.PoolCounts(p); live != 1 || idle != 1 {
+		t.Fatalf("after warmup PoolCounts = (%d, %d), want (1, 1)", live, idle)
+	}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for i := range 32 {
+		_, err := p.Popular(canceled, "fiction", nil, 1)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled call %d err = %v, want context.Canceled", i, err)
+		}
+		if live, idle := plugin.PoolCounts(p); live != 1 || idle != 1 {
+			t.Fatalf("after canceled call %d PoolCounts = (%d, %d), want (1, 1)", i, live, idle)
+		}
+	}
+
+	expired, expireCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer expireCancel()
+	for i := range 32 {
+		_, err := p.Popular(expired, "fiction", nil, 1)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expired call %d err = %v, want context.DeadlineExceeded", i, err)
+		}
+		if live, idle := plugin.PoolCounts(p); live != 1 || idle != 1 {
+			t.Fatalf("after expired call %d PoolCounts = (%d, %d), want (1, 1)", i, live, idle)
+		}
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := p.Popular(canceled, "fiction", nil, 1)
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("concurrent canceled call err = %v, want context.Canceled", err)
+		}
+	}
+	if live, idle := plugin.PoolCounts(p); live != 1 || idle != 1 {
+		t.Fatalf("after concurrent canceled calls PoolCounts = (%d, %d), want (1, 1)", live, idle)
+	}
+
+	if _, err := p.Popular(context.Background(), "fiction", nil, 1); err != nil {
+		t.Fatalf("follow-up Popular: %v", err)
+	}
+	if live, idle := plugin.PoolCounts(p); live != 1 || idle != 1 {
+		t.Fatalf("after follow-up Popular PoolCounts = (%d, %d), want (1, 1)", live, idle)
+	}
+}
