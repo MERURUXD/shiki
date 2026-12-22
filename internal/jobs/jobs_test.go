@@ -261,3 +261,157 @@ func TestRunStopsWithItsContextAndTheManager(t *testing.T) {
 		t.Fatal("Close did not stop the run")
 	}
 }
+
+func TestCancelOwner(t *testing.T) {
+	m, rec := newManager(t)
+	m.ProgressInterval = 0
+
+	// Finished job for owner 1.
+	finished, err := m.Start(1, "done", func(context.Context, func(int, int)) (any, error) { return "ok", nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.wait(t)
+
+	// Running Start job for owner 1 that reports progress after cancellation to ensure no post-cancel notifications.
+	started := make(chan struct{})
+	exited := make(chan struct{})
+	releaseExit := make(chan struct{})
+	running, err := m.Start(1, "running", func(ctx context.Context, progress func(int, int)) (any, error) {
+		close(started)
+		<-ctx.Done()
+		<-releaseExit
+		progress(1, 2)
+		close(exited)
+		return nil, ctx.Err()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	// Running Run job for owner 1.
+	runStarted := make(chan struct{})
+	runResult := make(chan Job, 1)
+	go func() {
+		j, err := m.Run(context.Background(), 1, "sync", func(ctx context.Context, _ func(int, int)) (any, error) {
+			close(runStarted)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		if err != nil {
+			t.Error(err)
+		}
+		runResult <- j
+	}()
+	<-runStarted
+
+	// Running jobs for owner 2 and Everyone that must remain untouched.
+	otherRelease := make(chan struct{})
+	otherStarted := make(chan struct{})
+	otherJob, err := m.Start(2, "running", func(ctx context.Context, _ func(int, int)) (any, error) {
+		close(otherStarted)
+		select {
+		case <-otherRelease:
+			return "other", nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-otherStarted
+	defer close(otherRelease)
+
+	sharedRelease := make(chan struct{})
+	sharedStarted := make(chan struct{})
+	sharedResult := make(chan Job, 1)
+	go func() {
+		j, err := m.Run(context.Background(), Everyone, "shared", func(ctx context.Context, _ func(int, int)) (any, error) {
+			close(sharedStarted)
+			select {
+			case <-sharedRelease:
+				return "shared", nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		})
+		if err != nil {
+			t.Error(err)
+		}
+		sharedResult <- j
+	}()
+	<-sharedStarted
+	defer close(sharedRelease)
+
+	// CancelOwner(Everyone) must be a no-op.
+	m.CancelOwner(Everyone)
+
+	// CancelOwner(1) must return immediately without blocking on releaseExit.
+	m.CancelOwner(1)
+
+	// Owner 1's Run job exits with Failed.
+	select {
+	case j := <-runResult:
+		if j.State != Failed {
+			t.Fatalf("cancelled Run job = %+v, want Failed", j)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("CancelOwner did not cancel Run job")
+	}
+
+	// Owner 1's records are immediately gone from Get and List.
+	for _, id := range []string{finished.ID, running.ID} {
+		if _, err := m.Get(1, id); !errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("owner 1 job %s still retrievable: %v", id, err)
+		}
+	}
+	for _, j := range m.List(1) {
+		if j.Owner == 1 {
+			t.Fatalf("owner 1 job still listed: %+v", j)
+		}
+	}
+
+	// Let the cancelled Start job finish winding down and verify it does not reappear or emit completion.
+	close(releaseExit)
+	select {
+	case <-exited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled Start job did not exit")
+	}
+
+	// Wait briefly to ensure run's post-call lock section has completed.
+	m.mu.Lock()
+	_, runningStillInMap := m.jobs[running.ID]
+	_, cancelStillInMap := m.cancels[running.ID]
+	m.mu.Unlock()
+	if runningStillInMap || cancelStillInMap {
+		t.Fatalf("cancelled job reappeared in manager maps: jobs=%v cancels=%v", runningStillInMap, cancelStillInMap)
+	}
+	if _, err := m.Get(1, running.ID); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("cancelled job retrievable after exit: %v", err)
+	}
+	rec.mu.Lock()
+	for _, s := range rec.seen {
+		if s.ID == running.ID && (s.State != Running || s.Done != 0) {
+			rec.mu.Unlock()
+			t.Fatalf("unexpected notification after CancelOwner: %+v", s)
+		}
+	}
+	rec.mu.Unlock()
+
+	// Owner 2 and Everyone jobs are still running.
+	if got, err := m.Get(2, otherJob.ID); err != nil || got.State != Running {
+		t.Fatalf("owner 2 job affected: got=%+v err=%v", got, err)
+	}
+	var sharedFound bool
+	for _, j := range m.List(2) {
+		if j.Owner == Everyone && j.State == Running {
+			sharedFound = true
+		}
+	}
+	if !sharedFound {
+		t.Fatal("Everyone job affected by CancelOwner")
+	}
+}

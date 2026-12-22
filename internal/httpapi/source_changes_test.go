@@ -1,15 +1,20 @@
 package httpapi
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/plugin"
 	"github.com/MERURUXD/shiki/internal/sources"
+	"github.com/MERURUXD/shiki/internal/store"
 )
 
 func TestSharedMangaChangeIncludesUnfavoritedWorkMembers(t *testing.T) {
@@ -62,12 +67,19 @@ func TestSharedMangaChangeIncludesUnfavoritedWorkMembers(t *testing.T) {
 		}
 	}
 
-	byUser, err := e.db.FollowedManga(t.Context(), changed)
+	byUser, err := e.db.CatalogMangaAudience(t.Context(), changed)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(byUser) != 2 || !slices.Equal(byUser[model.UserID(adminUser.ID)], []model.MangaID{model.MangaID(favorite)}) {
-		t.Fatalf("read-download change recipients = %v", byUser)
+	if len(byUser) != 2 || !slices.Equal(byUser[model.UserID(adminUser.ID)], []model.MangaID{model.MangaID(favorite), model.MangaID(linked)}) ||
+		!slices.Equal(byUser[model.UserID(readerUser.ID)], []model.MangaID{model.MangaID(favorite)}) {
+		t.Fatalf("catalog manga audience = %v", byUser)
+	}
+
+	// Non-nil empty slice must not query or publish any event.
+	e.s.sharedMangaChanged([]model.MangaID{})
+	if got := collectMangaEvents(t, e.s, model.UserID(adminUser.ID), adminEvents); len(got) != 0 {
+		t.Fatalf("empty sharedMangaChanged emitted %+v", got)
 	}
 }
 
@@ -113,4 +125,251 @@ func TestInstalledPluginInvalidatesSourceCatalog(t *testing.T) {
 	}
 	requireGenericChange(t, first, api.EventSources)
 	requireGenericChange(t, second, api.EventSources)
+}
+
+func newDownloadsEnv(t *testing.T) (*env, string) {
+	t.Helper()
+	dlDir := filepath.Join(t.TempDir(), "downloads")
+	var mgr *sources.Manager
+	e := newEnv(t, func(cfg *Config) {
+		rt, err := plugin.NewRuntime(context.Background(), plugin.Config{CacheDir: filepath.Join(t.TempDir(), "wasm-cache")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = rt.Close(context.Background()) })
+		mgr, err = sources.New(sources.Config{
+			DB:        cfg.DB,
+			Runtime:   rt,
+			Dir:       filepath.Join(t.TempDir(), "plugins"),
+			Downloads: dlDir,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(mgr.Close)
+		cfg.Sources = mgr
+	})
+	return e, dlDir
+}
+
+func seedFinishedDownload(t *testing.T, db *store.DB, dlDir string, chapterID int64, file string) {
+	t.Helper()
+	ctx := context.Background()
+	cid := model.ChapterID(chapterID)
+	if err := os.WriteFile(filepath.Join(dlDir, file), []byte("synthetic-cbz-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueDownloads(ctx, []model.ChapterID{cid}); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := db.StartDownload(ctx, cid)
+	if err != nil || !ok {
+		t.Fatalf("StartDownload(%d) = %v, %v", cid, ok, err)
+	}
+	ok, err = db.FinishDownload(ctx, cid, file, 1, int64(len("synthetic-cbz-data")))
+	if err != nil || !ok {
+		t.Fatalf("FinishDownload(%d) = %v, %v", cid, ok, err)
+	}
+}
+
+func collectMangaEvents(t *testing.T, s *server, uid model.UserID, stream <-chan api.Event) []api.Event {
+	t.Helper()
+	const marker = "test-download-delete-marker"
+	s.bus.Publish(uid, api.Event{Type: marker})
+	var out []api.Event
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-stream:
+			if ev.Type == marker {
+				return out
+			}
+			if ev.Type == api.EventManga {
+				out = append(out, ev)
+			}
+		case <-deadline:
+			t.Fatalf("user %d did not receive marker event", uid)
+		}
+	}
+}
+
+func TestDeleteReadDownloadsWorkMemberAudienceAndFallback(t *testing.T) {
+	e, dlDir := newDownloadsEnv(t)
+	admin, reader := e.twoUsers()
+	e.want(201, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "bystander", Password: "bystander-pass", Role: "user"}, nil)
+	bystander := e.login("bystander", "bystander-pass").AccessToken
+
+	var adminUser, readerUser, bystanderUser api.User
+	e.want(200, "GET", "/api/v1/me", admin, nil, &adminUser)
+	e.want(200, "GET", "/api/v1/me", reader, nil, &readerUser)
+	e.want(200, "GET", "/api/v1/me", bystander, nil, &bystanderUser)
+
+	primary, _ := e.seedManga("synthetic primary edition", 1)
+	linked, linkedChapters := e.seedManga("synthetic work-member edition", 2)
+
+	// Admin has only primary in library_entry, and links linked via work_member.
+	e.want(204, "PUT", "/api/v1/library/"+itoa(primary), admin, nil, nil)
+	e.want(200, "POST", "/api/v1/works", admin, api.SaveWork{
+		PrimaryMangaID: primary, MangaIDs: []int64{primary, linked},
+	}, nil)
+	// Reader follows linked directly.
+	e.want(204, "PUT", "/api/v1/library/"+itoa(linked), reader, nil, nil)
+
+	// Both admin and reader opt into DeleteAfterRead.
+	for _, tok := range []string{admin, reader} {
+		e.want(200, "PATCH", "/api/v1/me/settings", tok, api.UserSettingsPatch{DeleteAfterRead: ptr(true)}, nil)
+	}
+
+	// Admin has already read both chapters of linked.
+	readAt := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	e.want(200, "PATCH", "/api/v1/chapters/state", admin, api.PatchChapters{
+		ChapterIDs: linkedChapters, Read: ptr(true), ReadAt: &readAt,
+	}, nil)
+
+	// Only chapter 0 is downloaded; chapter 1 is not downloaded.
+	seedFinishedDownload(t, e.db, dlDir, linkedChapters[0], "linked-ch0.cbz")
+
+	adminEvents := e.sse(admin)
+	readerEvents := e.sse(reader)
+	bystanderEvents := e.sse(bystander)
+
+	// Reader finishes chapter 0 -> triggers deleteReadDownloads for the shared download.
+	later := readAt.Add(time.Minute)
+	e.want(200, "PATCH", "/api/v1/chapters/state", reader, api.PatchChapters{
+		ChapterIDs: linkedChapters[:1], Read: ptr(true), ReadAt: &later,
+	}, nil)
+
+	adminManga := collectMangaEvents(t, e.s, model.UserID(adminUser.ID), adminEvents)
+	if len(adminManga) != 1 || adminManga[0].Changed == nil || !slices.Equal(adminManga[0].Changed.MangaIDs, []int64{linked}) {
+		t.Fatalf("work_member recipient manga events = %+v, want one event for [%d]", adminManga, linked)
+	}
+	readerManga := collectMangaEvents(t, e.s, model.UserID(readerUser.ID), readerEvents)
+	if len(readerManga) != 1 || readerManga[0].Changed == nil || !slices.Equal(readerManga[0].Changed.MangaIDs, []int64{linked}) {
+		t.Fatalf("triggering reader manga events = %+v, want exactly one event for [%d] (not duplicated)", readerManga, linked)
+	}
+	bystanderManga := collectMangaEvents(t, e.s, model.UserID(bystanderUser.ID), bystanderEvents)
+	if len(bystanderManga) != 0 {
+		t.Fatalf("bystander received unexpected manga events: %+v", bystanderManga)
+	}
+
+	// Reader finishes undownloaded chapter 1 -> no download deleted, so work_member recipient gets no EventManga.
+	later2 := later.Add(time.Minute)
+	e.want(200, "PATCH", "/api/v1/chapters/state", reader, api.PatchChapters{
+		ChapterIDs: linkedChapters[1:2], Read: ptr(true), ReadAt: &later2,
+	}, nil)
+	if got := collectMangaEvents(t, e.s, model.UserID(adminUser.ID), adminEvents); len(got) != 0 {
+		t.Fatalf("work_member recipient received manga events when nothing was deleted: %+v", got)
+	}
+	_ = collectMangaEvents(t, e.s, model.UserID(readerUser.ID), readerEvents)
+
+	// Lookup failure fallback: seed another finished download, replace s.DB with a closed DB
+	// so Sources.DeleteReadDownloads succeeds while CatalogMangaAudience fails.
+	seedFinishedDownload(t, e.db, dlDir, linkedChapters[0], "linked-ch0-retry.cbz")
+	closedDB, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "closed.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := closedDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	origDB := e.s.DB
+	e.s.DB = closedDB
+	defer func() { e.s.DB = origDB }()
+
+	e.s.deleteReadDownloads(context.Background(), model.UserID(readerUser.ID), []model.ChapterID{model.ChapterID(linkedChapters[0])})
+
+	adminFallback := collectMangaEvents(t, e.s, model.UserID(adminUser.ID), adminEvents)
+	if len(adminFallback) != 1 || adminFallback[0].Changed == nil || len(adminFallback[0].Changed.MangaIDs) != 0 {
+		t.Fatalf("fallback admin manga events = %+v, want one generic EventManga without IDs", adminFallback)
+	}
+	bystanderFallback := collectMangaEvents(t, e.s, model.UserID(bystanderUser.ID), bystanderEvents)
+	if len(bystanderFallback) != 1 || bystanderFallback[0].Changed == nil || len(bystanderFallback[0].Changed.MangaIDs) != 0 {
+		t.Fatalf("fallback bystander manga events = %+v, want one generic EventManga without IDs", bystanderFallback)
+	}
+}
+
+func TestDeleteDownloadsBroadcastsToFullAudience(t *testing.T) {
+	e, dlDir := newDownloadsEnv(t)
+	admin, direct := e.twoUsers()
+	e.want(201, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "workmember", Password: "workmember-pass", Role: "user"}, nil)
+	workMember := e.login("workmember", "workmember-pass").AccessToken
+	e.want(201, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "bystander", Password: "bystander-pass", Role: "user"}, nil)
+	bystander := e.login("bystander", "bystander-pass").AccessToken
+
+	var adminUser, directUser, workMemberUser, bystanderUser api.User
+	e.want(200, "GET", "/api/v1/me", admin, nil, &adminUser)
+	e.want(200, "GET", "/api/v1/me", direct, nil, &directUser)
+	e.want(200, "GET", "/api/v1/me", workMember, nil, &workMemberUser)
+	e.want(200, "GET", "/api/v1/me", bystander, nil, &bystanderUser)
+
+	primary, _ := e.seedManga("synthetic work primary", 1)
+	downloadedManga, downloadedChapters := e.seedManga("synthetic downloaded manga", 1)
+	undownloadedManga, undownloadedChapters := e.seedManga("synthetic undownloaded manga", 1)
+
+	// Admin and directUser follow both manga directly.
+	for _, tok := range []string{admin, direct} {
+		e.want(204, "PUT", "/api/v1/library/"+itoa(downloadedManga), tok, nil, nil)
+		e.want(204, "PUT", "/api/v1/library/"+itoa(undownloadedManga), tok, nil, nil)
+	}
+	// workMemberUser follows only primary directly and links downloadedManga via work_member.
+	e.want(204, "PUT", "/api/v1/library/"+itoa(primary), workMember, nil, nil)
+	e.want(200, "POST", "/api/v1/works", workMember, api.SaveWork{
+		PrimaryMangaID: primary, MangaIDs: []int64{primary, downloadedManga},
+	}, nil)
+
+	seedFinishedDownload(t, e.db, dlDir, downloadedChapters[0], "dl-ch0.cbz")
+
+	adminDevice1 := e.sse(admin)
+	adminDevice2 := e.sse(admin)
+	directEvents := e.sse(direct)
+	workMemberEvents := e.sse(workMember)
+	bystanderEvents := e.sse(bystander)
+
+	// Admin deletes one downloaded chapter and one undownloaded chapter in the same request.
+	var resp api.DownloadsDeleted
+	e.want(200, "POST", "/api/v1/downloads/delete", admin, api.DownloadRequest{
+		ChapterIDs: []int64{downloadedChapters[0], undownloadedChapters[0]},
+	}, &resp)
+	if len(resp.Manga) != 2 {
+		t.Fatalf("DownloadsDeleted.Manga = %+v, want 2 manga entries", resp.Manga)
+	}
+
+	for _, sub := range []struct {
+		name   string
+		uid    model.UserID
+		events <-chan api.Event
+		want   []int64
+	}{
+		{"admin device 1", model.UserID(adminUser.ID), adminDevice1, []int64{downloadedManga}},
+		{"admin device 2", model.UserID(adminUser.ID), adminDevice2, []int64{downloadedManga}},
+		{"direct follower", model.UserID(directUser.ID), directEvents, []int64{downloadedManga}},
+		{"work_member follower", model.UserID(workMemberUser.ID), workMemberEvents, []int64{downloadedManga}},
+	} {
+		got := collectMangaEvents(t, e.s, sub.uid, sub.events)
+		if len(got) != 1 || got[0].Changed == nil || !slices.Equal(got[0].Changed.MangaIDs, sub.want) {
+			t.Fatalf("%s manga events = %+v, want one event for %v", sub.name, got, sub.want)
+		}
+	}
+	if got := collectMangaEvents(t, e.s, model.UserID(bystanderUser.ID), bystanderEvents); len(got) != 0 {
+		t.Fatalf("bystander received unexpected manga events: %+v", got)
+	}
+
+	// Deleting only an undownloaded chapter must not publish any EventManga.
+	e.want(200, "POST", "/api/v1/downloads/delete", admin, api.DownloadRequest{
+		ChapterIDs: []int64{undownloadedChapters[0]},
+	}, &resp)
+	for _, sub := range []struct {
+		name   string
+		uid    model.UserID
+		events <-chan api.Event
+	}{
+		{"admin device 1", model.UserID(adminUser.ID), adminDevice1},
+		{"direct follower", model.UserID(directUser.ID), directEvents},
+		{"work_member follower", model.UserID(workMemberUser.ID), workMemberEvents},
+		{"bystander", model.UserID(bystanderUser.ID), bystanderEvents},
+	} {
+		if got := collectMangaEvents(t, e.s, sub.uid, sub.events); len(got) != 0 {
+			t.Fatalf("%s received manga events when no download was deleted: %+v", sub.name, got)
+		}
+	}
 }

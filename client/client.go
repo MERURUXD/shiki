@@ -296,26 +296,19 @@ func (c *Client) do(ctx context.Context, method, path, token string, in body) (*
 // cannot overflow time.Duration.
 const maxRetryAfter = 365 * 24 * time.Hour
 
+// fallbackErrorCode maps non-JSON error statuses to api.Code* only for
+// transport/gateway codes that callers will not treat as authoritative Shiki
+// rejections. Authoritative statuses (400/401/403/404/409) and 503 (where
+// api.CodeUnavailable means "no installed plugin") stay api.CodeInternal so
+// reverse-proxy or WAF pages cannot log the user out or drop queued mutations.
 func fallbackErrorCode(status int) string {
 	switch status {
-	case http.StatusBadRequest:
-		return api.CodeInvalid
-	case http.StatusUnauthorized:
-		return api.CodeUnauthorized
-	case http.StatusForbidden:
-		return api.CodeForbidden
-	case http.StatusNotFound:
-		return api.CodeNotFound
-	case http.StatusConflict:
-		return api.CodeConflict
 	case http.StatusRequestEntityTooLarge:
 		return api.CodeTooLarge
 	case http.StatusTooManyRequests:
 		return api.CodeTooManyRequests
 	case http.StatusBadGateway, http.StatusGatewayTimeout:
 		return api.CodeUpstream
-	case http.StatusServiceUnavailable:
-		return api.CodeUnavailable
 	default:
 		return api.CodeInternal
 	}

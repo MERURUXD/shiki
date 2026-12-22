@@ -25,16 +25,16 @@ func TestClientErrorFallback(t *testing.T) {
 			wantCode string
 			wantMsg  string
 		}{
-			{status: http.StatusBadRequest, body: "bad request from proxy\n", wantCode: api.CodeInvalid, wantMsg: "bad request from proxy"},
-			{status: http.StatusUnauthorized, body: "<html>401 Unauthorized</html>", wantCode: api.CodeUnauthorized, wantMsg: "<html>401 Unauthorized</html>"},
-			{status: http.StatusForbidden, body: "forbidden", wantCode: api.CodeForbidden, wantMsg: "forbidden"},
-			{status: http.StatusNotFound, body: "not found", wantCode: api.CodeNotFound, wantMsg: "not found"},
-			{status: http.StatusConflict, body: "conflict", wantCode: api.CodeConflict, wantMsg: "conflict"},
+			{status: http.StatusBadRequest, body: "bad request from proxy\n", wantCode: api.CodeInternal, wantMsg: "bad request from proxy"},
+			{status: http.StatusUnauthorized, body: "<html>401 Unauthorized</html>", wantCode: api.CodeInternal, wantMsg: "<html>401 Unauthorized</html>"},
+			{status: http.StatusForbidden, body: "forbidden", wantCode: api.CodeInternal, wantMsg: "forbidden"},
+			{status: http.StatusNotFound, body: "not found", wantCode: api.CodeInternal, wantMsg: "not found"},
+			{status: http.StatusConflict, body: "conflict", wantCode: api.CodeInternal, wantMsg: "conflict"},
 			{status: http.StatusRequestEntityTooLarge, body: "413 Request Entity Too Large", wantCode: api.CodeTooLarge, wantMsg: "413 Request Entity Too Large"},
 			{status: http.StatusTooManyRequests, body: "rate limit exceeded", wantCode: api.CodeTooManyRequests, wantMsg: "rate limit exceeded"},
 			{status: http.StatusInternalServerError, body: "internal server error", wantCode: api.CodeInternal, wantMsg: "internal server error"},
 			{status: http.StatusBadGateway, body: "<html>502 Bad Gateway</html>", wantCode: api.CodeUpstream, wantMsg: "<html>502 Bad Gateway</html>"},
-			{status: http.StatusServiceUnavailable, body: "service unavailable", wantCode: api.CodeUnavailable, wantMsg: "service unavailable"},
+			{status: http.StatusServiceUnavailable, body: "service unavailable", wantCode: api.CodeInternal, wantMsg: "service unavailable"},
 			{status: http.StatusGatewayTimeout, body: "504 Gateway Time-out", wantCode: api.CodeUpstream, wantMsg: "504 Gateway Time-out"},
 			{status: http.StatusTeapot, body: "teapot", wantCode: api.CodeInternal, wantMsg: "teapot"},
 		}
@@ -144,7 +144,7 @@ func TestClientErrorRetryAfter(t *testing.T) {
 			contentType: "text/plain",
 			body:        "maintenance",
 			header:      " 45 ",
-			wantCode:    api.CodeUnavailable,
+			wantCode:    api.CodeInternal,
 			wantAfter:   45 * time.Second,
 		},
 		{
@@ -162,7 +162,7 @@ func TestClientErrorRetryAfter(t *testing.T) {
 			contentType: "text/plain",
 			body:        "maintenance",
 			header:      fixedNow.Add(90 * time.Second).Format(http.TimeFormat),
-			wantCode:    api.CodeUnavailable,
+			wantCode:    api.CodeInternal,
 			wantAfter:   90 * time.Second,
 		},
 		{
@@ -171,7 +171,7 @@ func TestClientErrorRetryAfter(t *testing.T) {
 			contentType: "text/plain",
 			body:        "maintenance",
 			header:      fixedNow.Format(http.TimeFormat),
-			wantCode:    api.CodeUnavailable,
+			wantCode:    api.CodeInternal,
 			wantAfter:   0,
 		},
 		{
@@ -180,7 +180,7 @@ func TestClientErrorRetryAfter(t *testing.T) {
 			contentType: "text/plain",
 			body:        "maintenance",
 			header:      fixedNow.Add(-30 * time.Second).Format(http.TimeFormat),
-			wantCode:    api.CodeUnavailable,
+			wantCode:    api.CodeInternal,
 			wantAfter:   0,
 		},
 		{
@@ -243,7 +243,7 @@ func TestClientErrorRetryAfter(t *testing.T) {
 			contentType: "text/plain",
 			body:        "busy",
 			header:      fixedNow.Add(400 * 24 * time.Hour).Format(http.TimeFormat),
-			wantCode:    api.CodeUnavailable,
+			wantCode:    api.CodeInternal,
 			wantAfter:   365 * 24 * time.Hour,
 		},
 	}
