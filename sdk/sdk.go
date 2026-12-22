@@ -91,6 +91,8 @@ const (
 type SourceInfo struct {
 	Key  string `json:"key"`
 	Name string `json:"name"`
+	// Lang is a BCP-47 language tag (such as "zh", "zh-Hant", or "en-US"),
+	// normalized to canonical case by the host.
 	Lang string `json:"lang"`
 	// ContentRating describes the whole catalog. Keep NSFW true for mixed
 	// and adult sources so older hosts can still display a warning.

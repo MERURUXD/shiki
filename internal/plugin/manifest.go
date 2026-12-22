@@ -25,10 +25,56 @@ const (
 	MaxABI = 1
 )
 
-var (
-	idPattern   = regexp.MustCompile(`^[a-z0-9]+(?:[._-][a-z0-9]+)*$`)
-	langPattern = regexp.MustCompile(`^[A-Za-z0-9-]{0,16}$`)
-)
+var idPattern = regexp.MustCompile(`^[a-z0-9]+(?:[._-][a-z0-9]+)*$`)
+
+// normalizeLang validates s as a BCP-47 language tag (at most 16 bytes,
+// 2–3 ASCII letter primary subtag followed by optional 2–8 ASCII alphanumeric
+// subtags separated by single hyphens) and canonicalizes its casing.
+func normalizeLang(s string) (string, bool) {
+	if len(s) == 0 || len(s) > 16 {
+		return "", false
+	}
+	parts := strings.Split(s, "-")
+	if len(parts[0]) < 2 || len(parts[0]) > 3 || !isASCIIAlpha(parts[0]) {
+		return "", false
+	}
+	parts[0] = strings.ToLower(parts[0])
+	for i := 1; i < len(parts); i++ {
+		p := parts[i]
+		if len(p) < 2 || len(p) > 8 || !isASCIIAlnum(p) {
+			return "", false
+		}
+		switch {
+		case len(p) == 4 && isASCIIAlpha(p):
+			parts[i] = strings.ToUpper(p[:1]) + strings.ToLower(p[1:])
+		case len(p) == 2 && isASCIIAlpha(p):
+			parts[i] = strings.ToUpper(p)
+		default:
+			parts[i] = strings.ToLower(p)
+		}
+	}
+	return strings.Join(parts, "-"), true
+}
+
+func isASCIIAlpha(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIAlnum(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
+}
 
 // ValidID reports whether s is a well-formed plugin id or source key:
 // lowercase letters and digits, separated by single dots, dashes or
@@ -105,9 +151,14 @@ func (m *Manifest) validate(log *slog.Logger) error {
 			return fmt.Errorf("invalid or duplicate source key %q", s.Key)
 		}
 		keys[s.Key] = true
-		if strings.TrimSpace(s.Name) == "" || !langPattern.MatchString(s.Lang) {
-			return fmt.Errorf("source %s: name and language are required", s.Key)
+		if strings.TrimSpace(s.Name) == "" {
+			return fmt.Errorf("source %s: name is required", s.Key)
 		}
+		lang, ok := normalizeLang(s.Lang)
+		if !ok {
+			return fmt.Errorf("source %s: invalid language %q (must be a BCP-47 tag like zh, zh-Hant, en)", s.Key, s.Lang)
+		}
+		s.Lang = lang
 		if utf8.RuneCountInString(s.Name) > maxSourceName {
 			return fmt.Errorf("source %s: name longer than %d characters", s.Key, maxSourceName)
 		}

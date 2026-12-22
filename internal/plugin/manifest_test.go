@@ -30,6 +30,21 @@ func TestManifestValidate(t *testing.T) {
 		"no sources":    func(m *Manifest) { m.Sources = nil },
 		"dup key":       func(m *Manifest) { m.Sources = append(m.Sources, m.Sources[0]) },
 		"no name":       func(m *Manifest) { m.Sources[0].Name = " " },
+		"empty lang":    func(m *Manifest) { m.Sources[0].Lang = "" },
+		"space lang":    func(m *Manifest) { m.Sources[0].Lang = " " },
+		"dash lang":     func(m *Manifest) { m.Sources[0].Lang = "-" },
+		"dashes lang":   func(m *Manifest) { m.Sources[0].Lang = "---" },
+		"leading dash":  func(m *Manifest) { m.Sources[0].Lang = "-zh" },
+		"trailing dash": func(m *Manifest) { m.Sources[0].Lang = "zh-" },
+		"double dash":   func(m *Manifest) { m.Sources[0].Lang = "zh--Hant" },
+		"digits lang":   func(m *Manifest) { m.Sources[0].Lang = "12345" },
+		"short primary": func(m *Manifest) { m.Sources[0].Lang = "a" },
+		"long primary":  func(m *Manifest) { m.Sources[0].Lang = "abcd" },
+		"underscore":    func(m *Manifest) { m.Sources[0].Lang = "zh_Hant" },
+		"short subtag":  func(m *Manifest) { m.Sources[0].Lang = "zh-a" },
+		"long subtag":   func(m *Manifest) { m.Sources[0].Lang = "zh-123456789" },
+		"long lang":     func(m *Manifest) { m.Sources[0].Lang = "zh-Hant-TW-123456" },
+		"non-ascii":     func(m *Manifest) { m.Sources[0].Lang = "中文" },
 		"dup mihon":     func(m *Manifest) { m.Sources[0].MihonIDs = []int64{1, 1} },
 		"rate":          func(m *Manifest) { m.Sources[0].RateLimit = 1000 },
 		"secret filter": func(m *Manifest) { m.Sources[0].Filters = []Field{{Key: "k", Type: FieldSecret}} },
@@ -194,6 +209,34 @@ func TestManifestContentRating(t *testing.T) {
 		}
 		if s := m.Sources[0]; s.ContentRating != tc.want || s.NSFW != (tc.want != "safe") {
 			t.Errorf("rating %q legacy %t: got %q, nsfw %t", tc.rating, tc.legacy, s.ContentRating, s.NSFW)
+		}
+	}
+}
+
+func TestManifestLangNormalization(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"zh", "zh"},
+		{"ZH", "zh"},
+		{"zh-Hant", "zh-Hant"},
+		{"zh-hant", "zh-Hant"},
+		{"ZH-HANT", "zh-Hant"},
+		{"zh-hant-tw", "zh-Hant-TW"},
+		{"en-us", "en-US"},
+		{"YUE", "yue"},
+		{"cmn-hans-cn", "cmn-Hans-CN"},
+		{"es-419", "es-419"},
+		{"de-1996", "de-1996"},
+	} {
+		m := Manifest{ABI: 1, ID: "p", Version: "1.0.0", Sources: []SourceInfo{{Key: "s", Name: "S", Lang: tc.in}}}
+		if err := m.Validate(); err != nil {
+			t.Errorf("lang %q rejected: %v", tc.in, err)
+			continue
+		}
+		if got := m.Sources[0].Lang; got != tc.want {
+			t.Errorf("lang %q normalized to %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }
