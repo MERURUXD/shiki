@@ -37,9 +37,6 @@ const (
 	// detachedFetches bounds how many abandoned kept fetches may keep
 	// running in the background to populate the cache, matching prefetchSlots.
 	detachedFetches = 4
-	// detachedTimeout bounds how long an abandoned kept fetch may run
-	// after its last caller leaves.
-	detachedTimeout = 5 * time.Second
 	// prefetchAhead is how many following pages a page request warms.
 	prefetchAhead = 3
 )

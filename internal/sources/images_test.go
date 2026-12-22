@@ -595,44 +595,61 @@ func TestFlightDetachedLimitsOnCancel(t *testing.T) {
 	}
 }
 
-func TestFlightDetachedTimeoutAndUncachedCoverCancel(t *testing.T) {
-	t.Run("with_cache_detached_timeout_drains_remaining", func(t *testing.T) {
-		e := newImageEnv(t, 6, true)
-		sources.SetDetachedTimeout(e.m, 150*time.Millisecond)
-		if n, err := e.m.PageCount(e.ctx, e.chapter); err != nil || n != 6 {
+func TestFlightDetachedCachePopulateAndUncachedCoverCancel(t *testing.T) {
+	t.Run("with_cache_detached_fetch_populates_cache", func(t *testing.T) {
+		e := newImageEnv(t, 1, true)
+		if n, err := e.m.PageCount(e.ctx, e.chapter); err != nil || n != 1 {
 			t.Fatalf("PageCount = %d, %v", n, err)
 		}
 
 		e.site.gated.Store(true)
+		gateClosed := false
 		defer func() {
 			e.site.gated.Store(false)
-			close(e.site.gate)
+			if !gateClosed {
+				close(e.site.gate)
+			}
 		}()
 
-		var wg sync.WaitGroup
-		cancels := make([]context.CancelFunc, 6)
-		for i := range 6 {
-			reqCtx, cancel := context.WithCancel(e.ctx)
-			cancels[i] = cancel
-			wg.Add(1)
-			go func(page int) {
-				defer wg.Done()
-				if _, err := e.m.PageImage(reqCtx, e.chapter, page); !errors.Is(err, context.Canceled) {
-					t.Errorf("page %d: got %v, want context.Canceled", page, err)
-				}
-			}(i)
-		}
-		waitFor(t, "all 6 requests in flight", func() bool {
-			return e.site.inImage.Load() == 6
+		reqCtx, cancel := context.WithCancel(e.ctx)
+		done := make(chan error, 1)
+		go func() {
+			_, err := e.m.PageImage(reqCtx, e.chapter, 0)
+			done <- err
+		}()
+		waitFor(t, "page request in flight", func() bool {
+			return e.site.inImage.Load() == 1
 		})
-		for _, cancel := range cancels {
-			cancel()
-		}
-		wg.Wait()
 
-		waitFor(t, "detached timeout cancels remaining requests", func() bool {
-			return e.site.inImage.Load() == 0 && e.site.dropped.Load() == 6
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("PageImage err = %v, want context.Canceled", err)
+		}
+
+		e.site.gated.Store(false)
+		close(e.site.gate)
+		gateClosed = true
+
+		waitFor(t, "detached fetch finishes and populates cache", func() bool {
+			return e.site.inImage.Load() == 0
 		})
+		if got := e.site.dropped.Load(); got != 0 {
+			t.Fatalf("dropped = %d, want 0", got)
+		}
+
+		im, err := e.m.PageImage(e.ctx, e.chapter, 0)
+		if err != nil {
+			t.Fatalf("returning reader PageImage: %v", err)
+		}
+		if im != nil {
+			im.Close()
+		}
+		e.site.mu.Lock()
+		hits := e.site.hits["p0.png"]
+		e.site.mu.Unlock()
+		if hits != 1 {
+			t.Fatalf("p0.png upstream hits = %d, want 1 (should hit cache)", hits)
+		}
 	})
 
 	t.Run("without_cache_cover_cancels_immediately", func(t *testing.T) {

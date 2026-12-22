@@ -3,17 +3,9 @@ package sources
 import (
 	"context"
 	"os"
-	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
 )
-
-// SetDetachedTimeout overrides the detached grace timeout on a manager's
-// flights for tests. Set it before any flight calls start.
-func SetDetachedTimeout(m *Manager, d time.Duration) {
-	m.fetches.DetachedTimeout = d
-	m.listFlight.DetachedTimeout = d
-}
 
 // SetAfterCacheMiss sets a function that runs between a reader's page
 // cache lookup and its fetch. Set it before the manager reads pages.
