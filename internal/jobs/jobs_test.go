@@ -415,3 +415,123 @@ func TestCancelOwner(t *testing.T) {
 		t.Fatal("Everyone job affected by CancelOwner")
 	}
 }
+
+func TestAdminsScope(t *testing.T) {
+	m, rec := newManager(t)
+	release := make(chan struct{})
+	started := make(chan struct{})
+	j, err := m.Start(Admins, "maint", func(ctx context.Context, progress func(int, int)) (any, error) {
+		close(started)
+		progress(1, 2)
+		select {
+		case <-release:
+			return "verified", nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	if err != nil || j.Owner != Admins || j.State != Running {
+		t.Fatalf("Start(Admins) = %+v, %v", j, err)
+	}
+	<-started
+
+	// Duplicate Admins job of the same kind returns ErrConflict.
+	if _, err := m.Start(Admins, "maint", nil); !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("duplicate Admins job err = %v, want ErrConflict", err)
+	}
+
+	// CancelOwner(Admins) and CancelOwner(user) must leave the Admins job running.
+	m.CancelOwner(Admins)
+	m.CancelOwner(1)
+
+	// Admins see it via GetFor/ListFor; non-admins do not see it via Get/List/GetFor/ListFor.
+	if got, err := m.GetFor(1, true, j.ID); err != nil || got.ID != j.ID {
+		t.Fatalf("admin1 GetFor = %+v, %v", got, err)
+	}
+	if got, err := m.GetFor(2, true, j.ID); err != nil || got.ID != j.ID {
+		t.Fatalf("admin2 GetFor = %+v, %v", got, err)
+	}
+	if got := m.ListFor(2, true); len(got) != 1 || got[0].ID != j.ID {
+		t.Fatalf("admin2 ListFor = %+v", got)
+	}
+	if _, err := m.GetFor(3, false, j.ID); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("non-admin GetFor err = %v, want ErrNotFound", err)
+	}
+	if _, err := m.Get(3, j.ID); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("non-admin Get err = %v, want ErrNotFound", err)
+	}
+	if got := m.ListFor(3, false); len(got) != 0 {
+		t.Fatalf("non-admin ListFor = %+v, want empty", got)
+	}
+	if got := m.List(3); len(got) != 0 {
+		t.Fatalf("non-admin List = %+v, want empty", got)
+	}
+
+	close(release)
+	end := rec.wait(t)
+	if end.ID != j.ID || end.State != Succeeded || end.Result != "verified" {
+		t.Fatalf("end = %+v", end)
+	}
+
+	// After finishing, a new Admins job of the same kind can start.
+	next, err := m.Start(Admins, "maint", func(context.Context, func(int, int)) (any, error) { return "again", nil })
+	if err != nil {
+		t.Fatalf("second Admins job after finish: %v", err)
+	}
+	rec.wait(t)
+	if got, err := m.GetFor(2, true, next.ID); err != nil || got.State != Succeeded {
+		t.Fatalf("second Admins job GetFor = %+v, %v", got, err)
+	}
+}
+
+func TestAdminsScopeBoundedPrunedAndClosed(t *testing.T) {
+	// keepFinished trimming for Admins jobs.
+	m, rec := newManager(t)
+	var last Job
+	for range 3 * keepFinished {
+		var err error
+		last, err = m.Start(Admins, "maint", func(context.Context, func(int, int)) (any, error) { return nil, nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec.wait(t)
+	}
+	if got := m.ListFor(1, true); len(got) != keepFinished {
+		t.Fatalf("%d Admins jobs kept, want %d", len(got), keepFinished)
+	}
+	if _, err := m.GetFor(1, true, last.ID); err != nil {
+		t.Fatalf("latest Admins job dropped: %v", err)
+	}
+
+	// Keep expiry pruning for Admins jobs.
+	m.Keep = 0
+	if _, err := m.GetFor(1, true, last.ID); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("expired Admins job still retrievable: %v", err)
+	}
+	if got := m.ListFor(1, true); len(got) != 0 {
+		t.Fatalf("expired Admins jobs still listed: %+v", got)
+	}
+
+	// Manager.Close cancels running Admins jobs and waits for them to exit.
+	m2 := NewManager()
+	started := make(chan struct{})
+	stopped := make(chan struct{})
+	if _, err := m2.Start(Admins, "maint", func(ctx context.Context, _ func(int, int)) (any, error) {
+		close(started)
+		<-ctx.Done()
+		close(stopped)
+		return nil, ctx.Err()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	m2.Close()
+	select {
+	case <-stopped:
+	default:
+		t.Fatal("Close returned before Admins job stopped")
+	}
+	if _, err := m2.Start(Admins, "maint", nil); err == nil {
+		t.Fatal("closed manager started an Admins job")
+	}
+}

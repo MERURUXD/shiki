@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/jobs"
 	"github.com/MERURUXD/shiki/internal/localcomic"
 	"github.com/MERURUXD/shiki/internal/model"
 )
@@ -51,9 +52,11 @@ func (s *server) removeLocalRoot(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+const jobLocalScan = "local.scan"
+
 func (s *server) scanLocalRoot(w http.ResponseWriter, r *http.Request) error {
-	uid, id := currentUser(r).ID, r.PathValue("root")
-	j, err := s.jobs.Start(uid, "local.scan", func(ctx context.Context, progress func(int, int)) (any, error) {
+	id := r.PathValue("root")
+	j, err := s.jobs.Start(jobs.Admins, jobLocalScan, func(ctx context.Context, progress func(int, int)) (any, error) {
 		books, failed, err := s.LocalComics.Rescan(ctx, id, func(done, failed int) { progress(done+failed, 0) })
 		if err != nil {
 			return nil, err

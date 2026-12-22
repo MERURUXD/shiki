@@ -25,8 +25,8 @@ func (c *Client) CancelDownloads(ctx context.Context, chapters ...int64) error {
 	return c.call(ctx, "POST", "/api/v1/downloads/cancel", jsonBody(api.DownloadRequest{ChapterIDs: chapters}), nil)
 }
 
-// VerifyDownloads needs an admin. It starts a "downloads.verify" job
-// whose result is an api.DownloadsVerified.
+// VerifyDownloads needs an admin. It starts a shared admin-only
+// "downloads.verify" job whose result is an api.DownloadsVerified.
 func (c *Client) VerifyDownloads(ctx context.Context) (api.Job, error) {
 	var v api.Job
 	return v, c.call(ctx, "POST", "/api/v1/downloads/verify", jsonBody(struct{}{}), &v)

@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/jobs"
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/settings"
 	"github.com/MERURUXD/shiki/internal/sources"
@@ -40,7 +41,7 @@ func (s *server) verifyDownloads(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
 	}
-	j, err := s.jobs.Start(currentUser(r).ID, jobDownloadsVerify, func(ctx context.Context, progress func(int, int)) (any, error) {
+	j, err := s.jobs.Start(jobs.Admins, jobDownloadsVerify, func(ctx context.Context, progress func(int, int)) (any, error) {
 		rep, err := m.VerifyDownloads(ctx, progress)
 		if err != nil {
 			return nil, err

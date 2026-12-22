@@ -22,6 +22,7 @@ type Bus struct {
 
 type sub struct {
 	user    model.UserID
+	admin   bool
 	ch      chan api.Event
 	onClose context.CancelFunc
 }
@@ -37,7 +38,13 @@ func (b *Bus) Subscribe(user model.UserID) (<-chan api.Event, func()) {
 // off the subscriber or closes. Caller-initiated unsubscribes via the returned
 // stop function do not call cancel.
 func (b *Bus) SubscribeWithCancel(user model.UserID, cancel context.CancelFunc) (<-chan api.Event, func()) {
-	s := &sub{user: user, ch: make(chan api.Event, buffer), onClose: cancel}
+	return b.SubscribeWithRole(user, false, cancel)
+}
+
+// SubscribeWithRole is like SubscribeWithCancel and marks whether the
+// subscriber receives admin-only events sent via PublishAdmins.
+func (b *Bus) SubscribeWithRole(user model.UserID, admin bool, cancel context.CancelFunc) (<-chan api.Event, func()) {
+	s := &sub{user: user, admin: admin, ch: make(chan api.Event, buffer), onClose: cancel}
 	b.mu.Lock()
 	closed := b.closed
 	if closed {
@@ -70,6 +77,12 @@ func (b *Bus) Publish(user model.UserID, ev api.Event) {
 // about shared data.
 func (b *Bus) Broadcast(ev api.Event) {
 	b.send(ev, func(*sub) bool { return true })
+}
+
+// PublishAdmins sends ev to every admin subscriber without blocking, for
+// events about shared admin maintenance tasks.
+func (b *Bus) PublishAdmins(ev api.Event) {
+	b.send(ev, func(s *sub) bool { return s.admin })
 }
 
 func (b *Bus) send(ev api.Event, to func(*sub) bool) {

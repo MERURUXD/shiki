@@ -1087,13 +1087,15 @@ const (
 	JobFailed    = "failed"
 )
 
-// Job is a background task owned by one user, or shared by all.
+// Job is a background task owned by one user, shared by all users, or shared
+// among admins.
 type Job struct {
 	ID    string `json:"id"`
 	Kind  string `json:"kind"` // e.g. "backup.import"
 	State string `json:"state"`
-	// Shared jobs are the server's own, such as the scheduled library
-	// update: every user sees them and their events.
+	// Shared jobs are server-wide tasks rather than one user's own: either
+	// visible to every user (such as the scheduled library update) or visible
+	// only to admins (such as downloads.verify and local.scan).
 	Shared     bool            `json:"shared"`
 	Done       int             `json:"done"`
 	Total      int             `json:"total"`

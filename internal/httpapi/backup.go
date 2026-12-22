@@ -322,7 +322,8 @@ func (s *server) encodeExport(ctx context.Context, uid model.UserID) (_ *os.File
 }
 
 func (s *server) listJobs(w http.ResponseWriter, r *http.Request) error {
-	js := s.jobs.List(currentUser(r).ID)
+	u := currentUser(r)
+	js := s.jobs.ListFor(u.ID, u.Role == model.RoleAdmin)
 	out := make([]api.Job, len(js))
 	for i, j := range js {
 		out[i] = s.toAPIJob(j)
@@ -331,7 +332,8 @@ func (s *server) listJobs(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *server) getJob(w http.ResponseWriter, r *http.Request) error {
-	j, err := s.jobs.Get(currentUser(r).ID, r.PathValue("id"))
+	u := currentUser(r)
+	j, err := s.jobs.GetFor(u.ID, u.Role == model.RoleAdmin, r.PathValue("id"))
 	if err != nil {
 		return err
 	}
@@ -339,7 +341,7 @@ func (s *server) getJob(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *server) toAPIJob(j jobs.Job) api.Job {
-	out := api.Job{ID: j.ID, Kind: j.Kind, State: string(j.State), Shared: j.Owner == jobs.Everyone,
+	out := api.Job{ID: j.ID, Kind: j.Kind, State: string(j.State), Shared: j.Owner == jobs.Everyone || j.Owner == jobs.Admins,
 		Done: j.Done, Total: j.Total, Error: j.Err, StartedAt: j.Started.UTC()}
 	if !j.Finished.IsZero() {
 		at := j.Finished.UTC()
