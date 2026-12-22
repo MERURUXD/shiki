@@ -201,7 +201,7 @@ func (m *Manager) RepoIcon(ctx context.Context, repoID int64, pluginID string) (
 	if err != nil {
 		return nil, err
 	}
-	client, err := sameOriginClient(m.cfg.HTTP, repo.URL)
+	client, err := repoClient(m.cfg.HTTP, repo.URL)
 	if err != nil {
 		return nil, err
 	}
@@ -405,7 +405,7 @@ func (m *Manager) InstallFromRepo(ctx context.Context, repoID int64, pluginID st
 	if err != nil {
 		return Installed{}, err
 	}
-	client, err := sameOriginClient(m.cfg.HTTP, repo.URL)
+	client, err := repoClient(m.cfg.HTTP, repo.URL)
 	if err != nil {
 		return Installed{}, err
 	}

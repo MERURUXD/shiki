@@ -25,12 +25,16 @@ func TestRepoSSRFBlockedEndToEnd(t *testing.T) {
 	}
 	t.Cleanup(func() { rt.Close(ctx) })
 
+	tlsTrust := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(tlsTrust.Close)
+
 	var mgr *sources.Manager
 	e := newEnv(t, func(cfg *Config) {
 		m, err := sources.New(sources.Config{
 			DB:      cfg.DB,
 			Runtime: rt,
 			Dir:     filepath.Join(t.TempDir(), "plugins"),
+			HTTP:    tlsTrust.Client(),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -75,9 +79,9 @@ func TestRepoSSRFBlockedEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var redirectToOther atomic.Bool
-	repoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if redirectToOther.Load() {
+	var downgradeToHTTP atomic.Bool
+	repoSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if downgradeToHTTP.Load() {
 			http.Redirect(w, r, otherSrv.URL+"/redirected", http.StatusFound)
 			return
 		}
@@ -137,8 +141,8 @@ func TestRepoSSRFBlockedEndToEnd(t *testing.T) {
 		t.Fatalf("POST /api/v1/plugins/probe-plugin/update error code = %q, want %q", errResp.Code, api.CodeInvalid)
 	}
 
-	// 3. Off-origin 302 redirect on AddRepo must be rejected and not leak target URL.
-	redirectToOther.Store(true)
+	// 3. HTTPS->HTTP 302 downgrade on AddRepo must be rejected and not leak target URL.
+	downgradeToHTTP.Store(true)
 	errResp = api.Error{}
 	e.want(http.StatusBadGateway, "POST", "/api/v1/repos", admin, api.AddRepoRequest{
 		URL:       repoSrv.URL + "/repo/index.json",

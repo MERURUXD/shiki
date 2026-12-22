@@ -50,26 +50,26 @@ func Fingerprint(k ed25519.PublicKey) string {
 	return "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:])
 }
 
-var (
-	errInsecureRedirect    = errors.New("redirected to a URL that is not https")
-	errCrossOriginRedirect = errors.New("redirected to a different origin")
-)
+var errInsecureRedirect = errors.New("redirected to a URL that is not https")
 
-// sameOriginClient returns a shallow copy of c that refuses redirects to a
-// different origin than baseURL, refuses downgrading https to non-https, and
-// preserves the default 10-redirect limit.
-func sameOriginClient(c *http.Client, baseURL string) (*http.Client, error) {
+// repoClient returns a shallow copy of c that refuses downgrading an https
+// repository (or an upgraded https hop) to non-https on redirect and preserves
+// the default 10-redirect limit. Cross-host redirects (e.g. GitHub Releases to
+// release-assets) and http-to-https upgrades are allowed; integrity is verified
+// by the index signature and module/icon SHA-256 digests.
+func repoClient(c *http.Client, baseURL string) (*http.Client, error) {
 	base, err := url.Parse(baseURL)
 	if err != nil || !isHTTPOrigin(base) {
 		return nil, fmt.Errorf("%w: repository URL must be http(s)", model.ErrInvalid)
 	}
+	https := strings.EqualFold(base.Scheme, "https")
 	strict := *c
 	strict.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if strings.EqualFold(base.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+		if https && !strings.EqualFold(req.URL.Scheme, "https") {
 			return errInsecureRedirect
 		}
-		if !sameOrigin(base, req.URL) {
-			return errCrossOriginRedirect
+		if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+			return errInsecureRedirect
 		}
 		if c.CheckRedirect != nil {
 			return c.CheckRedirect(req, via)
@@ -82,7 +82,7 @@ func sameOriginClient(c *http.Client, baseURL string) (*http.Client, error) {
 	return &strict, nil
 }
 
-// discoverKey reads the key published beside the index. c must enforce HTTPS and same-origin.
+// discoverKey reads the key published beside the index. c must not leave HTTPS on redirect.
 func discoverKey(ctx context.Context, c *http.Client, indexURL string) (ed25519.PublicKey, error) {
 	u, err := resolve(indexURL, PublicKeyFile)
 	if err != nil {
@@ -122,7 +122,7 @@ func (m *Manager) AddRepo(ctx context.Context, indexURL, key string) (store.Repo
 	if pub == nil && !strings.EqualFold(u.Scheme, "https") {
 		return store.Repo{}, Index{}, fmt.Errorf("%w: the key is only taken over https", ErrNoPublicKey)
 	}
-	client, err := sameOriginClient(m.cfg.HTTP, indexURL)
+	client, err := repoClient(m.cfg.HTTP, indexURL)
 	if err != nil {
 		return store.Repo{}, Index{}, err
 	}
@@ -153,7 +153,7 @@ func (m *Manager) RefreshRepo(ctx context.Context, id int64) (store.Repo, Index,
 	if err != nil {
 		return repo, Index{}, err
 	}
-	client, err := sameOriginClient(m.cfg.HTTP, repo.URL)
+	client, err := repoClient(m.cfg.HTTP, repo.URL)
 	if err != nil {
 		return repo, Index{}, err
 	}
@@ -200,7 +200,7 @@ func (m *Manager) TrustRepoKey(ctx context.Context, id int64, key, replaces stri
 	if err != nil {
 		return repo, err
 	}
-	client, err := sameOriginClient(m.cfg.HTTP, repo.URL)
+	client, err := repoClient(m.cfg.HTTP, repo.URL)
 	if err != nil {
 		return repo, err
 	}
