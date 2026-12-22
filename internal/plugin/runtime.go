@@ -632,7 +632,7 @@ func (p *Plugin) readManifest(ctx context.Context) (Manifest, error) {
 	if err := json.Unmarshal(out, &rep); err != nil || rep.Result == nil {
 		return Manifest{}, fmt.Errorf("plugin: bad manifest reply: %v", err)
 	}
-	if err := rep.Result.Validate(); err != nil {
+	if err := rep.Result.validate(p.rt.log); err != nil {
 		return Manifest{}, fmt.Errorf("plugin manifest: %w", err)
 	}
 	return *rep.Result, nil
@@ -672,7 +672,7 @@ type compileCall struct {
 
 type sourceState struct {
 	info   SourceInfo
-	hosts  map[string]struct{}
+	hosts  hostAllowlist
 	client *http.Client
 	limit  *limiter
 }
@@ -683,15 +683,9 @@ func newSourceState(info SourceInfo, transport http.RoundTripper) *sourceState {
 	if rate == 0 {
 		rate = defaultRateLimit
 	}
-	hosts := make(map[string]struct{}, len(info.Hosts))
-	for _, h := range info.Hosts {
-		if norm, err := normalizeHost(h); err == nil {
-			hosts[norm] = struct{}{}
-		}
-	}
 	st := &sourceState{
 		info:  info,
-		hosts: hosts,
+		hosts: newHostAllowlist(info.Hosts),
 		limit: newLimiter(rate),
 	}
 	st.client = &http.Client{
@@ -704,22 +698,7 @@ func newSourceState(info SourceInfo, transport http.RoundTripper) *sourceState {
 }
 
 func (s *sourceState) checkHost(host string) error {
-	norm, err := normalizeHost(host)
-	if err != nil {
-		return err
-	}
-	if s.hosts != nil {
-		if _, ok := s.hosts[norm]; ok {
-			return nil
-		}
-	} else {
-		for _, h := range s.info.Hosts {
-			if allowed, err := normalizeHost(h); err == nil && allowed == norm {
-				return nil
-			}
-		}
-	}
-	return fmt.Errorf("host %q is not allowed", norm)
+	return s.hosts.check(host)
 }
 
 func (s *sourceState) checkRedirect(req *http.Request, via []*http.Request) error {
@@ -728,6 +707,9 @@ func (s *sourceState) checkRedirect(req *http.Request, via []*http.Request) erro
 	}
 	if req.URL == nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
 		return errors.New("redirect to unsupported URL scheme")
+	}
+	if len(via) > 0 && via[len(via)-1].URL != nil && via[len(via)-1].URL.Scheme == "https" && req.URL.Scheme != "https" {
+		return errors.New("redirect from https to http is not allowed")
 	}
 	return s.checkHost(req.URL.Hostname())
 }
@@ -1273,8 +1255,13 @@ func (s *sourceState) do(ctx context.Context, r httpRequest) (*httpResponse, err
 	if !allowedMethods[method] {
 		return nil, fmt.Errorf("method %s not allowed", method)
 	}
-	if err := ValidHeaders(r.Header); err != nil {
-		return nil, err
+	for k, v := range r.Header {
+		if !validHeaderName(k) {
+			return nil, fmt.Errorf("invalid header name %q", k)
+		}
+		if strings.ContainsAny(v, "\r\n\x00") {
+			return nil, fmt.Errorf("header %s: invalid value", k)
+		}
 	}
 	if err := s.limit.wait(ctx); err != nil {
 		return nil, err
@@ -1284,6 +1271,9 @@ func (s *sourceState) do(ctx context.Context, r httpRequest) (*httpResponse, err
 		return nil, err
 	}
 	for k, v := range r.Header {
+		if isRestrictedHeader(k) {
+			continue
+		}
 		req.Header.Set(k, v)
 	}
 	resp, err := s.client.Do(req)

@@ -100,10 +100,16 @@ type SourceInfo struct {
 	// takes over. Manga and chapter URLs must have the Mihon extension's form.
 	MihonIDs           []int64            `json:"mihonIds,omitempty"`
 	MihonImportAliases []MihonImportAlias `json:"mihonImportAliases,omitempty"`
-	// Hosts lists the bare hostnames the source contacts, shown to the admin
-	// and enforced as an allowlist on outbound HTTP requests (including
-	// redirects). A source with no declared hosts cannot make outbound HTTP
-	// requests.
+	// Hosts lists the hosts the source contacts, shown to the admin and
+	// enforced as an allowlist on the source's outbound HTTP requests
+	// (including redirects). When empty, no host allowlist is enforced.
+	// Entries may be bare hostnames, "*.example.com" wildcards, IP literals,
+	// or URL/host:port forms (scheme and port are stripped; invalid entries
+	// are ignored with a warning). A domain like "example.com" matches both
+	// itself and its subdomains; "*.example.com" matches subdomains only;
+	// IP literals match exactly; ports are ignored. Cover and page images
+	// are fetched by Shiki via ImageClient and are not subject to this
+	// allowlist.
 	Hosts []string `json:"hosts,omitempty"`
 	// RateLimit is the most requests per second Shiki sends for this source;
 	// zero means Shiki's default. Image downloads are not limited.

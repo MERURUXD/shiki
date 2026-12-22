@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -72,6 +75,10 @@ func (m *Manifest) NormalizeRatings() {
 // takes its first option, a toggle "false", a multi none and a tri-state
 // "ignore".
 func (m *Manifest) Validate() error {
+	return m.validate(slog.Default())
+}
+
+func (m *Manifest) validate(log *slog.Logger) error {
 	if m.ABI < MinABI || m.ABI > MaxABI {
 		return fmt.Errorf("plugin ABI %d not supported (host runs %d–%d)", m.ABI, MinABI, MaxABI)
 	}
@@ -122,12 +129,27 @@ func (m *Manifest) Validate() error {
 		if s.RateLimit < 0 || s.RateLimit > 100 {
 			return fmt.Errorf("source %s: rate limit %v out of range", s.Key, s.RateLimit)
 		}
-		for j, h := range s.Hosts {
-			norm, err := normalizeHost(h)
-			if err != nil {
-				return fmt.Errorf("source %s hosts: %w", s.Key, err)
+		if len(s.Hosts) > 0 {
+			clean := make([]string, 0, len(s.Hosts))
+			seen := make(map[string]struct{}, len(s.Hosts))
+			for _, h := range s.Hosts {
+				norm, err := normalizeHost(h)
+				if err != nil {
+					if log != nil {
+						log.Warn("ignoring invalid host in plugin manifest", "plugin", m.ID, "source", s.Key, "host", h, "err", err)
+					}
+					continue
+				}
+				if _, dup := seen[norm]; !dup {
+					seen[norm] = struct{}{}
+					clean = append(clean, norm)
+				}
 			}
-			s.Hosts[j] = norm
+			if len(clean) == 0 {
+				s.Hosts = nil
+			} else {
+				s.Hosts = clean
+			}
 		}
 		if err := ValidHeaders(s.ImageHeaders); err != nil {
 			return fmt.Errorf("source %s image headers: %w", s.Key, err)
@@ -381,6 +403,16 @@ func IconType(b []byte) string {
 	return ""
 }
 
+// isRestrictedHeader reports whether k is a framing or hop-by-hop header that
+// Shiki controls rather than plugins.
+func isRestrictedHeader(k string) bool {
+	switch http.CanonicalHeaderKey(k) {
+	case "Host", "Content-Length", "Transfer-Encoding", "Connection", "Upgrade", "Te", "Trailer":
+		return true
+	}
+	return false
+}
+
 // ValidHeaders checks request headers a plugin asks Shiki to send. Headers
 // that frame the request itself are Shiki's to set.
 func ValidHeaders(h map[string]string) error {
@@ -388,8 +420,7 @@ func ValidHeaders(h map[string]string) error {
 		if !validHeaderName(k) {
 			return fmt.Errorf("invalid header name %q", k)
 		}
-		switch http.CanonicalHeaderKey(k) {
-		case "Host", "Content-Length", "Transfer-Encoding", "Connection", "Upgrade", "Te", "Trailer":
+		if isRestrictedHeader(k) {
 			return fmt.Errorf("header %s cannot be set", k)
 		}
 		if strings.ContainsAny(v, "\r\n\x00") {
@@ -413,38 +444,163 @@ func validHeaderName(s string) bool {
 	return true
 }
 
-// normalizeHost validates and canonicalizes a bare host name or IP literal for
-// SourceInfo.Hosts and outbound request matching. DNS names are lowercased with
-// an optional single trailing dot removed; IP literals must not carry a zone.
+// normalizeHost canonicalizes a SourceInfo.Hosts entry to a bare host name,
+// IP literal, or "*.example.com" wildcard. It strips optional http/https
+// schemes (and a trailing slash) as well as ports and IPv6 brackets.
 func normalizeHost(s string) (string, error) {
-	if s == "" || strings.TrimSpace(s) != s {
-		return "", fmt.Errorf("invalid host %q", s)
+	raw := s
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return "", fmt.Errorf("invalid host %q", raw)
+		}
+	}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", fmt.Errorf("invalid host %q", raw)
 	}
 	for i := 0; i < len(s); i++ {
 		if s[i] <= 0x20 || s[i] == 0x7f {
-			return "", fmt.Errorf("invalid host %q", s)
+			return "", fmt.Errorf("invalid host %q", raw)
+		}
+	}
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil ||
+			(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" ||
+			u.Host == "" || strings.HasSuffix(u.Host, ":") {
+			return "", fmt.Errorf("invalid host %q", raw)
+		}
+		if p := u.Port(); p != "" {
+			n, err := strconv.Atoi(p)
+			if err != nil || n < 1 || n > 65535 {
+				return "", fmt.Errorf("invalid host %q", raw)
+			}
+		}
+		s = u.Hostname()
+	} else {
+		if strings.ContainsAny(s, "/?#@") {
+			return "", fmt.Errorf("invalid host %q", raw)
+		}
+		if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+			s = s[1 : len(s)-1]
+		} else if _, err := netip.ParseAddr(s); err != nil {
+			if h, p, err := net.SplitHostPort(s); err == nil {
+				n, perr := strconv.Atoi(p)
+				if perr != nil || n < 1 || n > 65535 {
+					return "", fmt.Errorf("invalid host %q", raw)
+				}
+				s = h
+			}
+		}
+	}
+	if base, ok := strings.CutPrefix(s, "*."); ok {
+		host, isIP, err := normalizeConcreteHost(base)
+		if err != nil || isIP || !strings.Contains(host, ".") {
+			return "", fmt.Errorf("invalid host %q", raw)
+		}
+		return "*." + host, nil
+	}
+	host, _, err := normalizeConcreteHost(s)
+	if err != nil {
+		return "", fmt.Errorf("invalid host %q", raw)
+	}
+	return host, nil
+}
+
+// normalizeConcreteHost validates and canonicalizes a bare host name or IP
+// literal (without wildcards, scheme, or port).
+func normalizeConcreteHost(s string) (string, bool, error) {
+	if s == "" || strings.TrimSpace(s) != s {
+		return "", false, fmt.Errorf("invalid host %q", s)
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] == 0x7f {
+			return "", false, fmt.Errorf("invalid host %q", s)
 		}
 	}
 	if addr, err := netip.ParseAddr(s); err == nil {
 		if addr.Zone() != "" {
-			return "", fmt.Errorf("invalid host %q", s)
+			return "", false, fmt.Errorf("invalid host %q", s)
 		}
-		return addr.String(), nil
+		return addr.String(), true, nil
 	}
 	host := strings.ToLower(strings.TrimSuffix(s, "."))
 	if len(host) == 0 || len(host) > 253 {
-		return "", fmt.Errorf("invalid host %q", s)
+		return "", false, fmt.Errorf("invalid host %q", s)
 	}
 	for label := range strings.SplitSeq(host, ".") {
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return "", fmt.Errorf("invalid host %q", s)
+			return "", false, fmt.Errorf("invalid host %q", s)
 		}
 		for i := 0; i < len(label); i++ {
 			c := label[i]
 			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
-				return "", fmt.Errorf("invalid host %q", s)
+				return "", false, fmt.Errorf("invalid host %q", s)
 			}
 		}
 	}
-	return host, nil
+	return host, false, nil
+}
+
+type hostAllowlist struct {
+	exact      map[string]struct{}
+	subdomains map[string]struct{}
+}
+
+func newHostAllowlist(hosts []string) hostAllowlist {
+	var a hostAllowlist
+	for _, h := range hosts {
+		norm, err := normalizeHost(h)
+		if err != nil {
+			continue
+		}
+		if base, wildcard := strings.CutPrefix(norm, "*."); wildcard {
+			if a.subdomains == nil {
+				a.subdomains = map[string]struct{}{}
+			}
+			a.subdomains[base] = struct{}{}
+			continue
+		}
+		if a.exact == nil {
+			a.exact = map[string]struct{}{}
+		}
+		a.exact[norm] = struct{}{}
+		if _, err := netip.ParseAddr(norm); err != nil {
+			if a.subdomains == nil {
+				a.subdomains = map[string]struct{}{}
+			}
+			a.subdomains[norm] = struct{}{}
+		}
+	}
+	return a
+}
+
+func (a hostAllowlist) empty() bool {
+	return len(a.exact) == 0 && len(a.subdomains) == 0
+}
+
+func (a hostAllowlist) check(host string) error {
+	if a.empty() {
+		return nil
+	}
+	norm, isIP, err := normalizeConcreteHost(host)
+	if err != nil {
+		return err
+	}
+	if _, ok := a.exact[norm]; ok {
+		return nil
+	}
+	if !isIP && len(a.subdomains) > 0 {
+		for rem := norm; ; {
+			i := strings.IndexByte(rem, '.')
+			if i < 0 {
+				break
+			}
+			rem = rem[i+1:]
+			if _, ok := a.subdomains[rem]; ok {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("host %q is not allowed", norm)
 }
