@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -789,5 +790,117 @@ func TestManagerRemoveMarksMissingAndRestores(t *testing.T) {
 	v, err := db.MangaView(ctx, user.ID, midA)
 	if err != nil || !v.InLibrary || !v.States[cidA].Read || !v.States[cidA].Bookmarked {
 		t.Fatalf("lost library or reading state after restore: %+v %v", v, err)
+	}
+}
+
+func TestManagerRemoveSerializedWithRescan(t *testing.T) {
+	ctx := t.Context()
+	db, dir := managerDB(t)
+	pathA, pathB := t.TempDir(), t.TempDir()
+	png := fixturePNG(t)
+	putFixture(t, pathA, "StoryA/1.png", png)
+	putFixture(t, pathB, "StoryB/1.png", png)
+	m := mustOpen(t, db, dir, true)
+	rootA, err := m.Add(pathA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootB, err := m.Add(pathB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, f, e := m.Rescan(ctx, rootA.ID, nil); e != nil || n != 1 || f != 0 {
+		t.Fatalf("scan A: n=%d f=%d err=%v", n, f, e)
+	}
+	booksA, _, err := m.Browse(ctx, "StoryA", 1)
+	if err != nil || len(booksA) != 1 {
+		t.Fatalf("browse A: %+v %v", booksA, err)
+	}
+	chsA, err := db.Chapters(ctx, booksA[0].ID)
+	if err != nil || len(chsA) != 1 {
+		t.Fatalf("chapters A: %+v %v", chsA, err)
+	}
+	cidA := chsA[0].ID
+
+	var once sync.Once
+	if n, f, e := m.Rescan(ctx, rootB.ID, func(done, _ int) {
+		if done == 1 {
+			once.Do(func() {
+				if e := m.Remove(rootA.ID); e != nil {
+					t.Errorf("Remove(rootA): %v", e)
+				}
+			})
+		}
+	}); e != nil || n != 1 || f != 0 {
+		t.Fatalf("scan B: n=%d f=%d err=%v", n, f, e)
+	}
+	cA, err := db.Chapter(ctx, cidA)
+	if err != nil || cA.MissingSince.IsZero() {
+		t.Fatalf("want StoryA chapter marked missing after Remove(rootA), got %+v err=%v", cA, err)
+	}
+	booksB, _, err := m.Browse(ctx, "StoryB", 1)
+	if err != nil || len(booksB) != 1 {
+		t.Fatalf("browse B: %+v %v", booksB, err)
+	}
+	chsB, err := db.Chapters(ctx, booksB[0].ID)
+	if err != nil || len(chsB) != 1 {
+		t.Fatalf("chapters B: %+v %v", chsB, err)
+	}
+	if !chsB[0].MissingSince.IsZero() {
+		t.Fatalf("want StoryB chapter active after concurrent Remove(rootA), got MissingSince=%v", chsB[0].MissingSince)
+	}
+	if n, f, e := m.Rescan(ctx, rootB.ID, nil); e != nil || n != 1 || f != 0 {
+		t.Fatalf("second scan B: n=%d f=%d err=%v", n, f, e)
+	}
+	cB, err := db.Chapter(ctx, chsB[0].ID)
+	if err != nil || !cB.MissingSince.IsZero() {
+		t.Fatalf("want StoryB chapter still active after second Rescan(B), got %+v err=%v", cB, err)
+	}
+	if _, err := m.PageImage(ctx, cB.ID, 0); err != nil {
+		t.Fatalf("want StoryB page readable, got %v", err)
+	}
+}
+
+func TestManagerRescanFastPathHealsMissingChapters(t *testing.T) {
+	ctx := t.Context()
+	db, dir := managerDB(t)
+	path := t.TempDir()
+	png := fixturePNG(t)
+	putFixture(t, path, "Story/1.png", png)
+	m := mustOpen(t, db, dir, true)
+	root, err := m.Add(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
+		t.Fatalf("initial scan: n=%d f=%d err=%v", n, f, e)
+	}
+	books, _, err := m.Browse(ctx, "Story", 1)
+	if err != nil || len(books) != 1 {
+		t.Fatalf("browse: %+v %v", books, err)
+	}
+	mid := books[0].ID
+	row, err := db.Manga(ctx, mid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MarkLocalBooksMissing(ctx, map[string]model.MangaID{row.URL: mid}); err != nil {
+		t.Fatal(err)
+	}
+	chs, err := db.Chapters(ctx, mid)
+	if err != nil || len(chs) != 1 || chs[0].MissingSince.IsZero() {
+		t.Fatalf("want chapter marked missing before heal, got %+v err=%v", chs, err)
+	}
+	// Files on disk are untouched (same fingerprint), yet Rescan must skip the
+	// fast path and re-sync to clear the erroneous missing_since timestamp.
+	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
+		t.Fatalf("healing scan: n=%d f=%d err=%v", n, f, e)
+	}
+	c, err := db.Chapter(ctx, chs[0].ID)
+	if err != nil || !c.MissingSince.IsZero() {
+		t.Fatalf("want chapter healed after Rescan, got %+v err=%v", c, err)
+	}
+	if _, err := m.PageImage(ctx, c.ID, 0); err != nil {
+		t.Fatalf("want healed chapter readable, got %v", err)
 	}
 }

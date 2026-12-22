@@ -263,6 +263,16 @@ func (m *Manager) Add(path string) (Root, error) {
 	return Root{ID: id, Path: path}, nil
 }
 
+func (m *Manager) keepBooksLocked() map[string]model.MangaID {
+	keep := make(map[string]model.MangaID)
+	for _, g := range m.roots {
+		for url, book := range g.Books {
+			keep[url] = book.ID
+		}
+	}
+	return keep
+}
+
 func (m *Manager) markMissingExcept(ctx context.Context, keep map[string]model.MangaID) error {
 	active, err := m.db.ActiveLocalBooks(ctx)
 	if err != nil {
@@ -278,22 +288,32 @@ func (m *Manager) markMissingExcept(ctx context.Context, keep map[string]model.M
 }
 
 func (m *Manager) Remove(id string) error {
+	lockedScan := m.scan.TryLock()
+	if lockedScan {
+		defer m.scan.Unlock()
+	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.roots[id] == nil {
+	old := m.roots[id]
+	if old == nil {
+		m.mu.Unlock()
 		return model.ErrNotFound
 	}
-	keep := make(map[string]model.MangaID)
-	for otherID, g := range m.roots {
-		if otherID == id {
-			continue
-		}
-		for url, book := range g.Books {
-			keep[url] = book.ID
-		}
-	}
-	if err := m.markMissingExcept(context.Background(), keep); err != nil {
+	if err := m.replace(id, nil); err != nil {
+		m.mu.Unlock()
 		return err
 	}
-	return m.replace(id, nil)
+	var keep, removed map[string]model.MangaID
+	if lockedScan {
+		keep = m.keepBooksLocked()
+	} else {
+		removed = make(map[string]model.MangaID, len(old.Books))
+		for url, book := range old.Books {
+			removed[url] = book.ID
+		}
+	}
+	m.mu.Unlock()
+	if lockedScan {
+		return m.markMissingExcept(context.Background(), keep)
+	}
+	return m.db.MarkLocalBooksMissing(context.Background(), removed)
 }
