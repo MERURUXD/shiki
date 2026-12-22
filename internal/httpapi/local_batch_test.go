@@ -1,0 +1,620 @@
+package httpapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/localcomic"
+	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/plugin"
+	"github.com/MERURUXD/shiki/internal/settings"
+	"github.com/MERURUXD/shiki/internal/sources"
+	"github.com/MERURUXD/shiki/internal/store"
+)
+
+type localBatchFixture struct {
+	env           *env
+	lc            *localcomic.Manager
+	adminToken    string
+	userToken     string
+	adminUser     model.User
+	regularUser   model.User
+	remoteManga   []model.MangaID
+	remoteChaps   []model.ChapterID
+	localManga    model.MangaID
+	localChapters []model.ChapterID
+}
+
+func newLocalBatchFixture(tb testing.TB, withSources bool, remoteMangaCount, chapsPerManga int) *localBatchFixture {
+	tb.Helper()
+	ctx := tb.Context()
+
+	dataDir := tb.TempDir()
+	base := tb.TempDir()
+	rootPath := filepath.Join(base, "LocalShelf")
+	for i := range 2 {
+		chapterDir := filepath.Join(rootPath, "SyntheticLocalBook", fmt.Sprintf("Ch%02d", i+1))
+		if err := os.MkdirAll(chapterDir, 0o700); err != nil {
+			tb.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(chapterDir, "1.png"), testLocalPNGTB(tb), 0o600); err != nil {
+			tb.Fatal(err)
+		}
+	}
+
+	var lc *localcomic.Manager
+	var e *env
+	if t, ok := tb.(*testing.T); ok {
+		e = newEnv(t, func(cfg *Config) {
+			var err error
+			lc, err = localcomic.Open(cfg.DB, dataDir, true, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.LocalComics = lc
+			if withSources {
+				rt, err := plugin.NewRuntime(context.Background(), plugin.Config{CacheDir: filepath.Join(t.TempDir(), "wasm-cache")})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = rt.Close(context.Background()) })
+				mgr, err := sources.New(sources.Config{
+					DB:        cfg.DB,
+					Runtime:   rt,
+					Dir:       filepath.Join(t.TempDir(), "plugins"),
+					Downloads: filepath.Join(t.TempDir(), "downloads"),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(mgr.Close)
+				cfg.Sources = mgr
+			}
+		})
+	} else {
+		db, err := store.Open(ctx, filepath.Join(tb.TempDir(), "shiki.db"))
+		if err != nil {
+			tb.Fatal(err)
+		}
+		tb.Cleanup(func() { _ = db.Close() })
+		lc, err = localcomic.Open(db, dataDir, true, nil)
+		if err != nil {
+			tb.Fatal(err)
+		}
+		set, err := settings.Open(ctx, db, nil)
+		if err != nil {
+			tb.Fatal(err)
+		}
+		h := New(Config{DB: db, Settings: set, LocalComics: lc, Version: "bench", SetupToken: testSetupToken})
+		tb.Cleanup(h.Close)
+		e = &env{db: db, s: h.s, h: h}
+	}
+
+	root, err := lc.Add(rootPath)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if n, f, err := lc.Rescan(ctx, root.ID, nil); err != nil || n != 1 || f != 0 {
+		tb.Fatalf("rescan: n=%d f=%d err=%v", n, f, err)
+	}
+	books, _, err := lc.Browse(ctx, "", 1)
+	if err != nil || len(books) != 1 {
+		tb.Fatalf("browse local books: %+v %v", books, err)
+	}
+	localManga := books[0].ID
+	localChs, err := e.db.Chapters(ctx, localManga)
+	if err != nil || len(localChs) < 2 {
+		tb.Fatalf("local chapters: %+v %v", localChs, err)
+	}
+	localChapIDs := make([]model.ChapterID, len(localChs))
+	for i, c := range localChs {
+		localChapIDs[i] = c.ID
+	}
+
+	// Seed synthetic remote source, manga, and chapters.
+	srcID, err := e.db.UpsertSource(ctx, model.Source{Key: "synthetic.remote", Kind: model.SourcePlugin, Name: "SyntheticRemote"})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	mangaInfos := make([]model.MangaInfo, remoteMangaCount)
+	for m := range remoteMangaCount {
+		mangaInfos[m] = model.MangaInfo{
+			URL:    fmt.Sprintf("/remote/manga/%d", m+1),
+			Title:  fmt.Sprintf("Synthetic Remote Manga %d", m+1),
+			Genres: []string{"Action", "Adventure", "Fantasy"},
+		}
+	}
+	browsed, err := e.db.AddBrowsedManga(ctx, srcID, mangaInfos)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	remoteManga := make([]model.MangaID, 0, len(browsed))
+	remoteChaps := make([]model.ChapterID, 0, len(browsed)*chapsPerManga)
+	for m, mg := range browsed {
+		remoteManga = append(remoteManga, mg.ID)
+		if chapsPerManga > 0 {
+			chs := make([]model.ChapterInfo, chapsPerManga)
+			for c := range chapsPerManga {
+				// SourceOrder 0 is newest; assign descending numbers so c=0 is newest
+				// and c=chapsPerManga-1 is chapter 1.
+				chs[c] = model.ChapterInfo{
+					URL:         fmt.Sprintf("/remote/manga/%d/ch/%d", m+1, chapsPerManga-c),
+					Name:        fmt.Sprintf("Ch %d", chapsPerManga-c),
+					Number:      float64(chapsPerManga - c),
+					SourceOrder: c,
+				}
+			}
+			synced, err := e.db.SyncChapters(ctx, mg.ID, chs)
+			if err != nil {
+				tb.Fatal(err)
+			}
+			remoteChaps = append(remoteChaps, synced.IDs...)
+		}
+	}
+
+	fix := &localBatchFixture{
+		env:           e,
+		lc:            lc,
+		remoteManga:   remoteManga,
+		remoteChaps:   remoteChaps,
+		localManga:    localManga,
+		localChapters: localChapIDs,
+	}
+
+	if _, ok := tb.(*testing.T); ok {
+		fix.adminToken, fix.userToken = e.twoUsers()
+		users, err := e.db.Users(ctx)
+		if err != nil {
+			tb.Fatal(err)
+		}
+		for _, u := range users {
+			if u.Role == model.RoleAdmin {
+				fix.adminUser = u
+			} else {
+				fix.regularUser = u
+			}
+		}
+	} else {
+		fix.adminUser = model.User{ID: 1, Name: "admin", Role: model.RoleAdmin}
+		fix.regularUser = model.User{ID: 2, Name: "reader", Role: model.RoleUser}
+	}
+
+	return fix
+}
+
+func testLocalPNGTB(tb testing.TB) []byte {
+	tb.Helper()
+	if t, ok := tb.(*testing.T); ok {
+		return testLocalPNG(t)
+	}
+	return []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+		0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+		0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+		0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+		0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+		0x42, 0x60, 0x82,
+	}
+}
+
+func reqWithUser(ctx context.Context, u model.User) *http.Request {
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/test", nil).WithContext(ctx)
+	return r.WithContext(withUser(r.Context(), u))
+}
+
+func TestLocalBatchCheckEquivalence(t *testing.T) {
+	ctx := t.Context()
+	fix := newLocalBatchFixture(t, false, 3, 2)
+
+	rc1, rc2, rc3 := fix.remoteChaps[0], fix.remoteChaps[1], fix.remoteChaps[2]
+	lc1, lc2 := fix.localChapters[0], fix.localChapters[1]
+	rm1, rm2 := fix.remoteManga[0], fix.remoteManga[1]
+	lm := fix.localManga
+
+	perItemChapters := func(s *server, r *http.Request, ids []model.ChapterID) error {
+		for _, id := range ids {
+			if err := s.checkLocalState(r, 0, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	perItemManga := func(s *server, r *http.Request, ids []model.MangaID) error {
+		for _, id := range ids {
+			if err := s.checkLocalState(r, id, 0); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	nilLocalCfg := fix.env.s.Config
+	nilLocalCfg.LocalComics = nil
+	nilLocalServer := &server{Config: nilLocalCfg}
+
+	chapterCases := []struct {
+		name    string
+		srv     *server
+		user    model.User
+		ids     []model.ChapterID
+		wantErr error
+	}{
+		{"nil_chapters_user", fix.env.s, fix.regularUser, nil, nil},
+		{"empty_chapters_user", fix.env.s, fix.regularUser, []model.ChapterID{}, nil},
+		{"single_remote_chapter", fix.env.s, fix.regularUser, []model.ChapterID{rc1}, nil},
+		{"multi_remote_chapters", fix.env.s, fix.regularUser, []model.ChapterID{rc1, rc2, rc3}, nil},
+		{"single_local_chapter", fix.env.s, fix.regularUser, []model.ChapterID{lc1}, model.ErrNotFound},
+		{"mixed_local_first", fix.env.s, fix.regularUser, []model.ChapterID{lc1, rc1, rc2}, model.ErrNotFound},
+		{"mixed_local_last", fix.env.s, fix.regularUser, []model.ChapterID{rc1, rc2, lc2}, model.ErrNotFound},
+		{"unknown_chapter_ids", fix.env.s, fix.regularUser, []model.ChapterID{0, 999999}, nil},
+		{"mixed_unknown_and_local", fix.env.s, fix.regularUser, []model.ChapterID{0, 999999, lc1}, model.ErrNotFound},
+		{"duplicate_remote_chapters", fix.env.s, fix.regularUser, []model.ChapterID{rc1, rc1, rc2}, nil},
+		{"duplicate_local_chapters", fix.env.s, fix.regularUser, []model.ChapterID{lc1, lc1}, model.ErrNotFound},
+		{"admin_bypass_local_chapters", fix.env.s, fix.adminUser, []model.ChapterID{lc1, lc2}, nil},
+		{"nil_localcomics_bypass_chapters", nilLocalServer, fix.regularUser, []model.ChapterID{lc1}, nil},
+	}
+
+	for _, tc := range chapterCases {
+		t.Run("chapters/"+tc.name, func(t *testing.T) {
+			r := reqWithUser(ctx, tc.user)
+			want := perItemChapters(tc.srv, r, tc.ids)
+			got := tc.srv.checkLocalChapters(r, tc.ids)
+			if !errors.Is(want, tc.wantErr) {
+				t.Fatalf("per-item checkLocalState = %v, want %v", want, tc.wantErr)
+			}
+			if !errors.Is(got, want) {
+				t.Fatalf("checkLocalChapters = %v, per-item = %v", got, want)
+			}
+		})
+	}
+
+	mangaCases := []struct {
+		name    string
+		srv     *server
+		user    model.User
+		ids     []model.MangaID
+		wantErr error
+	}{
+		{"nil_manga_user", fix.env.s, fix.regularUser, nil, nil},
+		{"empty_manga_user", fix.env.s, fix.regularUser, []model.MangaID{}, nil},
+		{"remote_only_manga", fix.env.s, fix.regularUser, []model.MangaID{rm1, rm2}, nil},
+		{"local_only_manga", fix.env.s, fix.regularUser, []model.MangaID{lm}, model.ErrNotFound},
+		{"mixed_remote_unknown_local_manga", fix.env.s, fix.regularUser, []model.MangaID{rm1, 0, 999999, lm}, model.ErrNotFound},
+		{"duplicate_remote_and_local_manga", fix.env.s, fix.regularUser, []model.MangaID{rm1, rm1, lm, lm}, model.ErrNotFound},
+		{"admin_bypass_local_manga", fix.env.s, fix.adminUser, []model.MangaID{lm}, nil},
+		{"nil_localcomics_bypass_manga", nilLocalServer, fix.regularUser, []model.MangaID{lm}, nil},
+	}
+
+	for _, tc := range mangaCases {
+		t.Run("manga/"+tc.name, func(t *testing.T) {
+			r := reqWithUser(ctx, tc.user)
+			want := perItemManga(tc.srv, r, tc.ids)
+			got := tc.srv.checkLocalManga(r, tc.ids)
+			if !errors.Is(want, tc.wantErr) {
+				t.Fatalf("per-item checkLocalState = %v, want %v", want, tc.wantErr)
+			}
+			if !errors.Is(got, want) {
+				t.Fatalf("checkLocalManga = %v, per-item = %v", got, want)
+			}
+		})
+	}
+}
+
+func TestLocalBatchHTTPEndpoints(t *testing.T) {
+	ctx := t.Context()
+	fix := newLocalBatchFixture(t, true, 1, 4)
+
+	// In newLocalBatchFixture, SourceOrder 0 is newest (Ch 4) and SourceOrder 3 is Ch 1.
+	// So oldest->newest is remoteChaps[3], remoteChaps[2], remoteChaps[1], remoteChaps[0].
+	rcOldest := int64(fix.remoteChaps[3])
+	rcNext1 := int64(fix.remoteChaps[2])
+	rcNext2 := int64(fix.remoteChaps[1])
+	lc1 := int64(fix.localChapters[0])
+	lc2 := int64(fix.localChapters[1])
+	rm1 := int64(fix.remoteManga[0])
+	lm := int64(fix.localManga)
+
+	readTrue := true
+	now := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+
+	t.Run("patchChapters", func(t *testing.T) {
+		// Regular user with mixed remote + local -> 404, no state written.
+		fix.env.want(http.StatusNotFound, http.MethodPatch, "/api/v1/chapters/state", fix.userToken,
+			api.PatchChapters{ChapterIDs: []int64{rcOldest, lc1}, Read: &readTrue}, nil)
+		states, err := fix.env.db.ChapterStates(ctx, fix.regularUser.ID, fix.remoteManga[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if states[fix.remoteChaps[3]].Read {
+			t.Fatalf("remote chapter was marked read despite local chapter in batch")
+		}
+		// Regular user with remote chapter -> 200.
+		fix.env.want(http.StatusOK, http.MethodPatch, "/api/v1/chapters/state", fix.userToken,
+			api.PatchChapters{ChapterIDs: []int64{rcOldest}, Read: &readTrue}, nil)
+		// Regular user with unknown chapter ID -> preserves store's 404 behavior.
+		fix.env.want(http.StatusNotFound, http.MethodPatch, "/api/v1/chapters/state", fix.userToken,
+			api.PatchChapters{ChapterIDs: []int64{999999}, Read: &readTrue}, nil)
+		// Admin with local -> 200.
+		fix.env.want(http.StatusOK, http.MethodPatch, "/api/v1/chapters/state", fix.adminToken,
+			api.PatchChapters{ChapterIDs: []int64{lc1, lc2}, Read: &readTrue}, nil)
+	})
+
+	t.Run("setMeta", func(t *testing.T) {
+		// Regular user with local chapter -> 404.
+		fix.env.want(http.StatusNotFound, http.MethodPut, "/api/v1/meta", fix.userToken, api.MetaList{
+			Entries: []api.MetaEntry{
+				{MetaKey: api.MetaKey{Scope: string(model.MetaChapter), Target: rcOldest, Key: "a"}, Value: "1"},
+				{MetaKey: api.MetaKey{Scope: string(model.MetaChapter), Target: lc1, Key: "b"}, Value: "2"},
+			},
+		}, nil)
+		// Regular user with local manga -> 404.
+		fix.env.want(http.StatusNotFound, http.MethodPut, "/api/v1/meta", fix.userToken, api.MetaList{
+			Entries: []api.MetaEntry{
+				{MetaKey: api.MetaKey{Scope: string(model.MetaManga), Target: rm1, Key: "a"}, Value: "1"},
+				{MetaKey: api.MetaKey{Scope: string(model.MetaManga), Target: lm, Key: "b"}, Value: "2"},
+			},
+		}, nil)
+		// Regular user with remote + global + unknown -> 204.
+		fix.env.want(http.StatusNoContent, http.MethodPut, "/api/v1/meta", fix.userToken, api.MetaList{
+			Entries: []api.MetaEntry{
+				{MetaKey: api.MetaKey{Scope: string(model.MetaGlobal), Target: 0, Key: "g"}, Value: "ok"},
+				{MetaKey: api.MetaKey{Scope: string(model.MetaManga), Target: rm1, Key: "m"}, Value: "ok"},
+				{MetaKey: api.MetaKey{Scope: string(model.MetaChapter), Target: rcOldest, Key: "c"}, Value: "ok"},
+				{MetaKey: api.MetaKey{Scope: string(model.MetaChapter), Target: 999999, Key: "u"}, Value: "ok"},
+			},
+		}, nil)
+		// Admin with local chapter and manga -> 204.
+		fix.env.want(http.StatusNoContent, http.MethodPut, "/api/v1/meta", fix.adminToken, api.MetaList{
+			Entries: []api.MetaEntry{
+				{MetaKey: api.MetaKey{Scope: string(model.MetaChapter), Target: lc1, Key: "c"}, Value: "admin"},
+				{MetaKey: api.MetaKey{Scope: string(model.MetaManga), Target: lm, Key: "m"}, Value: "admin"},
+			},
+		}, nil)
+	})
+
+	t.Run("recordReading", func(t *testing.T) {
+		// Malformed session in same batch as local chapter -> 400 (validated before DB check).
+		fix.env.want(http.StatusBadRequest, http.MethodPost, "/api/v1/reading/sessions", fix.userToken, api.ReadingSessions{
+			Sessions: []api.ReadingSession{
+				{ChapterID: lc1, StartedAt: now, DurationMs: 1000},
+				{ChapterID: rcOldest, StartedAt: time.Time{}, DurationMs: 1000},
+			},
+		}, nil)
+		// Valid batch containing local chapter -> 404.
+		fix.env.want(http.StatusNotFound, http.MethodPost, "/api/v1/reading/sessions", fix.userToken, api.ReadingSessions{
+			Sessions: []api.ReadingSession{
+				{ChapterID: rcOldest, StartedAt: now, DurationMs: 1000},
+				{ChapterID: lc1, StartedAt: now.Add(-time.Second), DurationMs: 1000},
+			},
+		}, nil)
+		// Valid batch with remote + unknown -> 200 with Skipped == 1.
+		var rec api.ReadingRecorded
+		fix.env.want(http.StatusOK, http.MethodPost, "/api/v1/reading/sessions", fix.userToken, api.ReadingSessions{
+			Sessions: []api.ReadingSession{
+				{ChapterID: rcOldest, StartedAt: now, DurationMs: 1000},
+				{ChapterID: 999999, StartedAt: now.Add(-time.Second), DurationMs: 1000},
+			},
+		}, &rec)
+		if rec.Skipped != 1 {
+			t.Fatalf("recordReading skipped = %d, want 1", rec.Skipped)
+		}
+		// Admin with local chapter -> 200.
+		fix.env.want(http.StatusOK, http.MethodPost, "/api/v1/reading/sessions", fix.adminToken, api.ReadingSessions{
+			Sessions: []api.ReadingSession{
+				{ChapterID: lc1, StartedAt: now, DurationMs: 1000},
+			},
+		}, nil)
+	})
+
+	t.Run("downloadIDs", func(t *testing.T) {
+		for _, tc := range []struct {
+			path       string
+			userOKCode int
+		}{
+			{"/api/v1/downloads", http.StatusOK},
+			{"/api/v1/downloads/cancel", http.StatusNoContent},
+			{"/api/v1/downloads/keep", http.StatusOK},
+		} {
+			fix.env.want(http.StatusNotFound, http.MethodPost, tc.path, fix.userToken,
+				api.DownloadRequest{ChapterIDs: []int64{rcOldest, lc1}}, nil)
+			fix.env.want(tc.userOKCode, http.MethodPost, tc.path, fix.userToken,
+				api.DownloadRequest{ChapterIDs: []int64{rcOldest}}, nil)
+		}
+		// Admin delete downloads accepts local chapters.
+		fix.env.want(http.StatusOK, http.MethodPost, "/api/v1/downloads/delete", fix.adminToken,
+			api.DownloadRequest{ChapterIDs: []int64{lc1}}, nil)
+	})
+
+	t.Run("downloadAhead", func(t *testing.T) {
+		// Regular user with local anchor -> 404.
+		fix.env.want(http.StatusNotFound, http.MethodPut, "/api/v1/downloads/ahead", fix.userToken,
+			api.DownloadAhead{Anchor: lc1, ChapterIDs: []int64{rcNext1}}, nil)
+		// Regular user with local successor -> 404.
+		fix.env.want(http.StatusNotFound, http.MethodPut, "/api/v1/downloads/ahead", fix.userToken,
+			api.DownloadAhead{Anchor: rcOldest, ChapterIDs: []int64{rcNext1, lc1}}, nil)
+		// Regular user with remote anchor + remote successors -> 200.
+		fix.env.want(http.StatusOK, http.MethodPut, "/api/v1/downloads/ahead", fix.userToken,
+			api.DownloadAhead{Anchor: rcOldest, ChapterIDs: []int64{rcNext1, rcNext2}}, nil)
+		// Admin bypasses checkLocalChapters and reaches PlanAhead (400 invalid successor instead of 404).
+		fix.env.want(http.StatusBadRequest, http.MethodPut, "/api/v1/downloads/ahead", fix.adminToken,
+			api.DownloadAhead{Anchor: rcOldest, ChapterIDs: []int64{rcNext1, lc1}}, nil)
+	})
+}
+
+func TestLocalBatchPermissionCheckNoNPlusOne(t *testing.T) {
+	// 4 manga * 51 chapters = 204 remote chapters; first 51 belong to the same manga (for downloadAhead).
+	fix := newLocalBatchFixture(t, true, 4, 51)
+	if len(fix.remoteChaps) < 200 {
+		t.Fatalf("got %d remote chapters, want >= 200", len(fix.remoteChaps))
+	}
+	// Pause background download workers so testing.AllocsPerRun only measures
+	// the synchronous HTTP request path without background goroutine noise.
+	if err := fix.env.s.Sources.PauseDownloads(); err != nil {
+		t.Fatal(err)
+	}
+
+	chIDs := make([]int64, 200)
+	for i := range 200 {
+		chIDs[i] = int64(fix.remoteChaps[i])
+	}
+	readTrue := true
+
+	measureExtraAllocs := func(t *testing.T, name, method, path string, body any, wantStatus int) float64 {
+		t.Helper()
+		payload, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runOnce := func(token string) {
+			req := httptest.NewRequest(method, path, bytes.NewReader(payload))
+			req.Header.Set("Authorization", "Bearer "+token)
+			rec := httptest.NewRecorder()
+			fix.env.h.ServeHTTP(rec, req)
+			if rec.Code != wantStatus {
+				t.Fatalf("%s (%s): status=%d want=%d body=%s", name, path, rec.Code, wantStatus, rec.Body.String())
+			}
+		}
+		// Warm up.
+		runOnce(fix.adminToken)
+		runOnce(fix.userToken)
+		adminAllocs := testing.AllocsPerRun(5, func() { runOnce(fix.adminToken) })
+		userAllocs := testing.AllocsPerRun(5, func() { runOnce(fix.userToken) })
+		extra := userAllocs - adminAllocs
+		t.Logf("%s: admin=%.0f allocs/op, user=%.0f allocs/op, extra=%.0f allocs/op", name, adminAllocs, userAllocs, extra)
+		return extra
+	}
+
+	t.Run("patchChapters", func(t *testing.T) {
+		extra := measureExtraAllocs(t, "patchChapters(200)", http.MethodPatch, "/api/v1/chapters/state",
+			api.PatchChapters{ChapterIDs: chIDs, Read: &readTrue}, http.StatusOK)
+		if extra > 500 {
+			t.Fatalf("patchChapters(200) local permission check triggered N+1 overhead: extra=%.0f allocs/op (want <= 500)", extra)
+		}
+	})
+
+	t.Run("setMeta", func(t *testing.T) {
+		entries := make([]api.MetaEntry, 0, len(chIDs)+len(fix.remoteManga))
+		for _, cid := range chIDs {
+			entries = append(entries, api.MetaEntry{
+				MetaKey: api.MetaKey{Scope: string(model.MetaChapter), Target: cid, Key: "k"},
+				Value:   "v",
+			})
+		}
+		for _, mid := range fix.remoteManga {
+			entries = append(entries, api.MetaEntry{
+				MetaKey: api.MetaKey{Scope: string(model.MetaManga), Target: int64(mid), Key: "k"},
+				Value:   "v",
+			})
+		}
+		extra := measureExtraAllocs(t, "setMeta(204)", http.MethodPut, "/api/v1/meta",
+			api.MetaList{Entries: entries}, http.StatusNoContent)
+		if extra > 500 {
+			t.Fatalf("setMeta(204) local permission check triggered N+1 overhead: extra=%.0f allocs/op (want <= 500)", extra)
+		}
+	})
+
+	t.Run("recordReading", func(t *testing.T) {
+		now := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+		sessions := make([]api.ReadingSession, len(chIDs))
+		for i, cid := range chIDs {
+			sessions[i] = api.ReadingSession{
+				ChapterID:  cid,
+				StartedAt:  now.Add(-time.Duration(i) * time.Second),
+				DurationMs: 1000,
+			}
+		}
+		extra := measureExtraAllocs(t, "recordReading(200)", http.MethodPost, "/api/v1/reading/sessions",
+			api.ReadingSessions{Sessions: sessions}, http.StatusOK)
+		if extra > 500 {
+			t.Fatalf("recordReading(200) local permission check triggered N+1 overhead: extra=%.0f allocs/op (want <= 500)", extra)
+		}
+	})
+
+	t.Run("cancelDownloads", func(t *testing.T) {
+		extra := measureExtraAllocs(t, "cancelDownloads(200)", http.MethodPost, "/api/v1/downloads/cancel",
+			api.DownloadRequest{ChapterIDs: chIDs}, http.StatusNoContent)
+		if extra > 500 {
+			t.Fatalf("cancelDownloads(200) local permission check triggered N+1 overhead: extra=%.0f allocs/op (want <= 500)", extra)
+		}
+	})
+
+	t.Run("downloadAhead", func(t *testing.T) {
+		// Oldest chapter of manga 0 is index 50; successors in reading order are 49..0.
+		anchor := int64(fix.remoteChaps[50])
+		successors := make([]int64, 50)
+		for i := range 50 {
+			successors[i] = int64(fix.remoteChaps[49-i])
+		}
+		extra := measureExtraAllocs(t, "downloadAhead(50)", http.MethodPut, "/api/v1/downloads/ahead",
+			api.DownloadAhead{Anchor: anchor, ChapterIDs: successors}, http.StatusOK)
+		if extra > 500 {
+			t.Fatalf("downloadAhead(50) local permission check triggered N+1 overhead: extra=%.0f allocs/op (want <= 500)", extra)
+		}
+	})
+}
+
+func BenchmarkCheckLocalState(b *testing.B) {
+	ctx := b.Context()
+	// Seed 2,000 remote manga with 1 chapter each so both chapter and manga
+	// benchmarks can run up to 2,000 items.
+	fix := newLocalBatchFixture(b, false, 2000, 1)
+	req := reqWithUser(ctx, fix.regularUser)
+
+	for _, n := range []int{5, 200, 2000} {
+		chIDs := fix.remoteChaps[:n]
+		mgIDs := fix.remoteManga[:n]
+
+		b.Run(fmt.Sprintf("chapters_per_item_%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				for _, cid := range chIDs {
+					if err := fix.env.s.checkLocalState(req, 0, cid); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+
+		b.Run(fmt.Sprintf("chapters_batch_%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				if err := fix.env.s.checkLocalChapters(req, chIDs); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+
+		b.Run(fmt.Sprintf("manga_per_item_%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				for _, mid := range mgIDs {
+					if err := fix.env.s.checkLocalState(req, mid, 0); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+
+		b.Run(fmt.Sprintf("manga_batch_%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				if err := fix.env.s.checkLocalManga(req, mgIDs); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
