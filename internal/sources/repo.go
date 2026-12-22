@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -141,12 +142,34 @@ func VerifyIndex(key ed25519.PublicKey, data, sig []byte) (Index, error) {
 		if _, err := plugin.ParseVersion(e.Version); err != nil {
 			return Index{}, fmt.Errorf("repository index: plugin %s: %w", e.ID, err)
 		}
-		if e.Icon != nil && (e.Icon.URL == "" || !isSHA256(e.Icon.SHA256)) {
-			return Index{}, fmt.Errorf("repository index: plugin %s: icon needs a URL and a SHA-256", e.ID)
+		if _, err := parseRelativeRef(e.URL); err != nil {
+			return Index{}, fmt.Errorf("repository index: plugin %s: %w", e.ID, err)
+		}
+		if e.Icon != nil {
+			if e.Icon.URL == "" || !isSHA256(e.Icon.SHA256) {
+				return Index{}, fmt.Errorf("%w: repository index: plugin %s: icon needs a URL and a SHA-256", model.ErrInvalid, e.ID)
+			}
+			if _, err := parseRelativeRef(e.Icon.URL); err != nil {
+				return Index{}, fmt.Errorf("repository index: plugin %s: icon: %w", e.ID, err)
+			}
 		}
 	}
 	ix.normalizeRatings()
 	return ix, nil
+}
+
+func parseRelativeRef(ref string) (*url.URL, error) {
+	if strings.TrimSpace(ref) == "" || strings.HasPrefix(ref, "//") {
+		return nil, fmt.Errorf("%w: URL must be a relative path", model.ErrInvalid)
+	}
+	r, err := url.Parse(ref)
+	if err != nil {
+		return nil, fmt.Errorf("%w: bad relative URL %q", model.ErrInvalid, ref)
+	}
+	if r.IsAbs() || r.Scheme != "" || r.Host != "" || r.Opaque != "" || r.User != nil {
+		return nil, fmt.Errorf("%w: URL must be a relative path", model.ErrInvalid)
+	}
+	return r, nil
 }
 
 func isSHA256(s string) bool {

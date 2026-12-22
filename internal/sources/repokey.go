@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/store"
@@ -51,11 +52,23 @@ func Fingerprint(k ed25519.PublicKey) string {
 
 var errInsecureRedirect = errors.New("redirected to a URL that is not https")
 
-// httpsOnly is c refusing to leave HTTPS on a redirect.
-func httpsOnly(c *http.Client) *http.Client {
+// repoClient returns a shallow copy of c that refuses downgrading an https
+// repository (or an upgraded https hop) to non-https on redirect and preserves
+// the default 10-redirect limit. Cross-host redirects (e.g. GitHub Releases to
+// release-assets) and http-to-https upgrades are allowed; integrity is verified
+// by the index signature and module/icon SHA-256 digests.
+func repoClient(c *http.Client, baseURL string) (*http.Client, error) {
+	base, err := url.Parse(baseURL)
+	if err != nil || !isHTTPOrigin(base) {
+		return nil, fmt.Errorf("%w: repository URL must be http(s)", model.ErrInvalid)
+	}
+	https := strings.EqualFold(base.Scheme, "https")
 	strict := *c
 	strict.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if req.URL.Scheme != "https" {
+		if https && !strings.EqualFold(req.URL.Scheme, "https") {
+			return errInsecureRedirect
+		}
+		if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
 			return errInsecureRedirect
 		}
 		if c.CheckRedirect != nil {
@@ -66,10 +79,10 @@ func httpsOnly(c *http.Client) *http.Client {
 		}
 		return nil
 	}
-	return &strict
+	return &strict, nil
 }
 
-// discoverKey reads the key published beside the index. c must be httpsOnly.
+// discoverKey reads the key published beside the index. c must not leave HTTPS on redirect.
 func discoverKey(ctx context.Context, c *http.Client, indexURL string) (ed25519.PublicKey, error) {
 	u, err := resolve(indexURL, PublicKeyFile)
 	if err != nil {
@@ -81,14 +94,14 @@ func discoverKey(ctx context.Context, c *http.Client, indexURL string) (ed25519.
 	}
 	key, err := ParsePublicKey(string(b))
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s: %w", ErrNoPublicKey, u, err)
+		return nil, fmt.Errorf("%w: %s: %w", ErrNoPublicKey, redactURL(u), err)
 	}
 	return key, nil
 }
 
 func isHTTPS(raw string) bool {
 	u, err := url.Parse(raw)
-	return err == nil && u.Scheme == "https"
+	return err == nil && strings.EqualFold(u.Scheme, "https")
 }
 
 // AddRepo pins a repository to its key after its index verifies. An empty
@@ -103,20 +116,20 @@ func (m *Manager) AddRepo(ctx context.Context, indexURL, key string) (store.Repo
 		}
 	}
 	u, err := url.Parse(indexURL)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+	if err != nil || !isHTTPOrigin(u) {
 		return store.Repo{}, Index{}, fmt.Errorf("%w: repository URL must be http(s)", model.ErrInvalid)
 	}
-	client := m.cfg.HTTP
-	if pub == nil {
-		if u.Scheme != "https" {
-			return store.Repo{}, Index{}, fmt.Errorf("%w: the key is only taken over https", ErrNoPublicKey)
-		}
-		client = httpsOnly(client)
+	if pub == nil && !strings.EqualFold(u.Scheme, "https") {
+		return store.Repo{}, Index{}, fmt.Errorf("%w: the key is only taken over https", ErrNoPublicKey)
+	}
+	client, err := repoClient(m.cfg.HTTP, indexURL)
+	if err != nil {
+		return store.Repo{}, Index{}, err
 	}
 	// The index comes first, so that a wrong URL is reported as such.
 	data, sig, err := fetchSigned(ctx, client, indexURL)
 	if err != nil {
-		if errors.Is(err, errInsecureRedirect) {
+		if pub == nil && errors.Is(err, errInsecureRedirect) {
 			err = fmt.Errorf("%w: %w", ErrNoPublicKey, err)
 		}
 		return store.Repo{}, Index{}, err
@@ -140,7 +153,11 @@ func (m *Manager) RefreshRepo(ctx context.Context, id int64) (store.Repo, Index,
 	if err != nil {
 		return repo, Index{}, err
 	}
-	data, sig, err := fetchSigned(ctx, m.cfg.HTTP, repo.URL)
+	client, err := repoClient(m.cfg.HTTP, repo.URL)
+	if err != nil {
+		return repo, Index{}, err
+	}
+	data, sig, err := fetchSigned(ctx, client, repo.URL)
 	if err != nil {
 		return repo, Index{}, err
 	}
@@ -149,7 +166,7 @@ func (m *Manager) RefreshRepo(ctx context.Context, id int64) (store.Repo, Index,
 		// A publisher that replaced its key is told apart from a bad
 		// signature, for the admin to decide on.
 		if isHTTPS(repo.URL) {
-			now, kerr := discoverKey(ctx, httpsOnly(m.cfg.HTTP), repo.URL)
+			now, kerr := discoverKey(ctx, client, repo.URL)
 			if kerr == nil && !now.Equal(ed25519.PublicKey(repo.PublicKey)) {
 				if _, verr := VerifyIndex(now, data, sig); verr == nil {
 					err = &KeyChangedError{RepoID: id, Pinned: repo.PublicKey, Published: now}
@@ -183,7 +200,11 @@ func (m *Manager) TrustRepoKey(ctx context.Context, id int64, key, replaces stri
 	if err != nil {
 		return repo, err
 	}
-	data, sig, err := fetchSigned(ctx, m.cfg.HTTP, repo.URL)
+	client, err := repoClient(m.cfg.HTTP, repo.URL)
+	if err != nil {
+		return repo, err
+	}
+	data, sig, err := fetchSigned(ctx, client, repo.URL)
 	if err != nil {
 		return repo, err
 	}
