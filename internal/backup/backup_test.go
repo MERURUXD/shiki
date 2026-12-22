@@ -16,6 +16,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/backup/mihon"
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/syncyomi"
 )
 
 const (
@@ -554,4 +555,121 @@ func TestMarkedOrdinaryShelfSurvivesPresetRestoreAndBackup(t *testing.T) {
 		}
 	}
 	t.Fatalf("ordinary shelf membership lost: %+v", out)
+}
+
+func assertMangaCategories(t *testing.T, b *mihon.Backup, want map[[2]any][]string) {
+	t.Helper()
+	byOrder := make(map[int64]string, len(b.Categories))
+	for i, c := range b.Categories {
+		if prev, dup := byOrder[c.Order]; dup {
+			t.Fatalf("duplicate exported category order %d shared by %q and %q: %+v", c.Order, prev, c.Name, b.Categories)
+		}
+		if c.Order != int64(i) {
+			t.Fatalf("exported category[%d] %q has order=%d, want %d: %+v", i, c.Name, c.Order, i, b.Categories)
+		}
+		byOrder[c.Order] = c.Name
+	}
+	got := byKey(b)
+	for key, wantNames := range want {
+		m, ok := got[key]
+		if !ok {
+			t.Fatalf("missing manga %v in backup", key)
+		}
+		var gotNames []string
+		for _, ord := range m.Categories {
+			gotNames = append(gotNames, byOrder[ord])
+		}
+		if !slices.Equal(gotNames, wantNames) {
+			t.Fatalf("manga %q categories = %v, want %v", m.Title, gotNames, wantNames)
+		}
+	}
+}
+
+func TestSyncExportImportCategoryRoundTrip(t *testing.T) {
+	e := newEnv(t)
+	scope := []byte("fiction-sync")
+	if _, err := e.db.SyncDevice(e.ctx, e.alice, scope, true); err != nil {
+		t.Fatal(err)
+	}
+	r, err := e.db.PrepareSync(e.ctx, e.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := &mihon.SyncBackup{}
+	reply.Categories = []mihon.Category{
+		{Name: "Action", Order: 0, Unknown: mihon.SetSyncVersion(nil, "category", 1, 1700000100, "920001")},
+		{Name: "Romance", Order: 1, Unknown: mihon.SetSyncVersion(nil, "category", 1, 1700000100, "920002")},
+	}
+	reply.Sources = []mihon.Source{{Name: "Fiction Source", SourceID: copyID}}
+	reply.Manga = []mihon.Manga{
+		{Source: copyID, URL: "/comic/action-hero", Title: "Action Hero", Favorite: true, Categories: []int64{0}},
+		{Source: copyID, URL: "/comic/love-story", Title: "Love Story", Favorite: true, Categories: []int64{1}},
+	}
+	if err := e.db.CommitSync(e.ctx, r, syncyomi.Response{Cursor: 5, Backup: reply}); err != nil {
+		t.Fatal(err)
+	}
+
+	want := map[[2]any][]string{
+		{int64(copyID), "/comic/action-hero"}: {"Action"},
+		{int64(copyID), "/comic/love-story"}:  {"Romance"},
+	}
+	exported := throughMihonWire(t, e.mustExport(t, e.alice))
+	assertMangaCategories(t, exported, want)
+
+	rep := e.mustImport(t, e.bob, exported)
+	if rep.UnknownCategory != 0 {
+		t.Fatalf("UnknownCategory = %d, want 0", rep.UnknownCategory)
+	}
+	reexported := throughMihonWire(t, e.mustExport(t, e.bob))
+	assertMangaCategories(t, reexported, want)
+}
+
+func TestExportImportDuplicateLegacySortRoundTrip(t *testing.T) {
+	e := newEnv(t)
+	action, err := e.db.CreateCategory(e.ctx, e.alice, "Action")
+	if err != nil {
+		t.Fatal(err)
+	}
+	romance, err := e.db.CreateCategory(e.ctx, e.alice, "Romance")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.mustImport(t, e.alice, &mihon.Backup{
+		Categories: []mihon.Category{
+			{Name: "Action", Order: 10},
+			{Name: "Romance", Order: 11},
+		},
+		Sources: []mihon.Source{{Name: "Fiction Source", SourceID: copyID}},
+		Manga: []mihon.Manga{
+			{Source: copyID, URL: "/comic/action-hero", Title: "Action Hero", Favorite: true, Categories: []int64{10}},
+			{Source: copyID, URL: "/comic/love-story", Title: "Love Story", Favorite: true, Categories: []int64{11}},
+		},
+	})
+
+	// Simulate legacy database state where Action/Romance collide with preset sort=0/1.
+	conn, err := sql.Open("sqlite", e.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(e.ctx, `UPDATE category SET sort = 0 WHERE user_id = ? AND id = ?`, e.alice, action.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(e.ctx, `UPDATE category SET sort = 1 WHERE user_id = ? AND id = ?`, e.alice, romance.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	want := map[[2]any][]string{
+		{int64(copyID), "/comic/action-hero"}: {"Action"},
+		{int64(copyID), "/comic/love-story"}:  {"Romance"},
+	}
+	exported := throughMihonWire(t, e.mustExport(t, e.alice))
+	assertMangaCategories(t, exported, want)
+
+	rep := e.mustImport(t, e.bob, exported)
+	if rep.UnknownCategory != 0 {
+		t.Fatalf("UnknownCategory = %d, want 0", rep.UnknownCategory)
+	}
+	reexported := throughMihonWire(t, e.mustExport(t, e.bob))
+	assertMangaCategories(t, reexported, want)
 }

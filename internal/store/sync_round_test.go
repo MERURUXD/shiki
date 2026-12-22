@@ -686,3 +686,71 @@ func TestSyncFavoritePresetDeletion(t *testing.T) {
 		})
 	}
 }
+
+func TestSyncCategoryRetainedLocalSortUnique(t *testing.T) {
+	ctx := t.Context()
+	f, prepare := syncFixture(t)
+
+	// Keep default presets (sort=0..2) intact and commit unclaimed remote categories.
+	r := prepare()
+	reply := &mihon.SyncBackup{}
+	reply.Categories = []mihon.Category{
+		{Name: "Action", Order: 0, Unknown: mihon.SetSyncVersion(nil, "category", 1, 1700000100, "910001")},
+		{Name: "Romance", Order: 1, Unknown: mihon.SetSyncVersion(nil, "category", 1, 1700000100, "910002")},
+	}
+	if err := f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 10, Backup: reply}); err != nil {
+		t.Fatal(err)
+	}
+
+	assertUniqueContiguous := func(wantNames []string) {
+		t.Helper()
+		cats, err := f.db.Categories(ctx, f.alice)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cats) != len(wantNames) {
+			t.Fatalf("categories count = %d, want %d: %+v", len(cats), len(wantNames), cats)
+		}
+		seenSort := make(map[int]string, len(cats))
+		for i, c := range cats {
+			if prev, dup := seenSort[c.Sort]; dup {
+				t.Fatalf("duplicate category sort %d shared by %q and %q: %+v", c.Sort, prev, c.Name, cats)
+			}
+			seenSort[c.Sort] = c.Name
+			if c.Sort != i {
+				t.Fatalf("category[%d] %q has sort=%d, want %d: %+v", i, c.Name, c.Sort, i, cats)
+			}
+			if c.Name != wantNames[i] {
+				t.Fatalf("category[%d] name=%q, want %q: %+v", i, c.Name, wantNames[i], cats)
+			}
+		}
+	}
+
+	wantOrder := []string{"特别关心", "稍后再看", "弃置", "Action", "Romance"}
+	assertUniqueContiguous(wantOrder)
+
+	// Replaying the same remote response must keep sort values unique, contiguous, and stable.
+	r = prepare()
+	if err := f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 11, Backup: reply}); err != nil {
+		t.Fatal(err)
+	}
+	assertUniqueContiguous(wantOrder)
+
+	// Empty remote category list must retain all local categories contiguously from 0.
+	r = prepare()
+	if err := f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 12, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatal(err)
+	}
+	assertUniqueContiguous(wantOrder)
+
+	// Explicit deletion of one remote category keeps remaining categories contiguous without gaps.
+	r = prepare()
+	delReply := &mihon.SyncBackup{
+		Deletions: []mihon.Deletion{{Kind: "category", Key: "uid:910001"}},
+	}
+	delReply.Categories = []mihon.Category{reply.Categories[1]}
+	if err := f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 13, Backup: delReply}); err != nil {
+		t.Fatal(err)
+	}
+	assertUniqueContiguous([]string{"特别关心", "稍后再看", "弃置", "Romance"})
+}

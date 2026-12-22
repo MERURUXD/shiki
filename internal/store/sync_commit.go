@@ -189,21 +189,33 @@ func (r *SyncRound) categories(ctx context.Context, s SyncTx, local, remote *mih
 		}
 	}
 
+	nextSort := 0
+	for _, lc := range locals {
+		if claimed[lc.id] || lc.deleted {
+			continue
+		}
+		if _, err = s.tx.ExecContext(ctx, `UPDATE category SET sort=? WHERE user_id=? AND id=?`, nextSort, s.userID, lc.id); err != nil {
+			return err
+		}
+		nextSort++
+	}
+
 	order := make(map[int64]int64, len(remote.Categories))
 	live := make(map[int64]bool, len(remote.Categories))
 	for i, c := range remote.Categories {
 		p := plans[i]
 		id := p.targetID
+		sort := nextSort + i
 		if id == 0 {
 			var stable string
 			err = s.tx.QueryRowContext(ctx, `INSERT INTO category(user_id,name,sort,flags,sync_id)
- VALUES(?,?,?,?,random()) RETURNING id,sync_id`, s.userID, p.resolvedName, i, c.Flags).Scan(&id, &stable)
+ VALUES(?,?,?,?,random()) RETURNING id,sync_id`, s.userID, p.resolvedName, sort, c.Flags).Scan(&id, &stable)
 			if err != nil {
 				return err
 			}
 			ids[id] = stable
 		} else {
-			if _, err = s.tx.ExecContext(ctx, `UPDATE category SET name=?,sort=?,flags=? WHERE user_id=? AND id=?`, p.resolvedName, i, c.Flags, s.userID, id); err != nil {
+			if _, err = s.tx.ExecContext(ctx, `UPDATE category SET name=?,sort=?,flags=? WHERE user_id=? AND id=?`, p.resolvedName, sort, c.Flags, s.userID, id); err != nil {
 				return err
 			}
 		}
@@ -212,7 +224,7 @@ func (r *SyncRound) categories(ctx context.Context, s SyncTx, local, remote *mih
 		origName := c.Name
 		origOrder := c.Order
 		c.Name = p.resolvedName
-		c.Order = int64(i)
+		c.Order = int64(sort)
 
 		r.sent["k"+ids[id]] = syncStamp{Value: categoryValue(c), Version: p.version, Modified: p.modified, UID: p.uid, Name: origName, Order: origOrder}
 	}
