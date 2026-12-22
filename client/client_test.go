@@ -3,6 +3,9 @@ package client_test
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -420,6 +423,201 @@ func TestSettings(t *testing.T) {
 		}
 		if theirs := must[api.UserSettings](t)(r.Settings(ctx)); !theirs.UpdateSkipUnread || theirs.UpdateDefaultCategory != "unset" {
 			t.Fatalf("another user's settings leaked: %+v", theirs)
+		}
+	})
+}
+
+// noCrossOriginRedirect mirrors sukimi-desktop's CheckRedirect policy:
+// follow up to 10 same-origin redirects, and return http.ErrUseLastResponse
+// on cross-origin redirects or redirect loops so Bearer tokens are not leaked.
+func noCrossOriginRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return http.ErrUseLastResponse
+	}
+	if len(via) > 0 {
+		prev := via[0].URL
+		if req.URL.Scheme != prev.Scheme || req.URL.Host != prev.Host {
+			return http.ErrUseLastResponse
+		}
+	}
+	return nil
+}
+
+func TestClientRejects3xxRedirects(t *testing.T) {
+	const redirectHTML = "<html><body>Redirecting to SSO...</body></html>"
+	const rawLocation = "https://alice:topsecret@sso.example/login?next=/api&token=secret-tok#frag"
+
+	newRedirectClient := func(t *testing.T, handler http.HandlerFunc) *client.Client {
+		t.Helper()
+		ts := httptest.NewServer(handler)
+		t.Cleanup(ts.Close)
+		hc := ts.Client()
+		hc.CheckRedirect = noCrossOriginRedirect
+		c := client.New(ts.URL, hc)
+		c.SetSession(api.Session{AccessToken: "fictional-token", ExpiresIn: 3600})
+		return c
+	}
+
+	assertRedirectError := func(t *testing.T, err error, wantStatus int) *client.Error {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("got nil error, want *client.Error with status %d", wantStatus)
+		}
+		var ce *client.Error
+		if !errors.As(err, &ce) {
+			t.Fatalf("got error %T (%v), want *client.Error", err, err)
+		}
+		if ce.Status != wantStatus {
+			t.Fatalf("status = %d, want %d (err = %v)", ce.Status, wantStatus, ce)
+		}
+		if ce.Code != api.CodeInternal {
+			t.Fatalf("code = %q, want %q (err = %v)", ce.Code, api.CodeInternal, ce)
+		}
+		for _, leaked := range []string{"token=", "secret-tok", "topsecret", "alice", "next=", "#frag", "<html>", "Redirecting to SSO"} {
+			if strings.Contains(ce.Message, leaked) {
+				t.Fatalf("message %q leaked %q", ce.Message, leaked)
+			}
+		}
+		return ce
+	}
+
+	t.Run("no-body writes reject 302/303/307/308", func(t *testing.T) {
+		for _, status := range []int{http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+			t.Run(http.StatusText(status), func(t *testing.T) {
+				c := newRedirectClient(t, func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Location", rawLocation)
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					w.WriteHeader(status)
+					_, _ = io.WriteString(w, redirectHTML)
+				})
+				ctx := context.Background()
+
+				ce := assertRedirectError(t, c.AddToLibrary(ctx, 42), status)
+				if !strings.Contains(ce.Message, "https://sso.example/login") {
+					t.Fatalf("AddToLibrary message = %q, want sanitized target", ce.Message)
+				}
+
+				ce = assertRedirectError(t, c.DeleteServerBackup(ctx, "fictional.zip"), status)
+				if !strings.Contains(ce.Message, "https://sso.example/login") {
+					t.Fatalf("DeleteServerBackup message = %q, want sanitized target", ce.Message)
+				}
+			})
+		}
+	})
+
+	t.Run("json read returns client.Error instead of json.SyntaxError", func(t *testing.T) {
+		c := newRedirectClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", rawLocation)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusFound)
+			_, _ = io.WriteString(w, redirectHTML)
+		})
+		_, err := c.Info(context.Background())
+		ce := assertRedirectError(t, err, http.StatusFound)
+		if !strings.Contains(ce.Message, "https://sso.example/login") {
+			t.Fatalf("Info message = %q, want sanitized target", ce.Message)
+		}
+	})
+
+	t.Run("DownloadServerBackup writes zero bytes on 302", func(t *testing.T) {
+		c := newRedirectClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", rawLocation)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusFound)
+			_, _ = io.WriteString(w, redirectHTML)
+		})
+		var dst bytes.Buffer
+		err := c.DownloadServerBackup(context.Background(), "fictional.zip", &dst)
+		assertRedirectError(t, err, http.StatusFound)
+		if dst.Len() != 0 {
+			t.Fatalf("DownloadServerBackup wrote %d bytes (%q), want 0", dst.Len(), dst.String())
+		}
+	})
+
+	t.Run("Events rejects 302", func(t *testing.T) {
+		c := newRedirectClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", rawLocation)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusFound)
+			_, _ = io.WriteString(w, redirectHTML)
+		})
+		ch, err := c.Events(context.Background())
+		assertRedirectError(t, err, http.StatusFound)
+		if ch != nil {
+			t.Fatalf("Events returned non-nil channel on 302")
+		}
+	})
+
+	t.Run("Open 304 exemption and 302 rejection", func(t *testing.T) {
+		c := newRedirectClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v1/pages/cached":
+				w.WriteHeader(http.StatusNotModified)
+			case "/api/v1/pages/redirected":
+				w.Header().Set("Location", rawLocation)
+				w.WriteHeader(http.StatusFound)
+				_, _ = io.WriteString(w, redirectHTML)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		ctx := context.Background()
+
+		// With etag, 304 is allowed and passed through.
+		resp, err := c.Open(ctx, "/api/v1/pages/cached", `"etag-1"`)
+		if err != nil {
+			t.Fatalf("Open with etag on 304: unexpected err %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotModified {
+			t.Fatalf("Open with etag status = %d, want 304", resp.StatusCode)
+		}
+
+		// Without etag, 304 is rejected as *client.Error.
+		resp, err = c.Open(ctx, "/api/v1/pages/cached", "")
+		if resp != nil {
+			resp.Body.Close()
+			t.Fatalf("Open without etag on 304 returned non-nil resp")
+		}
+		assertRedirectError(t, err, http.StatusNotModified)
+
+		// 302 is rejected regardless of etag.
+		for _, etag := range []string{"", `"etag-1"`} {
+			resp, err := c.Open(ctx, "/api/v1/pages/redirected", etag)
+			if resp != nil {
+				resp.Body.Close()
+				t.Fatalf("Open(etag=%q) on 302 returned non-nil resp", etag)
+			}
+			assertRedirectError(t, err, http.StatusFound)
+		}
+	})
+
+	t.Run("Location edge cases fall back safely without panic", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			status   int
+			location string
+			wantMsg  string
+		}{
+			{name: "missing", status: http.StatusFound, location: "", wantMsg: "unexpected redirect (Found)"},
+			{name: "malformed", status: http.StatusMultipleChoices, location: "://bad url", wantMsg: "unexpected redirect (Multiple Choices)"},
+			{name: "query-only", status: http.StatusFound, location: "?token=secret-tok", wantMsg: "unexpected redirect (Found)"},
+			{name: "relative-path", status: http.StatusFound, location: "/sso/login?token=secret-tok#frag", wantMsg: "unexpected redirect to /sso/login"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				c := newRedirectClient(t, func(w http.ResponseWriter, r *http.Request) {
+					if tc.location != "" {
+						w.Header().Set("Location", tc.location)
+					}
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, redirectHTML)
+				})
+				ce := assertRedirectError(t, c.AddToLibrary(context.Background(), 42), tc.status)
+				if ce.Message != tc.wantMsg {
+					t.Fatalf("message = %q, want %q", ce.Message, tc.wantMsg)
+				}
+			})
 		}
 	})
 }

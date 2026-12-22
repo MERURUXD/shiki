@@ -200,3 +200,121 @@ func TestPluginTakeoverMovesShelfOverrides(t *testing.T) {
 		t.Fatalf("overrides after takeover = %v", got)
 	}
 }
+
+func TestShelvesAndDownloadWorkIncludeExternalMemberCategories(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	// m1 (f.manga) is in library; m2 is an outside-library member of the same work;
+	// m3 is a standalone outside-library manga.
+	m1 := f.manga
+	m2 := addWorkManga(t, f.db, f.source, "/ext-shelf/m2")
+	m3 := addWorkManga(t, f.db, f.source, "/ext-shelf/m3")
+
+	cats, err := f.db.Categories(ctx, f.alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var favCat model.CategoryID
+	for _, c := range cats {
+		if c.Preset == "favorite" {
+			favCat = c.ID
+			break
+		}
+	}
+	if favCat == 0 {
+		t.Fatalf("favorite preset category missing from %+v", cats)
+	}
+
+	makeExternalCat := func(name string) model.Category {
+		t.Helper()
+		cat, err := f.db.CreateCategory(ctx, f.alice, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		allow := true
+		cat, err = f.db.UpdateCategory(ctx, f.alice, cat.ID, CategoryPatch{AllowOutsideLibrary: &allow, Revision: &cat.Revision})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cat
+	}
+	extCat := makeExternalCat("ExternalShelf")
+	sharedCat := makeExternalCat("SharedShelf")
+
+	// Assign m2 to favorite preset, extCat, and sharedCat, and m3 to extCat, then remove both from library
+	// so their memberships live in category_external_manga; assign m1 to sharedCat in library.
+	for _, tc := range []struct {
+		mid  model.MangaID
+		cats []model.CategoryID
+	}{
+		{m2, []model.CategoryID{favCat, extCat.ID, sharedCat.ID}},
+		{m3, []model.CategoryID{extCat.ID}},
+	} {
+		if err := f.db.AddToLibrary(ctx, f.alice, tc.mid); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.SetMangaCategories(ctx, f.alice, tc.mid, tc.cats); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.RemoveFromLibrary(ctx, f.alice, tc.mid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.db.SetMangaCategories(ctx, f.alice, m1, []model.CategoryID{sharedCat.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	createTestWork(t, f.db, f.alice, m1, m1, m2)
+
+	favRuleShelf, err := f.db.SaveShelf(ctx, f.alice, Shelf{
+		Name: "FavRule", Match: "all",
+		Rules: []ShelfRule{{Field: "favorite", Op: "is"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	favCatShelf, err := f.db.SaveShelf(ctx, f.alice, Shelf{
+		Name: "FavCatRule", Match: "all",
+		Rules: []ShelfRule{{Field: "category", Op: "is", Number: int64(favCat)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	extCatShelf, err := f.db.SaveShelf(ctx, f.alice, Shelf{
+		Name: "ExtCatRule", Match: "all",
+		Rules: []ShelfRule{{Field: "category", Op: "is", Number: int64(extCat.ID)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wantMatched := []model.MangaID{m1}
+	if got := shelfResult(t, f.db, f.alice, favRuleShelf.ID); !slices.Equal(got.Matched, wantMatched) {
+		t.Fatalf("favorite-is shelf Matched = %v, want %v", got.Matched, wantMatched)
+	}
+	if got := shelfResult(t, f.db, f.alice, favCatShelf.ID); !slices.Equal(got.Matched, wantMatched) {
+		t.Fatalf("category-is(favorite) shelf Matched = %v, want %v", got.Matched, wantMatched)
+	}
+	if got := shelfResult(t, f.db, f.alice, extCatShelf.ID); !slices.Equal(got.Matched, wantMatched) {
+		t.Fatalf("category-is(extCat) shelf Matched = %v, want %v (m3 must not be included)", got.Matched, wantMatched)
+	}
+
+	plan, err := f.db.DownloadWork(ctx, f.alice, m1, extCatShelf.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCats := []model.CategoryID{favCat, extCat.ID, sharedCat.ID}
+	slices.Sort(wantCats)
+	if !plan.InLibrary || !plan.Favorite || !plan.ShelfMatch {
+		t.Fatalf("DownloadWork flags = {InLibrary:%v Favorite:%v ShelfMatch:%v}, want all true", plan.InLibrary, plan.Favorite, plan.ShelfMatch)
+	}
+	if !slices.Equal(plan.Categories, wantCats) {
+		t.Fatalf("DownloadWork Categories = %v, want %v (deduplicated and sorted by category_id)", plan.Categories, wantCats)
+	}
+
+	// Ensure m2 was never implicitly added to library_entry.
+	var inLib int
+	if err := f.db.r.QueryRowContext(ctx, `SELECT count(*) FROM library_entry WHERE user_id = ? AND manga_id = ?`, f.alice, m2).Scan(&inLib); err != nil || inLib != 0 {
+		t.Fatalf("m2 library_entry count = %d, err = %v; want 0", inLib, err)
+	}
+}

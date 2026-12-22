@@ -484,6 +484,87 @@ func TestManagerConfirmedRemoval(t *testing.T) {
 	}
 }
 
+func TestManagerReadErrorClassification(t *testing.T) {
+	ctx := t.Context()
+	db, dir := managerDB(t)
+	base := t.TempDir()
+	path := filepath.Join(base, "Shelf")
+	png := fixturePNG(t)
+	putFixture(t, path, "FictionalBook/Ch01/1.png", png)
+
+	m := mustOpen(t, db, dir, true)
+	root, err := m.Add(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
+		t.Fatalf("rescan: n=%d f=%d err=%v", n, f, e)
+	}
+	books, _, err := m.Browse(ctx, "", 1)
+	if err != nil || len(books) != 1 {
+		t.Fatalf("browse: %+v %v", books, err)
+	}
+	mid := books[0].ID
+	chapters, err := db.Chapters(ctx, mid)
+	if err != nil || len(chapters) != 1 {
+		t.Fatalf("chapters: %+v %v", chapters, err)
+	}
+	cid := chapters[0].ID
+
+	// Out-of-range page indices must return model.ErrNotFound.
+	for _, idx := range []int{-1, 1, 99} {
+		if _, err := m.PageImage(ctx, cid, idx); !errors.Is(err, model.ErrNotFound) {
+			t.Errorf("PageImage(index=%d) = %v, want model.ErrNotFound", idx, err)
+		}
+	}
+
+	// Offline root must return errRoot, not model.ErrNotFound.
+	offline := filepath.Join(base, "Offline")
+	if err := os.Rename(path, offline); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.PageCount(ctx, cid); !errors.Is(err, errRoot) || errors.Is(err, model.ErrNotFound) {
+		t.Errorf("offline PageCount = %v, want errRoot (not ErrNotFound)", err)
+	}
+	if _, err := m.PageImage(ctx, cid, 0); !errors.Is(err, errRoot) || errors.Is(err, model.ErrNotFound) {
+		t.Errorf("offline PageImage = %v, want errRoot (not ErrNotFound)", err)
+	}
+	if _, err := m.Cover(ctx, mid); !errors.Is(err, errRoot) || errors.Is(err, model.ErrNotFound) {
+		t.Errorf("offline Cover = %v, want errRoot (not ErrNotFound)", err)
+	}
+	if err := os.Rename(offline, path); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unreadable/corrupted file before rescan must remain errInvalid (not ErrNotFound).
+	if err := os.WriteFile(filepath.Join(path, "FictionalBook/Ch01/1.png"), []byte("corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.PageImage(ctx, cid, 0); !errors.Is(err, errInvalid) || errors.Is(err, model.ErrNotFound) {
+		t.Errorf("corrupt PageImage = %v, want errInvalid (not ErrNotFound)", err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "FictionalBook/Ch01/1.png"), png, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Deleted chapter after rescan (MissingSince set) must return model.ErrNotFound.
+	if err := os.RemoveAll(filepath.Join(path, "FictionalBook/Ch01")); err != nil {
+		t.Fatal(err)
+	}
+	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 0 || f != 0 {
+		t.Fatalf("rescan after removal: n=%d f=%d err=%v", n, f, e)
+	}
+	if _, err := m.PageCount(ctx, cid); !errors.Is(err, model.ErrNotFound) {
+		t.Errorf("missing chapter PageCount = %v, want model.ErrNotFound", err)
+	}
+	if _, err := m.PageImage(ctx, cid, 0); !errors.Is(err, model.ErrNotFound) {
+		t.Errorf("missing chapter PageImage = %v, want model.ErrNotFound", err)
+	}
+	if _, err := m.Cover(ctx, mid); !errors.Is(err, model.ErrNotFound) {
+		t.Errorf("missing book Cover = %v, want model.ErrNotFound", err)
+	}
+}
+
 func TestManagerRescanCancelCheckpoint(t *testing.T) {
 	ctx := t.Context()
 	db, dir := managerDB(t)
