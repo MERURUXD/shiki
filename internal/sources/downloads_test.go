@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -1555,4 +1557,373 @@ func TestDownloadAheadReturnBroadcastsReload(t *testing.T) {
 		}
 		assertNoGhostProgress(t, e.chapter, snapshotSince(&rep, from))
 	})
+}
+
+// TestDownloadCancelRaceWindow verifies that cancelling, deleting, or pausing
+// a chapter download during the dispatch startup window around DB.StartDownload
+// immediately aborts the task without fetching upstream pages, leaking busy
+// slots, or emitting ghost downloading SSE events.
+func TestDownloadCancelRaceWindow(t *testing.T) {
+	waitIdle := func(t *testing.T, e *imageEnv, other model.ChapterID) {
+		t.Helper()
+		// Enqueueing and completing another chapter on the same source proves
+		// dispatch returned to idle and released busy[sourceID].
+		if n, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{other}); err != nil || n != 1 {
+			t.Fatalf("enqueue sibling = %d, %v", n, err)
+		}
+		waitFor(t, "sibling chapter done", func() bool {
+			d, err := e.db.Download(e.ctx, other)
+			return err == nil && d.State == store.DownloadDone
+		})
+	}
+
+	addSibling := func(t *testing.T, e *imageEnv) model.ChapterID {
+		t.Helper()
+		c1, err := e.db.Chapter(e.ctx, e.chapter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := e.db.SyncChapters(e.ctx, e.manga, []model.ChapterInfo{
+			{URL: c1.URL, Name: c1.Name, Number: c1.Number},
+			{URL: strings.TrimSuffix(c1.URL, "c1") + "c2", Name: "第2话", Number: 2},
+		})
+		if err != nil || len(res.IDs) != 2 {
+			t.Fatalf("sync sibling = %+v, %v", res, err)
+		}
+		return res.IDs[1]
+	}
+
+	runCancelCase := func(t *testing.T, name string, beforeStart bool, cancelFn func(t *testing.T, e *imageEnv, id model.ChapterID)) {
+		t.Run(name, func(t *testing.T) {
+			e := newImageEnv(t, 3, true)
+			sibling := addSibling(t, e)
+			var rep reports
+			e.m.OnDownload(rep.add)
+
+			hooked := make(chan struct{})
+			var once sync.Once
+			hook := func(id model.ChapterID) {
+				if id != e.chapter {
+					return
+				}
+				once.Do(func() {
+					cancelFn(t, e, id)
+					close(hooked)
+				})
+			}
+			if beforeStart {
+				sources.SetBeforeDownloadStart(e.m, hook)
+			} else {
+				sources.SetAfterDownloadStart(e.m, hook)
+			}
+
+			if n, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil || n != 1 {
+				t.Fatalf("enqueue = %d, %v", n, err)
+			}
+			select {
+			case <-hooked:
+			case <-time.After(5 * time.Second):
+				t.Fatal("start hook did not run")
+			}
+
+			// A second chapter-scoped cancel must not leave any handle running.
+			if err := e.m.RemoveDownloads(e.ctx, []model.ChapterID{e.chapter}, false); err != nil {
+				t.Fatalf("second remove: %v", err)
+			}
+			waitFor(t, "cancelled chapter not running", func() bool {
+				return !sources.IsRunningDownload(e.m, e.chapter)
+			})
+			// Allow any escaped goroutine a brief moment to hit the site if buggy.
+			time.Sleep(50 * time.Millisecond)
+
+			if hits := e.site.hit("p0.png") + e.site.hit("p1.png") + e.site.hit("p2.png"); hits != 0 {
+				t.Fatalf("upstreamPageHits = %d, want 0", hits)
+			}
+			if states := rep.states(e.chapter); slices.Contains(states, store.DownloadDownloading) {
+				t.Fatalf("ghost SSE states = %v, want no downloading state", states)
+			}
+			if _, err := e.db.Download(e.ctx, e.chapter); !errors.Is(err, model.ErrNotFound) {
+				t.Fatalf("download row after cancel = %v, want ErrNotFound", err)
+			}
+			if files := e.files(t); len(files) != 0 {
+				t.Fatalf("leftover files = %v, want none", files)
+			}
+			waitIdle(t, e, sibling)
+		})
+	}
+
+	runCancelCase(t, "remove_before_start", true, func(t *testing.T, e *imageEnv, id model.ChapterID) {
+		if err := e.m.RemoveDownloads(e.ctx, []model.ChapterID{id}, false); err != nil {
+			t.Errorf("RemoveDownloads: %v", err)
+		}
+	})
+	runCancelCase(t, "remove_after_start", false, func(t *testing.T, e *imageEnv, id model.ChapterID) {
+		if err := e.m.RemoveDownloads(e.ctx, []model.ChapterID{id}, false); err != nil {
+			t.Errorf("RemoveDownloads: %v", err)
+		}
+	})
+	runCancelCase(t, "delete_after_start", false, func(t *testing.T, e *imageEnv, id model.ChapterID) {
+		if _, _, err := e.m.DeleteDownloads(e.ctx, []model.ChapterID{id}); err != nil {
+			t.Errorf("DeleteDownloads: %v", err)
+		}
+	})
+	runCancelCase(t, "delete_read_after_start", false, func(t *testing.T, e *imageEnv, id model.ChapterID) {
+		u, err := e.db.CreateUser(e.ctx, "reader", model.RoleUser, "hash")
+		if err != nil {
+			t.Errorf("CreateUser: %v", err)
+			return
+		}
+		if err := e.db.ReplaceUserSettings(e.ctx, u.ID, map[string]string{"deleteAfterRead": "true"}); err != nil {
+			t.Errorf("ReplaceUserSettings: %v", err)
+			return
+		}
+		read := true
+		if err := e.db.PatchChapterStates(e.ctx, u.ID, []model.ChapterID{id}, store.StatePatch{Read: &read}); err != nil {
+			t.Errorf("PatchChapterStates: %v", err)
+			return
+		}
+		if _, err := e.m.DeleteReadDownloads(e.ctx, u.ID, []model.ChapterID{id}, "deleteAfterRead"); err != nil {
+			t.Errorf("DeleteReadDownloads: %v", err)
+		}
+	})
+
+	t.Run("pause_after_start", func(t *testing.T) {
+		e := newImageEnv(t, 3, true)
+		var rep reports
+		e.m.OnDownload(rep.add)
+
+		hooked := make(chan struct{})
+		var once sync.Once
+		sources.SetAfterDownloadStart(e.m, func(id model.ChapterID) {
+			if id != e.chapter {
+				return
+			}
+			once.Do(func() {
+				if err := e.m.PauseDownloads(); err != nil {
+					t.Errorf("PauseDownloads: %v", err)
+				}
+				close(hooked)
+			})
+		})
+
+		if n, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil || n != 1 {
+			t.Fatalf("enqueue = %d, %v", n, err)
+		}
+		select {
+		case <-hooked:
+		case <-time.After(5 * time.Second):
+			t.Fatal("start hook did not run")
+		}
+
+		d := e.waitState(t, store.DownloadQueued)
+		if d.Tries != 0 {
+			t.Fatalf("paused download tries = %d, want 0", d.Tries)
+		}
+		if sources.IsRunningDownload(e.m, e.chapter) {
+			t.Fatal("paused chapter still registered in running")
+		}
+		time.Sleep(50 * time.Millisecond)
+		if hits := e.site.hit("p0.png") + e.site.hit("p1.png") + e.site.hit("p2.png"); hits != 0 {
+			t.Fatalf("upstreamPageHits while paused = %d, want 0", hits)
+		}
+		if states := rep.states(e.chapter); slices.Contains(states, store.DownloadDownloading) {
+			t.Fatalf("ghost SSE states while paused = %v, want no downloading state", states)
+		}
+
+		if err := e.m.ResumeDownloads(); err != nil {
+			t.Fatal(err)
+		}
+		done := e.waitState(t, store.DownloadDone)
+		if done.Tries != 1 {
+			t.Fatalf("resumed download tries = %d, want 1", done.Tries)
+		}
+	})
+}
+
+type logCaptureHandler struct {
+	mu      sync.Mutex
+	records []string
+}
+
+func (h *logCaptureHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *logCaptureHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	h.records = append(h.records, r.Level.String()+":"+r.Message)
+	h.mu.Unlock()
+	return nil
+}
+func (h *logCaptureHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *logCaptureHandler) WithGroup(string) slog.Handler      { return h }
+func (h *logCaptureHandler) contains(substr string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, s := range h.records {
+		if strings.Contains(s, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestFinishDownloadOrphanRemoveFailure verifies that when DB.FinishDownload
+// returns ok == false and removing the uncommitted orphan .cbz fails
+// transiently, the file is recorded in unremoved with a warning log, counted
+// toward overCap, retried once removable, and never disturbs committed done
+// offline .cbz files in the same directory.
+func TestFinishDownloadOrphanRemoveFailure(t *testing.T) {
+	if runtime.GOOS != "windows" && os.Geteuid() == 0 {
+		t.Skip("root ignores directory permission 0500")
+	}
+
+	e := newImageEnv(t, 2, false)
+	logs := &logCaptureHandler{}
+	e.cfg.Log = slog.New(logs)
+	e.restart(t)
+
+	c1, err := e.db.Chapter(e.ctx, e.chapter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := e.db.SyncChapters(e.ctx, e.manga, []model.ChapterInfo{
+		{URL: c1.URL, Name: c1.Name, Number: c1.Number},
+		{URL: strings.TrimSuffix(c1.URL, "c1") + "c2", Name: "第2话", Number: 2},
+	})
+	if err != nil || len(res.IDs) != 2 {
+		t.Fatalf("sync chapters = %+v, %v", res, err)
+	}
+	ch2 := res.IDs[1]
+
+	// First commit chapter 1 as a finished offline .cbz that must remain intact.
+	if n, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil || n != 1 {
+		t.Fatalf("enqueue ch1 = %d, %v", n, err)
+	}
+	kept := e.waitState(t, store.DownloadDone)
+
+	var lockMu sync.Mutex
+	var heldFile *os.File
+	locked := false
+	unlockDir := func() {
+		lockMu.Lock()
+		defer lockMu.Unlock()
+		if heldFile != nil {
+			heldFile.Close()
+			heldFile = nil
+		}
+		if locked {
+			_ = os.Chmod(e.cfg.Downloads, 0o700)
+			locked = false
+		}
+	}
+	t.Cleanup(unlockDir)
+
+	var orphanFile atomic.Value
+	synced := make(chan struct{})
+	var once sync.Once
+	sources.SetDownloadDirSync(e.m, func(dir string) error {
+		once.Do(func() {
+			defer close(synced)
+			entries, rerr := os.ReadDir(dir)
+			if rerr != nil {
+				t.Errorf("ReadDir: %v", rerr)
+				return
+			}
+			var found string
+			for _, ent := range entries {
+				if ent.Name() != kept.File && strings.HasSuffix(ent.Name(), ".cbz") {
+					found = ent.Name()
+					break
+				}
+			}
+			if found == "" {
+				t.Errorf("orphan cbz not found in %v", entries)
+				return
+			}
+			orphanFile.Store(found)
+
+			// Delete ch2's DB row so FinishDownload returns ok == false.
+			if _, derr := e.db.RemoveDownloads(e.ctx, []model.ChapterID{ch2}, true); derr != nil {
+				t.Errorf("RemoveDownloads: %v", derr)
+				return
+			}
+
+			// Make orphan removal fail transiently.
+			lockMu.Lock()
+			if runtime.GOOS == "windows" {
+				f, oerr := os.Open(filepath.Join(dir, found))
+				if oerr != nil {
+					t.Errorf("Open orphan on windows: %v", oerr)
+				} else {
+					heldFile = f
+				}
+			} else {
+				if cerr := os.Chmod(dir, 0o500); cerr != nil {
+					t.Errorf("Chmod 0500: %v", cerr)
+				} else {
+					locked = true
+				}
+			}
+			lockMu.Unlock()
+		})
+		return nil
+	})
+
+	if n, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{ch2}); err != nil || n != 1 {
+		t.Fatalf("enqueue ch2 = %d, %v", n, err)
+	}
+	select {
+	case <-synced:
+	case <-time.After(5 * time.Second):
+		t.Fatal("syncDir hook did not run")
+	}
+	waitFor(t, "ch2 worker finished", func() bool {
+		return !sources.IsRunningDownload(e.m, ch2)
+	})
+
+	orphan, _ := orphanFile.Load().(string)
+	if orphan == "" {
+		t.Fatal("orphan filename was not captured")
+	}
+
+	unremoved := sources.UnremovedDownloads(e.m)
+	orphanSize, ok := unremoved[orphan]
+	if !ok || orphanSize <= 0 {
+		t.Fatalf("unremoved = %v, want %s with size > 0", unremoved, orphan)
+	}
+	if !logs.contains("WARN:removing a download file failed") {
+		t.Fatalf("expected warning log for failed orphan removal, got %v", logs.records)
+	}
+
+	// Set cap to kept.Size + 1: committed downloads alone are below cap,
+	// so overCap / DownloadsFull must be true only because unremoved counts orphanSize.
+	e.m.SetDownloadsMax(kept.Size + 1)
+	if full, err := sources.OverCapForTest(e.m, orphanSize); err != nil || !full {
+		t.Fatalf("overCap(%d) = %v, %v; want true", orphanSize, full, err)
+	}
+	waitFor(t, "DownloadsFull reflects unremoved orphan", func() bool {
+		return e.m.DownloadsFull()
+	})
+
+	// Restore permissions and trigger dispatch retry; orphan must be removed
+	// while the committed done .cbz remains intact and readable offline.
+	unlockDir()
+	e.m.SetDownloadsMax(kept.Size + 1)
+	waitFor(t, "orphan removed by retry", func() bool {
+		return len(sources.UnremovedDownloads(e.m)) == 0 && !e.m.DownloadsFull()
+	})
+
+	if files := e.files(t); !slices.Equal(files, []string{kept.File}) {
+		t.Fatalf("files after retry = %v, want only %s", files, kept.File)
+	}
+	if d := e.download(t); d.State != store.DownloadDone || d.File != kept.File {
+		t.Fatalf("kept download altered: %+v", d)
+	}
+	if err := e.m.Uninstall(e.ctx, "fiction"); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		body, ct := readImage(t)(e.m.PageImage(e.ctx, e.chapter, i))
+		if body != string(png(fmt.Sprintf("p%d.png", i))) || ct != "image/png" {
+			t.Fatalf("offline page %d of kept chapter = %q (%s)", i, body, ct)
+		}
+	}
 }
