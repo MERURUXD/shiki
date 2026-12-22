@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -356,5 +358,370 @@ func TestMigrateFailingLateChangesNothing(t *testing.T) {
 	lib, _ := f.db.Library(ctx, f.alice)
 	if len(lib) != 1 || lib[0].MangaID != f.manga || !slices.Equal(lib[0].Categories, []model.CategoryID{cat.ID}) {
 		t.Fatalf("library = %+v", lib)
+	}
+}
+
+func globalMarkMap(t *testing.T, db *DB, uid model.UserID) map[string]string {
+	t.Helper()
+	rows, err := db.ListMeta(context.Background(), uid, MetaFilter{Scope: model.MetaGlobal, Prefix: "sukimi."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := make(map[string]string, len(rows))
+	for k, v := range rows {
+		out[k.Key] = v
+	}
+	return out
+}
+
+func newMigrationTarget(t *testing.T, f fixture, srcKey, url string) model.MangaID {
+	t.Helper()
+	ctx := context.Background()
+	src, err := f.db.UpsertSource(ctx, model.Source{Key: srcKey, Kind: model.SourcePlugin, Name: srcKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms, err := f.db.AddBrowsedManga(ctx, src, []model.MangaInfo{{URL: url, Title: "Target " + url}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.SyncChapters(ctx, ms[0].ID, []model.ChapterInfo{
+		{URL: url + "/1", Name: "1", Number: 1},
+		{URL: url + "/2", Name: "2", Number: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return ms[0].ID
+}
+
+func TestMigrateMangaStandaloneWorkMarks(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	to := newMigrationTarget(t, f, "other", "/target-marks")
+
+	const (
+		favAt   = "1700000001000"
+		laterAt = "1700000002000"
+		tagsVal = `{"add":["MustRead"],"hide":["Comedy"]}`
+		bobFav  = "1700000009999"
+	)
+	if err := f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("favorite", f.manga)}: favAt,
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("later", f.manga)}:    laterAt,
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("nsfw", f.manga)}:     "1",
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("tags", f.manga)}:     tagsVal,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetMeta(ctx, f.bob, map[model.MetaKey]string{
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("favorite", f.manga)}: bobFav,
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("nsfw", f.manga)}:     "1",
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("tags", f.manga)}:     `{"add":["BobTag"],"hide":[]}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	favShelf, err := f.db.SaveShelf(ctx, f.alice, Shelf{
+		Name:  "Favorites",
+		Match: "all",
+		Rules: []ShelfRule{{Field: "favorite", Op: "is"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tagNSFWShelf, err := f.db.SaveShelf(ctx, f.alice, Shelf{
+		Name:  "Tagged NSFW",
+		Match: "all",
+		Rules: []ShelfRule{
+			{Field: "nsfw", Op: "is"},
+			{Field: "tag", Op: "is", Text: "MustRead"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify baseline before migration.
+	if got := shelfResult(t, f.db, f.alice, favShelf.ID).Matched; !slices.Equal(got, []model.MangaID{f.manga}) {
+		t.Fatalf("pre-migrate favorite shelf = %v, want [%d]", got, f.manga)
+	}
+	if got := shelfResult(t, f.db, f.alice, tagNSFWShelf.ID).Matched; !slices.Equal(got, []model.MangaID{f.manga}) {
+		t.Fatalf("pre-migrate tag+nsfw shelf = %v, want [%d]", got, f.manga)
+	}
+	preDL, err := f.db.DownloadWork(ctx, f.alice, f.manga, favShelf.ID)
+	if err != nil || !preDL.Favorite || !preDL.ShelfMatch {
+		t.Fatalf("pre-migrate DownloadWork = %+v, %v", preDL, err)
+	}
+
+	// Migrate with removeOld=true, then repeat to verify idempotency.
+	for run := range 2 {
+		if _, err := f.db.MigrateManga(ctx, f.alice, f.manga, to, true); err != nil {
+			t.Fatalf("run %d: MigrateManga: %v", run, err)
+		}
+		aliceMeta := globalMarkMap(t, f.db, f.alice)
+		for feature, want := range map[string]string{
+			"favorite": favAt,
+			"later":    laterAt,
+			"nsfw":     "1",
+			"tags":     tagsVal,
+		} {
+			if got := aliceMeta[legacyWorkMarkKey(feature, to)]; got != want {
+				t.Fatalf("run %d: target %s = %q, want %q (meta=%v)", run, feature, got, want, aliceMeta)
+			}
+			if feature == "nsfw" {
+				if got := aliceMeta[legacyWorkMarkKey(feature, f.manga)]; got != want {
+					t.Fatalf("run %d: source nsfw = %q, want %q (meta=%v)", run, got, want, aliceMeta)
+				}
+			} else if got, exists := aliceMeta[legacyWorkMarkKey(feature, f.manga)]; exists {
+				t.Fatalf("run %d: source %s still present = %q (meta=%v)", run, feature, got, aliceMeta)
+			}
+		}
+	}
+
+	// Smart shelves and DownloadWork match the target after migration.
+	if got := shelfResult(t, f.db, f.alice, favShelf.ID).Matched; !slices.Equal(got, []model.MangaID{to}) {
+		t.Fatalf("post-migrate favorite shelf = %v, want [%d]", got, to)
+	}
+	if got := shelfResult(t, f.db, f.alice, tagNSFWShelf.ID).Matched; !slices.Equal(got, []model.MangaID{to}) {
+		t.Fatalf("post-migrate tag+nsfw shelf = %v, want [%d]", got, to)
+	}
+	postDL, err := f.db.DownloadWork(ctx, f.alice, to, favShelf.ID)
+	if err != nil || !postDL.Favorite || !postDL.ShelfMatch {
+		t.Fatalf("post-migrate DownloadWork = %+v, %v", postDL, err)
+	}
+	postTagDL, err := f.db.DownloadWork(ctx, f.alice, to, tagNSFWShelf.ID)
+	if err != nil || !postTagDL.Favorite || !postTagDL.ShelfMatch {
+		t.Fatalf("post-migrate tag+nsfw DownloadWork = %+v, %v", postTagDL, err)
+	}
+
+	// Bob's marks on the source manga are untouched.
+	bobMeta := globalMarkMap(t, f.db, f.bob)
+	if bobMeta[legacyWorkMarkKey("favorite", f.manga)] != bobFav ||
+		bobMeta[legacyWorkMarkKey("nsfw", f.manga)] != "1" ||
+		bobMeta[legacyWorkMarkKey("tags", f.manga)] != `{"add":["BobTag"],"hide":[]}` {
+		t.Fatalf("bob marks modified: %v", bobMeta)
+	}
+	for _, feature := range workMarkFeatures {
+		if _, exists := bobMeta[legacyWorkMarkKey(feature, to)]; exists {
+			t.Fatalf("bob unexpectedly received target %s mark: %v", feature, bobMeta)
+		}
+	}
+}
+
+func TestMigrateMangaOutsideLibraryPresetMarks(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	to := newMigrationTarget(t, f, "other-ext", "/target-ext")
+
+	// Remove source from library so favorite/later live in category_external_manga.
+	if err := f.db.RemoveFromLibrary(ctx, f.alice, f.manga); err != nil {
+		t.Fatal(err)
+	}
+	const (
+		favAt   = "1700000011000"
+		laterAt = "1700000012000"
+	)
+	if err := f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("favorite", f.manga)}: favAt,
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("later", f.manga)}:    laterAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	favShelf, err := f.db.SaveShelf(ctx, f.alice, Shelf{
+		Name:  "Favorites",
+		Match: "all",
+		Rules: []ShelfRule{{Field: "favorite", Op: "is"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := f.db.MigrateManga(ctx, f.alice, f.manga, to, true); err != nil {
+		t.Fatal(err)
+	}
+	meta := globalMarkMap(t, f.db, f.alice)
+	if meta[legacyWorkMarkKey("favorite", to)] != favAt || meta[legacyWorkMarkKey("later", to)] != laterAt {
+		t.Fatalf("target marks = %v, want favorite=%s later=%s", meta, favAt, laterAt)
+	}
+	if _, exists := meta[legacyWorkMarkKey("favorite", f.manga)]; exists {
+		t.Fatalf("source external favorite not cleared: %v", meta)
+	}
+	if _, exists := meta[legacyWorkMarkKey("later", f.manga)]; exists {
+		t.Fatalf("source external later not cleared: %v", meta)
+	}
+	dl, err := f.db.DownloadWork(ctx, f.alice, to, favShelf.ID)
+	if err != nil || !dl.Favorite || !dl.ShelfMatch {
+		t.Fatalf("DownloadWork = %+v, %v", dl, err)
+	}
+}
+
+func TestMigrateMangaWorkMarksConflictKeepAndAliases(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	to := newMigrationTarget(t, f, "other-merge", "/target-merge")
+
+	fromAliasTags := fmt.Sprintf("sukimi.tags.0%d", f.manga)
+	toAliasTags := fmt.Sprintf("sukimi.tags.0%d", to)
+
+	if err := f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("favorite", f.manga)}: "2000",
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("later", f.manga)}:    "3000",
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("nsfw", f.manga)}:     "1",
+		{Scope: model.MetaGlobal, Key: fromAliasTags}:                          `{"add":["Alpha","Shared"],"hide":["Beta","KeepHide"]}`,
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("favorite", to)}:      "1000",
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("later", to)}:         "4000",
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("nsfw", to)}:          "0",
+		{Scope: model.MetaGlobal, Key: toAliasTags}:                            `{"add":["Beta","Gamma"],"hide":["Alpha","Drop"]}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// First migrate with removeOld=false twice: source marks stay, target marks fuse idempotently.
+	for run := range 2 {
+		if _, err := f.db.MigrateManga(ctx, f.alice, f.manga, to, false); err != nil {
+			t.Fatalf("removeOld=false run %d: %v", run, err)
+		}
+		meta := globalMarkMap(t, f.db, f.alice)
+		if meta[legacyWorkMarkKey("favorite", to)] != "2000" {
+			t.Fatalf("run %d: target favorite = %q, want 2000", run, meta[legacyWorkMarkKey("favorite", to)])
+		}
+		if meta[legacyWorkMarkKey("later", to)] != "4000" {
+			t.Fatalf("run %d: target later = %q, want 4000", run, meta[legacyWorkMarkKey("later", to)])
+		}
+		if meta[legacyWorkMarkKey("nsfw", to)] != "1" {
+			t.Fatalf("run %d: target nsfw = %q, want 1", run, meta[legacyWorkMarkKey("nsfw", to)])
+		}
+		if _, exists := meta[toAliasTags]; exists {
+			t.Fatalf("run %d: target alias key %s was not cleaned: %v", run, toAliasTags, meta)
+		}
+		var tags struct {
+			Add  []string `json:"add"`
+			Hide []string `json:"hide"`
+		}
+		if err := json.Unmarshal([]byte(meta[legacyWorkMarkKey("tags", to)]), &tags); err != nil {
+			t.Fatalf("run %d: decode target tags %q: %v", run, meta[legacyWorkMarkKey("tags", to)], err)
+		}
+		wantAdd := []string{"Beta", "Gamma", "Alpha", "Shared"}
+		wantHide := []string{"Drop", "KeepHide"}
+		if !slices.Equal(tags.Add, wantAdd) || !slices.Equal(tags.Hide, wantHide) {
+			t.Fatalf("run %d: target tags = %+v, want add=%v hide=%v", run, tags, wantAdd, wantHide)
+		}
+		// Source keeps its marks when removeOld=false.
+		if meta[legacyWorkMarkKey("favorite", f.manga)] != "2000" ||
+			meta[legacyWorkMarkKey("later", f.manga)] != "3000" ||
+			meta[legacyWorkMarkKey("nsfw", f.manga)] != "1" ||
+			meta[fromAliasTags] == "" {
+			t.Fatalf("run %d: source marks were altered with removeOld=false: %v", run, meta)
+		}
+	}
+
+	// Now migrate with removeOld=true: source favorite/later/tags (and alias keys)
+	// are cleaned, while source nsfw is preserved.
+	if _, err := f.db.MigrateManga(ctx, f.alice, f.manga, to, true); err != nil {
+		t.Fatal(err)
+	}
+	meta := globalMarkMap(t, f.db, f.alice)
+	if _, exists := meta[fromAliasTags]; exists {
+		t.Fatalf("source alias key %s was not cleaned: %v", fromAliasTags, meta)
+	}
+	for _, feature := range []string{"favorite", "later", "tags"} {
+		if _, exists := meta[legacyWorkMarkKey(feature, f.manga)]; exists {
+			t.Fatalf("source %s still present after removeOld=true: %v", feature, meta)
+		}
+	}
+	if got := meta[legacyWorkMarkKey("nsfw", f.manga)]; got != "1" {
+		t.Fatalf("source nsfw after removeOld=true = %q, want 1 (meta=%v)", got, meta)
+	}
+
+	// Verify nsfw "0" + "0" stays "0".
+	to2 := newMigrationTarget(t, f, "other-nsfw0", "/target-nsfw0")
+	if err := f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("nsfw", f.manga)}: "0",
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("nsfw", to2)}:     "0",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.MigrateManga(ctx, f.alice, f.manga, to2, true); err != nil {
+		t.Fatal(err)
+	}
+	meta = globalMarkMap(t, f.db, f.alice)
+	if got := meta[legacyWorkMarkKey("nsfw", to2)]; got != "0" {
+		t.Fatalf("nsfw 0+0 = %q, want 0", got)
+	}
+}
+
+func TestMigrateMangaWorkMarksRollback(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	to := newMigrationTarget(t, f, "other-rollback", "/target-rollback")
+
+	if err := f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("favorite", f.manga)}: "5000",
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("later", f.manga)}:    "6000",
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("nsfw", f.manga)}:     "1",
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("tags", f.manga)}:     `{"add":["RollbackTag"],"hide":[]}`,
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("nsfw", to)}:          "0",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fail after global marks have been written/cleared inside the transaction.
+	if _, err := f.db.w.ExecContext(ctx, `CREATE TEMP TRIGGER fail_after_marks BEFORE DELETE ON library_entry
+		BEGIN SELECT RAISE(ABORT, 'injected-marks-rollback'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.MigrateManga(ctx, f.alice, f.manga, to, true); err == nil || !strings.Contains(err.Error(), "injected-marks-rollback") {
+		t.Fatalf("MigrateManga = %v, want injected failure", err)
+	}
+	if _, err := f.db.w.ExecContext(ctx, `DROP TRIGGER temp.fail_after_marks`); err != nil {
+		t.Fatal(err)
+	}
+
+	meta := globalMarkMap(t, f.db, f.alice)
+	if meta[legacyWorkMarkKey("favorite", f.manga)] != "5000" ||
+		meta[legacyWorkMarkKey("later", f.manga)] != "6000" ||
+		meta[legacyWorkMarkKey("nsfw", f.manga)] != "1" ||
+		meta[legacyWorkMarkKey("tags", f.manga)] != `{"add":["RollbackTag"],"hide":[]}` {
+		t.Fatalf("source marks not rolled back: %v", meta)
+	}
+	if meta[legacyWorkMarkKey("nsfw", to)] != "0" {
+		t.Fatalf("target nsfw not rolled back: %v", meta)
+	}
+	for _, feature := range []string{"favorite", "later", "tags"} {
+		if _, exists := meta[legacyWorkMarkKey(feature, to)]; exists {
+			t.Fatalf("target %s leaked after rollback: %v", feature, meta)
+		}
+	}
+}
+
+func TestMigrateMangaRemoveOldPreservesSourceNSFW(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	to := newMigrationTarget(t, f, "other-keep-nsfw", "/target-keep-nsfw")
+
+	if err := f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("favorite", f.manga)}: "1700000021000",
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("later", f.manga)}:    "1700000022000",
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("tags", f.manga)}:     `{"add":["KeepNSFW"],"hide":[]}`,
+		{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("nsfw", f.manga)}:     "1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := f.db.MigrateManga(ctx, f.alice, f.manga, to, true); err != nil {
+		t.Fatal(err)
+	}
+
+	meta := globalMarkMap(t, f.db, f.alice)
+	if got := meta[legacyWorkMarkKey("nsfw", to)]; got != "1" {
+		t.Fatalf("target nsfw = %q, want 1 (meta=%v)", got, meta)
+	}
+	if got := meta[legacyWorkMarkKey("nsfw", f.manga)]; got != "1" {
+		t.Fatalf("source nsfw after removeOld=true = %q, want 1 (meta=%v)", got, meta)
+	}
+	for _, feature := range []string{"favorite", "later", "tags"} {
+		if _, exists := meta[legacyWorkMarkKey(feature, f.manga)]; exists {
+			t.Fatalf("source %s should be cleared on removeOld=true: %v", feature, meta)
+		}
 	}
 }
