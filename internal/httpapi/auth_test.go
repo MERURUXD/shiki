@@ -335,7 +335,82 @@ func TestEmbeddedMode(t *testing.T) {
 		t.Fatalf("embedded me = %+v", me)
 	}
 	e.want(400, "POST", "/api/v1/auth/login", "", api.Credentials{Name: "local", Password: "whatever-1"}, nil)
+	var ae api.Error
+	e.want(400, "POST", "/api/v1/auth/refresh", "", api.RefreshRequest{RefreshToken: "shk_r_synthetic-embedded-token"}, &ae)
+	if ae.Code != api.CodeInvalid {
+		t.Fatalf("embedded refresh error = %+v, want code %q", ae, api.CodeInvalid)
+	}
+	ae = api.Error{}
+	e.want(400, "POST", "/api/v1/auth/refresh", "", `{`, &ae)
+	if ae.Code != api.CodeInvalid || !strings.Contains(ae.Message, "embedded mode") {
+		t.Fatalf("embedded refresh malformed JSON error = %+v, want embedded mode invalid", ae)
+	}
 	e.want(400, "PUT", "/api/v1/me/password", "", api.SetPasswordRequest{CurrentPassword: "", Password: "new-pass-12"}, nil)
+}
+
+func TestEmbeddedModeRefreshPreservesStandaloneSession(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "shiki.db")
+	db, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	newServerEnv := func(mutate func(*Config)) *env {
+		t.Helper()
+		set, err := settings.Open(ctx, db, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := &env{t: t, db: db, log: &syncBuffer{}}
+		cfg := Config{DB: db, Settings: set, Version: "test", SetupToken: testSetupToken, Log: slog.New(slog.NewTextHandler(e.log, nil))}
+		if mutate != nil {
+			mutate(&cfg)
+		}
+		h := New(cfg)
+		t.Cleanup(h.Close)
+		e.s = h.s
+		e.h = h
+		ts := httptest.NewServer(h)
+		t.Cleanup(ts.Close)
+		e.url = ts.URL
+		return e
+	}
+
+	standalone := newServerEnv(nil)
+	first := standalone.setupAdmin()
+	var second api.Session
+	standalone.want(200, "POST", "/api/v1/auth/refresh", "", api.RefreshRequest{RefreshToken: first.RefreshToken}, &second)
+
+	embedded := newServerEnv(func(c *Config) {
+		u, err := c.DB.EnsureLocalUser(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.LocalUser = &u
+	})
+
+	// Presenting either the previous or current standalone refresh token to
+	// embedded mode must fail with 400 invalid without rotating the session.
+	var ae api.Error
+	embedded.want(400, "POST", "/api/v1/auth/refresh", "", api.RefreshRequest{RefreshToken: first.RefreshToken}, &ae)
+	if ae.Code != api.CodeInvalid {
+		t.Fatalf("embedded refresh with prior standalone token = %+v, want code %q", ae, api.CodeInvalid)
+	}
+	ae = api.Error{}
+	embedded.want(400, "POST", "/api/v1/auth/refresh", "", api.RefreshRequest{RefreshToken: second.RefreshToken}, &ae)
+	if ae.Code != api.CodeInvalid {
+		t.Fatalf("embedded refresh with current standalone token = %+v, want code %q", ae, api.CodeInvalid)
+	}
+
+	// If embedded mode had rotated first.RefreshToken, second.RefreshToken
+	// would have been voided. Confirm the standalone session is still intact.
+	var third api.Session
+	standalone.want(200, "POST", "/api/v1/auth/refresh", "", api.RefreshRequest{RefreshToken: second.RefreshToken}, &third)
+	if third.User.Name != "admin" || third.RefreshToken == "" || third.RefreshToken == second.RefreshToken {
+		t.Fatalf("standalone refresh after embedded mode = %+v", third)
+	}
 }
 
 func TestRequestErrors(t *testing.T) {
