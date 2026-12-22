@@ -38,6 +38,9 @@ func (s *server) sharedMangaChanged(manga []model.MangaID) {
 		s.bus.Broadcast(changeEvent(api.EventManga, nil))
 		return
 	}
+	if len(manga) == 0 {
+		return
+	}
 	byUser, err := s.DB.CatalogMangaAudience(context.Background(), manga)
 	if err != nil {
 		s.log.Warn("could not find recipients of manga changes", "err", err)

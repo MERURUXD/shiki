@@ -323,17 +323,23 @@ func (m *Manager) RemoveDownloads(ctx context.Context, ids []model.ChapterID, wi
 }
 
 // DeleteDownloads removes downloads, returning the remaining counts from
-// the same transaction as the deletion.
-func (m *Manager) DeleteDownloads(ctx context.Context, ids []model.ChapterID) ([]store.MangaDownloads, error) {
+// the same transaction as the deletion and the manga whose downloads were
+// actually removed.
+func (m *Manager) DeleteDownloads(ctx context.Context, ids []model.ChapterID) ([]store.MangaDownloads, []model.MangaID, error) {
 	if err := m.downloadsEnabled(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	var gone []store.Download
 	var manga []store.MangaDownloads
-	err := m.deleteDownloads(func() (gone []store.Download, err error) {
+	err := m.deleteDownloads(func() ([]store.Download, error) {
+		var err error
 		gone, manga, err = m.cfg.DB.DeleteDownloads(ctx, ids)
 		return gone, err
 	})
-	return manga, err
+	if err != nil {
+		return nil, nil, err
+	}
+	return manga, downloadedMangaIDs(gone), nil
 }
 
 // DeleteReadDownloads deletes the downloads of chapters reader has just
@@ -350,13 +356,17 @@ func (m *Manager) DeleteReadDownloads(ctx context.Context, reader model.UserID, 
 	}); err != nil {
 		return nil, err
 	}
+	return downloadedMangaIDs(gone), nil
+}
+
+func downloadedMangaIDs(gone []store.Download) []model.MangaID {
 	var manga []model.MangaID
 	for _, d := range gone {
 		if !slices.Contains(manga, d.MangaID) {
 			manga = append(manga, d.MangaID)
 		}
 	}
-	return manga, nil
+	return manga
 }
 
 // deleteDownloads runs del, which deletes download rows, and cleans up
