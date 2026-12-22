@@ -204,9 +204,10 @@ func (c *Client) sessionChanged(s api.Session) {
 }
 
 type body struct {
-	r           func() io.Reader // nil: no body; called again for a retry
-	contentType string
-	header      http.Header
+	r                func() io.Reader // nil: no body; called again for a retry
+	contentType      string
+	header           http.Header
+	allowNotModified bool
 }
 
 func jsonBody(v any) body {
@@ -240,7 +241,8 @@ func (c *Client) call(ctx context.Context, method, path string, in body, out any
 }
 
 // do sends a request and returns the response for the caller to read when
-// it is a success; errors are decoded.
+// it is a 2xx success (or 304 when in.allowNotModified is set); other
+// responses are closed and returned as *Error.
 func (c *Client) do(ctx context.Context, method, path, token string, in body) (*http.Response, error) {
 	var r io.Reader
 	if in.r != nil {
@@ -263,16 +265,50 @@ func (c *Client) do(ctx context.Context, method, path, token string, in body) (*
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode < 400 {
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		return resp, nil
+	}
+	if in.allowNotModified && resp.StatusCode == http.StatusNotModified {
 		return resp, nil
 	}
 	defer resp.Body.Close()
 	var ae api.Error
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if json.Unmarshal(data, &ae) != nil || ae.Code == "" {
-		ae.Code, ae.Message = api.CodeInternal, strings.TrimSpace(string(data))
+		if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest {
+			ae.Code, ae.Message = api.CodeInternal, redirectErrorMessage(resp)
+		} else {
+			ae.Code, ae.Message = api.CodeInternal, strings.TrimSpace(string(data))
+		}
 	}
 	return nil, &Error{Status: resp.StatusCode, Code: ae.Code, Message: ae.Message, KeyChange: ae.KeyChange}
+}
+
+func redirectErrorMessage(resp *http.Response) string {
+	if target := sanitizeRedirectLocation(resp.Header.Get("Location")); target != "" {
+		return "unexpected redirect to " + target
+	}
+	if text := http.StatusText(resp.StatusCode); text != "" {
+		return fmt.Sprintf("unexpected redirect (%s)", text)
+	}
+	return fmt.Sprintf("unexpected redirect (%d)", resp.StatusCode)
+}
+
+func sanitizeRedirectLocation(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Opaque != "" || (u.Host == "" && u.Path == "") {
+		return ""
+	}
+	clean := url.URL{
+		Scheme: u.Scheme,
+		Host:   u.Host,
+		Path:   u.Path,
+	}
+	return clean.String()
 }
 
 func (c *Client) send(ctx context.Context, method, path, token string, in body, out any) error {
@@ -618,15 +654,14 @@ func (c *Client) PreviewBackupExport(ctx context.Context) (api.BackupExportPrevi
 
 // stream sends an authenticated GET and returns the open response.
 func (c *Client) stream(ctx context.Context, path string) (*http.Response, error) {
-	return c.streamWith(ctx, path, nil)
+	return c.streamWith(ctx, path, body{})
 }
 
-func (c *Client) streamWith(ctx context.Context, path string, h http.Header) (*http.Response, error) {
+func (c *Client) streamWith(ctx context.Context, path string, in body) (*http.Response, error) {
 	tok, err := c.token(ctx)
 	if err != nil {
 		return nil, err
 	}
-	in := body{header: h}
 	resp, err := c.do(ctx, "GET", path, tok, in)
 	if !IsCode(err, api.CodeUnauthorized) || tok == "" {
 		return resp, err
@@ -645,11 +680,12 @@ func (c *Client) Open(ctx context.Context, path, etag string) (*http.Response, e
 	if !strings.HasPrefix(path, "/") {
 		return nil, fmt.Errorf("client: %q is not a server path", path)
 	}
-	var h http.Header
+	var in body
 	if etag != "" {
-		h = http.Header{"If-None-Match": {etag}}
+		in.header = http.Header{"If-None-Match": {etag}}
+		in.allowNotModified = true
 	}
-	return c.streamWith(ctx, path, h)
+	return c.streamWith(ctx, path, in)
 }
 
 func (c *Client) Jobs(ctx context.Context) ([]api.Job, error) {
