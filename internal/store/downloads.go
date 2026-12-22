@@ -96,6 +96,22 @@ func (db *DB) Download(ctx context.Context, id model.ChapterID) (Download, error
 
 const downloadByChapter = `SELECT ` + downloadColumns + downloadFrom + ` WHERE d.chapter_id = ?`
 
+// DownloadTransition reports the outcome of returning a running download to
+// the queue or failed state.
+type DownloadTransition int
+
+const (
+	// DownloadUnchanged means no matching download row was updated (for
+	// example, it was already cancelled or not downloading) or the write
+	// failed.
+	DownloadUnchanged DownloadTransition = iota
+	// DownloadUpdated means the row was updated and remains in the queue.
+	DownloadUpdated
+	// DownloadRemoved means the row was updated and then deleted in the same
+	// transaction by the download_ahead_return trigger.
+	DownloadRemoved
+)
+
 // setDownload changes a download that is in state from; it reports false
 // when the row is gone or in another state, such as after a cancel, and
 // when the change was not stored.
@@ -114,6 +130,38 @@ func (db *DB) setDownload(ctx context.Context, id model.ChapterID, from Download
 	return ok && err == nil, err
 }
 
+// returnDownload transitions a running download to queued or failed and
+// distinguishes whether the row stayed in the queue or was deleted in the
+// same transaction by the download_ahead_return trigger.
+func (db *DB) returnDownload(ctx context.Context, id model.ChapterID, set string, args ...any) (DownloadTransition, error) {
+	tr := DownloadUnchanged
+	err := db.tx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE download SET `+set+` WHERE chapter_id = ? AND state = ?`,
+			append(args, id, string(DownloadDownloading))...)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil || n == 0 {
+			return err
+		}
+		var exists bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM download WHERE chapter_id = ?)`, id).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			tr = DownloadUpdated
+		} else {
+			tr = DownloadRemoved
+		}
+		return nil
+	})
+	if err != nil {
+		return DownloadUnchanged, err
+	}
+	return tr, nil
+}
+
 // StartDownload marks a queued download as running.
 func (db *DB) StartDownload(ctx context.Context, id model.ChapterID) (bool, error) {
 	return db.setDownload(ctx, id, DownloadQueued, `state = 'downloading', tries = tries + 1, retry_at = NULL`)
@@ -128,17 +176,17 @@ func (db *DB) FinishDownload(ctx context.Context, id model.ChapterID, file strin
 // FailDownload records why a running download failed. With a retry time
 // it goes back to its place in the queue to try again then; without one
 // it has failed for good.
-func (db *DB) FailDownload(ctx context.Context, id model.ChapterID, msg string, retry time.Time) (bool, error) {
+func (db *DB) FailDownload(ctx context.Context, id model.ChapterID, msg string, retry time.Time) (DownloadTransition, error) {
 	at := nullMillis(retry)
-	return db.setDownload(ctx, id, DownloadDownloading,
+	return db.returnDownload(ctx, id,
 		`state = CASE WHEN ?1 IS NULL THEN 'failed' ELSE 'queued' END, retry_at = ?1, error = ?2`, at, msg)
 }
 
 // PostponeDownload puts a running download back in its place in the
 // queue to try again at retry, recording why, without counting the try
 // that failed.
-func (db *DB) PostponeDownload(ctx context.Context, id model.ChapterID, msg string, retry time.Time) (bool, error) {
-	return db.setDownload(ctx, id, DownloadDownloading,
+func (db *DB) PostponeDownload(ctx context.Context, id model.ChapterID, msg string, retry time.Time) (DownloadTransition, error) {
+	return db.returnDownload(ctx, id,
 		`state = 'queued', tries = max(tries - 1, 0), retry_at = ?, error = ?`, nullMillis(retry), msg)
 }
 
@@ -255,8 +303,8 @@ func (db *DB) RequeueInterrupted(ctx context.Context) error {
 
 // RequeueDownload puts a running download back in the queue, in its old
 // place, as if it had not started.
-func (db *DB) RequeueDownload(ctx context.Context, id model.ChapterID) (bool, error) {
-	return db.setDownload(ctx, id, DownloadDownloading, `state = 'queued', tries = max(tries - 1, 0)`)
+func (db *DB) RequeueDownload(ctx context.Context, id model.ChapterID) (DownloadTransition, error) {
+	return db.returnDownload(ctx, id, `state = 'queued', tries = max(tries - 1, 0)`)
 }
 
 // MoveDownload moves a download that is not done to index to of the

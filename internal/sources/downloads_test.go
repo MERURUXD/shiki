@@ -1325,3 +1325,234 @@ func TestVerifyRequeuesTruncatedShortEntry(t *testing.T) {
 		t.Fatalf("truncated archive was not replaced: %+v", repaired)
 	}
 }
+
+func TestDownloadAheadReturnBroadcastsReload(t *testing.T) {
+	hasReloadSince := func(rep *reports, from int) bool {
+		rep.mu.Lock()
+		defer rep.mu.Unlock()
+		for _, p := range rep.all[from:] {
+			if p.ChapterID == 0 {
+				return true
+			}
+		}
+		return false
+	}
+	snapshotSince := func(rep *reports, from int) []sources.DownloadProgress {
+		rep.mu.Lock()
+		defer rep.mu.Unlock()
+		return slices.Clone(rep.all[from:])
+	}
+	assertNoGhostProgress := func(t *testing.T, id model.ChapterID, evs []sources.DownloadProgress) {
+		t.Helper()
+		for _, p := range evs {
+			if p.ChapterID == id && (p.State == store.DownloadQueued || p.State == store.DownloadFailed) {
+				t.Fatalf("unexpected ghost progress for removed chapter %d: %+v (all=%+v)", id, p, evs)
+			}
+		}
+	}
+
+	t.Run("pause_after_release", func(t *testing.T) {
+		e := newImageEnv(t, 2, false)
+		u, err := e.db.CreateUser(e.ctx, "alice", model.RoleUser, "hash")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rep reports
+		e.m.OnDownload(rep.add)
+		e.site.gated.Store(true)
+		t.Cleanup(func() { close(e.site.gate) })
+
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "chapter downloading", func() bool { return e.site.hit("p0.png") > 0 })
+
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, nil); err != nil {
+			t.Fatal(err)
+		}
+		rep.mu.Lock()
+		mark := len(rep.all)
+		rep.mu.Unlock()
+
+		if err := e.m.PauseDownloads(); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "download row removed", func() bool {
+			_, err := e.db.Download(e.ctx, e.chapter)
+			return errors.Is(err, model.ErrNotFound)
+		})
+		waitFor(t, "queue reload broadcast", func() bool { return hasReloadSince(&rep, mark) })
+		if q, err := e.m.Queue(e.ctx); err != nil || len(q) != 0 {
+			t.Fatalf("queue = %+v, %v, want empty", q, err)
+		}
+		assertNoGhostProgress(t, e.chapter, snapshotSince(&rep, mark))
+	})
+
+	t.Run("fail_retry_after_release", func(t *testing.T) {
+		e := newImageEnv(t, 2, false)
+		e.cfg.DownloadRetries = []time.Duration{time.Minute}
+		e.restart(t)
+		u, err := e.db.CreateUser(e.ctx, "alice", model.RoleUser, "hash")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rep reports
+		e.m.OnDownload(rep.add)
+		e.site.gated.Store(true)
+
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "chapter downloading", func() bool { return e.site.hit("p0.png") > 0 })
+
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, nil); err != nil {
+			t.Fatal(err)
+		}
+		rep.mu.Lock()
+		mark := len(rep.all)
+		rep.mu.Unlock()
+
+		e.site.alwaysNo.Store(true)
+		close(e.site.gate)
+
+		waitFor(t, "download row removed", func() bool {
+			_, err := e.db.Download(e.ctx, e.chapter)
+			return errors.Is(err, model.ErrNotFound)
+		})
+		waitFor(t, "queue reload broadcast", func() bool { return hasReloadSince(&rep, mark) })
+		if q, err := e.m.Queue(e.ctx); err != nil || len(q) != 0 {
+			t.Fatalf("queue = %+v, %v, want empty", q, err)
+		}
+		assertNoGhostProgress(t, e.chapter, snapshotSince(&rep, mark))
+	})
+
+	t.Run("fail_exhausted_after_release", func(t *testing.T) {
+		e := newImageEnv(t, 2, false)
+		e.cfg.DownloadRetries = []time.Duration{}
+		e.restart(t)
+		u, err := e.db.CreateUser(e.ctx, "alice", model.RoleUser, "hash")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rep reports
+		e.m.OnDownload(rep.add)
+		e.site.gated.Store(true)
+
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "chapter downloading", func() bool { return e.site.hit("p0.png") > 0 })
+
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, nil); err != nil {
+			t.Fatal(err)
+		}
+		rep.mu.Lock()
+		mark := len(rep.all)
+		rep.mu.Unlock()
+
+		e.site.alwaysNo.Store(true)
+		close(e.site.gate)
+
+		waitFor(t, "download row removed", func() bool {
+			_, err := e.db.Download(e.ctx, e.chapter)
+			return errors.Is(err, model.ErrNotFound)
+		})
+		waitFor(t, "queue reload broadcast", func() bool { return hasReloadSince(&rep, mark) })
+		if q, err := e.m.Queue(e.ctx); err != nil || len(q) != 0 {
+			t.Fatalf("queue = %+v, %v, want empty", q, err)
+		}
+		assertNoGhostProgress(t, e.chapter, snapshotSince(&rep, mark))
+	})
+
+	t.Run("disk_full_after_release", func(t *testing.T) {
+		e := newImageEnv(t, 2, false)
+		e.cfg.DiskFullRetry = time.Minute
+		e.restart(t)
+		u, err := e.db.CreateUser(e.ctx, "alice", model.RoleUser, "hash")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rep reports
+		e.m.OnDownload(rep.add)
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		sources.SetDownloadCreate(e.m, func(dir, pattern string) (*os.File, error) {
+			once.Do(func() { close(entered) })
+			<-release
+			return nil, &os.PathError{Op: "open", Path: filepath.Join(dir, pattern), Err: sources.ErrDiskFull}
+		})
+
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("download did not reach createTemp")
+		}
+
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, nil); err != nil {
+			t.Fatal(err)
+		}
+		rep.mu.Lock()
+		mark := len(rep.all)
+		rep.mu.Unlock()
+
+		close(release)
+
+		waitFor(t, "download row removed", func() bool {
+			_, err := e.db.Download(e.ctx, e.chapter)
+			return errors.Is(err, model.ErrNotFound)
+		})
+		waitFor(t, "queue reload broadcast", func() bool { return hasReloadSince(&rep, mark) })
+		if q, err := e.m.Queue(e.ctx); err != nil || len(q) != 0 {
+			t.Fatalf("queue = %+v, %v, want empty", q, err)
+		}
+		assertNoGhostProgress(t, e.chapter, snapshotSince(&rep, mark))
+	})
+
+	t.Run("dispatch_pause_after_release", func(t *testing.T) {
+		e := newImageEnv(t, 2, false)
+		u, err := e.db.CreateUser(e.ctx, "alice", model.RoleUser, "hash")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rep reports
+		e.m.OnDownload(rep.add)
+
+		var mark atomic.Int64
+		var once sync.Once
+		sources.SetAfterDownloadStart(e.m, func(id model.ChapterID) {
+			if id != e.chapter {
+				return
+			}
+			once.Do(func() {
+				if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, nil); err != nil {
+					t.Errorf("release download ahead: %v", err)
+				}
+				rep.mu.Lock()
+				mark.Store(int64(len(rep.all)))
+				rep.mu.Unlock()
+				if err := e.m.PauseDownloads(); err != nil {
+					t.Errorf("pause downloads: %v", err)
+				}
+			})
+		})
+
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "download row removed", func() bool {
+			_, err := e.db.Download(e.ctx, e.chapter)
+			return errors.Is(err, model.ErrNotFound)
+		})
+		from := int(mark.Load())
+		waitFor(t, "queue reload broadcast", func() bool { return hasReloadSince(&rep, from) })
+		if q, err := e.m.Queue(e.ctx); err != nil || len(q) != 0 {
+			t.Fatalf("queue = %+v, %v, want empty", q, err)
+		}
+		assertNoGhostProgress(t, e.chapter, snapshotSince(&rep, from))
+	})
+}
