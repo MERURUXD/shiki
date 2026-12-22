@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -513,4 +514,167 @@ func TestInFlightPageListFencedBySetSettings(t *testing.T) {
 	if n != 1 {
 		t.Fatalf("page count = %d, want 1 (stale in-flight list leaked)", n)
 	}
+}
+
+func TestFlightDetachedLimitsOnCancel(t *testing.T) {
+	const (
+		totalPages  = 30
+		maxDetached = 4
+	)
+	for _, tc := range []struct {
+		name        string
+		withCache   bool
+		wantMaxAct  int32
+		wantMinDrop int32
+	}{
+		{"with_cache", true, maxDetached, totalPages - maxDetached},
+		{"without_cache", false, 0, totalPages},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newImageEnv(t, totalPages, tc.withCache)
+			e.site.pageSize = 256 << 10
+			// Warm the page list so all 30 requests hit image fetches directly.
+			if n, err := e.m.PageCount(e.ctx, e.chapter); err != nil || n != totalPages {
+				t.Fatalf("PageCount = %d, %v", n, err)
+			}
+
+			runtime.GC()
+			var beforeMem runtime.MemStats
+			runtime.ReadMemStats(&beforeMem)
+			baseGoroutines := runtime.NumGoroutine()
+
+			e.site.gated.Store(true)
+			defer func() {
+				e.site.gated.Store(false)
+				close(e.site.gate)
+			}()
+
+			var wg sync.WaitGroup
+			cancels := make([]context.CancelFunc, totalPages)
+			for i := range totalPages {
+				reqCtx, cancel := context.WithCancel(e.ctx)
+				cancels[i] = cancel
+				wg.Add(1)
+				go func(page int) {
+					defer wg.Done()
+					if _, err := e.m.PageImage(reqCtx, e.chapter, page); !errors.Is(err, context.Canceled) {
+						t.Errorf("page %d: got %v, want context.Canceled", page, err)
+					}
+				}(i)
+			}
+
+			waitFor(t, "all 30 image requests in flight", func() bool {
+				return e.site.inImage.Load() == totalPages
+			})
+
+			for _, cancel := range cancels {
+				cancel()
+			}
+			wg.Wait()
+
+			time.Sleep(300 * time.Millisecond)
+
+			active := e.site.inImage.Load()
+			dropped := e.site.dropped.Load()
+			runtime.GC()
+			var afterMem runtime.MemStats
+			runtime.ReadMemStats(&afterMem)
+			afterGoroutines := runtime.NumGoroutine()
+			heapDelta := int64(afterMem.HeapAlloc) - int64(beforeMem.HeapAlloc)
+
+			t.Logf("withCache=%v after 30 cancels + 300ms idle: active=%d dropped=%d goroutines=%d->%d (%+d) heapDelta=%+d B",
+				tc.withCache, active, dropped, baseGoroutines, afterGoroutines, afterGoroutines-baseGoroutines, heapDelta)
+
+			if active > tc.wantMaxAct {
+				t.Errorf("active upstream requests = %d, want <= %d", active, tc.wantMaxAct)
+			}
+			if dropped < tc.wantMinDrop {
+				t.Errorf("dropped upstream requests = %d, want >= %d", dropped, tc.wantMinDrop)
+			}
+		})
+	}
+}
+
+func TestFlightDetachedCachePopulateAndUncachedCoverCancel(t *testing.T) {
+	t.Run("with_cache_detached_fetch_populates_cache", func(t *testing.T) {
+		e := newImageEnv(t, 1, true)
+		if n, err := e.m.PageCount(e.ctx, e.chapter); err != nil || n != 1 {
+			t.Fatalf("PageCount = %d, %v", n, err)
+		}
+
+		e.site.gated.Store(true)
+		gateClosed := false
+		defer func() {
+			e.site.gated.Store(false)
+			if !gateClosed {
+				close(e.site.gate)
+			}
+		}()
+
+		reqCtx, cancel := context.WithCancel(e.ctx)
+		done := make(chan error, 1)
+		go func() {
+			_, err := e.m.PageImage(reqCtx, e.chapter, 0)
+			done <- err
+		}()
+		waitFor(t, "page request in flight", func() bool {
+			return e.site.inImage.Load() == 1
+		})
+
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("PageImage err = %v, want context.Canceled", err)
+		}
+
+		e.site.gated.Store(false)
+		close(e.site.gate)
+		gateClosed = true
+
+		waitFor(t, "detached fetch finishes and populates cache", func() bool {
+			return e.site.inImage.Load() == 0
+		})
+		if got := e.site.dropped.Load(); got != 0 {
+			t.Fatalf("dropped = %d, want 0", got)
+		}
+
+		im, err := e.m.PageImage(e.ctx, e.chapter, 0)
+		if err != nil {
+			t.Fatalf("returning reader PageImage: %v", err)
+		}
+		if im != nil {
+			im.Close()
+		}
+		e.site.mu.Lock()
+		hits := e.site.hits["p0.png"]
+		e.site.mu.Unlock()
+		if hits != 1 {
+			t.Fatalf("p0.png upstream hits = %d, want 1 (should hit cache)", hits)
+		}
+	})
+
+	t.Run("without_cache_cover_cancels_immediately", func(t *testing.T) {
+		e := newImageEnv(t, 1, false)
+		e.site.gated.Store(true)
+		defer func() {
+			e.site.gated.Store(false)
+			close(e.site.gate)
+		}()
+
+		reqCtx, cancel := context.WithCancel(e.ctx)
+		done := make(chan error, 1)
+		go func() {
+			_, err := e.m.Cover(reqCtx, e.manga)
+			done <- err
+		}()
+		waitFor(t, "cover request in flight", func() bool {
+			return e.site.inImage.Load() == 1
+		})
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("Cover err = %v, want context.Canceled", err)
+		}
+		waitFor(t, "uncached cover request dropped", func() bool {
+			return e.site.inImage.Load() == 0 && e.site.dropped.Load() == 1
+		})
+	})
 }
