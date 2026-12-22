@@ -12,6 +12,7 @@ import (
 func (s *server) workRoutes(user route) {
 	user("GET /api/v1/shelves", s.shelves)
 	user("POST /api/v1/shelves", s.saveShelf)
+	user("POST /api/v1/shelves/preview", s.previewShelf)
 	user("PUT /api/v1/shelves/{id}", s.saveShelf)
 	user("DELETE /api/v1/shelves/{id}", s.deleteShelf)
 	user("PUT /api/v1/shelves/{id}/overrides", s.setShelfOverrides)

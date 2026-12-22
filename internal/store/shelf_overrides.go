@@ -18,6 +18,15 @@ const (
 	ShelfExclude = "exclude"
 )
 
+func shelfSystem(ctx context.Context, tx *sql.Tx, uid model.UserID, id int64) (string, error) {
+	var system string
+	err := tx.QueryRowContext(ctx, `SELECT coalesce(system_key, '') FROM smart_shelf WHERE user_id = ? AND id = ?`, uid, id).Scan(&system)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("%w: shelf %d", model.ErrNotFound, id)
+	}
+	return system, err
+}
+
 // SetShelfOverrides includes the manga in a smart shelf, excludes them, or
 // with an empty mode returns them to the rules. Like category writes it
 // applies to every member of their works. Manga that do not exist are
@@ -30,11 +39,7 @@ func (db *DB) SetShelfOverrides(ctx context.Context, uid model.UserID, shelf int
 		return fmt.Errorf("%w: no manga to change", model.ErrInvalid)
 	}
 	return db.tx(ctx, func(tx *sql.Tx) error {
-		var system string
-		err := tx.QueryRowContext(ctx, `SELECT coalesce(system_key, '') FROM smart_shelf WHERE user_id = ? AND id = ?`, uid, shelf).Scan(&system)
-		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("%w: shelf %d", model.ErrNotFound, shelf)
-		}
+		system, err := shelfSystem(ctx, tx, uid, shelf)
 		if err != nil {
 			return err
 		}
@@ -174,13 +179,17 @@ func (s Shelf) overrideMode(f *shelfFacts) string {
 
 // decide is a card's place on the shelf: its override, else the rules.
 func (s Shelf) decide(f *shelfFacts, at time.Time) shelfMatch {
-	switch f.Overrides[s.ID] {
+	return s.cardMatch(f, at, s.overrideMode(f), validateShelf(s) == nil)
+}
+
+func (s Shelf) cardMatch(f *shelfFacts, at time.Time, mode string, valid bool) shelfMatch {
+	switch mode {
 	case ShelfInclude:
 		return shelfYes
 	case ShelfExclude:
 		return shelfNo
 	}
-	if validateShelf(s) != nil {
+	if !valid {
 		return shelfUnknown
 	}
 	return s.matches(f, at)

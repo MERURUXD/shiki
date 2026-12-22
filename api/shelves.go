@@ -55,6 +55,32 @@ type ShelfResult struct {
 	Excluded []int64 `json:"excluded,omitempty"`
 }
 
+// PreviewShelf evaluates draft rules without saving them. Match and Rules
+// have the same constraints as in SaveShelf.
+type PreviewShelf struct {
+	ID    int64       `json:"id,omitempty"` // Apply this shelf's overrides. Omit for a new shelf.
+	Match string      `json:"match"`
+	Rules []ShelfRule `json:"rules"`
+}
+
+// ShelfPreview lists primary manga IDs as in ShelfResult. A missing category
+// or preset leaves every card without an override unknown.
+type ShelfPreview struct {
+	Matched  []int64            `json:"matched"`
+	Unknown  []int64            `json:"unknown"`
+	Included []int64            `json:"included,omitempty"`
+	Excluded []int64            `json:"excluded,omitempty"`
+	Rules    []ShelfRulePreview `json:"rules"` // Same order as the request.
+}
+
+// ShelfRulePreview counts cards for one rule and for the remaining rules.
+type ShelfRulePreview struct {
+	Matched int  `json:"matched"`           // Cards meeting this rule alone, ignoring overrides.
+	Unknown int  `json:"unknown"`           // Cards for which this rule alone is undecided.
+	Without *int `json:"without,omitempty"` // Matches with overrides if removed. Omitted for a sole rule.
+	Missing bool `json:"missing,omitempty"` // The category or preset does not exist for this account.
+}
+
 // ShelfOverrides is PUT /shelves/{id}/overrides. Mode is "include",
 // "exclude" or "clear", which returns the manga to the rules. It applies to
 // every member of the manga's works, like a category edit, and needs no

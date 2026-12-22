@@ -12,8 +12,22 @@ import (
 )
 
 func validateShelf(s Shelf) error {
-	if strings.TrimSpace(s.Name) == "" || len(s.Name) > 256 || s.Position < 0 || s.Position > 1_000_000 || (s.Match != "all" && s.Match != "any") || len(s.Rules) < 1 || len(s.Rules) > 32 {
-		return fmt.Errorf("%w: invalid shelf name, position, match or rule count", model.ErrInvalid)
+	if strings.TrimSpace(s.Name) == "" || len(s.Name) > 256 || s.Position < 0 || s.Position > 1_000_000 {
+		return fmt.Errorf("%w: invalid shelf name or position", model.ErrInvalid)
+	}
+	return validateShelfRules(s)
+}
+
+func validateSystemRules(s Shelf) error {
+	if s.Match != "all" || len(s.Rules) != 1 || s.Rules[0] != (ShelfRule{Field: "nsfw", Op: "is"}) {
+		return fmt.Errorf("%w: fixed system shelf rules", model.ErrInvalid)
+	}
+	return nil
+}
+
+func validateShelfRules(s Shelf) error {
+	if (s.Match != "all" && s.Match != "any") || len(s.Rules) < 1 || len(s.Rules) > 32 {
+		return fmt.Errorf("%w: invalid shelf match or rule count", model.ErrInvalid)
 	}
 	for i, r := range s.Rules {
 		if !validShelfRule(r) {
@@ -179,25 +193,31 @@ func (db *DB) Shelves(ctx context.Context, uid model.UserID) ([]ShelfResult, err
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			result := ShelfResult{Shelf: s}
-			for i := range facts {
-				f := &facts[i]
-				switch s.overrideMode(f) {
-				case ShelfInclude:
-					result.Included = append(result.Included, f.Primary)
-				case ShelfExclude:
-					result.Excluded = append(result.Excluded, f.Primary)
-				}
-				switch s.decide(f, at) {
-				case shelfYes:
-					result.Matched = append(result.Matched, f.Primary)
-				case shelfUnknown:
-					result.Unknown = append(result.Unknown, f.Primary)
-				}
-			}
+			result := s.evaluate(facts, at, validateShelf(s) == nil)
 			out = append(out, result)
 		}
 		return nil
 	})
 	return out, err
+}
+
+func (s Shelf) evaluate(facts []shelfFacts, at time.Time, valid bool) ShelfResult {
+	result := ShelfResult{Shelf: s}
+	for i := range facts {
+		f := &facts[i]
+		mode := s.overrideMode(f)
+		switch mode {
+		case ShelfInclude:
+			result.Included = append(result.Included, f.Primary)
+		case ShelfExclude:
+			result.Excluded = append(result.Excluded, f.Primary)
+		}
+		switch s.cardMatch(f, at, mode, valid) {
+		case shelfYes:
+			result.Matched = append(result.Matched, f.Primary)
+		case shelfUnknown:
+			result.Unknown = append(result.Unknown, f.Primary)
+		}
+	}
+	return result
 }

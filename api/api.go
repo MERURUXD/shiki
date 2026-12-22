@@ -107,7 +107,8 @@ const (
 //	22: NSFW system smart shelf (Shelf.System) and the nsfw rule field
 //	23: smart shelf display policy (Shelf.Policy) and the hideFromHome policy key
 //	24: deletable and restorable presets, shelf icons, quickButton and pinFirst
-const Level = 24
+//	25: smart shelf rule preview (POST /shelves/preview)
+const Level = 25
 
 type ServerInfo struct {
 	Name    string `json:"name"`
