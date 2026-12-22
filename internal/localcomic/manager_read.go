@@ -2,6 +2,7 @@ package localcomic
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -84,7 +85,7 @@ func (m *Manager) lookup(ctx context.Context, id model.MangaID) (*os.Root, index
 			}
 		}
 	}
-	return nil, indexedBook{}, errInvalid
+	return nil, indexedBook{}, fmt.Errorf("%w: local manga %d", model.ErrNotFound, id)
 }
 
 func (m *Manager) Cover(ctx context.Context, id model.MangaID) (*images.Image, error) {
@@ -104,7 +105,7 @@ func (m *Manager) pages(ctx context.Context, id model.ChapterID) (*os.Root, []Pa
 		return nil, nil, err
 	}
 	if !c.MissingSince.IsZero() {
-		return nil, nil, errInvalid
+		return nil, nil, fmt.Errorf("%w: local chapter %d", model.ErrNotFound, id)
 	}
 	r, b, err := m.lookup(ctx, c.MangaID)
 	if err != nil {
@@ -113,7 +114,7 @@ func (m *Manager) pages(ctx context.Context, id model.ChapterID) (*os.Root, []Pa
 	pages := b.Chapters[c.URL]
 	if len(pages) == 0 {
 		r.Close()
-		return nil, nil, errInvalid
+		return nil, nil, fmt.Errorf("%w: local chapter %d", model.ErrNotFound, id)
 	}
 	return r, pages, nil
 }
@@ -138,7 +139,7 @@ func (m *Manager) PageImage(ctx context.Context, id model.ChapterID, index int) 
 	}
 	defer r.Close()
 	if index < 0 || index >= len(pages) {
-		return nil, errInvalid
+		return nil, fmt.Errorf("%w: no page %d", model.ErrNotFound, index)
 	}
 	return readRoot(ctx, r, pages[index])
 }
