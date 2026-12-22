@@ -12,6 +12,13 @@ func (c *Client) Shelves(ctx context.Context) ([]api.ShelfResult, error) {
 	var v []api.ShelfResult
 	return v, c.get(ctx, "/api/v1/shelves", &v)
 }
+
+// PreviewShelf evaluates draft rules and their effect on membership without saving.
+func (c *Client) PreviewShelf(ctx context.Context, req api.PreviewShelf) (api.ShelfPreview, error) {
+	var v api.ShelfPreview
+	return v, c.call(ctx, "POST", "/api/v1/shelves/preview", jsonBody(req), &v)
+}
+
 func (c *Client) CreateShelf(ctx context.Context, req api.SaveShelf) (api.Shelf, error) {
 	var v api.Shelf
 	return v, c.call(ctx, "POST", "/api/v1/shelves", jsonBody(req), &v)

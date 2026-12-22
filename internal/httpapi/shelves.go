@@ -29,6 +29,31 @@ func (s *server) shelves(w http.ResponseWriter, r *http.Request) error {
 	return writeJSON(w, http.StatusOK, out)
 }
 
+func shelfRules(in []api.ShelfRule) []store.ShelfRule {
+	rules := make([]store.ShelfRule, len(in))
+	for i, r := range in {
+		rules[i] = store.ShelfRule(r)
+	}
+	return rules
+}
+
+func (s *server) previewShelf(w http.ResponseWriter, r *http.Request) error {
+	var req api.PreviewShelf
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	result, err := s.DB.PreviewShelf(r.Context(), currentUser(r).ID, req.ID, req.Match, shelfRules(req.Rules))
+	if err != nil {
+		return err
+	}
+	out := api.ShelfPreview{Matched: ids(result.Matched), Unknown: ids(result.Unknown),
+		Included: ids(result.Included), Excluded: ids(result.Excluded), Rules: make([]api.ShelfRulePreview, len(result.Rules))}
+	for i, rule := range result.Rules {
+		out.Rules[i] = api.ShelfRulePreview(rule)
+	}
+	return writeJSON(w, http.StatusOK, out)
+}
+
 func (s *server) saveShelf(w http.ResponseWriter, r *http.Request) error {
 	var req api.SaveShelf
 	if err := decodeJSON(w, r, &req); err != nil {
@@ -47,9 +72,7 @@ func (s *server) saveShelf(w http.ResponseWriter, r *http.Request) error {
 	} else if req.Revision != 0 {
 		return badRequest("omit revision when creating a shelf")
 	}
-	for _, rule := range req.Rules {
-		def.Rules = append(def.Rules, store.ShelfRule{Field: rule.Field, Op: rule.Op, Number: rule.Number, Text: rule.Text})
-	}
+	def.Rules = shelfRules(req.Rules)
 	uid := currentUser(r).ID
 	saved, err := s.DB.SaveShelf(r.Context(), uid, def)
 	if err != nil {

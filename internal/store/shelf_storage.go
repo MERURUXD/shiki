@@ -65,6 +65,27 @@ func smartShelfPolicy(raw []byte) (map[string]bool, error) {
 	}, nil
 }
 
+func missingShelfRules(ctx context.Context, tx *sql.Tx, uid model.UserID, rules []byte) (map[int]bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT r.key FROM json_each(?1) r WHERE (r.value ->> 'field' = 'category'
+				AND r.value ->> 'number' > 0
+				AND r.value ->> 'number' NOT IN (SELECT id FROM category WHERE user_id = ?2))
+			OR (r.value ->> 'field' IN ('favorite', 'later')
+				AND NOT EXISTS (SELECT 1 FROM category WHERE user_id = ?2 AND preset_key = r.value ->> 'field'))`, string(rules), uid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	missing := make(map[int]bool)
+	for rows.Next() {
+		var i int
+		if err := rows.Scan(&i); err != nil {
+			return nil, err
+		}
+		missing[i] = true
+	}
+	return missing, rows.Err()
+}
+
 func (db *DB) SaveShelf(ctx context.Context, uid model.UserID, shelf Shelf) (Shelf, error) {
 	if err := validateShelf(shelf); err != nil {
 		return Shelf{}, err
@@ -115,8 +136,8 @@ func (db *DB) SaveShelf(ctx context.Context, uid model.UserID, shelf Shelf) (She
 			}
 			shelf.System = system
 			if system != "" {
-				if shelf.Match != "all" || len(shelf.Rules) != 1 || shelf.Rules[0] != (ShelfRule{Field: "nsfw", Op: "is"}) {
-					return fmt.Errorf("%w: fixed system shelf rules", model.ErrInvalid)
+				if err := validateSystemRules(shelf); err != nil {
+					return err
 				}
 				return scan(tx.QueryRowContext(ctx, `UPDATE smart_shelf SET name = ?, position = ?,
 					policy = coalesce(?, policy), icon = coalesce(?, icon), revision = revision + 1
@@ -126,17 +147,11 @@ func (db *DB) SaveShelf(ctx context.Context, uid model.UserID, shelf Shelf) (She
 		}
 		// A rule on a deleted category or preset would read as "not a member"
 		// and could unblock background downloads, so it must not be saved.
-		var missing bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
-			SELECT 1 FROM json_each(?1) r WHERE (r.value ->> 'field' = 'category'
-				AND r.value ->> 'number' > 0
-				AND r.value ->> 'number' NOT IN (SELECT id FROM category WHERE user_id = ?2))
-			OR (r.value ->> 'field' IN ('favorite', 'later')
-				AND NOT EXISTS (SELECT 1 FROM category WHERE user_id = ?2 AND preset_key = r.value ->> 'field'))
-		)`, string(rules), uid).Scan(&missing); err != nil {
+		missing, err := missingShelfRules(ctx, tx, uid, rules)
+		if err != nil {
 			return err
 		}
-		if missing {
+		if len(missing) != 0 {
 			return fmt.Errorf("%w: shelf category", model.ErrNotFound)
 		}
 		if create {
