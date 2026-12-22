@@ -417,10 +417,13 @@ type CategoryRequest struct {
 // CategoryPatch changes the given fields of a category. Changing ShowInBar,
 // AllowOutsideLibrary or ShelfPolicy requires Revision, the revision last
 // read: a missing one is rejected with 400 and a stale one with 409. Name,
-// Flags and the inclusions can still be changed without it. ShelfPolicy
-// replaces the whole policy, so omitted keys become false, and an unknown key
-// is rejected with 400. Turning AllowOutsideLibrary off drops the category's
-// members outside the library.
+// Flags and the inclusions can still be changed without it. ShelfPolicy is
+// tristate: nil leaves the policy unchanged, while a non-nil map (including an
+// empty map) replaces the whole JSON policy so omitted keys become false
+// (keeping AllowOutsideLibrary unless specified); an unknown key is rejected
+// with 400. Sending conflicting values for AllowOutsideLibrary and
+// ShelfPolicy["allowOutsideLibrary"] is rejected with 400. Turning
+// AllowOutsideLibrary off drops the category's members outside the library.
 type CategoryPatch struct {
 	// Omit Icon to keep it or send an empty string to clear it.
 	Icon                *string         `json:"icon,omitempty"`
@@ -430,7 +433,7 @@ type CategoryPatch struct {
 	IncludeInDownload   *string         `json:"includeInDownload,omitempty"`
 	ShowInBar           *bool           `json:"showInBar,omitempty"`
 	AllowOutsideLibrary *bool           `json:"allowOutsideLibrary,omitempty"`
-	ShelfPolicy         map[string]bool `json:"shelfPolicy,omitempty"`
+	ShelfPolicy         map[string]bool `json:"shelfPolicy,omitzero"`
 	Revision            *int64          `json:"revision,omitempty"`
 }
 
