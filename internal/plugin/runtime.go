@@ -362,16 +362,7 @@ func (r *Runtime) Load(ctx context.Context, wasm []byte) (*Plugin, error) {
 	p.man = m
 	p.sources = map[string]*sourceState{}
 	for _, s := range m.Sources {
-		jar, _ := cookiejar.New(nil)
-		rate := s.RateLimit
-		if rate == 0 {
-			rate = defaultRateLimit
-		}
-		p.sources[s.Key] = &sourceState{
-			info:   s,
-			limit:  newLimiter(rate),
-			client: &http.Client{Transport: r.transport, Jar: jar, Timeout: 30 * time.Second, CheckRedirect: limitRedirects},
-		}
+		p.sources[s.Key] = newSourceState(s, r.transport)
 	}
 	return p, nil
 }
@@ -641,7 +632,7 @@ func (p *Plugin) readManifest(ctx context.Context) (Manifest, error) {
 	if err := json.Unmarshal(out, &rep); err != nil || rep.Result == nil {
 		return Manifest{}, fmt.Errorf("plugin: bad manifest reply: %v", err)
 	}
-	if err := rep.Result.Validate(); err != nil {
+	if err := rep.Result.validate(p.rt.log); err != nil {
 		return Manifest{}, fmt.Errorf("plugin manifest: %w", err)
 	}
 	return *rep.Result, nil
@@ -681,8 +672,46 @@ type compileCall struct {
 
 type sourceState struct {
 	info   SourceInfo
+	hosts  hostAllowlist
 	client *http.Client
 	limit  *limiter
+}
+
+func newSourceState(info SourceInfo, transport http.RoundTripper) *sourceState {
+	jar, _ := cookiejar.New(nil)
+	rate := info.RateLimit
+	if rate == 0 {
+		rate = defaultRateLimit
+	}
+	st := &sourceState{
+		info:  info,
+		hosts: newHostAllowlist(info.Hosts),
+		limit: newLimiter(rate),
+	}
+	st.client = &http.Client{
+		Transport:     transport,
+		Jar:           jar,
+		Timeout:       30 * time.Second,
+		CheckRedirect: st.checkRedirect,
+	}
+	return st
+}
+
+func (s *sourceState) checkHost(host string) error {
+	return s.hosts.check(host)
+}
+
+func (s *sourceState) checkRedirect(req *http.Request, via []*http.Request) error {
+	if err := limitRedirects(req, via); err != nil {
+		return err
+	}
+	if req.URL == nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
+		return errors.New("redirect to unsupported URL scheme")
+	}
+	if len(via) > 0 && via[len(via)-1].URL != nil && via[len(via)-1].URL.Scheme == "https" && req.URL.Scheme != "https" {
+		return errors.New("redirect from https to http is not allowed")
+	}
+	return s.checkHost(req.URL.Hostname())
 }
 
 // withOwnCookies returns s with a cookie jar of its own, for a login: what
@@ -1213,8 +1242,11 @@ var allowedMethods = map[string]bool{"GET": true, "HEAD": true, "POST": true, "P
 
 func (s *sourceState) do(ctx context.Context, r httpRequest) (*httpResponse, error) {
 	u, err := url.Parse(r.URL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, fmt.Errorf("invalid URL %q", r.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return nil, fmt.Errorf("invalid URL %q", redactURL(r.URL))
+	}
+	if err := s.checkHost(u.Hostname()); err != nil {
+		return nil, err
 	}
 	method := strings.ToUpper(r.Method)
 	if method == "" {
@@ -1222,6 +1254,14 @@ func (s *sourceState) do(ctx context.Context, r httpRequest) (*httpResponse, err
 	}
 	if !allowedMethods[method] {
 		return nil, fmt.Errorf("method %s not allowed", method)
+	}
+	for k, v := range r.Header {
+		if !validHeaderName(k) {
+			return nil, fmt.Errorf("invalid header name %q", k)
+		}
+		if strings.ContainsAny(v, "\r\n\x00") {
+			return nil, fmt.Errorf("header %s: invalid value", k)
+		}
 	}
 	if err := s.limit.wait(ctx); err != nil {
 		return nil, err
@@ -1231,10 +1271,17 @@ func (s *sourceState) do(ctx context.Context, r httpRequest) (*httpResponse, err
 		return nil, err
 	}
 	for k, v := range r.Header {
+		if isRestrictedHeader(k) {
+			continue
+		}
 		req.Header.Set(k, v)
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			ue.URL = redactURL(ue.URL)
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()

@@ -606,13 +606,15 @@ func TestCompileTimeout(t *testing.T) {
 }
 
 // TestDialGuard runs a real plugin call with the production transport
-// against a loopback server: the request must never arrive.
+// against a loopback server: even when the plugin declares those hosts in its
+// manifest, the dial guard must refuse non-public addresses and the request
+// must never arrive.
 func TestDialGuard(t *testing.T) {
 	var hit atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hit.Store(true) }))
 	defer srv.Close()
 	rt := newRuntime(t, plugin.Config{})
-	p := load(t, rt, nil)
+	p := load(t, rt, map[string]string{"hosts": "127.0.0.1,::ffff:127.0.0.1,localhost"})
 	for _, u := range []string{srv.URL, strings.Replace(srv.URL, "127.0.0.1", "[::ffff:127.0.0.1]", 1), "http://localhost:" + srv.URL[strings.LastIndex(srv.URL, ":")+1:]} {
 		_, err := p.Search(context.Background(), "fiction", nil, plugin.SearchQuery{Query: "fetch:" + u})
 		if err == nil || !strings.Contains(err.Error(), "non-public") {
