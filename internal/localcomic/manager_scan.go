@@ -3,12 +3,39 @@ package localcomic
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"maps"
 	"path/filepath"
 
 	"github.com/MERURUXD/shiki/internal/model"
 )
+
+func booksEqual(a, b map[string]indexedBook) bool {
+	return maps.EqualFunc(a, b, func(x, y indexedBook) bool { return x.ID == y.ID && x.Stamp == y.Stamp })
+}
+
+func (m *Manager) fastPathReady(ctx context.Context, url string, prior indexedBook) bool {
+	row, err := m.db.Manga(ctx, prior.ID)
+	if err != nil || row.URL != url || row.SourceID != m.SourceID() {
+		return false
+	}
+	chapters, err := m.db.Chapters(ctx, prior.ID)
+	if err != nil {
+		return false
+	}
+	active := 0
+	for _, c := range chapters {
+		if _, ok := prior.Chapters[c.URL]; !ok {
+			continue
+		}
+		if !c.MissingSince.IsZero() {
+			return false
+		}
+		active++
+	}
+	return active == len(prior.Chapters)
+}
 
 // Fingerprint the same two directory levels the scanner consumes, without
 // decoding unchanged images or opening archives. Keep a separate walk budget.
@@ -76,10 +103,31 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 			report(done, failed)
 		}
 	}
+	checkpoint := func(cause error) error {
+		m.mu.Lock()
+		if m.roots[id] != old {
+			keep := m.keepBooksLocked()
+			m.mu.Unlock()
+			if err := m.markMissingExcept(context.Background(), keep); err != nil {
+				return errors.Join(cause, err)
+			}
+			return cause
+		}
+		if booksEqual(old.Books, next.Books) {
+			m.mu.Unlock()
+			return cause
+		}
+		err := m.replace(id, &next)
+		m.mu.Unlock()
+		if err != nil {
+			return errors.Join(cause, err)
+		}
+		return cause
+	}
 	progress()
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
-			return done, failed, err
+			return done, failed, checkpoint(err)
 		}
 		if !entry.dir && !isArchive(entry.name) {
 			continue
@@ -92,8 +140,7 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 			continue
 		}
 		if prior, exists := old.Books[url]; exists && prior.Stamp == stamp {
-			row, e := m.db.Manga(ctx, prior.ID)
-			if e == nil && row.URL == url && row.SourceID == m.SourceID() {
+			if m.fastPathReady(ctx, url, prior) {
 				seen[url] = true
 				done++
 				progress()
@@ -107,7 +154,7 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 		before := s.failed
 		s.chapter(&b, entry, true)
 		if err := ctx.Err(); err != nil {
-			return done, failed, err
+			return done, failed, checkpoint(err)
 		}
 		if s.failed != before {
 			failed += s.failed - before
@@ -122,7 +169,7 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 		}
 		indexed, err := m.syncBook(ctx, id, old, url, stamp, b)
 		if err != nil {
-			return done, failed, err
+			return done, failed, checkpoint(err)
 		}
 		next.Books[url] = indexed
 		seen[url] = true
@@ -130,36 +177,56 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 		progress()
 	}
 	if err := ctx.Err(); err != nil {
-		return done, failed, err
+		return done, failed, checkpoint(err)
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.roots[id] != old {
+		keep := m.keepBooksLocked()
+		m.mu.Unlock()
+		if err := m.markMissingExcept(context.Background(), keep); err != nil {
+			return done, failed, errors.Join(errRoot, err)
+		}
 		return done, failed, errRoot
 	}
 	current, err := m.acquire(old)
 	if err != nil {
+		if !booksEqual(old.Books, next.Books) {
+			if saveErr := m.replace(id, &next); saveErr != nil {
+				m.mu.Unlock()
+				return done, failed, errors.Join(err, saveErr)
+			}
+		}
+		m.mu.Unlock()
 		return done, failed, err
 	}
 	defer current.Close()
 	// Only a complete scan of the still-authorized root confirms absence.
-	// Keep the previous index on write failure so a later scan can retry.
+	// Persist the updated index before marking missing in SQLite so a write
+	// failure never leaves active index entries marked missing in DB.
 	if failed == 0 {
-		missing := make(map[string]model.MangaID)
-		for url, book := range next.Books {
+		for url := range next.Books {
 			if !seen[url] {
-				missing[url] = book.ID
 				delete(next.Books, url)
 			}
 		}
-		if err := m.db.MarkLocalBooksMissing(ctx, missing); err != nil {
+	}
+	if !booksEqual(old.Books, next.Books) {
+		if err := m.replace(id, &next); err != nil {
+			m.mu.Unlock()
 			return done, failed, err
 		}
 	}
-	if maps.EqualFunc(old.Books, next.Books, func(a, b indexedBook) bool { return a.ID == b.ID && a.Stamp == b.Stamp }) {
-		return done, failed, nil
+	var keep map[string]model.MangaID
+	if failed == 0 {
+		keep = m.keepBooksLocked()
 	}
-	return done, failed, m.replace(id, &next)
+	m.mu.Unlock()
+	if failed == 0 {
+		if err := m.markMissingExcept(ctx, keep); err != nil {
+			return done, failed, err
+		}
+	}
+	return done, failed, nil
 }
 
 func (m *Manager) syncBook(ctx context.Context, id string, g *grant, url, stamp string, b Book) (indexedBook, error) {

@@ -577,6 +577,30 @@ func chapterManga(ctx context.Context, q querier, chapters []model.ChapterID) (m
 	return out, rows.Err()
 }
 
+// ActiveLocalBooks returns local comic manga that still have at least one
+// chapter without a missing timestamp.
+func (db *DB) ActiveLocalBooks(ctx context.Context) (map[string]model.MangaID, error) {
+	rows, err := db.r.QueryContext(ctx, `SELECT m.url, m.id FROM manga m
+ JOIN source s ON s.id = m.source_id
+ WHERE s.key = ? AND s.kind = ? AND s.plugin_id IS NULL
+ AND EXISTS (SELECT 1 FROM chapter c WHERE c.manga_id = m.id AND c.missing_since IS NULL)`,
+		model.LocalSourceKey, model.SourceForeign)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]model.MangaID)
+	for rows.Next() {
+		var url string
+		var id model.MangaID
+		if err := rows.Scan(&url, &id); err != nil {
+			return nil, err
+		}
+		out[url] = id
+	}
+	return out, rows.Err()
+}
+
 // MarkLocalBooksMissing records confirmed absences from a complete local scan.
 // Check both opaque URL and database identity at write time. Online sources
 // still reject an empty response and existing missing dates remain unchanged.

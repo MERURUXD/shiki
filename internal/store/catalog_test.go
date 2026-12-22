@@ -111,3 +111,52 @@ func TestConcurrentWritesAndReads(t *testing.T) {
 		}
 	}
 }
+
+func TestActiveLocalBooks(t *testing.T) {
+	ctx := t.Context()
+	db := openTest(t)
+
+	localSrc, err := db.UpsertSource(ctx, model.Source{Key: model.LocalSourceKey, Kind: model.SourceForeign, Name: "Local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherSrc, err := db.UpsertSource(ctx, model.Source{Key: "other-foreign", Kind: model.SourceForeign, Name: "Other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localManga, err := db.AddBrowsedManga(ctx, localSrc, []model.MangaInfo{
+		{URL: "local:a", Title: "Book A"},
+		{URL: "local:b", Title: "Book B"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherManga, err := db.AddBrowsedManga(ctx, otherSrc, []model.MangaInfo{{URL: "other:1", Title: "Other"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, m := range append(slices.Clone(localManga), otherManga...) {
+		if _, err := db.SyncChaptersByURL(ctx, m.ID, []model.ChapterInfo{{URL: "ch", Name: "1", Number: float64(i + 1)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	active, err := db.ActiveLocalBooks(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(active) != 2 || active["local:a"] != localManga[0].ID || active["local:b"] != localManga[1].ID {
+		t.Fatalf("ActiveLocalBooks = %+v, want local:a and local:b only", active)
+	}
+
+	if err := db.MarkLocalBooksMissing(ctx, map[string]model.MangaID{"local:a": localManga[0].ID}); err != nil {
+		t.Fatal(err)
+	}
+	active, err = db.ActiveLocalBooks(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(active) != 1 || active["local:b"] != localManga[1].ID {
+		t.Fatalf("ActiveLocalBooks after marking local:a missing = %+v, want local:b only", active)
+	}
+}
