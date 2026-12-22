@@ -169,11 +169,20 @@ func (s *server) refreshManga(w http.ResponseWriter, r *http.Request) error {
 	return s.writeMangaDetail(w, r, model.MangaID(id))
 }
 
-func (s *server) pages(w http.ResponseWriter, r *http.Request) error {
-	m, err := s.manager()
-	if err != nil {
+func localMediaError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, model.ErrNotFound) {
 		return err
 	}
+	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		return err
+	}
+	return model.ErrUnavailable
+}
+
+func (s *server) pages(w http.ResponseWriter, r *http.Request) error {
 	id, err := pathID(r, "id")
 	if err != nil {
 		return err
@@ -186,13 +195,17 @@ func (s *server) pages(w http.ResponseWriter, r *http.Request) error {
 	if local {
 		n, err = s.LocalComics.PageCount(r.Context(), model.ChapterID(id))
 		if err != nil {
-			return model.ErrUnavailable
+			return localMediaError(r.Context(), err)
 		}
 	} else {
+		m, err := s.manager()
+		if err != nil {
+			return err
+		}
 		n, err = m.PageCount(r.Context(), model.ChapterID(id))
-	}
-	if err != nil {
-		return err
+		if err != nil {
+			return err
+		}
 	}
 	out := make([]api.Page, n)
 	for i := range out {
@@ -202,10 +215,6 @@ func (s *server) pages(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *server) pageImage(w http.ResponseWriter, r *http.Request) error {
-	m, err := s.manager()
-	if err != nil {
-		return err
-	}
 	id, err := pathID(r, "id")
 	if err != nil {
 		return err
@@ -221,10 +230,14 @@ func (s *server) pageImage(w http.ResponseWriter, r *http.Request) error {
 	if local {
 		im, err := s.LocalComics.PageImage(r.Context(), model.ChapterID(id), index)
 		if err != nil {
-			return model.ErrUnavailable
+			return localMediaError(r.Context(), err)
 		}
 		serveLocalImage(w, r, im)
 		return nil
+	}
+	m, err := s.manager()
+	if err != nil {
+		return err
 	}
 	im, err := m.PageImage(r.Context(), model.ChapterID(id), index)
 	if err != nil {
@@ -235,10 +248,6 @@ func (s *server) pageImage(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *server) cover(w http.ResponseWriter, r *http.Request) error {
-	m, err := s.manager()
-	if err != nil {
-		return err
-	}
 	id, err := pathID(r, "id")
 	if err != nil {
 		return err
@@ -250,10 +259,14 @@ func (s *server) cover(w http.ResponseWriter, r *http.Request) error {
 	if local {
 		im, err := s.LocalComics.Cover(r.Context(), model.MangaID(id))
 		if err != nil {
-			return model.ErrUnavailable
+			return localMediaError(r.Context(), err)
 		}
 		serveLocalImage(w, r, im)
 		return nil
+	}
+	m, err := s.manager()
+	if err != nil {
+		return err
 	}
 	im, err := m.Cover(r.Context(), model.MangaID(id))
 	if err != nil {

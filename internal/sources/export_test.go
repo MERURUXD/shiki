@@ -22,16 +22,20 @@ func SetDownloadCreate(m *Manager, f func(dir, pattern string) (*os.File, error)
 	m.dl.createTemp = f
 }
 
-// SetBeforeStartDownload sets a hook that runs in dispatch immediately before
-// DB.StartDownload (after cancel handle pre-registration). Set it before queueing.
-func SetBeforeStartDownload(m *Manager, f func(model.ChapterID)) {
-	m.dl.beforeStartDownload = f
+// SetBeforeDownloadStart sets a function that runs in dispatch immediately
+// before StartDownload (after cancel handle pre-registration).
+func SetBeforeDownloadStart(m *Manager, f func(model.ChapterID)) {
+	m.dl.mu.Lock()
+	m.dl.beforeStart = f
+	m.dl.mu.Unlock()
 }
 
-// SetAfterStartDownload sets a hook that runs in dispatch immediately after
-// DB.StartDownload returns ok == true. Set it before queueing.
-func SetAfterStartDownload(m *Manager, f func(model.ChapterID)) {
-	m.dl.afterStartDownload = f
+// SetAfterDownloadStart sets a function that runs in dispatch right after
+// StartDownload succeeds and before dispatch checks whether ctx was cancelled.
+func SetAfterDownloadStart(m *Manager, f func(model.ChapterID)) {
+	m.dl.mu.Lock()
+	m.dl.afterStart = f
+	m.dl.mu.Unlock()
 }
 
 // IsRunningDownload reports whether id currently has an active cancel handle

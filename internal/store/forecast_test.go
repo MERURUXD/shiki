@@ -126,6 +126,7 @@ func TestForecastAbstains(t *testing.T) {
 	}{
 		{"completed", model.StatusCompleted, []int{0, 7, 14, 21}},
 		{"hiatus", model.StatusOnHiatus, []int{0, 7, 14, 21}},
+		{"cancelled", model.StatusCancelled, []int{0, 7, 14, 21}},
 		{"insufficient_samples", 0, []int{0, 7, 14}},
 		{"insufficient_samples", 0, []int{0, 0, 0, 0, 7, 7}},
 		{"irregular", 0, []int{0, 1, 8, 23}},
@@ -137,12 +138,13 @@ func TestForecastAbstains(t *testing.T) {
 			if err := f.db.UpdateMangaDetails(t.Context(), f.manga, model.MangaInfo{Title: "Fiction", Status: tc.status}); err != nil {
 				t.Fatal(err)
 			}
-			q := oneForecast(t, f, 0, 0, forecastEpoch.AddDate(0, 0, 36)).Predictions[0]
+			got := oneForecast(t, f, 0, 0, forecastEpoch.AddDate(0, 0, 36))
+			q := got.Predictions[0]
 			if q.Reason != tc.reason || !q.Start.IsZero() || !q.End.IsZero() || !q.OverdueSince.IsZero() {
 				t.Fatal(q)
 			}
-			if tc.reason == "irregular" && len(oneForecast(t, f, 0, 0, forecastEpoch.AddDate(0, 0, 36)).History) != len(chs) {
-				t.Fatal("irregular forecast lost release history")
+			if (tc.status != 0 || tc.reason == "irregular") && len(got.History) != len(chs) {
+				t.Fatalf("%s forecast lost release history: got %d, want %d", tc.reason, len(got.History), len(chs))
 			}
 		})
 	}
@@ -257,5 +259,60 @@ func TestForecastResumesAfterDelay(t *testing.T) {
 	after := oneForecast(t, f, 0, 0, at).Predictions[0]
 	if !after.OverdueSince.IsZero() || after.Reason != "" || after.Start.Add(after.End.Sub(after.Start)/2) != at.AddDate(0, 0, 7) {
 		t.Fatal(after)
+	}
+}
+
+func TestForecastTerminalWorkMember(t *testing.T) {
+	ctx := t.Context()
+	f := newFixture(t)
+	at := forecastEpoch.AddDate(0, 0, 32)
+
+	// Single-source ongoing card reuses card-level unify and predicts the weekly cadence.
+	forecastSync(t, f, f.manga, forecastChapters(0, 7, 14, 21, 28))
+	single := oneForecast(t, f, 0, f.manga, at)
+	nextPrimary := forecastEpoch.AddDate(0, 0, 35)
+	if len(single.History) != 5 || len(single.Predictions) != 1 {
+		t.Fatalf("single = %+v", single)
+	}
+	if p := single.Predictions[0]; p.Reason != "" || p.Samples != 4 || !p.Start.Before(nextPrimary) || !p.End.After(nextPrimary) || !p.OverdueSince.IsZero() {
+		t.Fatalf("single prediction = %+v", p)
+	}
+
+	// Multi-source work with a completed primary and an ongoing secondary:
+	// primary keeps Reason="completed" and still populates History & behind detection.
+	src2, err := f.db.UpsertSource(ctx, model.Source{Key: "second-term", Kind: model.SourcePlugin, Name: "Second", Lang: "zh"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := addWorkManga(t, f.db, src2, "/second-term")
+	if err := f.db.UpdateMangaDetails(ctx, f.manga, model.MangaInfo{Title: "Primary Completed", Status: model.StatusCompleted}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.UpdateMangaDetails(ctx, b, model.MangaInfo{Title: "Secondary Ongoing", Status: model.StatusOngoing}); err != nil {
+		t.Fatal(err)
+	}
+	forecastSync(t, f, b, forecastChapters(2, 9, 16, 23))
+	w := createTestWork(t, f.db, f.alice, f.manga, f.manga, b)
+
+	lagging := oneForecast(t, f, w.ID, 0, at)
+	if len(lagging.History) != 5 || len(lagging.Predictions) != 2 {
+		t.Fatalf("lagging = %+v", lagging)
+	}
+	if p := lagging.Predictions[0]; p.Manga != f.manga || p.Reason != "completed" || !p.Start.IsZero() || !p.End.IsZero() {
+		t.Fatalf("completed primary = %+v", p)
+	}
+	if q := lagging.Predictions[1]; q.Manga != b || q.Reason != "behind" || !q.Start.IsZero() || !q.End.IsZero() {
+		t.Fatalf("lagging secondary = %+v", q)
+	}
+
+	// Once the ongoing secondary catches up, it predicts normally while primary stays completed.
+	forecastSync(t, f, b, forecastChapters(2, 9, 16, 23, 30))
+	caught := oneForecast(t, f, w.ID, 0, at)
+	nextSecondary := forecastEpoch.AddDate(0, 0, 37)
+	if len(caught.History) != 5 || caught.Predictions[0].Reason != "completed" {
+		t.Fatalf("caught = %+v", caught)
+	}
+	if q := caught.Predictions[1]; q.Reason != "" || q.Samples != 4 || !q.Start.Before(nextSecondary) || !q.End.After(nextSecondary) || !q.OverdueSince.IsZero() {
+		t.Fatalf("caught secondary = %+v", q)
 	}
 }

@@ -479,7 +479,20 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 	}
 	var srcs []store.PluginSource
 	for _, s := range man.Sources {
-		src := store.PluginSource{Key: s.Key, Name: s.Name, Lang: s.Lang, NSFW: s.NSFW, ContentRating: s.ContentRating, MihonIDs: s.MihonIDs}
+		prefFields := plugin.ValueFields(s.Preferences)
+		prefKeys := make([]string, 0, len(prefFields))
+		for _, f := range prefFields {
+			prefKeys = append(prefKeys, f.Key)
+		}
+		src := store.PluginSource{
+			Key:            s.Key,
+			Name:           s.Name,
+			Lang:           s.Lang,
+			NSFW:           s.NSFW,
+			ContentRating:  s.ContentRating,
+			MihonIDs:       s.MihonIDs,
+			PreferenceKeys: prefKeys,
+		}
 		for _, a := range s.MihonImportAliases {
 			src.MihonImportAliases = append(src.MihonImportAliases, store.MihonImportAlias{ID: a.ID, ChapterURLRule: a.ChapterURLRule})
 		}

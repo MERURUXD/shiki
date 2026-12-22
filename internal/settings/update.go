@@ -152,7 +152,25 @@ func (s *Service) eligibleChecks(ctx context.Context, uid model.UserID, forecast
 	if err != nil {
 		return nil, nil, err
 	}
-	items, err := s.db.LibraryItems(ctx, uid)
+	var items []store.LibraryItem
+	if forecasts != nil {
+		var targetIDs []model.MangaID
+		seen := make(map[model.MangaID]bool)
+		for _, f := range forecasts {
+			for _, p := range f.Predictions {
+				if !seen[p.Manga] {
+					seen[p.Manga] = true
+					targetIDs = append(targetIDs, p.Manga)
+				}
+			}
+		}
+		if len(targetIDs) == 0 {
+			return nil, nil, nil
+		}
+		items, err = s.db.LibraryItemsByIDs(ctx, uid, targetIDs)
+	} else {
+		items, err = s.db.LibraryItems(ctx, uid)
+	}
 	if err != nil {
 		return nil, nil, err
 	}

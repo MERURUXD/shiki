@@ -103,7 +103,7 @@ func (q shelfQuery) load(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]s
 		return nil, err
 	}
 
-	links, err := tx.QueryContext(ctx, q.members+`SELECT manga_id, category_id FROM category_manga WHERE user_id = ?1 AND manga_id IN (SELECT mid FROM members) ORDER BY category_id`, q.args...)
+	links, err := tx.QueryContext(ctx, q.members+allCategoryLinksSQL(` AND manga_id IN (SELECT mid FROM members)`)+` ORDER BY category_id`, q.args...)
 	if err != nil {
 		return nil, err
 	}
