@@ -1,9 +1,17 @@
 package localcomic
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/gif"
+	"image/jpeg"
+	"image/png"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -32,6 +40,7 @@ func mustOpen(t *testing.T, db *store.DB, dir string, embedded bool, allowed ...
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { m.Close() })
 	return m
 }
 
@@ -903,4 +912,549 @@ func TestManagerRescanFastPathHealsMissingChapters(t *testing.T) {
 	if _, err := m.PageImage(ctx, c.ID, 0); err != nil {
 		t.Fatalf("want healed chapter readable, got %v", err)
 	}
+}
+
+func syntheticPNG(tb testing.TB, w, h int) []byte {
+	tb.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			img.SetRGBA(x, y, color.RGBA{R: uint8((x * 7) & 0xff), G: uint8((y * 13) & 0xff), B: uint8((x + y) & 0xff), A: 255})
+		}
+	}
+	var b bytes.Buffer
+	if err := png.Encode(&b, img); err != nil {
+		tb.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+func syntheticJPEG(tb testing.TB, w, h int) []byte {
+	tb.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			img.SetRGBA(x, y, color.RGBA{R: uint8((x * 5) & 0xff), G: uint8((y * 11) & 0xff), B: uint8(((x ^ y) * 3) & 0xff), A: 255})
+		}
+	}
+	var b bytes.Buffer
+	if err := jpeg.Encode(&b, img, &jpeg.Options{Quality: 75}); err != nil {
+		tb.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+func syntheticGIF(tb testing.TB, w, h int) []byte {
+	tb.Helper()
+	palette := color.Palette{color.Black, color.White, color.RGBA{R: 200, G: 80, B: 40, A: 255}}
+	img := image.NewPaletted(image.Rect(0, 0, w, h), palette)
+	for y := range h {
+		for x := range w {
+			img.SetColorIndex(x, y, uint8((x+y)%len(palette)))
+		}
+	}
+	var b bytes.Buffer
+	if err := gif.Encode(&b, img, nil); err != nil {
+		tb.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+func syntheticCBZ(tb testing.TB, pages int, ext string, imgData []byte) []byte {
+	tb.Helper()
+	var b bytes.Buffer
+	w := zip.NewWriter(&b)
+	for i := range pages {
+		hdr := &zip.FileHeader{
+			Name:   fmt.Sprintf("%04d.%s", i+1, ext),
+			Method: zip.Store,
+		}
+		f, err := w.CreateHeader(hdr)
+		if err != nil {
+			tb.Fatal(err)
+		}
+		if _, err := f.Write(imgData); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		tb.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+func TestManagerCBZPageReadAvoidsRedundantIndexAndFullDecode(t *testing.T) {
+	ctx := t.Context()
+	db, dir := managerDB(t)
+	rootDir := t.TempDir()
+	jpg := syntheticJPEG(t, 400, 600)
+	cbz := syntheticCBZ(t, 50, "jpg", jpg)
+	putFixture(t, rootDir, "FictionalSeries/Vol01.cbz", cbz)
+
+	m := mustOpen(t, db, dir, true)
+	root, err := m.Add(rootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
+		t.Fatalf("rescan: n=%d f=%d err=%v", n, f, e)
+	}
+	books, _, err := m.Browse(ctx, "", 1)
+	if err != nil || len(books) != 1 {
+		t.Fatalf("browse: %+v %v", books, err)
+	}
+	chs, err := db.Chapters(ctx, books[0].ID)
+	if err != nil || len(chs) != 1 {
+		t.Fatalf("chapters: %+v %v", chs, err)
+	}
+	cid := chs[0].ID
+
+	// Warm first read of page 0.
+	im, err := m.PageImage(ctx, cid, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstBytes, err := io.ReadAll(im.Body)
+	im.Close()
+	if err != nil || !bytes.Equal(firstBytes, jpg) {
+		t.Fatalf("first read mismatch: err=%v len=%d want=%d", err, len(firstBytes), len(jpg))
+	}
+	if got := m.cache.archiveOpens.Load(); got != 1 {
+		t.Fatalf("want 1 archive open after first read, got %d", got)
+	}
+	if got := m.cache.fullDecodes.Load(); got != 1 {
+		t.Fatalf("want 1 full decode after first read, got %d", got)
+	}
+
+	// Second read of the same unchanged CBZ page must reuse the cached archive
+	// index and skip full pixel decoding, keeping heap allocations far below the
+	// ~360KB decoded YCbCr frame + 50-entry ZIP central directory overhead.
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	const reps = 5
+	for range reps {
+		im, err := m.PageImage(ctx, cid, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		im.Close()
+	}
+	runtime.ReadMemStats(&after)
+	bytesPerRead := (after.TotalAlloc - before.TotalAlloc) / reps
+	// Decoded 400x600 YCbCr alone is ~360KB; cached read should be well under 150KB.
+	if bytesPerRead > 150<<10 {
+		t.Fatalf("repeated CBZ page read allocated %d B/read (want <= %d B/read); archive index or full pixel decode is not cached", bytesPerRead, 150<<10)
+	}
+	if got := m.cache.archiveOpens.Load(); got != 1 {
+		t.Fatalf("want archive open count unchanged at 1 on cache hits, got %d", got)
+	}
+	if got := m.cache.fullDecodes.Load(); got != 1 {
+		t.Fatalf("want full decode count unchanged at 1 on cache hits, got %d", got)
+	}
+}
+
+func syntheticWebP() []byte {
+	// Minimal valid 1x1 lossless VP8L WebP (34 bytes: RIFF header + 26-byte payload).
+	return []byte{
+		'R', 'I', 'F', 'F', 0x1a, 0x00, 0x00, 0x00,
+		'W', 'E', 'B', 'P', 'V', 'P', '8', 'L',
+		0x0e, 0x00, 0x00, 0x00,
+		0x2f, 0x00, 0x00, 0x00, 0x00, 0x07, 0x10, 0x11,
+		0x11, 0x88, 0x88, 0xfe, 0x07, 0x00,
+	}
+}
+
+func TestManagerReadCacheEquivalenceAndSecurity(t *testing.T) {
+	ctx := t.Context()
+	db, dir := managerDB(t)
+	rootDir := t.TempDir()
+
+	pngBytes := syntheticPNG(t, 12, 16)
+	jpgBytes := syntheticJPEG(t, 24, 32)
+	gifBytes := syntheticGIF(t, 12, 16)
+	webpBytes := syntheticWebP()
+
+	cbz := packFixture(t, map[string][]byte{
+		"01.png":  pngBytes,
+		"02.jpg":  jpgBytes,
+		"03.gif":  gifBytes,
+		"04.webp": webpBytes,
+	})
+	putFixture(t, rootDir, "MultiFormat/Ch01.cbz", cbz)
+	putFixture(t, rootDir, "LooseSeries/Ch01/01.png", pngBytes)
+	putFixture(t, rootDir, "LooseSeries/Ch01/02.jpg", jpgBytes)
+
+	m := mustOpen(t, db, dir, true)
+	root, err := m.Add(rootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 2 || f != 0 {
+		t.Fatalf("rescan: n=%d f=%d err=%v", n, f, e)
+	}
+	books, _, err := m.Browse(ctx, "", 1)
+	if err != nil || len(books) != 2 {
+		t.Fatalf("browse: %+v %v", books, err)
+	}
+
+	var cbzBook, looseBook model.Manga
+	for _, b := range books {
+		switch b.Title {
+		case "MultiFormat":
+			cbzBook = b
+		case "LooseSeries":
+			looseBook = b
+		}
+	}
+	cbzChs, err := db.Chapters(ctx, cbzBook.ID)
+	if err != nil || len(cbzChs) != 1 {
+		t.Fatalf("cbz chapters: %+v %v", cbzChs, err)
+	}
+	looseChs, err := db.Chapters(ctx, looseBook.ID)
+	if err != nil || len(looseChs) != 1 {
+		t.Fatalf("loose chapters: %+v %v", looseChs, err)
+	}
+
+	wantCBZ := []struct {
+		data []byte
+		mime string
+	}{
+		{pngBytes, "image/png"},
+		{jpgBytes, "image/jpeg"},
+		{gifBytes, "image/gif"},
+		{webpBytes, "image/webp"},
+	}
+
+	readAll := func(cid model.ChapterID, idx int) ([]byte, string, string) {
+		t.Helper()
+		im, err := m.PageImage(ctx, cid, idx)
+		if err != nil {
+			t.Fatalf("PageImage(%d, %d): %v", cid, idx, err)
+		}
+		data, err := io.ReadAll(im.Body)
+		im.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data, im.ContentType, im.ETag
+	}
+
+	// Verify byte, ContentType, and ETag equivalence across cold and warm reads for all 4 formats.
+	for i, w := range wantCBZ {
+		b1, ct1, et1 := readAll(cbzChs[0].ID, i)
+		b2, ct2, et2 := readAll(cbzChs[0].ID, i)
+		if !bytes.Equal(b1, w.data) || !bytes.Equal(b2, w.data) {
+			t.Fatalf("page %d bytes mismatch", i)
+		}
+		if ct1 != w.mime || ct2 != w.mime {
+			t.Fatalf("page %d content-type cold=%q warm=%q want=%q", i, ct1, ct2, w.mime)
+		}
+		if et1 == "" || et1 != et2 {
+			t.Fatalf("page %d etag cold=%q warm=%q", i, et1, et2)
+		}
+	}
+	if got := m.cache.archiveOpens.Load(); got != 1 {
+		t.Fatalf("want 1 archive open across all 4 CBZ pages, got %d", got)
+	}
+	if got := m.cache.fullDecodes.Load(); got != 4 {
+		t.Fatalf("want 4 full decodes across 4 unique CBZ pages, got %d", got)
+	}
+
+	// Cover read for CBZ book reuses the already-cached archive and verified page 0.
+	cov, err := m.Cover(ctx, cbzBook.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	covBytes, err := io.ReadAll(cov.Body)
+	cov.Close()
+	if err != nil || !bytes.Equal(covBytes, pngBytes) {
+		t.Fatalf("cover mismatch: err=%v len=%d", err, len(covBytes))
+	}
+	if got := m.cache.archiveOpens.Load(); got != 1 || m.cache.fullDecodes.Load() != 4 {
+		t.Fatalf("cover read missed cache: opens=%d decodes=%d", m.cache.archiveOpens.Load(), m.cache.fullDecodes.Load())
+	}
+
+	// Loose image cold + warm read equivalence.
+	lb1, lct1, let1 := readAll(looseChs[0].ID, 0)
+	lb2, lct2, let2 := readAll(looseChs[0].ID, 0)
+	if !bytes.Equal(lb1, pngBytes) || !bytes.Equal(lb2, pngBytes) || lct1 != "image/png" || lct2 != "image/png" || let1 != let2 {
+		t.Fatalf("loose image mismatch: ct=%q/%q etag=%q/%q", lct1, lct2, let1, let2)
+	}
+	if got := m.cache.fullDecodes.Load(); got != 5 {
+		t.Fatalf("want 5 full decodes after loose page warm hit, got %d", got)
+	}
+
+	// Security: replacing CBZ after scan with truncated image must fail with errInvalid and not cache.
+	truncated := pngBytes[:len(pngBytes)-12]
+	putFixture(t, rootDir, "MultiFormat/Ch01.cbz", packFixture(t, map[string][]byte{
+		"01.png": truncated,
+		"02.jpg": []byte("not-a-jpeg"),
+	}))
+	for _, idx := range []int{0, 1} {
+		if _, err := m.PageImage(ctx, cbzChs[0].ID, idx); !errors.Is(err, errInvalid) {
+			t.Fatalf("replaced invalid CBZ page %d = %v, want errInvalid", idx, err)
+		}
+		// Repeat to ensure failed decode was never added to verified set.
+		if _, err := m.PageImage(ctx, cbzChs[0].ID, idx); !errors.Is(err, errInvalid) {
+			t.Fatalf("repeated invalid CBZ page %d = %v, want errInvalid", idx, err)
+		}
+	}
+
+	// Security: replacing CBZ with path-traversal entry must be rejected during re-indexing.
+	putFixture(t, rootDir, "MultiFormat/Ch01.cbz", packFixture(t, map[string][]byte{
+		"01.png":    pngBytes,
+		"../escape": pngBytes,
+	}))
+	if _, err := m.PageImage(ctx, cbzChs[0].ID, 0); !errors.Is(err, errInvalid) {
+		t.Fatalf("unsafe replacement archive = %v, want errInvalid", err)
+	}
+
+	// Replacing loose image with truncated/corrupt bytes must be rejected with errInvalid.
+	putFixture(t, rootDir, "LooseSeries/Ch01/01.png", truncated)
+	if _, err := m.PageImage(ctx, looseChs[0].ID, 0); !errors.Is(err, errInvalid) {
+		t.Fatalf("corrupted loose image = %v, want errInvalid", err)
+	}
+	// Replacing loose image with a new valid PNG must serve the new content.
+	newPNG := syntheticPNG(t, 20, 20)
+	putFixture(t, rootDir, "LooseSeries/Ch01/01.png", newPNG)
+	gotNew, gotCT, _ := readAll(looseChs[0].ID, 0)
+	if !bytes.Equal(gotNew, newPNG) || gotCT != "image/png" {
+		t.Fatalf("replaced valid loose image not served: len=%d want=%d ct=%q", len(gotNew), len(newPNG), gotCT)
+	}
+}
+
+func TestManagerArchiveCacheEvictionAndClose(t *testing.T) {
+	ctx := t.Context()
+	db, dir := managerDB(t)
+	rootDir := t.TempDir()
+	pngBytes := syntheticPNG(t, 8, 8)
+	const totalArchives = archiveCacheLimit + 4
+	for i := range totalArchives {
+		putFixture(t, rootDir, fmt.Sprintf("Series/Ch%02d.cbz", i+1), packFixture(t, map[string][]byte{"1.png": pngBytes}))
+	}
+	m := mustOpen(t, db, dir, true)
+	root, err := m.Add(rootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
+		t.Fatalf("rescan: n=%d f=%d err=%v", n, f, e)
+	}
+	books, _, err := m.Browse(ctx, "", 1)
+	if err != nil || len(books) != 1 {
+		t.Fatalf("browse: %+v %v", books, err)
+	}
+	chs, err := db.Chapters(ctx, books[0].ID)
+	if err != nil || len(chs) != totalArchives {
+		t.Fatalf("chapters: len=%d want=%d err=%v", len(chs), totalArchives, err)
+	}
+	for _, ch := range chs {
+		im, err := m.PageImage(ctx, ch.ID, 0)
+		if err != nil {
+			t.Fatalf("PageImage(%d): %v", ch.ID, err)
+		}
+		im.Close()
+	}
+	m.cache.mu.Lock()
+	cached := len(m.cache.archives)
+	m.cache.mu.Unlock()
+	if cached > archiveCacheLimit {
+		t.Fatalf("archive cache exceeded limit: got %d > %d", cached, archiveCacheLimit)
+	}
+	// Close must be idempotent and release all cached entries.
+	m.Close()
+	m.Close()
+	m.cache.mu.Lock()
+	afterClose := len(m.cache.archives)
+	afterVerified := len(m.cache.verified)
+	m.cache.mu.Unlock()
+	if afterClose != 0 || afterVerified != 0 {
+		t.Fatalf("cache not empty after Close: archives=%d verified=%d", afterClose, afterVerified)
+	}
+	// Reading after Close still succeeds without repopulating the closed cache.
+	im, err := m.PageImage(ctx, chs[0].ID, 0)
+	if err != nil {
+		t.Fatalf("PageImage after Close: %v", err)
+	}
+	im.Close()
+	m.cache.mu.Lock()
+	repop := len(m.cache.archives)
+	m.cache.mu.Unlock()
+	if repop != 0 {
+		t.Fatalf("closed cache was repopulated: len=%d", repop)
+	}
+}
+
+func TestManagerConcurrentReadRescanRemoveClose(t *testing.T) {
+	ctx := t.Context()
+	db, dir := managerDB(t)
+	rootDir := t.TempDir()
+	jpg := syntheticJPEG(t, 64, 64)
+	cbz := syntheticCBZ(t, 8, "jpg", jpg)
+	putFixture(t, rootDir, "RaceSeries/Vol01.cbz", cbz)
+
+	m := mustOpen(t, db, dir, true)
+	root, err := m.Add(rootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
+		t.Fatalf("rescan: n=%d f=%d err=%v", n, f, e)
+	}
+	books, _, err := m.Browse(ctx, "", 1)
+	if err != nil || len(books) != 1 {
+		t.Fatalf("browse: %+v %v", books, err)
+	}
+	mid := books[0].ID
+	chs, err := db.Chapters(ctx, mid)
+	if err != nil || len(chs) != 1 {
+		t.Fatalf("chapters: %+v %v", chs, err)
+	}
+	cid := chs[0].ID
+
+	var wg sync.WaitGroup
+	// Concurrent page and cover readers.
+	for worker := range 6 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 25 {
+				im, err := m.PageImage(ctx, cid, (id+i)%8)
+				if err == nil {
+					_, _ = io.ReadAll(im.Body)
+					im.Close()
+				}
+				cov, err := m.Cover(ctx, mid)
+				if err == nil {
+					_, _ = io.ReadAll(cov.Body)
+					cov.Close()
+				}
+			}
+		}(worker)
+	}
+	// Concurrent rescan, remove, and close.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _, _ = m.Rescan(ctx, root.ID, nil)
+		_ = m.Remove(root.ID)
+		m.Close()
+	}()
+	wg.Wait()
+}
+
+func BenchmarkLocalComicPageRead(b *testing.B) {
+	setup := func(b *testing.B, pages int, ext string, imgData []byte) (*Manager, model.ChapterID) {
+		b.Helper()
+		ctx := b.Context()
+		dir := b.TempDir()
+		db, err := store.Open(ctx, filepath.Join(dir, "bench.db"))
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Cleanup(func() { db.Close() })
+		rootDir := b.TempDir()
+		cbz := syntheticCBZ(b, pages, ext, imgData)
+		p := filepath.Join(rootDir, "BenchSeries", "Vol01.cbz")
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(p, cbz, 0o600); err != nil {
+			b.Fatal(err)
+		}
+		m, err := Open(db, dir, true, nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Cleanup(func() { m.Close() })
+		root, err := m.Add(rootDir)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
+			b.Fatalf("rescan: n=%d f=%d err=%v", n, f, e)
+		}
+		books, _, err := m.Browse(ctx, "", 1)
+		if err != nil || len(books) != 1 {
+			b.Fatalf("browse: %+v %v", books, err)
+		}
+		chs, err := db.Chapters(ctx, books[0].ID)
+		if err != nil || len(chs) != 1 {
+			b.Fatalf("chapters: %+v %v", chs, err)
+		}
+		return m, chs[0].ID
+	}
+
+	b.Run("1p_16x16_png", func(b *testing.B) {
+		m, cid := setup(b, 1, "png", syntheticPNG(b, 16, 16))
+		ctx := b.Context()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			im, err := m.PageImage(ctx, cid, 0)
+			if err != nil {
+				b.Fatal(err)
+			}
+			im.Close()
+		}
+	})
+
+	b.Run("10p_400x600_jpeg", func(b *testing.B) {
+		m, cid := setup(b, 10, "jpg", syntheticJPEG(b, 400, 600))
+		ctx := b.Context()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			im, err := m.PageImage(ctx, cid, 5)
+			if err != nil {
+				b.Fatal(err)
+			}
+			im.Close()
+		}
+	})
+
+	b.Run("50p_1200x1800_jpeg_single", func(b *testing.B) {
+		m, cid := setup(b, 50, "jpg", syntheticJPEG(b, 1200, 1800))
+		ctx := b.Context()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			im, err := m.PageImage(ctx, cid, 25)
+			if err != nil {
+				b.Fatal(err)
+			}
+			im.Close()
+		}
+	})
+
+	b.Run("50p_1200x1800_jpeg_seq10", func(b *testing.B) {
+		m, cid := setup(b, 50, "jpg", syntheticJPEG(b, 1200, 1800))
+		ctx := b.Context()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			for i := range 10 {
+				im, err := m.PageImage(ctx, cid, i)
+				if err != nil {
+					b.Fatal(err)
+				}
+				im.Close()
+			}
+		}
+	})
+
+	b.Run("500p_1600x2400_jpeg", func(b *testing.B) {
+		m, cid := setup(b, 500, "jpg", syntheticJPEG(b, 1600, 2400))
+		ctx := b.Context()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			im, err := m.PageImage(ctx, cid, 250)
+			if err != nil {
+				b.Fatal(err)
+			}
+			im.Close()
+		}
+	})
 }

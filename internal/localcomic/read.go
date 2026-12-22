@@ -50,6 +50,21 @@ func isArchive(name string) bool {
 	return strings.EqualFold(ext, ".cbz") || strings.EqualFold(ext, ".zip")
 }
 
+func statLocal(root *os.Root, name string) (os.FileInfo, error) {
+	if !validName(name) {
+		return nil, errInvalid
+	}
+	local, err := filepath.Localize(name)
+	if err != nil {
+		return nil, errInvalid
+	}
+	info, err := root.Lstat(local)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, errInvalid
+	}
+	return info, nil
+}
+
 func openLocal(root *os.Root, name string, dir bool) (*os.File, error) {
 	if name != "." && !validName(name) {
 		return nil, errInvalid
@@ -87,6 +102,10 @@ func (r cancelReader) Read(b []byte) (int, error) {
 }
 
 func content(ctx context.Context, r io.Reader, size int64, metadata bool) ([]byte, string, error) {
+	return contentWithDecode(ctx, r, size, metadata, true)
+}
+
+func contentWithDecode(ctx context.Context, r io.Reader, size int64, metadata, fullDecode bool) ([]byte, string, error) {
 	limit := int64(maxImage)
 	if metadata {
 		limit = maxXML
@@ -120,8 +139,10 @@ func content(ctx context.Context, r io.Reader, size int64, metadata bool) ([]byt
 	default:
 		return nil, "", errInvalid
 	}
-	if _, _, err = image.Decode(cancelReader{ctx, bytes.NewReader(data)}); err != nil {
-		return nil, "", errInvalid
+	if fullDecode {
+		if _, _, err = image.Decode(cancelReader{ctx, bytes.NewReader(data)}); err != nil {
+			return nil, "", errInvalid
+		}
 	}
 	return data, "image/" + format, nil
 }
