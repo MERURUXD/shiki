@@ -516,3 +516,105 @@ func TestUndoWorkLinkInvalidatedByWorkTrack(t *testing.T) {
 		t.Fatalf("UndoWorkLink after no-new-binding SaveWorkTrack = %v, want nil", err)
 	}
 }
+
+func TestLibraryWorksIncludesExternalMemberCategories(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	// m1 (f.manga) is in library; m2 is an outside-library work member; m3 is a standalone outside-library manga;
+	// m0 is an uncategorized in-library manga added later so it sorts first (out[0]) and detects index-0 pollution.
+	m1 := f.manga
+	m2 := addWorkManga(t, f.db, f.source, "/ext-work/m2")
+	m3 := addWorkManga(t, f.db, f.source, "/ext-work/m3")
+	m0 := addWorkManga(t, f.db, f.source, "/ext-work/m0")
+	if err := f.db.AddToLibrary(ctx, f.alice, m0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.w.ExecContext(ctx, `UPDATE library_entry SET added_at = added_at + 1000 WHERE user_id = ? AND manga_id = ?`, f.alice, m0); err != nil {
+		t.Fatal(err)
+	}
+
+	makeExternalCat := func(name string) model.Category {
+		t.Helper()
+		cat, err := f.db.CreateCategory(ctx, f.alice, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		allow := true
+		cat, err = f.db.UpdateCategory(ctx, f.alice, cat.ID, CategoryPatch{AllowOutsideLibrary: &allow, Revision: &cat.Revision})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cat
+	}
+	extCat := makeExternalCat("ExternalOnly")
+	sharedCat := makeExternalCat("Shared")
+	strayCat := makeExternalCat("StrayExternal")
+
+	// Place m2 on extCat and sharedCat, and m3 on strayCat, then remove both from library so their
+	// allow_outside_library memberships live in category_external_manga.
+	for _, tc := range []struct {
+		mid  model.MangaID
+		cats []model.CategoryID
+	}{
+		{m2, []model.CategoryID{extCat.ID, sharedCat.ID}},
+		{m3, []model.CategoryID{strayCat.ID}},
+	} {
+		if err := f.db.AddToLibrary(ctx, f.alice, tc.mid); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.SetMangaCategories(ctx, f.alice, tc.mid, tc.cats); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.RemoveFromLibrary(ctx, f.alice, tc.mid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Put m1 on sharedCat too so both category_manga and category_external_manga hold sharedCat for the work.
+	if err := f.db.SetMangaCategories(ctx, f.alice, m1, []model.CategoryID{sharedCat.ID}); err != nil {
+		t.Fatal(err)
+	}
+	// Reorder categories so sharedCat sorts before extCat, testing c.sort, c.id ordering across both tables.
+	cats, err := f.db.Categories(ctx, f.alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var order []model.CategoryID
+	for _, c := range cats {
+		if c.ID != extCat.ID && c.ID != sharedCat.ID {
+			order = append(order, c.ID)
+		}
+	}
+	order = append(order, sharedCat.ID, extCat.ID)
+	if err := f.db.ReorderCategories(ctx, f.alice, order); err != nil {
+		t.Fatal(err)
+	}
+
+	work := createTestWork(t, f.db, f.alice, m1, m1, m2)
+
+	// Linking must not implicitly insert m2 into library_entry.
+	var inLib int
+	if err := f.db.r.QueryRowContext(ctx, `SELECT count(*) FROM library_entry WHERE user_id = ? AND manga_id = ?`, f.alice, m2).Scan(&inLib); err != nil || inLib != 0 {
+		t.Fatalf("m2 library_entry count = %d, err = %v; want 0", inLib, err)
+	}
+
+	cards, err := f.db.LibraryWorks(ctx, f.alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cards) != 2 {
+		t.Fatalf("LibraryWorks len = %d (%+v), want 2 (m3 must not enter library cards)", len(cards), cards)
+	}
+	if cards[0].PrimaryMangaID != m0 {
+		t.Fatalf("cards[0].PrimaryMangaID = %d, want %d", cards[0].PrimaryMangaID, m0)
+	}
+	if len(cards[0].Categories) != 0 {
+		t.Fatalf("cards[0].Categories = %v, want empty (must not be polluted by standalone outside-library manga m3)", cards[0].Categories)
+	}
+	if cards[1].ID != work.ID {
+		t.Fatalf("cards[1].ID = %d, want %d", cards[1].ID, work.ID)
+	}
+	wantCats := []model.CategoryID{sharedCat.ID, extCat.ID}
+	if !slices.Equal(cards[1].Categories, wantCats) {
+		t.Fatalf("work card Categories = %v, want %v (ordered by sort,id and deduplicated)", cards[1].Categories, wantCats)
+	}
+}
