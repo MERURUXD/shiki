@@ -26,9 +26,11 @@ import (
 // so this admits backups up to some 85 MiB decompressed.
 // Tests lower them.
 var (
-	maxBackupUpload int64 = 256 << 20
-	maxBackupMemory int64 = 512 << 20
-	maxBackupExport int64 = 512 << 20 // estimated before loading the export snapshot
+	maxBackupUpload      int64 = 256 << 20
+	maxBackupMemory      int64 = 512 << 20
+	maxBackupExport      int64 = 512 << 20 // estimated before loading the export snapshot
+	maxConcurrentExports       = 4
+	maxExportTempBytes   int64 = 512 << 20
 	// An upload is read in the server's one backup slot, so it must keep
 	// coming: after the grace, at least 32 KiB/s on average, as exports are
 	// sent.
@@ -219,14 +221,23 @@ func toAPIImportResult(rep backup.Report) api.ImportResult {
 // file. The memory budget applies during the backup turn, before sending.
 // Manga that Mihon could not place are counted in X-Shiki-Skipped.
 func (s *server) exportBackup(w http.ResponseWriter, r *http.Request) error {
+	select {
+	case <-s.stopping:
+		return errStopping
+	default:
+	}
 	uid := currentUser(r).ID
 	s.exportMu.Lock()
-	busy := s.exporting[uid]
-	s.exporting[uid] = true
-	s.exportMu.Unlock()
-	if busy {
+	if s.exporting[uid] {
+		s.exportMu.Unlock()
 		return &httpError{http.StatusConflict, api.CodeConflict, "an export is already running"}
 	}
+	if len(s.exporting) >= maxConcurrentExports {
+		s.exportMu.Unlock()
+		return &httpError{http.StatusTooManyRequests, api.CodeTooManyRequests, "too many exports in progress"}
+	}
+	s.exporting[uid] = true
+	s.exportMu.Unlock()
 	defer func() {
 		s.exportMu.Lock()
 		delete(s.exporting, uid)
@@ -236,21 +247,55 @@ func (s *server) exportBackup(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	defer removeExport(file)
+	s.exportMu.Lock()
+	if s.exportTempBytes+size > maxExportTempBytes {
+		s.exportMu.Unlock()
+		removeExport(file)
+		return &httpError{http.StatusTooManyRequests, api.CodeTooManyRequests, "too many exports in progress"}
+	}
+	s.exportTempBytes += size
+	s.exportMu.Unlock()
+	defer func() {
+		removeExport(file)
+		s.exportMu.Lock()
+		s.exportTempBytes -= size
+		s.exportMu.Unlock()
+	}()
+	select {
+	case <-s.stopping:
+		return errStopping
+	case <-r.Context().Done():
+		return r.Context().Err()
+	default:
+	}
 	// At least 32 KiB/s, as a client that stops reading would otherwise
 	// hold the bytes for good. The deadline is the connection's, so it is
 	// cleared for whatever request comes next on it. An in-process response
-	// takes none: its reader is the host, whose cancelling ends the write.
+	// takes none: CloseOnContextDone ends a blocked write on shutdown or cancel.
 	send := time.Minute + time.Duration(size>>15)*time.Second
 	rc := http.NewResponseController(w)
-	if rc.SetWriteDeadline(time.Now().Add(send)) == nil {
-		// net/http writes the buffered tail once the handler returns, so
-		// it goes out first, while the deadline holds.
-		defer func() {
-			_ = rc.Flush()
-			_ = rc.SetWriteDeadline(time.Time{})
-		}()
+	hasDeadline := rc.SetWriteDeadline(time.Now().Add(send)) == nil
+
+	streamCtx, stopStream := context.WithCancel(r.Context())
+	defer stopStream()
+	if pipe, ok := w.(interface {
+		CloseOnContextDone(context.Context) func() bool
+	}); ok {
+		defer pipe.CloseOnContextDone(streamCtx)()
 	}
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-s.stopping:
+			stopStream()
+			if hasDeadline {
+				_ = rc.SetWriteDeadline(time.Unix(1, 0))
+			}
+		case <-streamCtx.Done():
+		}
+	}()
+
 	name := fmt.Sprintf("shiki_%s.tachibk", time.Now().UTC().Format("2006-01-02_15-04"))
 	h := w.Header()
 	h.Set("Content-Type", "application/octet-stream")
@@ -259,8 +304,42 @@ func (s *server) exportBackup(w http.ResponseWriter, r *http.Request) error {
 	h.Set("X-Shiki-Skipped", strconv.Itoa(skipped))
 	// Once headers are out a failed write cannot be reported; the client sees
 	// a short body.
-	_, _ = io.Copy(w, file)
+	copyErr := copyContext(streamCtx, w, file)
+	stopStream()
+	<-watchDone
+	if copyErr == nil && hasDeadline {
+		// net/http writes the buffered tail once the handler returns, so
+		// it goes out first, while the deadline holds.
+		_ = rc.Flush()
+		_ = rc.SetWriteDeadline(time.Time{})
+	}
 	return nil
+}
+
+// copyContext streams r to w in chunks, stopping promptly if ctx is cancelled.
+// It avoids io.ReaderFrom/sendfile so cancellation is checked between chunks.
+func copyContext(ctx context.Context, w io.Writer, r io.Reader) error {
+	buf := make([]byte, 32*1024)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, rerr := r.Read(buf)
+		if n > 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return werr
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return nil
+			}
+			return rerr
+		}
+	}
 }
 
 func removeExport(file *os.File) {
@@ -299,7 +378,12 @@ func (s *server) encodeExport(ctx context.Context, uid model.UserID) (_ *os.File
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	file, err := os.CreateTemp("", "shiki-export-*.tachibk")
+	if s.ExportTempDir != "" {
+		if err := os.MkdirAll(s.ExportTempDir, 0o700); err != nil {
+			return nil, 0, 0, err
+		}
+	}
+	file, err := os.CreateTemp(s.ExportTempDir, "shiki-export-*.tachibk")
 	if err != nil {
 		return nil, 0, 0, err
 	}
