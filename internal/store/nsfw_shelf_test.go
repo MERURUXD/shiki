@@ -212,3 +212,126 @@ func TestNSFWShelfOverrides(t *testing.T) {
 		}
 	}
 }
+
+func TestNSFWShelfAfterWorkLinkAndCatalogMerge(t *testing.T) {
+	t.Run("SaveWork appends unmarked adult source member to allowed work", func(t *testing.T) {
+		f := newFixture(t)
+		ctx := t.Context()
+		nsfwShelf := initialNSFWShelf(t, f.db, f.alice)
+		safeShelf, err := f.db.SaveShelf(ctx, f.alice, Shelf{
+			Name:  "Safe",
+			Match: "all",
+			Rules: []ShelfRule{{Field: "nsfw", Op: "isNot"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		safeSrc := mustManga(t, f.db, f.manga).SourceID
+		adultSrc, err := f.db.UpsertSource(ctx, model.Source{
+			Key:           "adult-plugin",
+			Kind:          model.SourcePlugin,
+			Name:          "Adult Source",
+			ContentRating: "adult",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		b := addWorkManga(t, f.db, safeSrc, "/safe/b")
+		adultManga := addWorkManga(t, f.db, adultSrc, "/adult/c")
+		w := createTestWork(t, f.db, f.alice, f.manga, f.manga, b)
+		if _, err := f.db.SetWorkMarks(ctx, f.alice, []WorkMarkEdit{{
+			MangaID: f.manga,
+			WorkID:  w.ID,
+			Feature: "nsfw",
+			Value:   "0",
+		}}); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, _, err := f.db.SaveWork(ctx, f.alice, w.ID, w.Revision, f.manga, []model.MangaID{f.manga, b, adultManga}); err != nil {
+			t.Fatal(err)
+		}
+
+		nsfwRes := shelfResult(t, f.db, f.alice, nsfwShelf.ID)
+		if !slices.Contains(nsfwRes.Matched, f.manga) || slices.Contains(nsfwRes.Excluded, f.manga) {
+			t.Fatalf("NSFW shelf = %+v; want matched=true, excluded=false for %d", nsfwRes, f.manga)
+		}
+		safeRes := shelfResult(t, f.db, f.alice, safeShelf.ID)
+		if slices.Contains(safeRes.Matched, f.manga) {
+			t.Fatalf("inverse nsfw isNot shelf = %+v; want matched=false for %d", safeRes, f.manga)
+		}
+		plan, err := f.db.DownloadWork(ctx, f.alice, f.manga, nsfwShelf.ID)
+		if err != nil || !plan.ShelfMatch {
+			t.Fatalf("DownloadWork.ShelfMatch = %v, %v; want true", plan.ShelfMatch, err)
+		}
+	})
+
+	t.Run("mergeManga folds hidden manga into allowed work", func(t *testing.T) {
+		f := newFixture(t)
+		ctx := t.Context()
+		nsfwShelf := initialNSFWShelf(t, f.db, f.alice)
+		safeShelf, err := f.db.SaveShelf(ctx, f.alice, Shelf{
+			Name:  "Safe",
+			Match: "all",
+			Rules: []ShelfRule{{Field: "nsfw", Op: "isNot"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		install := func(version string, aliases []int64) {
+			t.Helper()
+			if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-shelf", Version: version},
+				[]PluginSource{{Key: "plugin-shelf", Name: "Plugin Shelf", MihonIDs: aliases}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		install("1.0.0", nil)
+		sources, err := f.db.Sources(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var native model.SourceID
+		for _, s := range sources {
+			if s.Key == "plugin-shelf" {
+				native = s.ID
+			}
+		}
+		to := addWorkManga(t, f.db, native, "/merge-shelf")
+		_, from, _ := importForeign(t, f, 99, "/merge-shelf")
+		if err := f.db.AddToLibrary(ctx, f.alice, to); err != nil {
+			t.Fatal(err)
+		}
+		other := addWorkManga(t, f.db, native, "/merge-shelf-other")
+		w := createTestWork(t, f.db, f.alice, to, to, other)
+		if _, err := f.db.SetWorkMarks(ctx, f.alice, []WorkMarkEdit{{
+			MangaID: to,
+			WorkID:  w.ID,
+			Feature: "nsfw",
+			Value:   "0",
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		key := model.MetaKey{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("nsfw", from)}
+		if err := f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{key: "1"}); err != nil {
+			t.Fatal(err)
+		}
+
+		install("1.1.0", []int64{99})
+
+		nsfwRes := shelfResult(t, f.db, f.alice, nsfwShelf.ID)
+		if !slices.Contains(nsfwRes.Matched, to) || !slices.Contains(nsfwRes.Included, to) || slices.Contains(nsfwRes.Excluded, to) {
+			t.Fatalf("NSFW shelf = %+v; want matched=true, included=true, excluded=false for %d", nsfwRes, to)
+		}
+		safeRes := shelfResult(t, f.db, f.alice, safeShelf.ID)
+		if slices.Contains(safeRes.Matched, to) {
+			t.Fatalf("inverse nsfw isNot shelf = %+v; want matched=false for %d", safeRes, to)
+		}
+		plan, err := f.db.DownloadWork(ctx, f.alice, to, nsfwShelf.ID)
+		if err != nil || !plan.ShelfMatch {
+			t.Fatalf("DownloadWork.ShelfMatch = %v, %v; want true", plan.ShelfMatch, err)
+		}
+	})
+}

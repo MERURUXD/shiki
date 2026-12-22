@@ -170,3 +170,77 @@ func TestSaveWorkInheritsAddedMemberHide(t *testing.T) {
 		})
 	}
 }
+
+func TestSaveWorkNSFWThreeState(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		workNSFW string   // "", "0", "1", or "unset"
+		added    []string // per-added-member legacy nsfw: "", "0", "1"
+		want     string
+	}{
+		{"hide+hide", "1", []string{"1"}, "1"},
+		{"hide+allow", "1", []string{"0"}, "1"},
+		{"hide+inherit", "1", []string{""}, "1"},
+		{"allow+hide", "0", []string{"1"}, "1"},
+		{"allow+allow", "0", []string{"0"}, "0"},
+		{"allow+all_allow", "0", []string{"0", "0"}, "0"},
+		{"allow+inherit", "0", []string{""}, ""},
+		{"allow+allow_and_inherit", "0", []string{"0", ""}, ""},
+		{"allow+allow_and_hide", "0", []string{"0", "1"}, "1"},
+		{"inherit_explicit+hide", "", []string{"1"}, "1"},
+		{"inherit_explicit+allow", "", []string{"0"}, ""},
+		{"inherit_explicit+inherit", "", []string{""}, ""},
+		{"inherit_unset+hide", "unset", []string{"1"}, "1"},
+		{"inherit_unset+allow", "unset", []string{"0"}, ""},
+		{"inherit_unset+inherit", "unset", []string{""}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			ctx := t.Context()
+			source := mustManga(t, f.db, f.manga).SourceID
+			b := addWorkManga(t, f.db, source, "/nsfw-3state/b")
+			w := createTestWork(t, f.db, f.alice, f.manga, f.manga, b)
+			if tc.workNSFW != "unset" {
+				if _, err := f.db.SetWorkMarks(ctx, f.alice, []WorkMarkEdit{{
+					MangaID: f.manga,
+					WorkID:  w.ID,
+					Feature: "nsfw",
+					Value:   tc.workNSFW,
+				}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			members := []model.MangaID{f.manga, b}
+			for i, mark := range tc.added {
+				m := addWorkManga(t, f.db, source, "/nsfw-3state/add/"+string(rune('a'+i)))
+				members = append(members, m)
+				if mark != "" {
+					key := model.MetaKey{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("nsfw", m)}
+					if err := f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{key: mark}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			saved, _, err := f.db.SaveWork(ctx, f.alice, w.ID, w.Revision, f.manga, members)
+			if err != nil {
+				t.Fatal(err)
+			}
+			groups, _, err := f.db.WorkMarks(ctx, f.alice)
+			if err != nil || len(groups) != 1 {
+				t.Fatalf("work marks = %+v, %v", groups, err)
+			}
+			if got := groups[0].Values["nsfw"]; got != tc.want {
+				t.Fatalf("work nsfw = %q, want %q (values=%+v)", got, tc.want, groups[0].Values)
+			}
+			if tc.workNSFW == "0" && tc.want == "" {
+				if err := f.db.UndoWorkLink(ctx, f.alice, saved.ID, saved.Revision); err != nil {
+					t.Fatalf("UndoWorkLink: %v", err)
+				}
+				groups, _, err = f.db.WorkMarks(ctx, f.alice)
+				if err != nil || len(groups) != 1 || groups[0].Values["nsfw"] != "0" {
+					t.Fatalf("work after undo = %+v, %v; want nsfw 0", groups, err)
+				}
+			}
+		})
+	}
+}

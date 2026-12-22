@@ -120,3 +120,105 @@ func TestPluginTakeoverKeepsLegacyWorkMarks(t *testing.T) {
 		t.Fatalf("dave work marks = %v; want favorite 70, later 9, nsfw inherited", got)
 	}
 }
+
+func TestPluginTakeoverWorkNSFWThreeState(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		workNSFW     string // "unset", "", "0", "1"
+		fromNSFW     string // "", "0", "1"
+		wantWorkNSFW string
+		wantUndoable bool
+	}{
+		{"work_0+from_1", "0", "1", "1", false},
+		{"work_empty+from_1", "", "1", "1", false},
+		{"work_unset+from_1", "unset", "1", "1", false},
+		{"work_1+from_1_keeps_undo", "1", "1", "1", true},
+		{"work_0+from_0", "0", "0", "0", true},
+		{"work_empty+from_0", "", "0", "", true},
+		{"work_unset+from_0", "unset", "0", "", true},
+		{"work_1+from_0", "1", "0", "1", true},
+		{"work_0+from_unset", "0", "", "0", true},
+		{"work_1+from_unset", "1", "", "1", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			ctx := t.Context()
+			install := func(version string, aliases []int64) {
+				t.Helper()
+				if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-nsfw", Version: version},
+					[]PluginSource{{Key: "plugin-nsfw", Name: "Plugin NSFW", MihonIDs: aliases}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			install("1.0.0", nil)
+			sources, err := f.db.Sources(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var native model.SourceID
+			for _, s := range sources {
+				if s.Key == "plugin-nsfw" {
+					native = s.ID
+				}
+			}
+			to := addWorkManga(t, f.db, native, "/collision-nsfw")
+			_, from, _ := importForeign(t, f, 88, "/collision-nsfw")
+			other := addWorkManga(t, f.db, native, "/other-nsfw")
+			extra := addWorkManga(t, f.db, native, "/extra-nsfw")
+
+			work := createTestWork(t, f.db, f.alice, to, to, other)
+			if tc.workNSFW != "unset" {
+				if _, err := f.db.SetWorkMarks(ctx, f.alice, []WorkMarkEdit{{
+					MangaID: to,
+					WorkID:  work.ID,
+					Feature: "nsfw",
+					Value:   tc.workNSFW,
+				}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Re-establish a workLinkUndo snapshot (SetWorkMarks deletes it) by
+			// adding extra with the same nsfw state so we can verify whether
+			// mergeLegacyWorkMarks unnecessarily clears workLinkKey.
+			if tc.workNSFW == "0" {
+				key := model.MetaKey{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("nsfw", extra)}
+				if err := f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{key: "0"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			work, _, err = f.db.SaveWork(ctx, f.alice, work.ID, work.Revision, to, []model.MangaID{to, other, extra})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if tc.fromNSFW != "" {
+				key := model.MetaKey{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("nsfw", from)}
+				if err := f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{key: tc.fromNSFW}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			install("1.1.0", []int64{88})
+
+			groups, legacy, err := f.db.WorkMarks(ctx, f.alice)
+			if err != nil || len(groups) != 1 || groups[0].ID != work.ID {
+				t.Fatalf("works = %+v, %v", groups, err)
+			}
+			if got := groups[0].Values["nsfw"]; got != tc.wantWorkNSFW {
+				t.Fatalf("work nsfw = %q, want %q (values=%+v)", got, tc.wantWorkNSFW, groups[0].Values)
+			}
+			if tc.fromNSFW == "1" {
+				if got := legacy[legacyWorkMarkKey("nsfw", to)]; got != "1" {
+					t.Fatalf("legacy nsfw on target manga = %q, want 1", got)
+				}
+			}
+			undoErr := f.db.UndoWorkLink(ctx, f.alice, work.ID, work.Revision)
+			if tc.wantUndoable && undoErr != nil {
+				t.Fatalf("expected workLinkUndo to be preserved, got %v", undoErr)
+			}
+			if !tc.wantUndoable && undoErr == nil {
+				t.Fatalf("expected workLinkUndo to be invalidated after work mark update")
+			}
+		})
+	}
+}
