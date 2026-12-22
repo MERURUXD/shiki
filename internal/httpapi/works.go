@@ -119,7 +119,7 @@ func (s *server) saveWork(w http.ResponseWriter, r *http.Request, id model.WorkI
 		return err
 	}
 	if changed {
-		s.changed(uid, nil, api.EventLibrary)
+		s.changed(uid, nil, api.EventLibrary, api.EventMeta)
 	}
 	return writeJSON(w, http.StatusOK, toAPIWork(work))
 }
@@ -139,7 +139,7 @@ func (s *server) deleteWork(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if changed {
-		s.changed(uid, nil, api.EventLibrary)
+		s.changed(uid, nil, api.EventLibrary, api.EventMeta)
 	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
@@ -202,7 +202,7 @@ func (s *server) setWorkMarks(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if changed {
-		s.changed(uid, nil, api.EventMeta)
+		s.changed(uid, nil, api.EventMeta, api.EventLibrary)
 	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
@@ -225,7 +225,7 @@ func (s *server) mergeWorks(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	s.changed(uid, nil, api.EventLibrary)
+	s.changed(uid, nil, api.EventLibrary, api.EventMeta)
 	return writeJSON(w, http.StatusOK, toAPIWork(work))
 }
 
@@ -242,7 +242,7 @@ func (s *server) undoWorkLink(w http.ResponseWriter, r *http.Request) error {
 	if err := s.DB.UndoWorkLink(r.Context(), uid, model.WorkID(id), revision); err != nil {
 		return err
 	}
-	s.changed(uid, nil, api.EventLibrary)
+	s.changed(uid, nil, api.EventLibrary, api.EventMeta)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -274,12 +274,15 @@ func (s *server) editWorkLibrary(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	uid := currentUser(r).ID
-	changed, err := s.DB.EditWorkLibrary(r.Context(), uid, edit)
+	changed, metaChanged, err := s.DB.EditWorkLibraryWithMeta(r.Context(), uid, edit)
 	if err != nil {
 		return err
 	}
 	if len(changed) != 0 {
 		s.changed(uid, changed, api.EventLibrary)
+		if metaChanged {
+			s.changed(uid, nil, api.EventMeta)
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil

@@ -25,21 +25,29 @@ type WorkLibraryEdit struct {
 // EditWorkLibrary resolves the anchors under the same writer lock as the
 // edits. No client-supplied member list can widen a write after a regroup.
 func (db *DB) EditWorkLibrary(ctx context.Context, uid model.UserID, edit WorkLibraryEdit) ([]model.MangaID, error) {
+	changed, _, err := db.EditWorkLibraryWithMeta(ctx, uid, edit)
+	return changed, err
+}
+
+// EditWorkLibraryWithMeta also reports whether any favorite/later preset
+// membership changed.
+func (db *DB) EditWorkLibraryWithMeta(ctx context.Context, uid model.UserID, edit WorkLibraryEdit) ([]model.MangaID, bool, error) {
 	switch edit.Action {
 	case "remove":
 		if len(edit.Categories) != 0 {
-			return nil, model.ErrInvalid
+			return nil, false, model.ErrInvalid
 		}
 	case "change", "add", "set":
 	default:
-		return nil, model.ErrInvalid
+		return nil, false, model.ErrInvalid
 	}
 	if edit.Action != "change" && len(edit.Remove) > 0 {
-		return nil, model.ErrInvalid
+		return nil, false, model.ErrInvalid
 	}
 	add, _ := json.Marshal(append([]model.CategoryID{}, edit.Categories...))
 	remove, _ := json.Marshal(append([]model.CategoryID{}, edit.Remove...))
 	var changed []model.MangaID
+	var metaChanged bool
 	err := db.tx(ctx, func(tx *sql.Tx) error {
 		var invalid bool
 		err := tx.QueryRowContext(ctx, `WITH added AS (SELECT value FROM json_each(?2)),
@@ -76,7 +84,7 @@ func (db *DB) EditWorkLibrary(ctx context.Context, uid model.UserID, edit WorkLi
 			for _, mid := range w.MangaIDs {
 				seen[mid] = target
 			}
-			dirty, err := editLibraryCard(ctx, tx, uid, w, edit.Action, string(add), string(remove))
+			dirty, cardMetaChanged, err := editLibraryCard(ctx, tx, uid, w, edit.Action, string(add), string(remove))
 			if errors.Is(err, model.ErrNotFound) && w.Revision != target.Revision {
 				return model.ErrConflict
 			}
@@ -100,21 +108,23 @@ func (db *DB) EditWorkLibrary(ctx context.Context, uid model.UserID, edit WorkLi
 				}
 			}
 			changed = append(changed, w.MangaIDs...)
+			metaChanged = metaChanged || cardMetaChanged
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return changed, nil
+	return changed, metaChanged, nil
 }
 
 // Only favorites participate in category policies. Linking an alternate
 // must not opt it into scheduled updates or automatic downloads.
-func editLibraryCard(ctx context.Context, tx *sql.Tx, uid model.UserID, w Work, action, add, remove string) (bool, error) {
+func editLibraryCard(ctx context.Context, tx *sql.Tx, uid model.UserID, w Work, action, add, remove string) (bool, bool, error) {
 	members, _ := json.Marshal(w.MangaIDs)
 	const favorites = `SELECT manga_id FROM library_entry WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?2))`
 	dirty := false
+	metaChanged := false
 	exec := func(query string, args ...any) error {
 		res, err := tx.ExecContext(ctx, query, append([]any{uid, string(members)}, args...)...)
 		if err != nil {
@@ -127,23 +137,23 @@ func editLibraryCard(ctx context.Context, tx *sql.Tx, uid model.UserID, w Work, 
 	switch action {
 	case "remove":
 		err := exec(`DELETE FROM library_entry WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?2))`)
-		return dirty, err
+		return dirty, false, err
 	case "add":
 		err := exec(`INSERT INTO library_entry(user_id,manga_id,added_at)
 				SELECT ?1,?3,?4 WHERE NOT EXISTS (`+favorites+`)`, w.PrimaryMangaID, now())
 		if isForeignKeyViolation(err) {
-			return false, model.ErrNotFound
+			return false, false, model.ErrNotFound
 		}
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 	default:
 		var present bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (`+favorites+`)`, uid, string(members)).Scan(&present); err != nil {
-			return false, err
+			return false, false, err
 		}
 		if !present {
-			return false, model.ErrNotFound
+			return false, false, model.ErrNotFound
 		}
 	}
 	// Members outside the library stay only in categories that allow them.
@@ -155,29 +165,39 @@ func editLibraryCard(ctx context.Context, tx *sql.Tx, uid model.UserID, w Work, 
 			filter = "NOT IN"
 			cats = add
 		}
+		var err error
+		if metaChanged, err = hasPresetMembersToDelete(ctx, tx, uid, string(members), cats, action == "set"); err != nil {
+			return false, false, err
+		}
 		if err := exec(`DELETE FROM category_manga WHERE user_id=?1 AND manga_id IN (`+favorites+`)
 				AND category_id `+filter+` (SELECT value FROM json_each(?3))`, cats); err != nil {
-			return false, err
+			return false, false, err
 		}
 		if err := exec(`DELETE FROM category_external_manga WHERE user_id=?1 AND manga_id IN (`+outside+`)
 				AND category_id `+filter+` (SELECT value FROM json_each(?3))`, cats); err != nil {
-			return false, err
+			return false, false, err
 		}
 	}
 	if add != "[]" {
+		if !metaChanged {
+			var err error
+			if metaChanged, err = willAddPresetMembers(ctx, tx, uid, string(members), add); err != nil {
+				return false, false, err
+			}
+		}
 		if err := exec(`INSERT INTO category_manga(user_id,manga_id,category_id,added_at)
 			SELECT ?1,f.manga_id,c.value,?4 FROM (`+favorites+`) f CROSS JOIN json_each(?3) c
 			WHERE true ON CONFLICT DO NOTHING`, add, now()); err != nil {
-			return false, err
+			return false, false, err
 		}
 		if err := exec(`INSERT INTO category_external_manga(user_id,category_id,manga_id,added_at)
 			SELECT ?1,c.id,o.value,?4 FROM (`+outside+`) o CROSS JOIN category c
 			WHERE c.user_id=?1 AND c.allow_outside_library=1 AND c.id IN (SELECT value FROM json_each(?3))
 			ON CONFLICT DO NOTHING`, add, now()); err != nil {
-			return false, err
+			return false, false, err
 		}
 	}
-	return dirty, nil
+	return dirty, metaChanged, nil
 }
 
 // Keep the card in the library with only the categories that would otherwise

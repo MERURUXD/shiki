@@ -191,10 +191,14 @@ func (s *server) setMangaCategories(w http.ResponseWriter, r *http.Request) erro
 		return badRequest("categoryIds must list at most %d categories", maxBatch)
 	}
 	uid := currentUser(r).ID
-	if err := s.DB.SetMangaCategories(r.Context(), uid, model.MangaID(id), typed[model.CategoryID](req.CategoryIDs)); err != nil {
+	metaChanged, err := s.DB.SetMangaCategoriesWithMeta(r.Context(), uid, model.MangaID(id), typed[model.CategoryID](req.CategoryIDs))
+	if err != nil {
 		return err
 	}
 	s.changed(uid, []model.MangaID{model.MangaID(id)}, api.EventLibrary)
+	if metaChanged {
+		s.changed(uid, nil, api.EventMeta)
+	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -237,11 +241,15 @@ func (s *server) changeCategories(w http.ResponseWriter, r *http.Request) error 
 		return nil
 	}
 	uid, manga := currentUser(r).ID, typed[model.MangaID](req.MangaIDs)
-	if err := s.DB.ChangeMangaCategories(r.Context(), uid, manga,
-		typed[model.CategoryID](req.Add), typed[model.CategoryID](req.Remove)); err != nil {
+	metaChanged, err := s.DB.ChangeMangaCategoriesWithMeta(r.Context(), uid, manga,
+		typed[model.CategoryID](req.Add), typed[model.CategoryID](req.Remove))
+	if err != nil {
 		return err
 	}
 	s.changed(uid, manga, api.EventLibrary)
+	if metaChanged {
+		s.changed(uid, nil, api.EventMeta)
+	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -298,7 +306,7 @@ func (s *server) restorePresets(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	s.changed(uid, nil, api.EventLibrary)
+	s.changed(uid, nil, api.EventLibrary, api.EventMeta)
 	return writeJSON(w, http.StatusOK, toAPICategories(cats))
 }
 
@@ -344,10 +352,15 @@ func (s *server) deleteCategory(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	uid := currentUser(r).ID
-	if err := s.DB.DeleteCategory(r.Context(), uid, model.CategoryID(id)); err != nil {
+	metaChanged, err := s.DB.DeleteCategoryWithMeta(r.Context(), uid, model.CategoryID(id))
+	if err != nil {
 		return err
 	}
-	s.changed(uid, nil, api.EventLibrary)
+	if metaChanged {
+		s.changed(uid, nil, api.EventLibrary, api.EventMeta)
+	} else {
+		s.changed(uid, nil, api.EventLibrary)
+	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -617,6 +630,7 @@ func (s *server) setMeta(w http.ResponseWriter, r *http.Request) error {
 		return nil
 	}
 	m := make(map[model.MetaKey]string, len(req.Entries))
+	libraryAffected := false
 	for _, e := range req.Entries {
 		key := fromAPIMetaKey(e.MetaKey)
 		switch key.Scope {
@@ -629,13 +643,20 @@ func (s *server) setMeta(w http.ResponseWriter, r *http.Request) error {
 				return err
 			}
 		}
+		if store.MetaKeyAffectsLibrary(key, true) {
+			libraryAffected = true
+		}
 		m[key] = e.Value
 	}
 	uid := currentUser(r).ID
 	if err := s.DB.SetMeta(r.Context(), uid, m); err != nil {
 		return err
 	}
-	s.changed(uid, nil, api.EventMeta)
+	if libraryAffected {
+		s.changed(uid, nil, api.EventMeta, api.EventLibrary)
+	} else {
+		s.changed(uid, nil, api.EventMeta)
+	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -653,14 +674,22 @@ func (s *server) deleteMeta(w http.ResponseWriter, r *http.Request) error {
 		return nil
 	}
 	keys := make([]model.MetaKey, len(req.Keys))
+	libraryAffected := false
 	for i, k := range req.Keys {
 		keys[i] = fromAPIMetaKey(k)
+		if store.MetaKeyAffectsLibrary(keys[i], false) {
+			libraryAffected = true
+		}
 	}
 	uid := currentUser(r).ID
 	if err := s.DB.DeleteMeta(r.Context(), uid, keys...); err != nil {
 		return err
 	}
-	s.changed(uid, nil, api.EventMeta)
+	if libraryAffected {
+		s.changed(uid, nil, api.EventMeta, api.EventLibrary)
+	} else {
+		s.changed(uid, nil, api.EventMeta)
+	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
