@@ -120,10 +120,12 @@ func toEntry(t store.ExportTrack) mihon.Tracking {
 	}
 }
 
+// sameTrack compares progress and score in the precision a backup holds, so
+// records stored before imports restored decimals still match their entry.
 func sameTrack(a, b model.Track) bool {
 	return a.Tracker == b.Tracker && a.RemoteID == b.RemoteID && a.LibraryID == b.LibraryID &&
-		a.Title == b.Title && a.URL == b.URL && a.Status == b.Status && a.LastChapterRead == b.LastChapterRead &&
-		a.TotalChapters == b.TotalChapters && a.Score == b.Score && a.StartedAt.Equal(b.StartedAt) &&
+		a.Title == b.Title && a.URL == b.URL && a.Status == b.Status && float32(a.LastChapterRead) == float32(b.LastChapterRead) &&
+		a.TotalChapters == b.TotalChapters && float32(a.Score) == float32(b.Score) && a.StartedAt.Equal(b.StartedAt) &&
 		a.FinishedAt.Equal(b.FinishedAt) && a.Private == b.Private
 }
 

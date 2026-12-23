@@ -120,6 +120,40 @@ func TestTrackingEntriesRoundTrip(t *testing.T) {
 	check()
 }
 
+// Backups hold chapter numbers in single precision. What they name must be
+// stored, not the nearest float32, or it never equals the source's number.
+func TestImportRestoresDecimalNumbers(t *testing.T) {
+	e := newEnv(t)
+	raw := mihon.AppendTracking(nil, mihon.Tracking{SyncID: 5, MediaID: 2001, Title: "虚构之月",
+		LastChapterRead: 63.2, Score: 7.3, Status: 3, StartedAt: startedMs})
+	b := trackedBackup(raw)
+	b.Manga[0].Chapters = []mihon.Chapter{
+		{URL: "moon/1", Name: "第63.2话", Read: true, ChapterNumber: 63.2, SourceOrder: 1},
+		{URL: "moon/2", Name: "第63.3话", ChapterNumber: 63.3},
+	}
+	e.mustImport(t, e.alice, b)
+
+	tr := e.tracks(t, e.alice)[model.TrackerBangumi]
+	if tr.LastChapterRead != 63.2 || tr.Score != 7.3 {
+		t.Fatalf("track progress = %v, score = %v", tr.LastChapterRead, tr.Score)
+	}
+	read, err := e.db.ReadProgress(e.ctx, e.alice, tr.MangaID)
+	if err != nil || read.Highest != 63.2 {
+		t.Fatalf("highest read chapter = %v, %v", read.Highest, err)
+	}
+
+	// Earlier imports stored the widened value. Such a record is still the
+	// entry it came from, so its exact reading time must survive.
+	tr.LastChapterRead, tr.Score = float64(float32(63.2)), float64(float32(7.3))
+	if _, err := e.db.SaveTrack(e.ctx, tr); err != nil {
+		t.Fatal(err)
+	}
+	es, _ := entries(t, e.mustExport(t, e.alice).Manga[0])
+	if !bytes.Equal(es[5], raw) {
+		t.Fatalf("exported %x, imported %x", es[5], raw)
+	}
+}
+
 func TestChangedTrackKeepsUnknownFields(t *testing.T) {
 	e := newEnv(t)
 	e.mustImport(t, e.alice, trackedBackup(alEntry, bgmEntry))

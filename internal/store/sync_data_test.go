@@ -118,6 +118,24 @@ func TestSyncDataAuthoritativeEdits(t *testing.T) {
 	}
 }
 
+func TestSyncDataRestoresDecimalNumbers(t *testing.T) {
+	ctx := t.Context()
+	f := newFixture(t)
+	s := syncDataTx(t, f.db, f.alice)
+	if _, err := s.tx.ExecContext(ctx, `INSERT INTO source_alias(mihon_id,source_id) VALUES(42,?)`, f.source); err != nil {
+		t.Fatal(err)
+	}
+	m := mihon.Manga{Source: 42, URL: "/comic/fiction", Title: "Remote", Favorite: true,
+		Chapters: []mihon.Chapter{{URL: "fiction/63.2", Name: "第63.2话", ChapterNumber: 63.2, Read: true}}}
+	if err := s.Apply(ctx, &mihon.Backup{Manga: []mihon.Manga{m}}); err != nil {
+		t.Fatal(err)
+	}
+	var got float64
+	if err := s.tx.QueryRowContext(ctx, `SELECT number FROM chapter WHERE url = 'fiction/63.2'`).Scan(&got); err != nil || got != 63.2 {
+		t.Fatalf("chapter number = %v, %v", got, err)
+	}
+}
+
 func TestSyncDataAliasAndRollback(t *testing.T) {
 	ctx := t.Context()
 	f := newFixture(t)

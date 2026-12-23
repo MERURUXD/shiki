@@ -393,11 +393,12 @@ func toImport(m mihon.Manga, byOrder map[int64]string, catIDs map[string]model.C
 	return in, len(history), unknownCats, nil
 }
 
-// finite returns v, or unknown when v is NaN or infinite: SQLite stores NaN
+// finite returns v as the decimal it was written as, or unknown when v is NaN
+// or infinite: SQLite stores NaN
 // as NULL, and JSON has no infinities, so either would fail every response
 // that carries the value.
 func finite(v float32, unknown float64) float64 {
-	if f := float64(v); !math.IsNaN(f) && !math.IsInf(f, 0) {
+	if f := mihon.Decimal(v); !math.IsNaN(f) && !math.IsInf(f, 0) {
 		return f
 	}
 	return unknown
