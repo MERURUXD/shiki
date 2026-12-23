@@ -271,7 +271,7 @@ func (r *SyncRound) categories(ctx context.Context, s SyncTx, local, remote *mih
 			r.sent["k"+ids[c.Order]] = st
 			continue
 		}
-		if err := deleteCategoryTx(ctx, s.tx, s.userID, model.CategoryID(c.Order)); err != nil {
+		if _, err := deleteCategoryTx(ctx, s.tx, s.userID, model.CategoryID(c.Order)); err != nil {
 			return err
 		}
 		delete(r.sent, "k"+ids[c.Order])

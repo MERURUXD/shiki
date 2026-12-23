@@ -145,33 +145,59 @@ func listCategories(ctx context.Context, q querier, uid model.UserID) ([]model.C
 // DeleteCategory removes one of the user's categories, its manga links and
 // its meta. The manga stay in the library.
 func (db *DB) DeleteCategory(ctx context.Context, uid model.UserID, id model.CategoryID) error {
-	return db.tx(ctx, func(tx *sql.Tx) error {
-		return deleteCategoryTx(ctx, tx, uid, id)
-	})
+	_, err := db.DeleteCategoryWithMeta(ctx, uid, id)
+	return err
 }
 
-func deleteCategoryTx(ctx context.Context, tx *sql.Tx, uid model.UserID, id model.CategoryID) error {
+// DeleteCategoryWithMeta also reports whether the deletion affected preset
+// marks or category metadata visible through meta/work-marks views.
+func (db *DB) DeleteCategoryWithMeta(ctx context.Context, uid model.UserID, id model.CategoryID) (bool, error) {
+	var metaChanged bool
+	err := db.tx(ctx, func(tx *sql.Tx) error {
+		var err error
+		metaChanged, err = deleteCategoryTx(ctx, tx, uid, id)
+		return err
+	})
+	return err == nil && metaChanged, err
+}
+
+func deleteCategoryTx(ctx context.Context, tx *sql.Tx, uid model.UserID, id model.CategoryID) (bool, error) {
 	var preset string
 	err := tx.QueryRowContext(ctx, `DELETE FROM category WHERE user_id = ? AND id = ? RETURNING preset_key`, uid, id).Scan(&preset)
 	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("%w: category %d", model.ErrNotFound, id)
+		return false, fmt.Errorf("%w: category %d", model.ErrNotFound, id)
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if preset != "" {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO preset_dismissed (user_id, preset_key) VALUES (?, ?) ON CONFLICT DO NOTHING`, uid, preset); err != nil {
-			return err
+			return false, err
 		}
 	}
-	_, err = tx.ExecContext(ctx, `DELETE FROM user_meta WHERE user_id = ? AND scope = 'category' AND target_id = ?`, uid, id)
-	return err
+	res, err := tx.ExecContext(ctx, `DELETE FROM user_meta WHERE user_id = ? AND scope = 'category' AND target_id = ?`, uid, id)
+	if err != nil {
+		return false, err
+	}
+	metaDeleted, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return preset != "" || metaDeleted > 0, nil
 }
 
 // SetMangaCategories replaces the categories of a manga in the user's
 // library. An empty list moves it to the default category.
 func (db *DB) SetMangaCategories(ctx context.Context, uid model.UserID, manga model.MangaID, cats []model.CategoryID) error {
-	return db.tx(ctx, func(tx *sql.Tx) error {
+	_, err := db.SetMangaCategoriesWithMeta(ctx, uid, manga, cats)
+	return err
+}
+
+// SetMangaCategoriesWithMeta also reports whether any favorite/later preset
+// membership changed.
+func (db *DB) SetMangaCategoriesWithMeta(ctx context.Context, uid model.UserID, manga model.MangaID, cats []model.CategoryID) (bool, error) {
+	var metaChanged bool
+	err := db.tx(ctx, func(tx *sql.Tx) error {
 		var inLibrary bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM library_entry WHERE user_id=? AND manga_id=?)`, uid, manga).Scan(&inLibrary); err != nil {
 			return err
@@ -183,8 +209,10 @@ func (db *DB) SetMangaCategories(ctx context.Context, uid model.UserID, manga mo
 		if err != nil {
 			return err
 		}
-		return replaceCategoryMembers(ctx, tx, uid, members, cats)
+		metaChanged, err = replaceCategoryMembers(ctx, tx, uid, members, cats)
+		return err
 	})
+	return err == nil && metaChanged, err
 }
 
 // maxExpandedMembers bounds one category write after expanding works, so a
@@ -224,35 +252,47 @@ func expandWorkMembers(ctx context.Context, tx *sql.Tx, uid model.UserID, manga 
 	return out, nil
 }
 
-func replaceCategoryMembers(ctx context.Context, tx *sql.Tx, uid model.UserID, members []model.MangaID, cats []model.CategoryID) error {
+func replaceCategoryMembers(ctx context.Context, tx *sql.Tx, uid model.UserID, members []model.MangaID, cats []model.CategoryID) (bool, error) {
 	if len(members) == 0 {
-		return model.ErrNotFound
+		return false, model.ErrNotFound
 	}
 	list, err := json.Marshal(members)
 	if err != nil {
-		return err
+		return false, err
 	}
 	catList, err := json.Marshal(cats)
 	if err != nil {
-		return err
+		return false, err
 	}
 	var missing int
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM (SELECT DISTINCT value FROM json_each(?2))
 		WHERE value NOT IN (SELECT id FROM category WHERE user_id=?1)`, uid, string(catList)).Scan(&missing); err != nil {
-		return err
+		return false, err
 	}
 	if missing != 0 {
-		return fmt.Errorf("%w: category is not owned by the user", model.ErrNotFound)
+		return false, fmt.Errorf("%w: category is not owned by the user", model.ErrNotFound)
+	}
+	metaChanged, err := hasPresetMembersToDelete(ctx, tx, uid, string(list), string(catList), true)
+	if err != nil {
+		return false, err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM category_manga WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?2))
 		AND category_id NOT IN (SELECT value FROM json_each(?3))`, uid, string(list), string(catList)); err != nil {
-		return err
+		return false, err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM category_external_manga WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?2))
 		AND category_id NOT IN (SELECT value FROM json_each(?3))`, uid, string(list), string(catList)); err != nil {
-		return err
+		return false, err
 	}
-	return addCategoryMembers(ctx, tx, uid, string(list), string(catList))
+	if !metaChanged && len(cats) > 0 {
+		if metaChanged, err = willAddPresetMembers(ctx, tx, uid, string(list), string(catList)); err != nil {
+			return false, err
+		}
+	}
+	if err := addCategoryMembers(ctx, tx, uid, string(list), string(catList)); err != nil {
+		return false, err
+	}
+	return metaChanged, nil
 }
 
 // addCategoryMembers adds the manga to the categories: library entries to
@@ -469,7 +509,15 @@ func (db *DB) ReorderCategories(ctx context.Context, uid model.UserID, ids []mod
 // it out of those in remove, all or nothing. The manga must be in the
 // user's library and the categories the user's.
 func (db *DB) ChangeMangaCategories(ctx context.Context, uid model.UserID, manga []model.MangaID, add, remove []model.CategoryID) error {
-	return db.tx(ctx, func(tx *sql.Tx) error {
+	_, err := db.ChangeMangaCategoriesWithMeta(ctx, uid, manga, add, remove)
+	return err
+}
+
+// ChangeMangaCategoriesWithMeta also reports whether any favorite/later preset
+// membership changed.
+func (db *DB) ChangeMangaCategoriesWithMeta(ctx context.Context, uid model.UserID, manga []model.MangaID, add, remove []model.CategoryID) (bool, error) {
+	var metaChanged bool
+	err := db.tx(ctx, func(tx *sql.Tx) error {
 		expanded, err := expandWorkMembers(ctx, tx, uid, manga)
 		if err != nil {
 			return err
@@ -500,14 +548,31 @@ func (db *DB) ChangeMangaCategories(ctx context.Context, uid model.UserID, manga
 		if missing > 0 {
 			return fmt.Errorf("%w: %d of the categories are not the user's", model.ErrNotFound, missing)
 		}
+		presets, err := presetMarkCategoryIDs(ctx, tx, uid)
+		if err != nil {
+			return err
+		}
 		for _, c := range remove {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM category_manga WHERE user_id = ?1 AND category_id = ?2
-				AND manga_id IN (SELECT value FROM json_each(?3))`, uid, c, string(list)); err != nil {
+			res1, err := tx.ExecContext(ctx, `DELETE FROM category_manga WHERE user_id = ?1 AND category_id = ?2
+				AND manga_id IN (SELECT value FROM json_each(?3))`, uid, c, string(list))
+			if err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM category_external_manga WHERE user_id = ?1 AND category_id = ?2
-				AND manga_id IN (SELECT value FROM json_each(?3))`, uid, c, string(list)); err != nil {
+			res2, err := tx.ExecContext(ctx, `DELETE FROM category_external_manga WHERE user_id = ?1 AND category_id = ?2
+				AND manga_id IN (SELECT value FROM json_each(?3))`, uid, c, string(list))
+			if err != nil {
 				return err
+			}
+			if !metaChanged && presets[c] {
+				n1, err := res1.RowsAffected()
+				if err != nil {
+					return err
+				}
+				n2, err := res2.RowsAffected()
+				if err != nil {
+					return err
+				}
+				metaChanged = n1 > 0 || n2 > 0
 			}
 		}
 		if len(add) == 0 {
@@ -517,6 +582,12 @@ func (db *DB) ChangeMangaCategories(ctx context.Context, uid model.UserID, manga
 		if err != nil {
 			return err
 		}
+		if !metaChanged && slices.ContainsFunc(add, func(c model.CategoryID) bool { return presets[c] }) {
+			if metaChanged, err = willAddPresetMembers(ctx, tx, uid, string(list), string(adds)); err != nil {
+				return err
+			}
+		}
 		return addCategoryMembers(ctx, tx, uid, string(list), string(adds))
 	})
+	return err == nil && metaChanged, err
 }

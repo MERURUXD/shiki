@@ -26,6 +26,99 @@ var presetMarkFeatures = []string{"favorite", "later"}
 
 func isPresetMark(feature string) bool { return feature == "favorite" || feature == "later" }
 
+func isCanonicalLegacyWorkMarkID(raw string) bool {
+	n, err := strconv.ParseInt(raw, 10, 64)
+	return err == nil && n > 0 && n <= maxLegacyWorkMarkID && strconv.FormatInt(n, 10) == raw
+}
+
+// MetaKeyAffectsLibrary reports whether writing (write == true) or deleting
+// (write == false) k can affect library categories, preset memberships, or
+// smart shelf evaluation results.
+func MetaKeyAffectsLibrary(k model.MetaKey, write bool) bool {
+	switch k.Scope {
+	case model.MetaGlobal:
+		if _, _, ok := parseLegacyWorkMarkKey(k.Key); ok {
+			return true
+		}
+		if rest, ok := strings.CutPrefix(k.Key, "sukimi.nsfw."); ok {
+			if raw, ok := strings.CutPrefix(rest, "c."); ok {
+				return isCanonicalLegacyWorkMarkID(raw)
+			}
+			if raw, ok := strings.CutPrefix(rest, "s."); ok {
+				return isCanonicalLegacyWorkMarkID(raw)
+			}
+		}
+		return false
+	case model.MetaCategory:
+		return write && k.Key == shelfCategoryKey
+	default:
+		return false
+	}
+}
+
+func presetMarkCategoryIDs(ctx context.Context, q querier, uid model.UserID) (map[model.CategoryID]bool, error) {
+	rows, err := q.QueryContext(ctx, `SELECT id FROM category WHERE user_id = ? AND preset_key IN ('favorite', 'later')`, uid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[model.CategoryID]bool, 2)
+	for rows.Next() {
+		var id model.CategoryID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
+
+// hasPresetMembersToDelete reports whether deleting memberships for membersJSON
+// where category_id is IN (exclude == false) or NOT IN (exclude == true)
+// catsJSON would remove at least one favorite/later preset membership.
+func hasPresetMembersToDelete(ctx context.Context, q querier, uid model.UserID, membersJSON, catsJSON string, exclude bool) (bool, error) {
+	op := "IN"
+	if exclude {
+		op = "NOT IN"
+	}
+	var affected bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM category_manga cm
+			JOIN category c ON c.user_id = cm.user_id AND c.id = cm.category_id
+			WHERE cm.user_id = ?1 AND c.preset_key IN ('favorite', 'later')
+			  AND cm.manga_id IN (SELECT value FROM json_each(?2))
+			  AND cm.category_id `+op+` (SELECT value FROM json_each(?3))
+		) OR EXISTS (
+			SELECT 1 FROM category_external_manga cm
+			JOIN category c ON c.user_id = cm.user_id AND c.id = cm.category_id
+			WHERE cm.user_id = ?1 AND c.preset_key IN ('favorite', 'later')
+			  AND cm.manga_id IN (SELECT value FROM json_each(?2))
+			  AND cm.category_id `+op+` (SELECT value FROM json_each(?3))
+		)`, uid, membersJSON, catsJSON).Scan(&affected)
+	return affected, err
+}
+
+// willAddPresetMembers reports whether adding membersJSON to catsJSON would
+// insert at least one new favorite/later preset membership.
+func willAddPresetMembers(ctx context.Context, q querier, uid model.UserID, membersJSON, catsJSON string) (bool, error) {
+	var affected bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM category c CROSS JOIN json_each(?2) m
+			WHERE c.user_id = ?1 AND c.preset_key IN ('favorite', 'later')
+			  AND c.id IN (SELECT value FROM json_each(?3))
+			  AND EXISTS (SELECT 1 FROM library_entry l WHERE l.user_id = ?1 AND l.manga_id = m.value)
+			  AND NOT EXISTS (SELECT 1 FROM category_manga cm WHERE cm.user_id = ?1 AND cm.category_id = c.id AND cm.manga_id = m.value)
+		) OR EXISTS (
+			SELECT 1 FROM category c CROSS JOIN json_each(?2) m
+			WHERE c.user_id = ?1 AND c.preset_key IN ('favorite', 'later')
+			  AND c.allow_outside_library = 1
+			  AND c.id IN (SELECT value FROM json_each(?3))
+			  AND NOT EXISTS (SELECT 1 FROM library_entry l WHERE l.user_id = ?1 AND l.manga_id = m.value)
+			  AND NOT EXISTS (SELECT 1 FROM category_external_manga cm WHERE cm.user_id = ?1 AND cm.category_id = c.id AND cm.manga_id = m.value)
+		)`, uid, membersJSON, catsJSON).Scan(&affected)
+	return affected, err
+}
+
 // presetMarkKey reports whether a global meta key is a view the preset
 // membership is the truth of: a legacy favorite or later key, or a work
 // record.
