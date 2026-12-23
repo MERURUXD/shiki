@@ -70,7 +70,7 @@ func newEnv(t *testing.T, mutate func(*Config)) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := Config{DB: db, Settings: set, Version: "test", SetupToken: testSetupToken, Log: slog.New(slog.NewTextHandler(e.log, nil))}
+	cfg := Config{DB: db, Settings: set, Version: "test", SetupToken: testSetupToken, ExportTempDir: filepath.Join(t.TempDir(), "exports"), Log: slog.New(slog.NewTextHandler(e.log, nil))}
 	if mutate != nil {
 		mutate(&cfg)
 	}

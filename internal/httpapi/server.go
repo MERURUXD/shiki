@@ -45,6 +45,9 @@ type Config struct {
 	Backups *snapshot.Manager
 	// Tracking talks to trackers; nil disables tracking.
 	Tracking *tracking.Service
+	// ExportTempDir holds temporary Mihon backup exports while they stream.
+	// Empty falls back to os.TempDir().
+	ExportTempDir string
 
 	AccessTTL  time.Duration // default 15 minutes
 	RefreshTTL time.Duration // default 30 days
@@ -67,9 +70,11 @@ type server struct {
 	downloader sync.Mutex
 	// backupSlot admits one backup in memory at a time; see backupTurn.
 	backupSlot chan struct{}
-	// exporting holds the users whose Mihon export is under way.
-	exportMu  sync.Mutex
-	exporting map[model.UserID]bool
+	// exporting holds the users whose Mihon export is under way, along with
+	// the total size of active export temp files on disk.
+	exportMu        sync.Mutex
+	exporting       map[model.UserID]bool
+	exportTempBytes int64
 	// stopping closes when the server starts shutting down.
 	stopping chan struct{}
 	stop     sync.Once

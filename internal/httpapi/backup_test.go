@@ -10,9 +10,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -498,4 +502,204 @@ func TestStalledBackupUploadFreesTheSlot(t *testing.T) {
 	if stalled.StatusCode != http.StatusRequestTimeout {
 		t.Fatalf("stalled upload: %d, want 408", stalled.StatusCode)
 	}
+}
+
+// blockingDeadlineWriter blocks on Write until its write deadline is set in
+// the past, simulating a stalled TCP client.
+type blockingDeadlineWriter struct {
+	header      http.Header
+	status      int
+	expired     chan struct{}
+	expiredOnce sync.Once
+	writing     chan struct{}
+	writingOnce sync.Once
+}
+
+func newBlockingDeadlineWriter() *blockingDeadlineWriter {
+	return &blockingDeadlineWriter{
+		header:  http.Header{},
+		status:  http.StatusOK,
+		expired: make(chan struct{}),
+		writing: make(chan struct{}),
+	}
+}
+
+func (w *blockingDeadlineWriter) Header() http.Header  { return w.header }
+func (w *blockingDeadlineWriter) WriteHeader(code int) { w.status = code }
+func (w *blockingDeadlineWriter) Flush()               {}
+func (w *blockingDeadlineWriter) SetWriteDeadline(t time.Time) error {
+	if !t.IsZero() && !t.After(time.Now()) {
+		w.expiredOnce.Do(func() { close(w.expired) })
+	}
+	return nil
+}
+func (w *blockingDeadlineWriter) Write(p []byte) (int, error) {
+	if w.status != http.StatusOK {
+		return len(p), nil
+	}
+	w.writingOnce.Do(func() { close(w.writing) })
+	<-w.expired
+	return 0, os.ErrDeadlineExceeded
+}
+
+func TestBackupExportGlobalConcurrencyLimit(t *testing.T) {
+	oldMax := maxConcurrentExports
+	maxConcurrentExports = 2
+	t.Cleanup(func() { maxConcurrentExports = oldMax })
+
+	e := newEnv(t, nil)
+	admin := e.setupAdmin().AccessToken
+	var tokens []string
+	tokens = append(tokens, admin)
+	for i := 1; i <= 2; i++ {
+		name := fmt.Sprintf("reader%d", i)
+		pass := fmt.Sprintf("reader-pass-%d", i)
+		e.want(201, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: name, Password: pass, Role: "user"}, nil)
+		tokens = append(tokens, e.login(name, pass).AccessToken)
+	}
+
+	// Hold 2 concurrent exports in the streaming phase.
+	writers := []*blockingDeadlineWriter{newBlockingDeadlineWriter(), newBlockingDeadlineWriter()}
+	done := make([]chan struct{}, 2)
+	for i := 0; i < 2; i++ {
+		done[i] = make(chan struct{})
+		go func(idx int) {
+			defer close(done[idx])
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/backup/export", nil)
+			req.Header.Set("Authorization", "Bearer "+tokens[idx])
+			e.h.ServeHTTP(writers[idx], req)
+		}(i)
+		select {
+		case <-writers[i].writing:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("export %d did not reach streaming write", i)
+		}
+	}
+
+	// A 3rd user must be rejected with 429 and leave no extra temp file.
+	var ae api.Error
+	e.want(http.StatusTooManyRequests, "GET", "/api/v1/backup/export", tokens[2], nil, &ae)
+	if ae.Code != api.CodeTooManyRequests {
+		t.Fatalf("error code = %q, want %q", ae.Code, api.CodeTooManyRequests)
+	}
+	if files, _ := filepath.Glob(filepath.Join(e.s.ExportTempDir, "shiki-export-*.tachibk")); len(files) != 2 {
+		t.Fatalf("active temp files = %v, want 2", files)
+	}
+
+	// Release the 2 active exports; counters and temp files must return to 0.
+	for i := 0; i < 2; i++ {
+		writers[i].SetWriteDeadline(time.Unix(1, 0))
+		<-done[i]
+	}
+	e.s.exportMu.Lock()
+	activeUsers, activeBytes := len(e.s.exporting), e.s.exportTempBytes
+	e.s.exportMu.Unlock()
+	if activeUsers != 0 || activeBytes != 0 {
+		t.Fatalf("after release: activeUsers=%d activeBytes=%d, want 0, 0", activeUsers, activeBytes)
+	}
+	if files, _ := filepath.Glob(filepath.Join(e.s.ExportTempDir, "shiki-export-*.tachibk")); len(files) != 0 {
+		t.Fatalf("leaked temp files after release: %v", files)
+	}
+
+	// Subsequent export succeeds.
+	if status := e.call("GET", "/api/v1/backup/export", tokens[2], nil, nil); status != http.StatusOK {
+		t.Fatalf("export after release = %d, want 200", status)
+	}
+}
+
+func TestBackupExportGlobalTempBytesLimit(t *testing.T) {
+	e := newEnv(t, nil)
+	admin, reader := e.twoUsers()
+
+	// Measure one export size synchronously so all defers finish before the next request.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/backup/export", nil)
+	req.Header.Set("Authorization", "Bearer "+admin)
+	e.h.ServeHTTP(rec, req)
+	sample := rec.Body.Bytes()
+	if rec.Code != http.StatusOK || len(sample) == 0 {
+		t.Fatalf("sample export: %d, %d bytes", rec.Code, len(sample))
+	}
+
+	// Set budget to allow 1 export but reject any 2nd concurrent export.
+	oldBytes := maxExportTempBytes
+	maxExportTempBytes = int64(len(sample)) + 1
+	t.Cleanup(func() { maxExportTempBytes = oldBytes })
+
+	w := newBlockingDeadlineWriter()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r := httptest.NewRequest(http.MethodGet, "/api/v1/backup/export", nil)
+		r.Header.Set("Authorization", "Bearer "+admin)
+		e.h.ServeHTTP(w, r)
+	}()
+	select {
+	case <-w.writing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first export did not reach streaming write")
+	}
+
+	var ae api.Error
+	e.want(http.StatusTooManyRequests, "GET", "/api/v1/backup/export", reader, nil, &ae)
+	if ae.Code != api.CodeTooManyRequests {
+		t.Fatalf("error code = %q, want %q", ae.Code, api.CodeTooManyRequests)
+	}
+	if files, _ := filepath.Glob(filepath.Join(e.s.ExportTempDir, "shiki-export-*.tachibk")); len(files) != 1 {
+		t.Fatalf("temp files after byte-limit rejection = %v, want 1", files)
+	}
+
+	w.SetWriteDeadline(time.Unix(1, 0))
+	<-done
+
+	e.s.exportMu.Lock()
+	activeBytes := e.s.exportTempBytes
+	e.s.exportMu.Unlock()
+	if activeBytes != 0 {
+		t.Fatalf("exportTempBytes after release = %d, want 0", activeBytes)
+	}
+	if files, _ := filepath.Glob(filepath.Join(e.s.ExportTempDir, "shiki-export-*.tachibk")); len(files) != 0 {
+		t.Fatalf("leaked temp files = %v", files)
+	}
+	if status := e.call("GET", "/api/v1/backup/export", reader, nil, nil); status != http.StatusOK {
+		t.Fatalf("reader export after release = %d, want 200", status)
+	}
+}
+
+func TestBackupExportShutdownInterruptsStreaming(t *testing.T) {
+	e := newEnv(t, nil)
+	tok := e.setupAdmin().AccessToken
+
+	w := newBlockingDeadlineWriter()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r := httptest.NewRequest(http.MethodGet, "/api/v1/backup/export", nil)
+		r.Header.Set("Authorization", "Bearer "+tok)
+		e.h.ServeHTTP(w, r)
+	}()
+	select {
+	case <-w.writing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("export did not reach streaming write")
+	}
+
+	e.h.CloseStreams()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CloseStreams did not interrupt blocked export stream")
+	}
+	if files, _ := filepath.Glob(filepath.Join(e.s.ExportTempDir, "shiki-export-*.tachibk")); len(files) != 0 {
+		t.Fatalf("temp files left after shutdown interruption: %v", files)
+	}
+	e.s.exportMu.Lock()
+	activeUsers, activeBytes := len(e.s.exporting), e.s.exportTempBytes
+	e.s.exportMu.Unlock()
+	if activeUsers != 0 || activeBytes != 0 {
+		t.Fatalf("after shutdown: activeUsers=%d activeBytes=%d, want 0, 0", activeUsers, activeBytes)
+	}
+
+	// New export after CloseStreams is turned away with 503.
+	e.want(http.StatusServiceUnavailable, "GET", "/api/v1/backup/export", tok, nil, nil)
 }

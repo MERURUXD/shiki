@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -130,6 +131,11 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	if err := os.MkdirAll(opts.DataDir, 0o700); err != nil {
 		return fail(err)
 	}
+	exportCacheDir := filepath.Join(opts.DataDir, "cache", "exports")
+	if err := os.MkdirAll(exportCacheDir, 0o700); err != nil {
+		return fail(err)
+	}
+	cleanStaleExports(exportCacheDir, log)
 	db, err := store.Open(ctx, filepath.Join(opts.DataDir, "shiki.db"))
 	if err != nil {
 		return fail(err)
@@ -172,7 +178,8 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		return fail(err)
 	}
 	cfg := httpapi.Config{LocalComics: local, DB: db, InstanceID: instance, Settings: s.settings, Version: Version, Log: log, Sources: s.sources, Backups: s.backups,
-		Tracking: tracking.New(db, log, trackers(&http.Client{Transport: s.outbound, Timeout: 30 * time.Second})...)}
+		ExportTempDir: exportCacheDir,
+		Tracking:      tracking.New(db, log, trackers(&http.Client{Transport: s.outbound, Timeout: 30 * time.Second})...)}
 	if opts.Embedded {
 		u, err := db.EnsureLocalUser(ctx)
 		if err != nil {
@@ -204,6 +211,40 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		s.updates.SetEvery(set.LibraryUpdateInterval())
 	})
 	return s, nil
+}
+
+// cleanStaleExports removes regular shiki-export-*.tachibk files left directly
+// under DataDir/cache/exports after a crash or forced termination. It does not
+// recurse, follow symlinks, or touch any other DataDir directory.
+func cleanStaleExports(dir string, log *slog.Logger) {
+	const (
+		prefix = "shiki-export-"
+		suffix = ".tachibk"
+	)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Warn("could not scan export cache directory", "dir", dir, "err", err)
+		}
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if len(name) < len(prefix)+len(suffix) || !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, suffix) {
+			continue
+		}
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		if err := os.Remove(path); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				log.Warn("could not remove stale export file", "file", path, "err", err)
+			}
+			continue
+		}
+		log.Warn("removed stale export file", "file", path)
+	}
 }
 
 // prepareSetup writes a fresh setup token while the server has no account,
