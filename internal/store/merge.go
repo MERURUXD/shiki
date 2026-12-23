@@ -462,7 +462,17 @@ func mergeLegacyWorkMarks(ctx context.Context, tx *sql.Tx, from, to model.MangaI
 		}
 		changed := false
 		for feature, value := range moved {
-			if _, set := values[feature]; !set && !isPresetMark(feature) && !(feature == "nsfw" && value == "0") {
+			if isPresetMark(feature) {
+				continue
+			}
+			if feature == "nsfw" {
+				if value == "1" && values["nsfw"] != "1" {
+					values["nsfw"] = "1"
+					changed = true
+				}
+				continue
+			}
+			if _, set := values[feature]; !set {
 				values[feature] = value
 				changed = true
 			}
