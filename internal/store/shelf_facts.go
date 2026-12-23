@@ -41,13 +41,18 @@ const shelfMembers = `WITH cards AS (
 ) `
 
 type shelfQuery struct {
-	members  string
-	args     []any
-	download *DownloadWork
+	members      string
+	args         []any
+	download     *DownloadWork
+	skipChapters bool
 }
 
 func loadShelfFacts(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]shelfFacts, error) {
-	return (shelfQuery{members: shelfMembers, args: []any{uid}}).load(ctx, tx, uid)
+	return loadShelfFactsForShelves(ctx, tx, uid, false)
+}
+
+func loadShelfFactsForShelves(ctx context.Context, tx *sql.Tx, uid model.UserID, skipChapters bool) ([]shelfFacts, error) {
+	return (shelfQuery{members: shelfMembers, args: []any{uid}, skipChapters: skipChapters}).load(ctx, tx, uid)
 }
 
 func (q shelfQuery) load(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]shelfFacts, error) {
@@ -62,7 +67,11 @@ func (q shelfQuery) load(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]s
 	adult := map[model.SourceID]bool{}
 	var facts []shelfFacts
 	byMember := map[model.MangaID]int{}
-	titles := map[model.MangaID]string{}
+	loadChapters := !q.skipChapters || q.download != nil
+	var titles map[model.MangaID]string
+	if loadChapters {
+		titles = map[model.MangaID]string{}
+	}
 	for rows.Next() {
 		var wid model.WorkID
 		var mid model.MangaID
@@ -78,7 +87,10 @@ func (q shelfQuery) load(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]s
 		}
 		i := len(facts) - 1
 		f := &facts[i]
-		byMember[mid], titles[mid] = i, title
+		byMember[mid] = i
+		if loadChapters {
+			titles[mid] = title
+		}
 		if preferred {
 			f.Primary = mid
 		}
@@ -139,8 +151,10 @@ func (q shelfQuery) load(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]s
 	if err := q.loadShelfOverrides(ctx, tx, uid, facts, byMember); err != nil {
 		return nil, err
 	}
-	if err := q.loadShelfChapters(ctx, tx, facts, byMember, titles); err != nil {
-		return nil, err
+	if loadChapters {
+		if err := q.loadShelfChapters(ctx, tx, facts, byMember, titles); err != nil {
+			return nil, err
+		}
 	}
 	return facts, nil
 }

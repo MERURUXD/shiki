@@ -175,6 +175,32 @@ type ShelfResult struct {
 	Included, Excluded []model.MangaID
 }
 
+func shelfRuleNeedsChapters(field string) bool {
+	switch field {
+	case "category", "source", "author", "tag", "genre", "favorite", "later", "nsfw", "estimatedMinutes":
+		return false
+	default:
+		return true
+	}
+}
+
+// shelvesNeedChapters reports whether any valid shelf requires chapter-derived
+// facts. Invalid shelves never evaluate rules in DB.Shelves and are skipped.
+// Unknown fields conservatively return true.
+func shelvesNeedChapters(shelves []Shelf) bool {
+	for _, s := range shelves {
+		if s.InvalidCategory || validateShelf(s) != nil {
+			continue
+		}
+		for _, r := range s.Rules {
+			if shelfRuleNeedsChapters(r.Field) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Shelves evaluates all rules against one account snapshot. A primary manga
 // identifies a card even when that card has no work ID.
 func (db *DB) Shelves(ctx context.Context, uid model.UserID) ([]ShelfResult, error) {
@@ -184,7 +210,7 @@ func (db *DB) Shelves(ctx context.Context, uid model.UserID) ([]ShelfResult, err
 		if err != nil || len(shelves) == 0 {
 			return err
 		}
-		facts, err := loadShelfFacts(ctx, tx, uid)
+		facts, err := loadShelfFactsForShelves(ctx, tx, uid, !shelvesNeedChapters(shelves))
 		if err != nil {
 			return err
 		}
