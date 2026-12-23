@@ -363,8 +363,12 @@ func TestUpgradeCombinesMihonReadingSnapshots(t *testing.T) {
 		t.Fatal(err)
 	}
 	stats, err := db.Stats(ctx, 1, StatsQuery{})
-	if err != nil || stats.ChaptersRead != 1 {
-		t.Fatalf("marking unread erased a past read: %+v, %v", stats, err)
+	if err != nil || stats.ChaptersRead != 0 || stats.Duration != 120*time.Millisecond {
+		t.Fatalf("marking unread changed stats unexpectedly: %+v, %v", stats, err)
+	}
+	states, err := db.ChapterStates(ctx, 1, 1)
+	if err != nil || states[1].Read || states[1].LastReadAt.UnixMilli() != 4000 {
+		t.Fatalf("marking unread erased last_read_at: %+v, %v", states[1], err)
 	}
 	if n, err := db.ClearHistory(ctx, 1, HistoryClear{Chapters: []model.ChapterID{1}}); err != nil || n != 1 {
 		t.Fatalf("clear history = %d, %v", n, err)

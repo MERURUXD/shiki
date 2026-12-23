@@ -73,6 +73,295 @@ func TestReadingStats(t *testing.T) {
 	}
 }
 
+func TestStatsChaptersReadFiltersUnread(t *testing.T) {
+	ctx := t.Context()
+	db := openTest(t)
+	alice, err := db.CreateUser(ctx, "alice", model.RoleUser, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := db.UpsertSource(ctx, model.Source{Key: "fiction-stats", Kind: "plugin", Name: "Fiction"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	addManga := func(url, title string, chNames ...string) (model.MangaID, []model.ChapterID) {
+		t.Helper()
+		chs := make([]ImportChapter, len(chNames))
+		for i, name := range chNames {
+			chs[i] = ImportChapter{
+				Info: model.ChapterInfo{
+					URL:         url + "/" + name,
+					Name:        name,
+					Number:      float64(i + 1),
+					SourceOrder: len(chNames) - 1 - i,
+				},
+			}
+		}
+		mid, err := db.ImportManga(ctx, alice.ID, src, ImportManga{
+			Info:      model.MangaInfo{URL: url, Title: title},
+			InLibrary: true,
+			Chapters:  chs,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		list, err := db.Chapters(ctx, mid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		byURL := make(map[string]model.ChapterID, len(list))
+		for _, c := range list {
+			byURL[c.URL] = c.ID
+		}
+		ids := make([]model.ChapterID, len(chNames))
+		for i, name := range chNames {
+			ids[i] = byURL[url+"/"+name]
+		}
+		return mid, ids
+	}
+
+	mangaA, chsA := addManga("/work-a", "Work A", "a1", "a2", "a3")
+	mangaB, chsB := addManga("/work-b", "Work B", "b1", "b2")
+	mangaC, chsC := addManga("/solo-c", "Solo C", "c1")
+	chA1, chA2, chA3 := chsA[0], chsA[1], chsA[2]
+	chB1, chB2 := chsB[0], chsB[1]
+	chC1 := chsC[0]
+
+	work, _, err := db.SaveWork(ctx, alice.ID, 0, 0, mangaA, []model.MangaID{mangaA, mangaB})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dayPreviewA := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	dayPreviewB := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	dayPreviewC := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	dayReverted := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	dayReadA := time.Date(2026, 11, 29, 22, 0, 0, 0, time.UTC) // 2026-11-30 06:00 at UTC+8
+	dayReadB := time.Date(2026, 11, 29, 23, 0, 0, 0, time.UTC) // 2026-11-30 07:00 at UTC+8
+
+	// 1. Previewed but unread chapters (read = 0, last_read_at set, no read_event).
+	for _, tc := range []struct {
+		ch   model.ChapterID
+		page int
+		at   time.Time
+	}{
+		{chA1, 3, dayPreviewA},
+		{chB1, 2, dayPreviewB},
+		{chC1, 1, dayPreviewC},
+	} {
+		if err := db.PatchChapterStates(ctx, alice.ID, []model.ChapterID{tc.ch}, StatePatch{
+			LastPage: ptr(tc.page),
+			ReadAt:   tc.at,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 2. Chapter marked read then reverted to unread (read = 0, last_read_at preserved).
+	if err := db.PatchChapterStates(ctx, alice.ID, []model.ChapterID{chA2}, StatePatch{
+		Read:   ptr(true),
+		ReadAt: dayReverted,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PatchChapterStates(ctx, alice.ID, []model.ChapterID{chA2}, StatePatch{
+		Read: ptr(false),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Truly read chapters (read = 1) crossing UTC midnight into next local day at UTC+8.
+	if err := db.PatchChapterStates(ctx, alice.ID, []model.ChapterID{chA3}, StatePatch{
+		Read:   ptr(true),
+		ReadAt: dayReadA,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PatchChapterStates(ctx, alice.ID, []model.ChapterID{chB2}, StatePatch{
+		Read:   ptr(true),
+		ReadAt: dayReadB,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Record reading sessions: reverted chapter has duration without completion;
+	// read chapters have duration and completions.
+	if skipped, err := db.RecordReading(ctx, alice.ID, []ReadSession{
+		{SessionID: "sess-a2", Chapter: chA2, StartedAt: dayReverted, Duration: 4 * time.Minute},
+		{SessionID: "sess-a3", Chapter: chA3, StartedAt: dayReadA, Duration: 6 * time.Minute, CompletedAt: dayReadA},
+		{SessionID: "sess-b2", Chapter: chB2, StartedAt: dayReadB, Duration: 5 * time.Minute, CompletedAt: dayReadB},
+	}); err != nil || skipped != 0 {
+		t.Fatalf("RecordReading = %d, %v", skipped, err)
+	}
+
+	const utcPlus8 = 8 * time.Hour
+
+	t.Run("global utc+8", func(t *testing.T) {
+		for _, groupByWork := range []bool{false, true} {
+			s, err := db.Stats(ctx, alice.ID, StatsQuery{Top: 5, GroupByWork: groupByWork, Offset: utcPlus8})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s.ChaptersRead != 2 || s.Library.Read != 2 || s.Reading.Completions != 2 || s.Duration != 15*time.Minute {
+				t.Fatalf("groupByWork=%v totals = %+v, want chaptersRead=2 libraryRead=2 completions=2 duration=15m", groupByWork, s)
+			}
+			wantDays := []DayStats{
+				{
+					Date:         "2026-11-29",
+					Duration:     4 * time.Minute,
+					ChaptersRead: 0,
+					Reading:      ReadingActivity{ReportedSessions: 1},
+				},
+				{
+					Date:         "2026-11-30",
+					Duration:     11 * time.Minute,
+					ChaptersRead: 2,
+					Reading:      ReadingActivity{ReportedSessions: 2, Completions: 2},
+				},
+			}
+			if len(s.Days) != len(wantDays) || s.Days[0] != wantDays[0] || s.Days[1] != wantDays[1] {
+				t.Fatalf("groupByWork=%v days = %+v, want %+v", groupByWork, s.Days, wantDays)
+			}
+		}
+	})
+
+	t.Run("global utc0 timezone bucketing", func(t *testing.T) {
+		s, err := db.Stats(ctx, alice.ID, StatsQuery{Top: 5})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.ChaptersRead != 2 || s.Library.Read != 2 || s.Reading.Completions != 2 {
+			t.Fatalf("totals = %+v", s)
+		}
+		wantDays := []DayStats{
+			{
+				Date:         "2026-11-29",
+				Duration:     15 * time.Minute,
+				ChaptersRead: 2,
+				Reading:      ReadingActivity{ReportedSessions: 3, Completions: 2},
+			},
+		}
+		if len(s.Days) != 1 || s.Days[0] != wantDays[0] {
+			t.Fatalf("days = %+v, want %+v", s.Days, wantDays)
+		}
+	})
+
+	t.Run("single manga", func(t *testing.T) {
+		s, err := db.Stats(ctx, alice.ID, StatsQuery{Manga: mangaA, Offset: utcPlus8})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.ChaptersRead != 1 || s.Reading.Completions != 1 || s.Duration != 10*time.Minute {
+			t.Fatalf("mangaA totals = %+v", s)
+		}
+		wantDays := []DayStats{
+			{
+				Date:         "2026-11-29",
+				Duration:     4 * time.Minute,
+				ChaptersRead: 0,
+				Reading:      ReadingActivity{ReportedSessions: 1},
+			},
+			{
+				Date:         "2026-11-30",
+				Duration:     6 * time.Minute,
+				ChaptersRead: 1,
+				Reading:      ReadingActivity{ReportedSessions: 1, Completions: 1},
+			},
+		}
+		if len(s.Days) != len(wantDays) || s.Days[0] != wantDays[0] || s.Days[1] != wantDays[1] {
+			t.Fatalf("mangaA days = %+v, want %+v", s.Days, wantDays)
+		}
+
+		soloStats, err := db.Stats(ctx, alice.ID, StatsQuery{Manga: mangaC, Offset: utcPlus8})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if soloStats.ChaptersRead != 0 || soloStats.Duration != 0 || len(soloStats.Days) != 0 {
+			t.Fatalf("mangaC stats = %+v, want 0 chaptersRead and empty days", soloStats)
+		}
+	})
+
+	t.Run("work scope", func(t *testing.T) {
+		s, err := db.Stats(ctx, alice.ID, StatsQuery{Work: work.ID, Top: 5, GroupByWork: true, Offset: utcPlus8})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.ChaptersRead != 2 || s.Reading.Completions != 2 || s.Duration != 15*time.Minute {
+			t.Fatalf("work totals = %+v", s)
+		}
+		wantDays := []DayStats{
+			{
+				Date:         "2026-11-29",
+				Duration:     4 * time.Minute,
+				ChaptersRead: 0,
+				Reading:      ReadingActivity{ReportedSessions: 1},
+			},
+			{
+				Date:         "2026-11-30",
+				Duration:     11 * time.Minute,
+				ChaptersRead: 2,
+				Reading:      ReadingActivity{ReportedSessions: 2, Completions: 2},
+			},
+		}
+		if len(s.Days) != len(wantDays) || s.Days[0] != wantDays[0] || s.Days[1] != wantDays[1] {
+			t.Fatalf("work days = %+v, want %+v", s.Days, wantDays)
+		}
+	})
+
+	t.Run("single chapter", func(t *testing.T) {
+		previewStats, err := db.Stats(ctx, alice.ID, StatsQuery{Chapter: chA1, Offset: utcPlus8})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if previewStats.ChaptersRead != 0 || len(previewStats.Days) != 0 {
+			t.Fatalf("preview chapter stats = %+v, want 0 chaptersRead and empty days", previewStats)
+		}
+
+		revertedStats, err := db.Stats(ctx, alice.ID, StatsQuery{Chapter: chA2, Offset: utcPlus8})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantRevertedDay := DayStats{
+			Date:         "2026-11-29",
+			Duration:     4 * time.Minute,
+			ChaptersRead: 0,
+			Reading:      ReadingActivity{ReportedSessions: 1},
+		}
+		if revertedStats.ChaptersRead != 0 || revertedStats.Duration != 4*time.Minute ||
+			len(revertedStats.Days) != 1 || revertedStats.Days[0] != wantRevertedDay {
+			t.Fatalf("reverted chapter stats = %+v, want chaptersRead=0 and day %+v", revertedStats, wantRevertedDay)
+		}
+
+		readStats, err := db.Stats(ctx, alice.ID, StatsQuery{Chapter: chA3, Offset: utcPlus8})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantReadDay := DayStats{
+			Date:         "2026-11-30",
+			Duration:     6 * time.Minute,
+			ChaptersRead: 1,
+			Reading:      ReadingActivity{ReportedSessions: 1, Completions: 1},
+		}
+		if readStats.ChaptersRead != 1 || readStats.Duration != 6*time.Minute ||
+			len(readStats.Days) != 1 || readStats.Days[0] != wantReadDay {
+			t.Fatalf("read chapter stats = %+v, want chaptersRead=1 and day %+v", readStats, wantReadDay)
+		}
+	})
+
+	// Reading history and last_read_at on reverted/previewed chapters remain intact.
+	statesA, err := db.ChapterStates(ctx, alice.ID, mangaA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if statesA[chA2].Read || !statesA[chA2].LastReadAt.Equal(dayReverted) {
+		t.Fatalf("reverted chapter state = %+v, want read=false and preserved last_read_at", statesA[chA2])
+	}
+	if statesA[chA1].Read || !statesA[chA1].LastReadAt.Equal(dayPreviewA) {
+		t.Fatalf("preview chapter state = %+v, want read=false and preserved last_read_at", statesA[chA1])
+	}
+}
+
 func TestStatsNullableDateBuckets(t *testing.T) {
 	ctx := t.Context()
 
