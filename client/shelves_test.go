@@ -238,3 +238,83 @@ func TestRestorePresetsOverAPI(t *testing.T) {
 		t.Fatalf("restored categories = %+v", restored)
 	}
 }
+
+func TestCategoryPatchContractOverAPI(t *testing.T) {
+	ctx := t.Context()
+	srv, _ := newServer(t, true)
+	c := client.NewInProcess(srv.Handler())
+
+	if job := waitJob(t, c, must[api.Job](t)(c.ImportBackup(ctx, fictionalBackup(t)))); job.State != api.JobSucceeded {
+		t.Fatal(job.State)
+	}
+	lib := must[api.Library](t)(c.Library(ctx))
+	mangaID := lib.Entries[0].Manga.ID
+
+	cat := must[api.Category](t)(c.CreateCategory(ctx, "ContractShelf"))
+	cat = must[api.Category](t)(c.UpdateCategory(ctx, cat.ID, api.CategoryPatch{
+		Revision:            &cat.Revision,
+		AllowOutsideLibrary: ptr(true),
+		ShelfPolicy:         map[string]bool{"pinFirst": true, "quickButton": true},
+	}))
+
+	// Assign manga to category and remove from library so it lives in category_external_manga.
+	if err := c.SetMangaCategories(ctx, mangaID, []int64{cat.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.RemoveFromLibrary(ctx, mangaID); err != nil {
+		t.Fatal(err)
+	}
+	outsideCount := func() int {
+		t.Helper()
+		return must[api.BackupExportPreview](t)(c.PreviewBackupExport(ctx)).OutsideLibraryOmitted
+	}
+	if n := outsideCount(); n != 1 {
+		t.Fatalf("expected 1 outside-library member, got %d", n)
+	}
+
+	// Conflicting AllowOutsideLibrary and ShelfPolicy["allowOutsideLibrary"] returns 400 invalid and preserves outside members.
+	if _, err := c.UpdateCategory(ctx, cat.ID, api.CategoryPatch{
+		Revision:            &cat.Revision,
+		AllowOutsideLibrary: ptr(true),
+		ShelfPolicy:         map[string]bool{"allowOutsideLibrary": false, "pinFirst": false},
+	}); !client.IsCode(err, api.CodeInvalid) {
+		t.Fatalf("conflict patch: err = %v, want code %q", err, api.CodeInvalid)
+	}
+	if n := outsideCount(); n != 1 {
+		t.Fatalf("conflict patch deleted outside-library member: count = %d", n)
+	}
+
+	// Non-nil empty ShelfPolicy without Revision must fail with 400 invalid (not be omitted on the wire).
+	if _, err := c.UpdateCategory(ctx, cat.ID, api.CategoryPatch{
+		ShelfPolicy: map[string]bool{},
+	}); !client.IsCode(err, api.CodeInvalid) {
+		t.Fatalf("empty ShelfPolicy without revision: err = %v, want code %q", err, api.CodeInvalid)
+	}
+
+	// Name-only patch with ShelfPolicy: nil leaves existing ShelfPolicy intact.
+	prevRev := cat.Revision
+	cat = must[api.Category](t)(c.UpdateCategory(ctx, cat.ID, api.CategoryPatch{
+		Name: ptr("ContractShelfRenamed"),
+	}))
+	if cat.Name != "ContractShelfRenamed" || cat.Revision != prevRev+1 || !cat.ShelfPolicy["pinFirst"] || !cat.AllowOutsideLibrary {
+		t.Fatalf("name-only patch altered policy: %+v", cat)
+	}
+
+	// Non-nil empty ShelfPolicy with Revision clears all 9 JSON policy keys to false while keeping AllowOutsideLibrary.
+	prevRev = cat.Revision
+	cat = must[api.Category](t)(c.UpdateCategory(ctx, cat.ID, api.CategoryPatch{
+		Revision:    &cat.Revision,
+		ShelfPolicy: map[string]bool{},
+	}))
+	if cat.Revision != prevRev+1 || !cat.AllowOutsideLibrary || !cat.ShelfPolicy["allowOutsideLibrary"] {
+		t.Fatalf("empty ShelfPolicy with revision = %+v", cat)
+	}
+	for _, k := range []string{"quickButton", "pinFirst", "updateNotification", "showOnHome", "showContinueReading", "showUnreadCount", "blurCovers", "hideFromHome", "removeAfterRead"} {
+		if cat.ShelfPolicy[k] {
+			t.Fatalf("empty ShelfPolicy did not clear %q: %+v", k, cat.ShelfPolicy)
+		}
+	}
+	if n := outsideCount(); n != 1 {
+		t.Fatalf("empty ShelfPolicy dropped outside-library member: count = %d", n)
+	}
+}

@@ -605,3 +605,136 @@ func TestCategoryIcon(t *testing.T) {
 		t.Fatal(cleared)
 	}
 }
+
+func TestCategoryPatchConflictAndEmptyPolicy(t *testing.T) {
+	ctx := t.Context()
+	e := newEnv(t, nil)
+	session := e.setupAdmin()
+	tok, uid := session.AccessToken, model.UserID(session.User.ID)
+
+	mangaID, _ := e.seedManga("fictional-shelf-manga", 1)
+	var cat api.Category
+	e.want(201, "POST", "/api/v1/categories", tok, api.CategoryRequest{Name: "FictionalShelf"}, &cat)
+	target := fmt.Sprintf("/api/v1/categories/%d", cat.ID)
+
+	// Enable allowOutsideLibrary and set policy flags.
+	e.want(200, "PATCH", target, tok, api.CategoryPatch{
+		Revision:            &cat.Revision,
+		AllowOutsideLibrary: ptr(true),
+		ShelfPolicy: map[string]bool{
+			"quickButton": true,
+			"pinFirst":    true,
+			"blurCovers":  true,
+		},
+	}, &cat)
+	if !cat.AllowOutsideLibrary || !cat.ShelfPolicy["allowOutsideLibrary"] || !cat.ShelfPolicy["pinFirst"] {
+		t.Fatalf("initial shelf setup = %+v", cat)
+	}
+
+	// Put manga in library, assign to category, then remove from library so it becomes an outside-library member.
+	e.want(204, "PUT", fmt.Sprintf("/api/v1/library/%d", mangaID), tok, nil, nil)
+	e.want(204, "PUT", fmt.Sprintf("/api/v1/library/%d/categories", mangaID), tok, api.SetCategories{CategoryIDs: []int64{cat.ID}}, nil)
+	e.want(204, "DELETE", fmt.Sprintf("/api/v1/library/%d", mangaID), tok, nil, nil)
+
+	outsideCount := func() int {
+		t.Helper()
+		est, err := e.db.MihonExportPreview(ctx, uid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return est.OutsideLibraryOmitted
+	}
+	if n := outsideCount(); n != 1 {
+		t.Fatalf("expected 1 outside-library member, got %d", n)
+	}
+	fetchCat := func() api.Category {
+		t.Helper()
+		var cats []api.Category
+		e.want(200, "GET", "/api/v1/categories", tok, nil, &cats)
+		for _, c := range cats {
+			if c.ID == cat.ID {
+				return c
+			}
+		}
+		t.Fatalf("category %d not found", cat.ID)
+		return api.Category{}
+	}
+
+	// Combination 2: conflicting top-level allowOutsideLibrary (true) vs shelfPolicy.allowOutsideLibrary (false).
+	var apiErr api.Error
+	conflictBody := fmt.Sprintf(`{"revision":%d,"allowOutsideLibrary":true,"shelfPolicy":{"allowOutsideLibrary":false,"pinFirst":false}}`, cat.Revision)
+	e.want(400, "PATCH", target, tok, conflictBody, &apiErr)
+	if apiErr.Code != api.CodeInvalid {
+		t.Fatalf("conflict true/false error code = %q, want %q", apiErr.Code, api.CodeInvalid)
+	}
+	if n := outsideCount(); n != 1 {
+		t.Fatalf("conflict true/false cleared outside-library members: count = %d", n)
+	}
+	if got := fetchCat(); got.Revision != cat.Revision || !got.AllowOutsideLibrary || !got.ShelfPolicy["pinFirst"] {
+		t.Fatalf("conflict true/false mutated category: got %+v, want rev %d", got, cat.Revision)
+	}
+
+	// Reverse conflict: top-level false vs shelfPolicy true.
+	apiErr = api.Error{}
+	reverseConflictBody := fmt.Sprintf(`{"revision":%d,"allowOutsideLibrary":false,"shelfPolicy":{"allowOutsideLibrary":true}}`, cat.Revision)
+	e.want(400, "PATCH", target, tok, reverseConflictBody, &apiErr)
+	if apiErr.Code != api.CodeInvalid {
+		t.Fatalf("conflict false/true error code = %q, want %q", apiErr.Code, api.CodeInvalid)
+	}
+	if n := outsideCount(); n != 1 {
+		t.Fatalf("conflict false/true cleared outside-library members: count = %d", n)
+	}
+
+	// Combination 3: matching top-level and shelfPolicy allowOutsideLibrary (both true).
+	prevRev := cat.Revision
+	matchingBody := fmt.Sprintf(`{"revision":%d,"allowOutsideLibrary":true,"shelfPolicy":{"allowOutsideLibrary":true,"pinFirst":true}}`, cat.Revision)
+	e.want(200, "PATCH", target, tok, matchingBody, &cat)
+	if cat.Revision != prevRev+1 || !cat.AllowOutsideLibrary || !cat.ShelfPolicy["allowOutsideLibrary"] || !cat.ShelfPolicy["pinFirst"] || cat.ShelfPolicy["quickButton"] {
+		t.Fatalf("matching update = %+v", cat)
+	}
+	if n := outsideCount(); n != 1 {
+		t.Fatalf("matching update lost outside-library members: count = %d", n)
+	}
+
+	// Combination 5: raw HTTP empty shelfPolicy without revision -> 400 invalid.
+	apiErr = api.Error{}
+	e.want(400, "PATCH", target, tok, `{"shelfPolicy":{}}`, &apiErr)
+	if apiErr.Code != api.CodeInvalid {
+		t.Fatalf("empty shelfPolicy without revision code = %q, want %q", apiErr.Code, api.CodeInvalid)
+	}
+	if got := fetchCat(); got.Revision != cat.Revision || !got.ShelfPolicy["pinFirst"] {
+		t.Fatalf("empty shelfPolicy without revision mutated category: %+v", got)
+	}
+
+	// Combination 5: raw HTTP empty shelfPolicy with revision -> 200, resets all 9 JSON policy keys, preserves allowOutsideLibrary.
+	prevRev = cat.Revision
+	e.want(200, "PATCH", target, tok, fmt.Sprintf(`{"revision":%d,"shelfPolicy":{}}`, cat.Revision), &cat)
+	if cat.Revision != prevRev+1 || !cat.AllowOutsideLibrary || !cat.ShelfPolicy["allowOutsideLibrary"] {
+		t.Fatalf("empty shelfPolicy with revision = %+v", cat)
+	}
+	for _, k := range []string{"quickButton", "pinFirst", "updateNotification", "showOnHome", "showContinueReading", "showUnreadCount", "blurCovers", "hideFromHome", "removeAfterRead"} {
+		if cat.ShelfPolicy[k] {
+			t.Fatalf("empty shelfPolicy left %q = true: %+v", k, cat.ShelfPolicy)
+		}
+	}
+	if n := outsideCount(); n != 1 {
+		t.Fatalf("empty shelfPolicy dropped outside-library members: count = %d", n)
+	}
+
+	// Combination 1: legacy client sending only top-level allowOutsideLibrary=false drops outside-library members.
+	prevRev = cat.Revision
+	e.want(200, "PATCH", target, tok, fmt.Sprintf(`{"revision":%d,"allowOutsideLibrary":false}`, cat.Revision), &cat)
+	if cat.Revision != prevRev+1 || cat.AllowOutsideLibrary || cat.ShelfPolicy["allowOutsideLibrary"] {
+		t.Fatalf("legacy allowOutsideLibrary=false = %+v", cat)
+	}
+	if n := outsideCount(); n != 0 {
+		t.Fatalf("legacy allowOutsideLibrary=false did not drop outside-library members: count = %d", n)
+	}
+
+	// Legacy client sending only top-level allowOutsideLibrary=true.
+	prevRev = cat.Revision
+	e.want(200, "PATCH", target, tok, fmt.Sprintf(`{"revision":%d,"allowOutsideLibrary":true}`, cat.Revision), &cat)
+	if cat.Revision != prevRev+1 || !cat.AllowOutsideLibrary || !cat.ShelfPolicy["allowOutsideLibrary"] {
+		t.Fatalf("legacy allowOutsideLibrary=true = %+v", cat)
+	}
+}
