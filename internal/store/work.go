@@ -208,21 +208,14 @@ func saveLinkMarks(ctx context.Context, tx *sql.Tx, uid model.UserID, before, af
 	if len(added) == 0 {
 		return nil
 	}
-	addedMarks := fuseLegacyWorkMarks(added, meta)
-	// As in MergeWorks, a hidden member hides the work, an allow only
-	// survives when every added member also allows, and an added member's
-	// allow cannot override the existing work's inheritance.
-	switch {
-	case addedMarks["nsfw"] == "1":
-		previous["nsfw"] = "1"
-	case previous["nsfw"] == "0" && addedMarks["nsfw"] != "0":
-		previous["nsfw"] = ""
-	}
-	for feature, value := range addedMarks {
+	// As in MergeWorks, a hidden member hides the work, but a member's old
+	// allow cannot clear inheritance for the existing work.
+	for feature, value := range fuseLegacyWorkMarks(added, meta) {
 		if feature == "nsfw" {
-			continue
-		}
-		if _, set := previous[feature]; !set {
+			if value == "1" {
+				previous[feature] = value
+			}
+		} else if _, set := previous[feature]; !set {
 			previous[feature] = value
 		}
 	}

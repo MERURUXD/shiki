@@ -214,7 +214,7 @@ func TestNSFWShelfOverrides(t *testing.T) {
 }
 
 func TestNSFWShelfAfterWorkLinkAndCatalogMerge(t *testing.T) {
-	t.Run("SaveWork appends unmarked adult source member to allowed work", func(t *testing.T) {
+	t.Run("SaveWork preserves work allow when appending unmarked safe source member", func(t *testing.T) {
 		f := newFixture(t)
 		ctx := t.Context()
 		nsfwShelf := initialNSFWShelf(t, f.db, f.alice)
@@ -238,11 +238,15 @@ func TestNSFWShelfAfterWorkLinkAndCatalogMerge(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		b := addWorkManga(t, f.db, safeSrc, "/safe/b")
-		adultManga := addWorkManga(t, f.db, adultSrc, "/adult/c")
-		w := createTestWork(t, f.db, f.alice, f.manga, f.manga, b)
+		a := addWorkManga(t, f.db, adultSrc, "/adult/a")
+		b := addWorkManga(t, f.db, adultSrc, "/adult/b")
+		if err := f.db.AddToLibrary(ctx, f.alice, a); err != nil {
+			t.Fatal(err)
+		}
+		c := addWorkManga(t, f.db, safeSrc, "/safe/c")
+		w := createTestWork(t, f.db, f.alice, a, a, b)
 		if _, err := f.db.SetWorkMarks(ctx, f.alice, []WorkMarkEdit{{
-			MangaID: f.manga,
+			MangaID: a,
 			WorkID:  w.ID,
 			Feature: "nsfw",
 			Value:   "0",
@@ -250,21 +254,21 @@ func TestNSFWShelfAfterWorkLinkAndCatalogMerge(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if _, _, err := f.db.SaveWork(ctx, f.alice, w.ID, w.Revision, f.manga, []model.MangaID{f.manga, b, adultManga}); err != nil {
+		if _, _, err := f.db.SaveWork(ctx, f.alice, w.ID, w.Revision, a, []model.MangaID{a, b, c}); err != nil {
 			t.Fatal(err)
 		}
 
 		nsfwRes := shelfResult(t, f.db, f.alice, nsfwShelf.ID)
-		if !slices.Contains(nsfwRes.Matched, f.manga) || slices.Contains(nsfwRes.Excluded, f.manga) {
-			t.Fatalf("NSFW shelf = %+v; want matched=true, excluded=false for %d", nsfwRes, f.manga)
+		if slices.Contains(nsfwRes.Matched, a) || !slices.Contains(nsfwRes.Excluded, a) {
+			t.Fatalf("NSFW shelf = %+v; want matched=false, excluded=true for %d", nsfwRes, a)
 		}
 		safeRes := shelfResult(t, f.db, f.alice, safeShelf.ID)
-		if slices.Contains(safeRes.Matched, f.manga) {
-			t.Fatalf("inverse nsfw isNot shelf = %+v; want matched=false for %d", safeRes, f.manga)
+		if !slices.Contains(safeRes.Matched, a) {
+			t.Fatalf("inverse nsfw isNot shelf = %+v; want matched=true for %d", safeRes, a)
 		}
-		plan, err := f.db.DownloadWork(ctx, f.alice, f.manga, nsfwShelf.ID)
-		if err != nil || !plan.ShelfMatch {
-			t.Fatalf("DownloadWork.ShelfMatch = %v, %v; want true", plan.ShelfMatch, err)
+		plan, err := f.db.DownloadWork(ctx, f.alice, a, nsfwShelf.ID)
+		if err != nil || plan.ShelfMatch {
+			t.Fatalf("DownloadWork.ShelfMatch = %v, %v; want false", plan.ShelfMatch, err)
 		}
 	})
 

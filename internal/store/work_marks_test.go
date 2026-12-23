@@ -184,8 +184,8 @@ func TestSaveWorkNSFWThreeState(t *testing.T) {
 		{"allow+hide", "0", []string{"1"}, "1"},
 		{"allow+allow", "0", []string{"0"}, "0"},
 		{"allow+all_allow", "0", []string{"0", "0"}, "0"},
-		{"allow+inherit", "0", []string{""}, ""},
-		{"allow+allow_and_inherit", "0", []string{"0", ""}, ""},
+		{"allow+inherit", "0", []string{""}, "0"},
+		{"allow+allow_and_inherit", "0", []string{"0", ""}, "0"},
 		{"allow+allow_and_hide", "0", []string{"0", "1"}, "1"},
 		{"inherit_explicit+hide", "", []string{"1"}, "1"},
 		{"inherit_explicit+allow", "", []string{"0"}, ""},
@@ -232,7 +232,7 @@ func TestSaveWorkNSFWThreeState(t *testing.T) {
 			if got := groups[0].Values["nsfw"]; got != tc.want {
 				t.Fatalf("work nsfw = %q, want %q (values=%+v)", got, tc.want, groups[0].Values)
 			}
-			if tc.workNSFW == "0" && tc.want == "" {
+			if tc.workNSFW == "0" && tc.want == "1" {
 				if err := f.db.UndoWorkLink(ctx, f.alice, saved.ID, saved.Revision); err != nil {
 					t.Fatalf("UndoWorkLink: %v", err)
 				}
