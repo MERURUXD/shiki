@@ -80,6 +80,9 @@ func (s *server) info(w http.ResponseWriter, r *http.Request) error {
 // into its data directory, so a fresh server reachable from the network
 // cannot be claimed by whoever connects first.
 func (s *server) setup(w http.ResponseWriter, r *http.Request) error {
+	if s.LocalUser != nil {
+		return badRequest("embedded mode needs no setup")
+	}
 	var req api.SetupRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
@@ -201,6 +204,9 @@ func (s *server) refresh(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *server) logout(w http.ResponseWriter, r *http.Request) error {
+	if s.LocalUser != nil {
+		return badRequest("embedded mode needs no logout")
+	}
 	if token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
 		session, err := s.DB.RevokeSession(r.Context(), auth.Digest(token))
 		if err != nil {
@@ -244,6 +250,9 @@ func (s *server) setOwnPassword(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *server) setUserPassword(w http.ResponseWriter, r *http.Request) error {
+	if s.LocalUser != nil {
+		return badRequest("embedded mode has no user accounts")
+	}
 	id, err := pathID(r, "id")
 	if err != nil {
 		return err
@@ -280,6 +289,9 @@ func (s *server) setPassword(w http.ResponseWriter, r *http.Request, uid model.U
 }
 
 func (s *server) listUsers(w http.ResponseWriter, r *http.Request) error {
+	if s.LocalUser != nil {
+		return badRequest("embedded mode has no user accounts")
+	}
 	users, err := s.DB.Users(r.Context())
 	if err != nil {
 		return err
@@ -292,6 +304,9 @@ func (s *server) listUsers(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *server) createUser(w http.ResponseWriter, r *http.Request) error {
+	if s.LocalUser != nil {
+		return badRequest("embedded mode has no user accounts")
+	}
 	var req api.CreateUserRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
@@ -311,6 +326,9 @@ func (s *server) createUser(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *server) deleteUser(w http.ResponseWriter, r *http.Request) error {
+	if s.LocalUser != nil {
+		return badRequest("embedded mode has no user accounts")
+	}
 	id, err := pathID(r, "id")
 	if err != nil {
 		return err
