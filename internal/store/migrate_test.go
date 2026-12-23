@@ -725,3 +725,272 @@ func TestMigrateMangaRemoveOldPreservesSourceNSFW(t *testing.T) {
 		}
 	}
 }
+
+type shelfOverrideRow struct {
+	shelfID int64
+	mangaID model.MangaID
+	mode    string
+	addedAt int64
+}
+
+func listShelfOverrideRows(t *testing.T, db *DB, uid model.UserID) []shelfOverrideRow {
+	t.Helper()
+	rows, err := db.r.QueryContext(context.Background(),
+		`SELECT shelf_id, manga_id, mode, added_at FROM smart_shelf_override WHERE user_id = ? ORDER BY shelf_id, manga_id`, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []shelfOverrideRow
+	for rows.Next() {
+		var r shelfOverrideRow
+		if err := rows.Scan(&r.shelfID, &r.mangaID, &r.mode, &r.addedAt); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestMigrateMangaSmartShelfOverrides(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	to := newMigrationTarget(t, f, "other-shelf", "/target-shelf")
+
+	// Category that matches the rule-based shelf so exclude override is observable.
+	cat, err := f.db.CreateCategory(ctx, f.alice, "RuleCat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetMangaCategories(ctx, f.alice, f.manga, []model.CategoryID{cat.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Alice's shelves:
+	// 1. includeShelf: rules never match; manual include puts the manga on the shelf.
+	includeShelf, err := f.db.SaveShelf(ctx, f.alice, Shelf{
+		Name:  "ManualInclude",
+		Match: "all",
+		Rules: []ShelfRule{{Field: "unread", Op: "gte", Number: 1000}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 2. excludeShelf: rules match via RuleCat; manual exclude keeps the manga off the shelf.
+	excludeShelf, err := f.db.SaveShelf(ctx, f.alice, Shelf{
+		Name:  "ManualExclude",
+		Match: "all",
+		Rules: []ShelfRule{{Field: "category", Op: "is", Number: int64(cat.ID)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := f.db.SetShelfOverrides(ctx, f.alice, includeShelf.ID, []model.MangaID{f.manga}, ShelfInclude); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetShelfOverrides(ctx, f.alice, excludeShelf.ID, []model.MangaID{f.manga}, ShelfExclude); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bob also has his own shelf with overrides on the same source manga.
+	bobShelf, err := f.db.SaveShelf(ctx, f.bob, Shelf{
+		Name:  "BobManual",
+		Match: "all",
+		Rules: []ShelfRule{{Field: "unread", Op: "gte", Number: 1000}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetShelfOverrides(ctx, f.bob, bobShelf.ID, []model.MangaID{f.manga}, ShelfInclude); err != nil {
+		t.Fatal(err)
+	}
+	bobBefore := listShelfOverrideRows(t, f.db, f.bob)
+
+	// Verify baseline shelf evaluation before migration.
+	if got := shelfResult(t, f.db, f.alice, includeShelf.ID); !slices.Equal(got.Matched, []model.MangaID{f.manga}) || !slices.Equal(got.Included, []model.MangaID{f.manga}) {
+		t.Fatalf("pre-migrate includeShelf = %+v", got)
+	}
+	if got := shelfResult(t, f.db, f.alice, excludeShelf.ID); len(got.Matched) != 0 || !slices.Equal(got.Excluded, []model.MangaID{f.manga}) {
+		t.Fatalf("pre-migrate excludeShelf = %+v", got)
+	}
+
+	// Migrate with removeOld=true twice to verify migration, cleanup, and idempotency.
+	var firstSnapshot []shelfOverrideRow
+	for run := range 2 {
+		if _, err := f.db.MigrateManga(ctx, f.alice, f.manga, to, true); err != nil {
+			t.Fatalf("run %d: MigrateManga: %v", run, err)
+		}
+		aliceRows := listShelfOverrideRows(t, f.db, f.alice)
+		if len(aliceRows) != 2 {
+			t.Fatalf("run %d: alice override rows = %+v, want 2 rows on target only", run, aliceRows)
+		}
+		if aliceRows[0].shelfID != includeShelf.ID || aliceRows[0].mangaID != to || aliceRows[0].mode != ShelfInclude {
+			t.Fatalf("run %d: include override = %+v, want shelf=%d manga=%d mode=include", run, aliceRows[0], includeShelf.ID, to)
+		}
+		if aliceRows[1].shelfID != excludeShelf.ID || aliceRows[1].mangaID != to || aliceRows[1].mode != ShelfExclude {
+			t.Fatalf("run %d: exclude override = %+v, want shelf=%d manga=%d mode=exclude", run, aliceRows[1], excludeShelf.ID, to)
+		}
+		if run == 0 {
+			firstSnapshot = aliceRows
+			tick()
+		} else if !slices.Equal(aliceRows, firstSnapshot) {
+			t.Fatalf("repeated migration changed override rows:\n got %+v\nwant %+v", aliceRows, firstSnapshot)
+		}
+	}
+
+	// Verify actual smart shelf evaluation and DownloadWork after migration.
+	if got := shelfResult(t, f.db, f.alice, includeShelf.ID); !slices.Equal(got.Matched, []model.MangaID{to}) || !slices.Equal(got.Included, []model.MangaID{to}) || len(got.Excluded) != 0 {
+		t.Fatalf("post-migrate includeShelf = %+v, want Matched=[%d] Included=[%d]", got, to, to)
+	}
+	if got := shelfResult(t, f.db, f.alice, excludeShelf.ID); len(got.Matched) != 0 || len(got.Included) != 0 || !slices.Equal(got.Excluded, []model.MangaID{to}) {
+		t.Fatalf("post-migrate excludeShelf = %+v, want Matched=[] Excluded=[%d]", got, to)
+	}
+	dlInc, err := f.db.DownloadWork(ctx, f.alice, to, includeShelf.ID)
+	if err != nil || !dlInc.ShelfMatch {
+		t.Fatalf("post-migrate DownloadWork(includeShelf) = %+v, %v", dlInc, err)
+	}
+	dlExc, err := f.db.DownloadWork(ctx, f.alice, to, excludeShelf.ID)
+	if err != nil || dlExc.ShelfMatch {
+		t.Fatalf("post-migrate DownloadWork(excludeShelf) = %+v, %v; want ShelfMatch=false", dlExc, err)
+	}
+
+	// Verify Bob's overrides on source manga are untouched and Bob received nothing on target.
+	bobAfter := listShelfOverrideRows(t, f.db, f.bob)
+	if !slices.Equal(bobAfter, bobBefore) {
+		t.Fatalf("bob overrides changed:\n got %+v\nwant %+v", bobAfter, bobBefore)
+	}
+	if got := shelfResult(t, f.db, f.bob, bobShelf.ID); !slices.Equal(got.Matched, []model.MangaID{f.manga}) || !slices.Equal(got.Included, []model.MangaID{f.manga}) {
+		t.Fatalf("bob shelf after alice migration = %+v", got)
+	}
+}
+
+func TestMigrateMangaSmartShelfOverridesConflictKeepAndRollback(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	to := newMigrationTarget(t, f, "other-shelf-conflict", "/target-shelf-conflict")
+	if err := f.db.AddToLibrary(ctx, f.alice, to); err != nil {
+		t.Fatal(err)
+	}
+
+	newShelf := func(name string) Shelf {
+		t.Helper()
+		s, err := f.db.SaveShelf(ctx, f.alice, Shelf{
+			Name:  name,
+			Match: "all",
+			Rules: []ShelfRule{{Field: "unread", Op: "gte", Number: 1000}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
+	sSrcExcDstInc := newShelf("SrcExcDstInc")
+	sSrcIncDstExc := newShelf("SrcIncDstExc")
+	sSrcIncDstInc := newShelf("SrcIncDstInc")
+	sSrcExcDstExc := newShelf("SrcExcDstExc")
+
+	for _, o := range []struct {
+		shelf int64
+		manga model.MangaID
+		mode  string
+	}{
+		{sSrcExcDstInc.ID, f.manga, ShelfExclude},
+		{sSrcExcDstInc.ID, to, ShelfInclude},
+		{sSrcIncDstExc.ID, f.manga, ShelfInclude},
+		{sSrcIncDstExc.ID, to, ShelfExclude},
+		{sSrcIncDstInc.ID, f.manga, ShelfInclude},
+		{sSrcIncDstInc.ID, to, ShelfInclude},
+		{sSrcExcDstExc.ID, f.manga, ShelfExclude},
+		{sSrcExcDstExc.ID, to, ShelfExclude},
+	} {
+		if err := f.db.SetShelfOverrides(ctx, f.alice, o.shelf, []model.MangaID{o.manga}, o.mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	beforeRollback := listShelfOverrideRows(t, f.db, f.alice)
+
+	// 1. Verify transaction rollback when a later step fails.
+	if _, err := f.db.w.ExecContext(ctx, `CREATE TEMP TRIGGER fail_shelf_override_rollback BEFORE DELETE ON library_entry
+		BEGIN SELECT RAISE(ABORT, 'injected-shelf-rollback'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.MigrateManga(ctx, f.alice, f.manga, to, true); err == nil || !strings.Contains(err.Error(), "injected-shelf-rollback") {
+		t.Fatalf("MigrateManga = %v, want injected failure", err)
+	}
+	if _, err := f.db.w.ExecContext(ctx, `DROP TRIGGER temp.fail_shelf_override_rollback`); err != nil {
+		t.Fatal(err)
+	}
+	if afterRollback := listShelfOverrideRows(t, f.db, f.alice); !slices.Equal(afterRollback, beforeRollback) {
+		t.Fatalf("overrides not rolled back:\n got %+v\nwant %+v", afterRollback, beforeRollback)
+	}
+
+	// 2. Migrate with removeOld=false twice: source overrides stay, target resolves conflicts with exclude winning, idempotently.
+	var keepFirst []shelfOverrideRow
+	for run := range 2 {
+		if _, err := f.db.MigrateManga(ctx, f.alice, f.manga, to, false); err != nil {
+			t.Fatalf("removeOld=false run %d: %v", run, err)
+		}
+		rows := listShelfOverrideRows(t, f.db, f.alice)
+		byKey := map[[2]int64]string{}
+		for _, r := range rows {
+			byKey[[2]int64{r.shelfID, int64(r.mangaID)}] = r.mode
+		}
+		// Source overrides must be preserved as-is.
+		if byKey[[2]int64{sSrcExcDstInc.ID, int64(f.manga)}] != ShelfExclude ||
+			byKey[[2]int64{sSrcIncDstExc.ID, int64(f.manga)}] != ShelfInclude ||
+			byKey[[2]int64{sSrcIncDstInc.ID, int64(f.manga)}] != ShelfInclude ||
+			byKey[[2]int64{sSrcExcDstExc.ID, int64(f.manga)}] != ShelfExclude {
+			t.Fatalf("run %d: source overrides altered with removeOld=false: %+v", run, rows)
+		}
+		// Target overrides must follow exclude-wins conflict resolution.
+		if byKey[[2]int64{sSrcExcDstInc.ID, int64(to)}] != ShelfExclude ||
+			byKey[[2]int64{sSrcIncDstExc.ID, int64(to)}] != ShelfExclude ||
+			byKey[[2]int64{sSrcIncDstInc.ID, int64(to)}] != ShelfInclude ||
+			byKey[[2]int64{sSrcExcDstExc.ID, int64(to)}] != ShelfExclude {
+			t.Fatalf("run %d: target conflict resolution wrong: %+v", run, rows)
+		}
+		if run == 0 {
+			keepFirst = rows
+			tick()
+		} else if !slices.Equal(rows, keepFirst) {
+			t.Fatalf("repeated removeOld=false changed rows:\n got %+v\nwant %+v", rows, keepFirst)
+		}
+	}
+
+	// Verify evaluated shelves reflect exclude-wins on target while source remains in library.
+	if got := shelfResult(t, f.db, f.alice, sSrcExcDstInc.ID); len(got.Matched) != 0 || !slices.Equal(got.Excluded, []model.MangaID{f.manga, to}) {
+		t.Fatalf("sSrcExcDstInc = %+v, want Matched=[] Excluded=[%d %d]", got, f.manga, to)
+	}
+	if got := shelfResult(t, f.db, f.alice, sSrcIncDstExc.ID); !slices.Equal(got.Matched, []model.MangaID{f.manga}) || !slices.Equal(got.Excluded, []model.MangaID{to}) {
+		t.Fatalf("sSrcIncDstExc = %+v, want Matched=[%d] Excluded=[%d]", got, f.manga, to)
+	}
+	if got := shelfResult(t, f.db, f.alice, sSrcIncDstInc.ID); !slices.Equal(got.Matched, []model.MangaID{f.manga, to}) {
+		t.Fatalf("sSrcIncDstInc = %+v, want Matched=[%d %d]", got, f.manga, to)
+	}
+
+	// 3. Now migrate with removeOld=true: source overrides are removed and target keeps resolved overrides.
+	if _, err := f.db.MigrateManga(ctx, f.alice, f.manga, to, true); err != nil {
+		t.Fatal(err)
+	}
+	finalRows := listShelfOverrideRows(t, f.db, f.alice)
+	if len(finalRows) != 4 {
+		t.Fatalf("final override rows = %+v, want 4 target rows only", finalRows)
+	}
+	wantTarget := map[int64]string{
+		sSrcExcDstInc.ID: ShelfExclude,
+		sSrcIncDstExc.ID: ShelfExclude,
+		sSrcIncDstInc.ID: ShelfInclude,
+		sSrcExcDstExc.ID: ShelfExclude,
+	}
+	for _, r := range finalRows {
+		if r.mangaID != to || r.mode != wantTarget[r.shelfID] {
+			t.Fatalf("final row = %+v, want manga=%d mode=%s", r, to, wantTarget[r.shelfID])
+		}
+	}
+}
