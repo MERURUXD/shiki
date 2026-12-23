@@ -754,3 +754,114 @@ func TestSyncCategoryRetainedLocalSortUnique(t *testing.T) {
 	}
 	assertUniqueContiguous([]string{"特别关心", "稍后再看", "弃置", "Romance"})
 }
+
+func TestSyncCategoryPartialReplyPreservesOrderAndVersion(t *testing.T) {
+	ctx := t.Context()
+	f, prepare := syncFixture(t)
+
+	// Round 1: default presets 特别关心(0)/稍后再看(1)/弃置(2) are all at version 1.
+	r1 := prepare()
+	if len(r1.Request.Backup.Categories) != 3 {
+		t.Fatalf("expected 3 default presets, got %d: %+v", len(r1.Request.Backup.Categories), r1.Request.Backup.Categories)
+	}
+	wantNames := []string{"特别关心", "稍后再看", "弃置"}
+	type wireSnap struct {
+		version int64
+		order   int64
+		uid     string
+	}
+	initial := make(map[string]wireSnap, 3)
+	for i, c := range r1.Request.Backup.Categories {
+		if c.Name != wantNames[i] {
+			t.Fatalf("preset[%d] name=%q, want %q", i, c.Name, wantNames[i])
+		}
+		v, _, uid := mihon.SyncVersion(c.Unknown, "category")
+		if v != 1 || uid == "" {
+			t.Fatalf("preset[%d] %q unexpected initial version=%d uid=%q", i, c.Name, v, uid)
+		}
+		initial[c.Name] = wireSnap{version: v, order: c.Order, uid: uid}
+	}
+
+	assertCats := func(want []string) {
+		t.Helper()
+		cats, err := f.db.Categories(ctx, f.alice)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cats) != len(want) {
+			t.Fatalf("categories count=%d, want %d: %+v", len(cats), len(want), cats)
+		}
+		for i, c := range cats {
+			if c.Name != want[i] || c.Sort != i {
+				t.Fatalf("category[%d] = (%q, sort=%d), want (%q, sort=%d): %+v", i, c.Name, c.Sort, want[i], i, cats)
+			}
+		}
+	}
+
+	// Remote reply contains only the first preset (特别关心).
+	reply := &mihon.SyncBackup{}
+	reply.Categories = []mihon.Category{r1.Request.Backup.Categories[0]}
+	if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 10, Backup: reply}); err != nil {
+		t.Fatal(err)
+	}
+	assertCats(wantNames)
+
+	// Round 2: order, versions, and wire Orders must all remain unchanged.
+	r2 := prepare()
+	if len(r2.Request.Backup.Categories) != 3 {
+		t.Fatalf("round 2 categories count=%d, want 3: %+v", len(r2.Request.Backup.Categories), r2.Request.Backup.Categories)
+	}
+	for i, c := range r2.Request.Backup.Categories {
+		if c.Name != wantNames[i] {
+			t.Fatalf("round 2 category[%d] name=%q, want %q", i, c.Name, wantNames[i])
+		}
+		v, _, uid := mihon.SyncVersion(c.Unknown, "category")
+		want := initial[c.Name]
+		if v != want.version || c.Order != want.order || uid != want.uid {
+			t.Fatalf("round 2 category %q drifted: got (v=%d, order=%d, uid=%q), want (v=%d, order=%d, uid=%q)",
+				c.Name, v, c.Order, uid, want.version, want.order, want.uid)
+		}
+	}
+
+	// Remote reply contains only the middle preset (稍后再看): relative order and versions still hold.
+	midReply := &mihon.SyncBackup{}
+	midReply.Categories = []mihon.Category{r2.Request.Backup.Categories[1]}
+	if err := f.db.CommitSync(ctx, r2, syncyomi.Response{Cursor: 11, Backup: midReply}); err != nil {
+		t.Fatal(err)
+	}
+	assertCats(wantNames)
+
+	r3 := prepare()
+	for i, c := range r3.Request.Backup.Categories {
+		v, _, uid := mihon.SyncVersion(c.Unknown, "category")
+		want := initial[c.Name]
+		if c.Name != wantNames[i] || v != want.version || c.Order != want.order || uid != want.uid {
+			t.Fatalf("round 3 category[%d] %q drifted: got (v=%d, order=%d, uid=%q), want (v=%d, order=%d, uid=%q)",
+				i, c.Name, v, c.Order, uid, want.version, want.order, want.uid)
+		}
+	}
+
+	// Deleting the first preset shifts retained locals (稍后再看, 弃置) from sort 1,2 -> 0,1.
+	// Their r.sent projection must be refreshed so the next round does not bump their versions.
+	delReply := &mihon.SyncBackup{
+		Deletions: []mihon.Deletion{{Kind: "category", Key: "uid:" + initial["特别关心"].uid}},
+	}
+	if err := f.db.CommitSync(ctx, r3, syncyomi.Response{Cursor: 12, Backup: delReply}); err != nil {
+		t.Fatal(err)
+	}
+	wantAfterDel := []string{"稍后再看", "弃置"}
+	assertCats(wantAfterDel)
+
+	r4 := prepare()
+	if len(r4.Request.Backup.Categories) != 2 {
+		t.Fatalf("round 4 categories count=%d, want 2: %+v", len(r4.Request.Backup.Categories), r4.Request.Backup.Categories)
+	}
+	for i, c := range r4.Request.Backup.Categories {
+		v, _, uid := mihon.SyncVersion(c.Unknown, "category")
+		want := initial[c.Name]
+		if c.Name != wantAfterDel[i] || v != want.version || c.Order != want.order || uid != want.uid {
+			t.Fatalf("round 4 shifted retained category[%d] %q bumped version/order: got (v=%d, order=%d, uid=%q), want (v=%d, order=%d, uid=%q)",
+				i, c.Name, v, c.Order, uid, want.version, want.order, want.uid)
+		}
+	}
+}

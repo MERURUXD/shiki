@@ -64,6 +64,7 @@ func (r *SyncRound) categories(ctx context.Context, s SyncTx, local, remote *mih
 	type localCat struct {
 		id      int64
 		name    string
+		flags   int64
 		uid     string
 		deleted bool
 	}
@@ -80,7 +81,7 @@ func (r *SyncRound) categories(ctx context.Context, s SyncTx, local, remote *mih
 		if stamp.Value != categoryValue(c) {
 			return errSyncConflict
 		}
-		locals[i] = localCat{id: id, name: c.Name, uid: stamp.UID, deleted: stamp.Deleted}
+		locals[i] = localCat{id: id, name: c.Name, flags: c.Flags, uid: stamp.UID, deleted: stamp.Deleted}
 		if stamp.UID != "" {
 			byUID[stamp.UID] = id
 			localHasUID[id] = true
@@ -189,15 +190,45 @@ func (r *SyncRound) categories(ctx context.Context, s SyncTx, local, remote *mih
 		}
 	}
 
+	// Assign unique, contiguous sort ranks (0..N-1) while keeping unclaimed,
+	// non-deleted local categories in their snapshot-relative positions and
+	// filling vacated/claimed slots (then appending) with remote categories.
+	retainedSort := make(map[int64]int, len(locals))
+	remoteSort := make([]int, len(remote.Categories))
 	nextSort := 0
+	remoteIdx := 0
 	for _, lc := range locals {
-		if claimed[lc.id] || lc.deleted {
+		if !claimed[lc.id] && !lc.deleted {
+			retainedSort[lc.id] = nextSort
+			nextSort++
 			continue
 		}
-		if _, err = s.tx.ExecContext(ctx, `UPDATE category SET sort=? WHERE user_id=? AND id=?`, nextSort, s.userID, lc.id); err != nil {
+		if remoteIdx < len(remote.Categories) {
+			remoteSort[remoteIdx] = nextSort
+			remoteIdx++
+			nextSort++
+		}
+	}
+	for ; remoteIdx < len(remote.Categories); remoteIdx++ {
+		remoteSort[remoteIdx] = nextSort
+		nextSort++
+	}
+
+	for _, lc := range locals {
+		sort, ok := retainedSort[lc.id]
+		if !ok {
+			continue
+		}
+		if _, err = s.tx.ExecContext(ctx, `UPDATE category SET sort=? WHERE user_id=? AND id=?`, sort, s.userID, lc.id); err != nil {
 			return err
 		}
-		nextSort++
+		// Keep the persisted projection in step with the new snapshot index so
+		// renumbering does not trigger a spurious local edit on the next round.
+		key := "k" + ids[lc.id]
+		if st, exists := r.sent[key]; exists {
+			st.Value = categoryValue(mihon.Category{Order: int64(sort), Flags: lc.flags, Name: lc.name})
+			r.sent[key] = st
+		}
 	}
 
 	order := make(map[int64]int64, len(remote.Categories))
@@ -205,7 +236,7 @@ func (r *SyncRound) categories(ctx context.Context, s SyncTx, local, remote *mih
 	for i, c := range remote.Categories {
 		p := plans[i]
 		id := p.targetID
-		sort := nextSort + i
+		sort := remoteSort[i]
 		if id == 0 {
 			var stable string
 			err = s.tx.QueryRowContext(ctx, `INSERT INTO category(user_id,name,sort,flags,sync_id)
