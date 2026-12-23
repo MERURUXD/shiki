@@ -448,6 +448,9 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 			m.prunePluginCache(m.ctx)
 		}
 	}()
+	if err := man.ValidateLangs(); err != nil {
+		return Installed{}, fmt.Errorf("%w: plugin manifest: %v", model.ErrInvalid, err)
+	}
 	if want != nil && (man.ID != want.ID || man.Version != want.Version) {
 		return Installed{}, fmt.Errorf("%w: module is %s %s, index lists %s %s", model.ErrInvalid, man.ID, man.Version, want.ID, want.Version)
 	}
@@ -700,6 +703,7 @@ func Manifest(rec store.PluginRecord) (plugin.Manifest, error) {
 	var man plugin.Manifest
 	err := json.Unmarshal(rec.Manifest, &man)
 	man.NormalizeRatings()
+	man.NormalizeLangs()
 	return man, err
 }
 

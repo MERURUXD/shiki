@@ -1,14 +1,17 @@
 package sources_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -768,5 +771,94 @@ func TestIconBackfill(t *testing.T) {
 	}
 	if left, err := e.db.IconUnknown(e.ctx); err != nil || len(left) != 0 {
 		t.Fatalf("still unknown: %+v, %v", left, err)
+	}
+}
+
+// TestInstalledPluginInvalidLangStillLoads verifies that a plugin installed
+// before strict Lang validation (for example with lang "") still loads and
+// serves requests via Manager.loadPlugin, while newly installing the same
+// module is rejected with model.ErrInvalid.
+func TestInstalledPluginInvalidLangStillLoads(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "shiki.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	rt, err := plugin.NewRuntime(ctx, plugin.Config{
+		CacheDir:  cacheDir,
+		Transport: fictionSite(t),
+		Log:       logger,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { rt.Close(ctx) })
+
+	pluginDir := filepath.Join(dir, "plugins")
+	m, err := sources.New(sources.Config{DB: db, Runtime: rt, Dir: pluginDir, Log: logger})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+
+	// Build a module with an empty Lang (previously allowed by ^[A-Za-z0-9-]{0,16}$).
+	wasm := plugintest.Fiction(t, map[string]string{"lang": ""})
+	if _, err := m.InstallFile(ctx, wasm); !errors.Is(err, model.ErrInvalid) || !strings.Contains(err.Error(), "invalid language") {
+		t.Fatalf("InstallFile with empty lang = %v, want model.ErrInvalid (invalid language)", err)
+	}
+
+	// Simulate an already-installed plugin from before the upgrade by placing
+	// the module on disk and inserting its DB record directly.
+	sum := sha(wasm)
+	if err := os.WriteFile(filepath.Join(pluginDir, plugin.ModuleFilename("fiction", sum)), wasm, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	storedMan, err := json.Marshal(plugin.Manifest{
+		ABI:     1,
+		ID:      "fiction",
+		Version: "1.0.0",
+		Sources: []plugin.SourceInfo{{Key: "fiction", Name: "虚构漫画", Lang: ""}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.InstallPlugin(ctx,
+		store.PluginRecord{ID: "fiction", Version: "1.0.0", SHA256: sum, Manifest: storedMan},
+		[]store.PluginSource{{Key: "fiction", Name: "虚构漫画", Lang: ""}},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// Loading and using the already-installed plugin must succeed with a warning.
+	all, err := db.Sources(ctx)
+	if err != nil || len(all) != 1 {
+		t.Fatalf("Sources = %+v, %v", all, err)
+	}
+	logBuf.Reset()
+	ms, _, err := m.Browse(ctx, all[0].ID, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+	if err != nil {
+		t.Fatalf("Browse on already-installed plugin with empty lang failed: %v", err)
+	}
+	if len(ms) == 0 {
+		t.Fatal("Browse returned no manga")
+	}
+	if !strings.Contains(logBuf.String(), "keeping non-standard language") {
+		t.Errorf("expected warning log for non-standard language, got: %s", logBuf.String())
+	}
+
+	// Stored manifests normalize valid casing on read while keeping invalid values intact.
+	legacyMan, err := sources.Manifest(store.PluginRecord{
+		Manifest: []byte(`{"abi":1,"id":"p","version":"1.0.0","sources":[{"key":"a","name":"A","lang":"ZH-HANT"},{"key":"b","name":"B","lang":""}]}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacyMan.Sources[0].Lang != "zh-Hant" || legacyMan.Sources[1].Lang != "" {
+		t.Fatalf("sources.Manifest langs = %q, %q; want %q, %q", legacyMan.Sources[0].Lang, legacyMan.Sources[1].Lang, "zh-Hant", "")
 	}
 }

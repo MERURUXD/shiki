@@ -91,8 +91,10 @@ const (
 type SourceInfo struct {
 	Key  string `json:"key"`
 	Name string `json:"name"`
-	// Lang is a BCP-47 language tag (such as "zh", "zh-Hant", or "en-US"),
-	// normalized to canonical case by the host.
+	// Lang is a BCP-47 language tag of at most 16 bytes (such as "zh",
+	// "zh-Hant", "en-US", "en-u-ca-gregory", or "x-private"). The host
+	// canonicalizes its casing on install and manifest read, and rejects
+	// invalid tags when installing or updating a plugin.
 	Lang string `json:"lang"`
 	// ContentRating describes the whole catalog. Keep NSFW true for mixed
 	// and adult sources so older hosts can still display a warning.
