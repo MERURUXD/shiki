@@ -46,6 +46,12 @@ type Manager struct {
 	mu        sync.RWMutex
 	source    model.SourceID
 	roots     map[string]*grant
+	cache     readCache
+}
+
+// Close releases all cached archive file handles.
+func (m *Manager) Close() {
+	m.cache.close()
 }
 
 func key(parent, name string) string {
@@ -220,7 +226,17 @@ func (m *Manager) replace(id string, g *grant) error {
 		return errInvalid
 	}
 	m.roots = next
+	if g == nil {
+		m.cache.invalidateRoot(id)
+	}
 	return nil
+}
+
+func (m *Manager) withRootLock(rootID string, fn func(exists bool)) {
+	m.mu.RLock()
+	_, ok := m.roots[rootID]
+	fn(ok)
+	m.mu.RUnlock()
 }
 
 func (m *Manager) Add(path string) (Root, error) {

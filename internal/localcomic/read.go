@@ -3,6 +3,7 @@ package localcomic
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"image"
@@ -50,6 +51,21 @@ func isArchive(name string) bool {
 	return strings.EqualFold(ext, ".cbz") || strings.EqualFold(ext, ".zip")
 }
 
+func statLocal(root *os.Root, name string) (os.FileInfo, error) {
+	if !validName(name) {
+		return nil, errInvalid
+	}
+	local, err := filepath.Localize(name)
+	if err != nil {
+		return nil, errInvalid
+	}
+	info, err := root.Lstat(local)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, errInvalid
+	}
+	return info, nil
+}
+
 func openLocal(root *os.Root, name string, dir bool) (*os.File, error) {
 	if name != "." && !validName(name) {
 		return nil, errInvalid
@@ -87,43 +103,60 @@ func (r cancelReader) Read(b []byte) (int, error) {
 }
 
 func content(ctx context.Context, r io.Reader, size int64, metadata bool) ([]byte, string, error) {
+	data, mime, _, err := contentWithVerify(ctx, r, size, metadata, nil)
+	return data, mime, err
+}
+
+func contentWithVerify(ctx context.Context, r io.Reader, size int64, metadata bool, verify func([sha256.Size]byte) (bool, func())) ([]byte, string, [sha256.Size]byte, error) {
 	limit := int64(maxImage)
 	if metadata {
 		limit = maxXML
 	}
 	if size <= 0 || size > limit {
-		return nil, "", errInvalid
+		return nil, "", [sha256.Size]byte{}, errInvalid
 	}
 	data := make([]byte, size)
 	src := cancelReader{ctx, r}
 	if _, err := io.ReadFull(src, data); err != nil {
-		return nil, "", errInvalid
+		return nil, "", [sha256.Size]byte{}, errInvalid
 	}
 	var extra [1]byte
 	if n, err := src.Read(extra[:]); n != 0 || err != io.EOF {
-		return nil, "", errInvalid
+		return nil, "", [sha256.Size]byte{}, errInvalid
 	}
 	if metadata {
-		return data, "", nil
+		return data, "", [sha256.Size]byte{}, nil
 	}
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 65535 || cfg.Height > 65535 || cfg.Width > maxPixels/cfg.Height {
-		return nil, "", errInvalid
+		return nil, "", [sha256.Size]byte{}, errInvalid
 	}
 	switch format {
 	case "webp":
 		// VP8 allocates from the RIFF chunk length before it reads the payload.
 		if len(data) < 12 || uint64(binary.LittleEndian.Uint32(data[4:8]))+8 != uint64(len(data)) {
-			return nil, "", errInvalid
+			return nil, "", [sha256.Size]byte{}, errInvalid
 		}
 	case "jpeg", "png", "gif":
 	default:
-		return nil, "", errInvalid
+		return nil, "", [sha256.Size]byte{}, errInvalid
 	}
-	if _, _, err = image.Decode(cancelReader{ctx, bytes.NewReader(data)}); err != nil {
-		return nil, "", errInvalid
+	var sum [sha256.Size]byte
+	fullDecode := true
+	var onDecoded func()
+	if verify != nil {
+		sum = sha256.Sum256(data)
+		fullDecode, onDecoded = verify(sum)
 	}
-	return data, "image/" + format, nil
+	if fullDecode {
+		if _, _, err = image.Decode(cancelReader{ctx, bytes.NewReader(data)}); err != nil {
+			return nil, "", [sha256.Size]byte{}, errInvalid
+		}
+		if onDecoded != nil {
+			onDecoded()
+		}
+	}
+	return data, "image/" + format, sum, nil
 }
 
 func loose(ctx context.Context, root *os.Root, name string, metadata bool) ([]byte, string, error) {

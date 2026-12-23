@@ -110,6 +110,9 @@ func (h *Handler) CloseStreams() {
 func (h *Handler) Close() {
 	h.CloseStreams()
 	h.s.jobs.Close()
+	if h.s.LocalComics != nil {
+		h.s.LocalComics.Close()
+	}
 }
 
 func New(cfg Config) *Handler {
