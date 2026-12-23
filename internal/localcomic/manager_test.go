@@ -1448,22 +1448,24 @@ func TestManagerArchiveIdleCloseReleasesHandle(t *testing.T) {
 	}
 
 	deadline := time.Now().Add(2 * time.Second)
+	var probe [1]byte
 	for {
 		m.cache.mu.Lock()
 		nArchives := len(m.cache.archives)
 		nByPath := len(m.cache.byPath)
 		m.cache.mu.Unlock()
 		if nArchives == 0 && nByPath == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
+			_, err := cachedFile.ReadAt(probe[:], 0)
+			if errors.Is(err, os.ErrClosed) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("expected cached archive handle closed after idle TTL, got err=%v", err)
+			}
+		} else if time.Now().After(deadline) {
 			t.Fatalf("archive not evicted after idle TTL: archives=%d byPath=%d", nArchives, nByPath)
 		}
 		time.Sleep(10 * time.Millisecond)
-	}
-
-	if _, err := cachedFile.Stat(); !errors.Is(err, os.ErrClosed) {
-		t.Fatalf("expected cached archive handle closed after idle TTL, got err=%v", err)
 	}
 	if fds, ok := countOpenFDsForPath(cbzPath); ok && fds != 0 {
 		t.Fatalf("expected 0 open fds for %s after idle timeout, got %d", cbzPath, fds)
@@ -1704,7 +1706,8 @@ func TestManagerColdCacheSingleFlightAndReplacedPathEviction(t *testing.T) {
 	if nArchives != 1 {
 		t.Fatalf("want 1 cached archive after path replacement, got %d", nArchives)
 	}
-	if _, err := oldFile.Stat(); !errors.Is(err, os.ErrClosed) {
+	var probe [1]byte
+	if _, err := oldFile.ReadAt(probe[:], 0); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("expected old replaced archive handle closed, got err=%v", err)
 	}
 }
