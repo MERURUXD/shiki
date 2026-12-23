@@ -25,10 +25,121 @@ const (
 	MaxABI = 1
 )
 
-var (
-	idPattern   = regexp.MustCompile(`^[a-z0-9]+(?:[._-][a-z0-9]+)*$`)
-	langPattern = regexp.MustCompile(`^[A-Za-z0-9-]{0,16}$`)
-)
+var idPattern = regexp.MustCompile(`^[a-z0-9]+(?:[._-][a-z0-9]+)*$`)
+
+// NormalizeLang validates s as a BCP-47 language tag (at most 16 bytes) and
+// canonicalizes its casing. It accepts:
+//   - a 2–8 ASCII letter primary language subtag (lowercased), followed by
+//     optional subtags separated by single hyphens: 2–8 ASCII alphanumeric
+//     subtags (4-letter script Title Case, 2-letter region UPPERCASE, others
+//     lowercase), extension singletons (1 ASCII alphanumeric other than x/X)
+//     followed by one or more 2–8 ASCII alphanumeric subtags (all lowercase),
+//     and a private-use sequence ("x" followed by one or more 1–8 ASCII
+//     alphanumeric subtags, all lowercase);
+//   - a standalone private-use tag ("x" followed by one or more 1–8 ASCII
+//     alphanumeric subtags, all lowercase, e.g. "x-private").
+func NormalizeLang(s string) (string, bool) {
+	if len(s) == 0 || len(s) > 16 {
+		return "", false
+	}
+	parts := strings.Split(s, "-")
+	first := parts[0]
+	if len(first) == 1 {
+		if (first != "x" && first != "X") || len(parts) < 2 {
+			return "", false
+		}
+		parts[0] = "x"
+		for i := 1; i < len(parts); i++ {
+			p := parts[i]
+			if len(p) == 0 || len(p) > 8 || !isASCIIAlnum(p) {
+				return "", false
+			}
+			parts[i] = strings.ToLower(p)
+		}
+		return strings.Join(parts, "-"), true
+	}
+	if len(first) < 2 || len(first) > 8 || !isASCIIAlpha(first) {
+		return "", false
+	}
+	parts[0] = strings.ToLower(first)
+
+	var (
+		inPrivate      bool
+		inExt          bool
+		needExtSubtag  bool
+		seenSingletons [128]bool
+	)
+	for i := 1; i < len(parts); i++ {
+		p := parts[i]
+		if len(p) == 0 || len(p) > 8 || !isASCIIAlnum(p) {
+			return "", false
+		}
+		if inPrivate {
+			needExtSubtag = false
+			parts[i] = strings.ToLower(p)
+			continue
+		}
+		if len(p) == 1 {
+			if needExtSubtag {
+				return "", false
+			}
+			low := strings.ToLower(p)
+			c := low[0]
+			if c == 'x' {
+				inPrivate = true
+				inExt = false
+				needExtSubtag = true
+				parts[i] = "x"
+				continue
+			}
+			if seenSingletons[c] {
+				return "", false
+			}
+			seenSingletons[c] = true
+			inExt = true
+			needExtSubtag = true
+			parts[i] = low
+			continue
+		}
+		if inExt {
+			needExtSubtag = false
+			parts[i] = strings.ToLower(p)
+			continue
+		}
+		switch {
+		case len(p) == 4 && isASCIIAlpha(p):
+			parts[i] = strings.ToUpper(p[:1]) + strings.ToLower(p[1:])
+		case len(p) == 2 && isASCIIAlpha(p):
+			parts[i] = strings.ToUpper(p)
+		default:
+			parts[i] = strings.ToLower(p)
+		}
+	}
+	if needExtSubtag {
+		return "", false
+	}
+	return strings.Join(parts, "-"), true
+}
+
+func isASCIIAlpha(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIAlnum(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
+}
 
 // ValidID reports whether s is a well-formed plugin id or source key:
 // lowercase letters and digits, separated by single dots, dashes or
@@ -71,6 +182,29 @@ func (m *Manifest) NormalizeRatings() {
 	}
 }
 
+// NormalizeLangs canonicalizes valid BCP-47 language tags in stored manifests,
+// leaving non-conforming values unchanged for backward compatibility.
+func (m *Manifest) NormalizeLangs() {
+	for i := range m.Sources {
+		if lang, ok := NormalizeLang(m.Sources[i].Lang); ok {
+			m.Sources[i].Lang = lang
+		}
+	}
+}
+
+// ValidateLangs rejects any source whose Lang is not a valid BCP-47 language
+// tag accepted by NormalizeLang. Install, update, and repository build paths
+// call this so newly built or installed plugins must declare a valid tag while
+// already-installed plugins still load via Runtime.Load.
+func (m *Manifest) ValidateLangs() error {
+	for _, s := range m.Sources {
+		if _, ok := NormalizeLang(s.Lang); !ok {
+			return fmt.Errorf("source %s: invalid language %q (must be a BCP-47 tag like zh, zh-Hant, en-US)", s.Key, s.Lang)
+		}
+	}
+	return nil
+}
+
 // Validate checks a manifest and fills defaults: a select without a default
 // takes its first option, a toggle "false", a multi none and a tri-state
 // "ignore".
@@ -105,8 +239,13 @@ func (m *Manifest) validate(log *slog.Logger) error {
 			return fmt.Errorf("invalid or duplicate source key %q", s.Key)
 		}
 		keys[s.Key] = true
-		if strings.TrimSpace(s.Name) == "" || !langPattern.MatchString(s.Lang) {
-			return fmt.Errorf("source %s: name and language are required", s.Key)
+		if strings.TrimSpace(s.Name) == "" {
+			return fmt.Errorf("source %s: name is required", s.Key)
+		}
+		if lang, ok := NormalizeLang(s.Lang); ok {
+			s.Lang = lang
+		} else if log != nil {
+			log.Warn("keeping non-standard language in plugin manifest", "plugin", m.ID, "source", s.Key, "lang", s.Lang)
 		}
 		if utf8.RuneCountInString(s.Name) > maxSourceName {
 			return fmt.Errorf("source %s: name longer than %d characters", s.Key, maxSourceName)

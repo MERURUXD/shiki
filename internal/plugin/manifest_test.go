@@ -1,7 +1,9 @@
 package plugin
 
 import (
+	"bytes"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/netip"
 	"strings"
@@ -195,5 +197,113 @@ func TestManifestContentRating(t *testing.T) {
 		if s := m.Sources[0]; s.ContentRating != tc.want || s.NSFW != (tc.want != "safe") {
 			t.Errorf("rating %q legacy %t: got %q, nsfw %t", tc.rating, tc.legacy, s.ContentRating, s.NSFW)
 		}
+	}
+}
+
+func TestManifestLangNormalization(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"zh", "zh"},
+		{"ZH", "zh"},
+		{"zh-Hant", "zh-Hant"},
+		{"zh-hant", "zh-Hant"},
+		{"ZH-HANT", "zh-Hant"},
+		{"zh-hant-tw", "zh-Hant-TW"},
+		{"en-us", "en-US"},
+		{"YUE", "yue"},
+		{"cmn-hans-cn", "cmn-Hans-CN"},
+		{"es-419", "es-419"},
+		{"de-1996", "de-1996"},
+		// 4-8 letter primary subtags.
+		{"other", "other"},
+		{"Multi", "multi"},
+		{"abcdefgh", "abcdefgh"},
+		// Extension singletons and private-use subtags.
+		{"x-private", "x-private"},
+		{"X-Private-1", "x-private-1"},
+		{"en-x-foo", "en-x-foo"},
+		{"en-x-TW", "en-x-tw"},
+		{"en-x-a", "en-x-a"},
+		{"en-u-ca-gregory", "en-u-ca-gregory"},
+		{"EN-U-CA-GREGORY", "en-u-ca-gregory"},
+	} {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+		m := Manifest{ABI: 1, ID: "p", Version: "1.0.0", Sources: []SourceInfo{{Key: "s", Name: "S", Lang: tc.in}}}
+		if err := m.validate(logger); err != nil {
+			t.Errorf("lang %q rejected by validate: %v", tc.in, err)
+			continue
+		}
+		if err := m.ValidateLangs(); err != nil {
+			t.Errorf("lang %q rejected by ValidateLangs: %v", tc.in, err)
+			continue
+		}
+		if got := m.Sources[0].Lang; got != tc.want {
+			t.Errorf("lang %q normalized to %q, want %q", tc.in, got, tc.want)
+		}
+		if logBuf.Len() > 0 {
+			t.Errorf("valid lang %q emitted unexpected log: %s", tc.in, logBuf.String())
+		}
+	}
+}
+
+func TestManifestLangValidationAndLegacyCompat(t *testing.T) {
+	badLangs := []struct {
+		name string
+		lang string
+	}{
+		{"empty", ""},
+		{"space", " "},
+		{"dash", "-"},
+		{"dashes", "---"},
+		{"leading dash", "-zh"},
+		{"trailing dash", "zh-"},
+		{"double dash", "zh--Hant"},
+		{"digits", "12345"},
+		{"short primary", "a"},
+		{"bare x", "x"},
+		{"x trailing dash", "x-"},
+		{"primary too long", "abcdefghi"},
+		{"underscore", "zh_Hant"},
+		{"trailing singleton", "zh-a"},
+		{"trailing x", "en-x"},
+		{"trailing ext", "en-u"},
+		{"empty ext before x", "en-u-x-foo"},
+		{"dup singleton", "en-u-ca-u-tz"},
+		{"long subtag", "zh-123456789"},
+		{"over 16 bytes", "zh-Hant-TW-123456"},
+		{"non-ascii", "中文"},
+	}
+	for _, tc := range badLangs {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+		m := Manifest{ABI: 1, ID: "p", Version: "1.0.0", Sources: []SourceInfo{{Key: "s", Name: "S", Lang: tc.lang}}}
+		// validate preserves non-standard Lang with a warning so already-installed plugins still load.
+		if err := m.validate(logger); err != nil {
+			t.Errorf("%s (%q): validate failed (%v); want warn and keep", tc.name, tc.lang, err)
+		}
+		if m.Sources[0].Lang != tc.lang {
+			t.Errorf("%s (%q): validate changed Lang to %q; want original kept", tc.name, tc.lang, m.Sources[0].Lang)
+		}
+		if !strings.Contains(logBuf.String(), "keeping non-standard language") {
+			t.Errorf("%s (%q): validate did not log warning, got: %s", tc.name, tc.lang, logBuf.String())
+		}
+		// ValidateLangs strictly rejects invalid Lang for install/update.
+		if err := m.ValidateLangs(); err == nil {
+			t.Errorf("%s (%q): ValidateLangs accepted; want error", tc.name, tc.lang)
+		}
+	}
+
+	// NormalizeLangs canonicalizes valid stored tags and keeps invalid ones untouched.
+	stored := Manifest{Sources: []SourceInfo{
+		{Key: "a", Lang: "ZH-HANT"},
+		{Key: "b", Lang: ""},
+		{Key: "c", Lang: "---"},
+	}}
+	stored.NormalizeLangs()
+	if stored.Sources[0].Lang != "zh-Hant" || stored.Sources[1].Lang != "" || stored.Sources[2].Lang != "---" {
+		t.Fatalf("NormalizeLangs = %+v", stored.Sources)
 	}
 }

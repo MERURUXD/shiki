@@ -172,6 +172,9 @@ func build(ctx context.Context, keyPath, name, out string, modules []string, std
 		}
 		m := p.Manifest()
 		p.Close()
+		if err := m.ValidateLangs(); err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
 		if seen[m.ID] {
 			return fmt.Errorf("%s: plugin %s listed twice", path, m.ID)
 		}
