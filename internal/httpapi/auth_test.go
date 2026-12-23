@@ -70,7 +70,7 @@ func newEnv(t *testing.T, mutate func(*Config)) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := Config{DB: db, Settings: set, Version: "test", SetupToken: testSetupToken, Log: slog.New(slog.NewTextHandler(e.log, nil))}
+	cfg := Config{DB: db, Settings: set, Version: "test", SetupToken: testSetupToken, ExportTempDir: filepath.Join(t.TempDir(), "exports"), Log: slog.New(slog.NewTextHandler(e.log, nil))}
 	if mutate != nil {
 		mutate(&cfg)
 	}
@@ -349,6 +349,107 @@ func TestEmbeddedMode(t *testing.T) {
 		t.Fatalf("embedded refresh malformed JSON error = %+v, want embedded mode invalid", ae)
 	}
 	e.want(400, "PUT", "/api/v1/me/password", "", api.SetPasswordRequest{CurrentPassword: "", Password: "new-pass-12"}, nil)
+
+	wantEmbeddedInvalid := func(method, path, token string, body any) {
+		t.Helper()
+		var errResp api.Error
+		e.want(400, method, path, token, body, &errResp)
+		if errResp.Code != api.CodeInvalid || !strings.Contains(errResp.Message, "embedded mode") {
+			t.Fatalf("%s %s: error = %+v, want code %q containing %q", method, path, errResp, api.CodeInvalid, "embedded mode")
+		}
+	}
+
+	wantEmbeddedInvalid("POST", "/api/v1/auth/setup", "", map[string]string{"name": "admin", "password": "admin-pass-1", "setupToken": testSetupToken})
+	wantEmbeddedInvalid("POST", "/api/v1/auth/setup", "", `{`)
+	wantEmbeddedInvalid("POST", "/api/v1/auth/logout", "", nil)
+	wantEmbeddedInvalid("POST", "/api/v1/auth/logout", "shk_a_synthetic-embedded-token", nil)
+	wantEmbeddedInvalid("GET", "/api/v1/users", "", nil)
+	wantEmbeddedInvalid("POST", "/api/v1/users", "", api.CreateUserRequest{Name: "rogue-admin", Password: "password123", Role: "admin"})
+	wantEmbeddedInvalid("POST", "/api/v1/users", "", `{`)
+	wantEmbeddedInvalid("PUT", "/api/v1/users/"+itoa(me.ID)+"/password", "", api.SetPasswordRequest{Password: "new-pass-1"})
+	wantEmbeddedInvalid("PUT", "/api/v1/users/abc/password", "", `{`)
+	wantEmbeddedInvalid("DELETE", "/api/v1/users/"+itoa(me.ID), "", nil)
+	wantEmbeddedInvalid("DELETE", "/api/v1/users/abc", "", nil)
+
+	users, err := e.db.Users(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(users) != 0 {
+		t.Fatalf("embedded mode created standalone users: %+v", users)
+	}
+}
+
+func TestEmbeddedModeGuardsPreserveStandaloneData(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "shiki.db")
+	db, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	newServerEnv := func(mutate func(*Config)) *env {
+		t.Helper()
+		set, err := settings.Open(ctx, db, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := &env{t: t, db: db, log: &syncBuffer{}}
+		cfg := Config{DB: db, Settings: set, Version: "test", SetupToken: testSetupToken, Log: slog.New(slog.NewTextHandler(e.log, nil))}
+		if mutate != nil {
+			mutate(&cfg)
+		}
+		h := New(cfg)
+		t.Cleanup(h.Close)
+		e.s = h.s
+		e.h = h
+		ts := httptest.NewServer(h)
+		t.Cleanup(ts.Close)
+		e.url = ts.URL
+		return e
+	}
+
+	standalone := newServerEnv(nil)
+	admin := standalone.setupAdmin()
+	var reader api.User
+	standalone.want(201, "POST", "/api/v1/users", admin.AccessToken, api.CreateUserRequest{Name: "reader", Password: "reader-pass-1", Role: "user"}, &reader)
+	readerSession := standalone.login("reader", "reader-pass-1")
+
+	embedded := newServerEnv(func(c *Config) {
+		u, err := c.DB.EnsureLocalUser(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.LocalUser = &u
+	})
+
+	wantEmbeddedInvalid := func(method, path, token string, body any) {
+		t.Helper()
+		var errResp api.Error
+		embedded.want(400, method, path, token, body, &errResp)
+		if errResp.Code != api.CodeInvalid || !strings.Contains(errResp.Message, "embedded mode") {
+			t.Fatalf("%s %s: error = %+v, want code %q containing %q", method, path, errResp, api.CodeInvalid, "embedded mode")
+		}
+	}
+
+	wantEmbeddedInvalid("POST", "/api/v1/auth/setup", "", map[string]string{"name": "rogue", "password": "rogue-pass-1", "setupToken": testSetupToken})
+	wantEmbeddedInvalid("POST", "/api/v1/auth/logout", admin.AccessToken, nil)
+	wantEmbeddedInvalid("GET", "/api/v1/users", "", nil)
+	wantEmbeddedInvalid("POST", "/api/v1/users", "", api.CreateUserRequest{Name: "rogue-admin", Password: "password123", Role: "admin"})
+	wantEmbeddedInvalid("PUT", "/api/v1/users/"+itoa(reader.ID)+"/password", "", api.SetPasswordRequest{Password: "tampered-pass-1"})
+	wantEmbeddedInvalid("DELETE", "/api/v1/users/"+itoa(reader.ID), "", nil)
+
+	// Confirm standalone sessions, passwords, and accounts are untouched.
+	standalone.want(200, "GET", "/api/v1/me", admin.AccessToken, nil, nil)
+	standalone.want(200, "GET", "/api/v1/me", readerSession.AccessToken, nil, nil)
+	standalone.login("reader", "reader-pass-1")
+
+	var users []api.User
+	standalone.want(200, "GET", "/api/v1/users", admin.AccessToken, nil, &users)
+	if len(users) != 2 || users[0].Name != "admin" || users[1].Name != "reader" {
+		t.Fatalf("standalone users after embedded calls = %+v, want [admin reader]", users)
+	}
 }
 
 func TestEmbeddedModeRefreshPreservesStandaloneSession(t *testing.T) {

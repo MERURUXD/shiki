@@ -22,6 +22,7 @@ import (
 	"github.com/MERURUXD/shiki/client"
 	"github.com/MERURUXD/shiki/internal/auth"
 	"github.com/MERURUXD/shiki/internal/datadir"
+	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/snapshot"
 )
 
@@ -561,5 +562,181 @@ func TestEmptyDataDirectoryBesideOldRestoreStarts(t *testing.T) {
 	}
 	if err := open(t, Options{DataDir: dir}).Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestExportTempFilesStayInDataDirAndCleanOnShutdown verifies that backup
+// export temp files are created under DataDir/cache/exports (never os.TempDir),
+// and that Shutdown interrupts an unread in-process export stream and deletes
+// its temporary file promptly.
+func TestExportTempFilesStayInDataDirAndCleanOnShutdown(t *testing.T) {
+	sysTmp := t.TempDir()
+	t.Setenv("TMPDIR", sysTmp)
+	dataDir := filepath.Join(t.TempDir(), "data")
+
+	s := open(t, Options{DataDir: dataDir, Embedded: true})
+	closed := false
+	t.Cleanup(func() {
+		if !closed {
+			s.Close()
+		}
+	})
+
+	hc := &http.Client{Transport: client.InProcess(s.Handler())}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://shiki.in-process/api/v1/backup/export", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("export status = %d, want 200", resp.StatusCode)
+	}
+
+	// While the response body is unread and the handler is streaming, the
+	// temp file must live in DataDir/cache/exports and never in os.TempDir().
+	if leaked, _ := filepath.Glob(filepath.Join(sysTmp, "shiki-export-*.tachibk")); len(leaked) != 0 {
+		t.Fatalf("export temp files leaked into os.TempDir(): %v", leaked)
+	}
+	exportDir := filepath.Join(dataDir, "cache", "exports")
+	if active, _ := filepath.Glob(filepath.Join(exportDir, "shiki-export-*.tachibk")); len(active) != 1 {
+		t.Fatalf("active export temp files in %s = %v, want 1", exportDir, active)
+	}
+
+	// Shutdown must interrupt the blocked export stream instead of timing out,
+	// and remove the temporary file.
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	err = s.Shutdown(ctx)
+	closed = true
+	if err != nil {
+		t.Fatalf("Shutdown with unread export stream: %v", err)
+	}
+	if remaining, _ := filepath.Glob(filepath.Join(exportDir, "shiki-export-*.tachibk")); len(remaining) != 0 {
+		t.Fatalf("export temp files left in %s after shutdown: %v", exportDir, remaining)
+	}
+	if leaked, _ := filepath.Glob(filepath.Join(sysTmp, "shiki-export-*.tachibk")); len(leaked) != 0 {
+		t.Fatalf("export temp files leaked into os.TempDir() after shutdown: %v", leaked)
+	}
+	// Reading the cut-short body must report an error (not a clean EOF).
+	if _, err := io.ReadAll(resp.Body); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("read cut-short export body: err = %v, want io.ErrUnexpectedEOF", err)
+	}
+}
+
+// TestStartupCleansStaleExportsOnly verifies that New cleans only regular
+// shiki-export-*.tachibk files in DataDir/cache/exports, leaving unrelated
+// files, subdirectories, symlinks, DataDir/backups, and DataDir/downloads intact.
+func TestStartupCleansStaleExportsOnly(t *testing.T) {
+	ctx := context.Background()
+	dataDir := filepath.Join(t.TempDir(), "data")
+
+	// Seed a real server state with a backup snapshot and a DB-tracked offline
+	// .cbz download so startup reconciliation keeps them.
+	first := open(t, Options{DataDir: dataDir, Embedded: true})
+	snap, err := first.backups.Create(ctx)
+	if err != nil {
+		first.Close()
+		t.Fatal(err)
+	}
+	backupSnap := filepath.Join(dataDir, "backups", snap.Name)
+	backupWant, err := os.ReadFile(backupSnap)
+	if err != nil {
+		first.Close()
+		t.Fatal(err)
+	}
+	src, err := first.db.UpsertSource(ctx, model.Source{Key: "test:fictional", Kind: model.SourcePlugin, Name: "虚构源", Lang: "zh"})
+	if err != nil {
+		first.Close()
+		t.Fatal(err)
+	}
+	ms, err := first.db.AddBrowsedManga(ctx, src, []model.MangaInfo{{URL: "/manga/1", Title: "虚构漫画"}})
+	if err != nil {
+		first.Close()
+		t.Fatal(err)
+	}
+	synced, err := first.db.SyncChapters(ctx, ms[0].ID, []model.ChapterInfo{{URL: "/manga/1/ch1", Name: "第1话", Number: 1}})
+	if err != nil {
+		first.Close()
+		t.Fatal(err)
+	}
+	chID := synced.IDs[0]
+	if _, err := first.db.EnqueueDownloads(ctx, []model.ChapterID{chID}); err != nil {
+		first.Close()
+		t.Fatal(err)
+	}
+	if _, err := first.db.StartDownload(ctx, chID); err != nil {
+		first.Close()
+		t.Fatal(err)
+	}
+	offlineContent := "fictional offline cbz bytes"
+	offlineCBZ := filepath.Join(dataDir, "downloads", "chapter-01.cbz")
+	if err := os.WriteFile(offlineCBZ, []byte(offlineContent), 0o600); err != nil {
+		first.Close()
+		t.Fatal(err)
+	}
+	if ok, err := first.db.FinishDownload(ctx, chID, "chapter-01.cbz", 1, int64(len(offlineContent))); err != nil || !ok {
+		first.Close()
+		t.Fatalf("FinishDownload = %v, %v", ok, err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	exportDir := filepath.Join(dataDir, "cache", "exports")
+	nestedDir := filepath.Join(exportDir, "nested")
+	if err := os.MkdirAll(nestedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	staleFile := filepath.Join(exportDir, "shiki-export-stale.tachibk")
+	keepOther := filepath.Join(exportDir, "keep-note.txt")
+	nestedStale := filepath.Join(nestedDir, "shiki-export-nested.tachibk")
+	symlinkTarget := filepath.Join(dataDir, "target-outside.tachibk")
+	symlinkExport := filepath.Join(exportDir, "shiki-export-link.tachibk")
+
+	for path, content := range map[string]string{
+		staleFile:     "stale export payload",
+		keepOther:     "unrelated file",
+		nestedStale:   "nested file must not be removed",
+		symlinkTarget: "symlink target bytes",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(symlinkTarget, symlinkExport); err != nil {
+		t.Skipf("symlinks not supported: %v", err)
+	}
+
+	reopened := open(t, Options{DataDir: dataDir, Embedded: true})
+	defer reopened.Close()
+
+	if _, err := os.Stat(staleFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale export file was not removed: %v", err)
+	}
+	for path, want := range map[string]string{
+		keepOther:     "unrelated file",
+		nestedStale:   "nested file must not be removed",
+		offlineCBZ:    offlineContent,
+		symlinkTarget: "symlink target bytes",
+	} {
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("protected file %s unreadable: %v", path, err)
+		}
+		if string(got) != want {
+			t.Fatalf("protected file %s content = %q, want %q", path, got, want)
+		}
+	}
+	gotBackup, err := os.ReadFile(backupSnap)
+	if err != nil || string(gotBackup) != string(backupWant) {
+		t.Fatalf("backup snapshot altered: err=%v len=%d want=%d", err, len(gotBackup), len(backupWant))
+	}
+	if info, err := os.Lstat(symlinkExport); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink %s was modified or removed: info=%v err=%v", symlinkExport, info, err)
 	}
 }

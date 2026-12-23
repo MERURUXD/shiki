@@ -439,3 +439,101 @@ func removeDiscardedFixture(t *testing.T, db *DB, uid model.UserID) {
 		t.Fatal(err)
 	}
 }
+
+func TestUpdateCategoryRejectsAllowOutsideLibraryConflict(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	cat, err := f.db.CreateCategory(ctx, f.alice, "OutsideConflict")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allow := true
+	cat, err = f.db.UpdateCategory(ctx, f.alice, cat.ID, CategoryPatch{
+		AllowOutsideLibrary: &allow,
+		ShelfPolicy:         map[string]bool{"pinFirst": true, "quickButton": true},
+		Revision:            &cat.Revision,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outsideManga := addWorkManga(t, f.db, f.source, "/outside-conflict")
+	if _, err := f.db.w.Exec(`INSERT INTO category_external_manga(user_id,category_id,manga_id,added_at) VALUES (?,?,?,100)`,
+		f.alice, cat.ID, outsideManga); err != nil {
+		t.Fatal(err)
+	}
+	extCount := func() int {
+		t.Helper()
+		var n int
+		if err := f.db.r.QueryRow(`SELECT count(*) FROM category_external_manga WHERE user_id=? AND category_id=?`, f.alice, cat.ID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// Conflicting top-level true vs shelfPolicy false must return ErrInvalid and not delete outside members.
+	if _, err := f.db.UpdateCategory(ctx, f.alice, cat.ID, CategoryPatch{
+		AllowOutsideLibrary: ptr(true),
+		ShelfPolicy:         map[string]bool{"allowOutsideLibrary": false, "pinFirst": false},
+		Revision:            &cat.Revision,
+	}); !errors.Is(err, model.ErrInvalid) {
+		t.Fatalf("conflict true/false: err = %v, want ErrInvalid", err)
+	}
+	if extCount() != 1 {
+		t.Fatalf("conflict true/false deleted outside-library members: count = %d", extCount())
+	}
+
+	// Conflicting top-level false vs shelfPolicy true must also return ErrInvalid.
+	if _, err := f.db.UpdateCategory(ctx, f.alice, cat.ID, CategoryPatch{
+		AllowOutsideLibrary: ptr(false),
+		ShelfPolicy:         map[string]bool{"allowOutsideLibrary": true},
+		Revision:            &cat.Revision,
+	}); !errors.Is(err, model.ErrInvalid) {
+		t.Fatalf("conflict false/true: err = %v, want ErrInvalid", err)
+	}
+	if extCount() != 1 {
+		t.Fatalf("conflict false/true deleted outside-library members: count = %d", extCount())
+	}
+
+	// Verify category revision and policy remained untouched.
+	var stored model.Category
+	for _, c := range mustCategories(t, f.db, f.alice) {
+		if c.ID == cat.ID {
+			stored = c
+		}
+	}
+	if stored.Revision != cat.Revision || !stored.AllowOutsideLibrary {
+		t.Fatalf("category changed after conflict: got %+v, want rev %d allowOutsideLibrary=true", stored, cat.Revision)
+	}
+	var sp model.ShelfPolicy
+	if err := json.Unmarshal([]byte(stored.ShelfPolicy), &sp); err != nil || !sp.PinFirst || !sp.QuickButton {
+		t.Fatalf("policy changed after conflict: %s (%v)", stored.ShelfPolicy, err)
+	}
+
+	// Matching values succeed and keep outside-library members.
+	cat, err = f.db.UpdateCategory(ctx, f.alice, cat.ID, CategoryPatch{
+		AllowOutsideLibrary: ptr(true),
+		ShelfPolicy:         map[string]bool{"allowOutsideLibrary": true, "pinFirst": true},
+		Revision:            &cat.Revision,
+	})
+	if err != nil {
+		t.Fatalf("matching true/true: %v", err)
+	}
+	if cat.Revision != stored.Revision+1 || !cat.AllowOutsideLibrary || extCount() != 1 {
+		t.Fatalf("after matching update: cat=%+v ext=%d", cat, extCount())
+	}
+
+	// Non-nil empty ShelfPolicy clears all JSON policy keys while preserving AllowOutsideLibrary.
+	cat, err = f.db.UpdateCategory(ctx, f.alice, cat.ID, CategoryPatch{
+		ShelfPolicy: map[string]bool{},
+		Revision:    &cat.Revision,
+	})
+	if err != nil {
+		t.Fatalf("empty ShelfPolicy: %v", err)
+	}
+	if !cat.AllowOutsideLibrary || extCount() != 1 {
+		t.Fatalf("empty ShelfPolicy changed allowOutsideLibrary: cat=%+v ext=%d", cat, extCount())
+	}
+	if err := json.Unmarshal([]byte(cat.ShelfPolicy), &sp); err != nil || sp != (model.ShelfPolicy{}) {
+		t.Fatalf("empty ShelfPolicy did not clear keys: %s (%v)", cat.ShelfPolicy, err)
+	}
+}

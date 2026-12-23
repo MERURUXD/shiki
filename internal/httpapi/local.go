@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/jobs"
 	"github.com/MERURUXD/shiki/internal/localcomic"
 	"github.com/MERURUXD/shiki/internal/model"
 )
@@ -51,9 +52,11 @@ func (s *server) removeLocalRoot(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+const jobLocalScan = "local.scan"
+
 func (s *server) scanLocalRoot(w http.ResponseWriter, r *http.Request) error {
-	uid, id := currentUser(r).ID, r.PathValue("root")
-	j, err := s.jobs.Start(uid, "local.scan", func(ctx context.Context, progress func(int, int)) (any, error) {
+	id := r.PathValue("root")
+	j, err := s.jobs.Start(jobs.Admins, jobLocalScan, func(ctx context.Context, progress func(int, int)) (any, error) {
 		books, failed, err := s.LocalComics.Rescan(ctx, id, func(done, failed int) { progress(done+failed, 0) })
 		if err != nil {
 			return nil, err
@@ -117,4 +120,40 @@ func (s *server) checkLocalState(r *http.Request, mid model.MangaID, cid model.C
 		return model.ErrNotFound
 	}
 	return err
+}
+
+func (s *server) checkLocalChapters(r *http.Request, ids []model.ChapterID) error {
+	if len(ids) == 0 || currentUser(r).Role == model.RoleAdmin || s.LocalComics == nil {
+		return nil
+	}
+	src := s.LocalComics.SourceID()
+	if src == 0 {
+		return nil
+	}
+	local, err := s.DB.HasChaptersInSource(r.Context(), ids, src)
+	if err != nil {
+		return err
+	}
+	if local {
+		return model.ErrNotFound
+	}
+	return nil
+}
+
+func (s *server) checkLocalManga(r *http.Request, ids []model.MangaID) error {
+	if len(ids) == 0 || currentUser(r).Role == model.RoleAdmin || s.LocalComics == nil {
+		return nil
+	}
+	src := s.LocalComics.SourceID()
+	if src == 0 {
+		return nil
+	}
+	local, err := s.DB.HasMangaInSource(r.Context(), ids, src)
+	if err != nil {
+		return err
+	}
+	if local {
+		return model.ErrNotFound
+	}
+	return nil
 }

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 )
 
 // InProcess returns a RoundTripper that serves requests by calling h
@@ -57,7 +58,7 @@ func (t inProcess) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 			// A body short of its declared length is cut off, as a TCP
 			// client would see it.
-			if w.declared >= 0 && w.written < w.declared && w.hasBody() {
+			if w.declared >= 0 && w.written.Load() < w.declared && w.hasBody() {
 				pw.CloseWithError(io.ErrUnexpectedEOF)
 				return
 			}
@@ -120,8 +121,9 @@ type pipeResponse struct {
 	ready   chan struct{}
 	status  int
 	// declared is the Content-Length the handler set, or -1.
-	declared, written int64
-	head              bool
+	declared int64
+	written  atomic.Int64
+	head     bool
 }
 
 func (w *pipeResponse) Header() http.Header { return w.header }
@@ -153,11 +155,11 @@ func (w *pipeResponse) Write(b []byte) (int, error) {
 	if w.head {
 		return len(b), nil
 	}
-	if w.declared >= 0 && w.written+int64(len(b)) > w.declared {
+	if w.declared >= 0 && w.written.Load()+int64(len(b)) > w.declared {
 		return 0, http.ErrContentLength
 	}
 	n, err := w.body.Write(b)
-	w.written += int64(n)
+	w.written.Add(int64(n))
 	return n, err
 }
 
@@ -170,7 +172,20 @@ func (w *pipeResponse) hasBody() bool { return !w.head && bodyAllowed(w.status) 
 func (w *pipeResponse) Flush() { w.start(http.StatusOK) }
 
 // CloseOnContextDone lets a streaming handler end a blocked write when the
-// stream ends independently of the request. Preserve request cancellation errors.
+// stream ends independently of the request. Preserve request cancellation errors
+// and report io.ErrUnexpectedEOF if a declared Content-Length body is cut short.
 func (w *pipeResponse) CloseOnContextDone(ctx context.Context) func() bool {
-	return context.AfterFunc(ctx, func() { w.body.CloseWithError(w.request.Err()) })
+	return context.AfterFunc(ctx, func() {
+		err := w.request.Err()
+		if err == nil {
+			select {
+			case <-w.ready:
+				if w.declared >= 0 && w.written.Load() < w.declared && w.hasBody() {
+					err = io.ErrUnexpectedEOF
+				}
+			default:
+			}
+		}
+		w.body.CloseWithError(err)
+	})
 }

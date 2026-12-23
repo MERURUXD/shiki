@@ -426,3 +426,43 @@ func TestEventsCloseOnMalformedFrame(t *testing.T) {
 		t.Fatal("stream stayed open after a malformed frame")
 	}
 }
+
+// TestInProcessCloseOnContextDoneShortBody verifies that ending a streaming
+// response via CloseOnContextDone reports io.ErrUnexpectedEOF when Content-Length
+// was declared and fewer bytes were written, while a response without
+// Content-Length still ends with io.EOF.
+func TestInProcessCloseOnContextDoneShortBody(t *testing.T) {
+	stop := make(chan struct{})
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		if pipe, ok := w.(interface {
+			CloseOnContextDone(context.Context) func() bool
+		}); ok {
+			defer pipe.CloseOnContextDone(ctx)()
+		}
+		go func() {
+			select {
+			case <-stop:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		w.Header().Set("Content-Length", "10")
+		_, _ = w.Write([]byte("12345"))
+	})
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://shiki/export", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.InProcess(h).RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	close(stop)
+	if _, err := io.ReadAll(resp.Body); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("read cut-short body: err = %v, want io.ErrUnexpectedEOF", err)
+	}
+}

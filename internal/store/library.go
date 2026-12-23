@@ -382,6 +382,9 @@ func (db *DB) UpdateCategory(ctx context.Context, uid model.UserID, id model.Cat
 	}
 	if p.ShelfPolicy != nil {
 		if allow, ok := p.ShelfPolicy["allowOutsideLibrary"]; ok {
+			if p.AllowOutsideLibrary != nil && *p.AllowOutsideLibrary != allow {
+				return model.Category{}, fmt.Errorf("%w: allowOutsideLibrary conflicts with shelfPolicy.allowOutsideLibrary", model.ErrInvalid)
+			}
 			p.AllowOutsideLibrary = &allow
 		}
 	}

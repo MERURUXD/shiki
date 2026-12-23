@@ -71,7 +71,8 @@ func (s *server) registerEventStream(user model.UserID, stream *eventStream) (fu
 // ends, the client should reconnect and reload what it shows: events missed
 // in between are not replayed.
 func (s *server) events(w http.ResponseWriter, r *http.Request) error {
-	user := currentUser(r).ID
+	u := currentUser(r)
+	user := u.ID
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	session, _ := r.Context().Value(sessionKey{}).(string)
@@ -100,7 +101,7 @@ func (s *server) events(w http.ResponseWriter, r *http.Request) error {
 	}); ok {
 		defer pipe.CloseOnContextDone(ctx)()
 	}
-	ch, stop := s.bus.SubscribeWithCancel(user, cancel)
+	ch, stop := s.bus.SubscribeWithRole(user, u.Role == model.RoleAdmin, cancel)
 	defer stop()
 	rc := http.NewResponseController(w)
 	h := w.Header()

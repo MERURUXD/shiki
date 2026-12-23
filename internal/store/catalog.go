@@ -577,6 +577,46 @@ func chapterManga(ctx context.Context, q querier, chapters []model.ChapterID) (m
 	return out, rows.Err()
 }
 
+// HasChaptersInSource reports whether any of the given chapter IDs belong to
+// a manga in source.
+func (db *DB) HasChaptersInSource(ctx context.Context, ids []model.ChapterID, source model.SourceID) (bool, error) {
+	if len(ids) == 0 || source == 0 {
+		return false, nil
+	}
+	list, err := json.Marshal(ids)
+	if err != nil {
+		return false, err
+	}
+	var found bool
+	err = db.r.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1
+		FROM json_each(?) j
+		JOIN chapter c ON c.id = j.value
+		JOIN manga m ON m.id = c.manga_id
+		WHERE m.source_id = ?
+	)`, string(list), source).Scan(&found)
+	return found, err
+}
+
+// HasMangaInSource reports whether any of the given manga IDs belong to source.
+func (db *DB) HasMangaInSource(ctx context.Context, ids []model.MangaID, source model.SourceID) (bool, error) {
+	if len(ids) == 0 || source == 0 {
+		return false, nil
+	}
+	list, err := json.Marshal(ids)
+	if err != nil {
+		return false, err
+	}
+	var found bool
+	err = db.r.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1
+		FROM json_each(?) j
+		JOIN manga m ON m.id = j.value
+		WHERE m.source_id = ?
+	)`, string(list), source).Scan(&found)
+	return found, err
+}
+
 // ActiveLocalBooks returns local comic manga that still have at least one
 // chapter without a missing timestamp.
 func (db *DB) ActiveLocalBooks(ctx context.Context) (map[string]model.MangaID, error) {

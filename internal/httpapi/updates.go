@@ -144,7 +144,8 @@ func updateResult(rep sources.UpdateReport, skipped int) api.LibraryUpdateResult
 // which library updates the caller sees running: their own and the
 // scheduled one.
 func (s *server) libraryUpdateStatus(w http.ResponseWriter, r *http.Request) error {
-	uid := currentUser(r).ID
+	u := currentUser(r)
+	uid := u.ID
 	at, err := s.DB.LibraryUpdated(r.Context(), uid)
 	if err != nil {
 		return err
@@ -154,7 +155,7 @@ func (s *server) libraryUpdateStatus(w http.ResponseWriter, r *http.Request) err
 		at = at.UTC()
 		out.LastUpdatedAt = &at
 	}
-	for _, j := range s.jobs.List(uid) {
+	for _, j := range s.jobs.ListFor(uid, u.Role == model.RoleAdmin) {
 		if j.Kind == jobLibraryUpdate && j.State == jobs.Running {
 			out.Running = append(out.Running, s.toAPIJob(j))
 		}

@@ -44,15 +44,17 @@ func (s *server) recordReading(w http.ResponseWriter, r *http.Request) error {
 	}
 	latest := time.Now().Add(clockSkew)
 	out := make([]store.ReadSession, len(req.Sessions))
+	chapterIDs := make([]model.ChapterID, len(req.Sessions))
 	for i, rs := range req.Sessions {
 		record, err := readingReport(rs, i, latest)
 		if err != nil {
 			return err
 		}
-		if err := s.checkLocalState(r, 0, record.Chapter); err != nil {
-			return err
-		}
 		out[i] = record
+		chapterIDs[i] = record.Chapter
+	}
+	if err := s.checkLocalChapters(r, chapterIDs); err != nil {
+		return err
 	}
 	skipped, err := s.DB.RecordReading(r.Context(), currentUser(r).ID, out)
 	if err != nil {

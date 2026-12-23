@@ -112,3 +112,58 @@ func TestSubscribeWithCancel(t *testing.T) {
 		t.Fatal("future channel on closed bus still open")
 	}
 }
+
+func TestPublishAdmins(t *testing.T) {
+	b := NewBus()
+	admin1, stopAdmin1 := b.SubscribeWithRole(1, true, nil)
+	admin2, stopAdmin2 := b.SubscribeWithRole(2, true, nil)
+	reader, stopReader := b.SubscribeWithRole(3, false, nil)
+	legacy, stopLegacy := b.Subscribe(4)
+	defer stopAdmin1()
+	defer stopAdmin2()
+	defer stopReader()
+	defer stopLegacy()
+
+	b.PublishAdmins(api.Event{Type: api.EventJob})
+	for _, ch := range []<-chan api.Event{admin1, admin2} {
+		select {
+		case ev := <-ch:
+			if ev.Type != api.EventJob {
+				t.Fatalf("admin got %+v, want job event", ev)
+			}
+		default:
+			t.Fatal("admin subscriber did not receive PublishAdmins event")
+		}
+	}
+	for _, ch := range []<-chan api.Event{reader, legacy} {
+		select {
+		case ev := <-ch:
+			t.Fatalf("non-admin subscriber got %+v", ev)
+		default:
+		}
+	}
+
+	// Slow admin subscriber is cut off and its cancel callback is invoked.
+	var evicted int
+	slowAdmin, stopSlow := b.SubscribeWithRole(5, true, func() { evicted++ })
+	defer stopSlow()
+	for range buffer + 1 {
+		b.PublishAdmins(api.Event{Type: api.EventJob})
+	}
+	if evicted != 1 {
+		t.Fatalf("slow admin eviction invoked cancel %d times, want 1", evicted)
+	}
+	n := 0
+	for range slowAdmin {
+		n++
+	}
+	if n != buffer {
+		t.Fatalf("slow admin received %d events before close, want %d", n, buffer)
+	}
+	// Reader still received nothing during the admin burst.
+	select {
+	case ev := <-reader:
+		t.Fatalf("reader received event during admin burst: %+v", ev)
+	default:
+	}
+}
