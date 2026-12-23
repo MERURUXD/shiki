@@ -193,9 +193,9 @@ func (m *Manifest) NormalizeLangs() {
 }
 
 // ValidateLangs rejects any source whose Lang is not a valid BCP-47 language
-// tag accepted by NormalizeLang. Install and update paths call this so newly
-// installed plugins must declare a valid tag while already-installed plugins
-// still load via Runtime.Load.
+// tag accepted by NormalizeLang. Install, update, and repository build paths
+// call this so newly built or installed plugins must declare a valid tag while
+// already-installed plugins still load via Runtime.Load.
 func (m *Manifest) ValidateLangs() error {
 	for _, s := range m.Sources {
 		if _, ok := NormalizeLang(s.Lang); !ok {

@@ -168,3 +168,24 @@ func TestNextSequence(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildRejectsInvalidLang(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "repo.key")
+	var out bytes.Buffer
+	if err := run(t.Context(), []string{"keygen", key}, &out); err != nil {
+		t.Fatal(err)
+	}
+	mod := filepath.Join(dir, "bad-lang.wasm")
+	if err := os.WriteFile(mod, plugintest.Fiction(t, map[string]string{"lang": "zh_CN"}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dist := filepath.Join(dir, "dist")
+	err := run(t.Context(), []string{"build", "-key", key, "-name", "测试", "-out", dist, mod}, &out)
+	if err == nil || !strings.Contains(err.Error(), "invalid language") {
+		t.Fatalf("build with invalid lang = %v, want invalid language error", err)
+	}
+	if _, statErr := os.Stat(dist); !os.IsNotExist(statErr) {
+		t.Fatalf("failed build created output directory: %v", statErr)
+	}
+}
