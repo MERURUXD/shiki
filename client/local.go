@@ -23,6 +23,8 @@ func (c *Client) RemoveLocalRoot(ctx context.Context, id string) error {
 	return c.call(ctx, "DELETE", "/api/v1/local/roots/"+url.PathEscape(id), body{}, nil)
 }
 
+// ScanLocalRoot needs an admin. It starts a shared admin-only "local.scan"
+// job whose result is an api.LocalScanResult.
 func (c *Client) ScanLocalRoot(ctx context.Context, id string) (api.Job, error) {
 	var out api.Job
 	return out, c.call(ctx, "POST", "/api/v1/local/roots/"+url.PathEscape(id)+"/scan", body{}, &out)

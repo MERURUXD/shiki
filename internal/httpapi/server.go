@@ -129,9 +129,12 @@ func New(cfg Config) *Handler {
 	s.jobs.OnChange = func(j jobs.Job) {
 		aj := s.toAPIJob(j)
 		ev := api.Event{Type: api.EventJob, Job: &aj}
-		if j.Owner == jobs.Everyone {
+		switch j.Owner {
+		case jobs.Everyone:
 			s.bus.Broadcast(ev)
-		} else {
+		case jobs.Admins:
+			s.bus.PublishAdmins(ev)
+		default:
 			s.bus.Publish(j.Owner, ev)
 		}
 	}

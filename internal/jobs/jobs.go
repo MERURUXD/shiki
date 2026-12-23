@@ -27,6 +27,10 @@ const (
 // scheduled library update: every user sees them.
 const Everyone model.UserID = 0
 
+// Admins owns shared maintenance jobs that every admin sees, while ordinary
+// users do not.
+const Admins model.UserID = -1
+
 // Job is a snapshot of one task.
 type Job struct {
 	ID       string
@@ -221,13 +225,23 @@ func (j *Job) expired(cutoff time.Time) bool {
 	return j.State != Running && !j.Finished.After(cutoff)
 }
 
+func (j *Job) visibleTo(owner model.UserID, isAdmin bool) bool {
+	return j.Owner == owner || j.Owner == Everyone || (isAdmin && j.Owner == Admins)
+}
+
 // Get returns one of the owner's jobs or of everyone's; other users' jobs
-// are not found.
+// and admin-only shared jobs are not found.
 func (m *Manager) Get(owner model.UserID, id string) (Job, error) {
+	return m.GetFor(owner, false, id)
+}
+
+// GetFor returns one of the owner's jobs, everyone's jobs, or (when isAdmin
+// is true) shared admin jobs; other jobs are not found.
+func (m *Manager) GetFor(owner model.UserID, isAdmin bool, id string) (Job, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	j, ok := m.jobs[id]
-	if !ok || (j.Owner != owner && j.Owner != Everyone) || j.expired(time.Now().Add(-m.Keep)) {
+	if !ok || !j.visibleTo(owner, isAdmin) || j.expired(time.Now().Add(-m.Keep)) {
 		return Job{}, fmt.Errorf("%w: job %s", model.ErrNotFound, id)
 	}
 	return *j, nil
@@ -235,12 +249,18 @@ func (m *Manager) Get(owner model.UserID, id string) (Job, error) {
 
 // List returns the owner's jobs and everyone's, newest first.
 func (m *Manager) List(owner model.UserID) []Job {
+	return m.ListFor(owner, false)
+}
+
+// ListFor returns the owner's jobs, everyone's jobs, and (when isAdmin is
+// true) shared admin jobs, newest first.
+func (m *Manager) ListFor(owner model.UserID, isAdmin bool) []Job {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.prune()
 	var out []Job
 	for _, j := range m.jobs {
-		if j.Owner == owner || j.Owner == Everyone {
+		if j.visibleTo(owner, isAdmin) {
 			out = append(out, *j)
 		}
 	}
@@ -249,10 +269,10 @@ func (m *Manager) List(owner model.UserID) []Job {
 }
 
 // CancelOwner cancels running jobs owned by owner and removes all of owner's
-// job records. Calling it with Everyone is a no-op so shared jobs are left
-// untouched. It does not wait for cancelled jobs to exit.
+// job records. Calling it with Everyone or Admins is a no-op so shared jobs
+// are left untouched. It does not wait for cancelled jobs to exit.
 func (m *Manager) CancelOwner(owner model.UserID) {
-	if owner == Everyone {
+	if owner == Everyone || owner == Admins {
 		return
 	}
 	m.mu.Lock()
