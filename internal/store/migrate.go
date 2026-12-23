@@ -139,6 +139,11 @@ func (db *DB) MigrateManga(ctx context.Context, uid model.UserID, from, to model
 			`INSERT INTO category_manga (user_id, category_id, manga_id, added_at)
 				SELECT user_id, category_id, ?3, added_at FROM category_manga WHERE user_id = ?1 AND manga_id = ?2
 				ON CONFLICT (user_id, category_id, manga_id) DO UPDATE SET added_at = ` + mergedJoinTime,
+			// An exclude on either side wins, as it does within a work.
+			`INSERT INTO smart_shelf_override (user_id, shelf_id, manga_id, mode, added_at)
+				SELECT user_id, shelf_id, ?3, mode, added_at FROM smart_shelf_override WHERE user_id = ?1 AND manga_id = ?2
+				ON CONFLICT (user_id, shelf_id, manga_id) DO UPDATE SET
+					mode = CASE WHEN 'exclude' IN (mode, excluded.mode) THEN 'exclude' ELSE mode END`,
 		} {
 			if _, err := tx.ExecContext(ctx, q, uid, from, to, t); err != nil {
 				return err
@@ -149,6 +154,9 @@ func (db *DB) MigrateManga(ctx context.Context, uid model.UserID, from, to model
 		}
 		if removeOld {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM library_entry WHERE user_id = ? AND manga_id = ?`, uid, from); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM smart_shelf_override WHERE user_id = ? AND manga_id = ?`, uid, from); err != nil {
 				return err
 			}
 			cleared := map[int64]bool{}
