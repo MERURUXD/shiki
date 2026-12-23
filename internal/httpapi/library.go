@@ -422,10 +422,8 @@ func (s *server) patchChapters(w http.ResponseWriter, r *http.Request) error {
 		p.ReadAt = *req.ReadAt
 	}
 	uid, chapters := currentUser(r).ID, typed[model.ChapterID](req.ChapterIDs)
-	for _, cid := range chapters {
-		if err := s.checkLocalState(r, 0, cid); err != nil {
-			return err
-		}
+	if err := s.checkLocalChapters(r, chapters); err != nil {
+		return err
 	}
 	counts, err := s.DB.PatchChapterStatesAndCount(r.Context(), uid, chapters, p)
 	if err != nil {
@@ -617,19 +615,23 @@ func (s *server) setMeta(w http.ResponseWriter, r *http.Request) error {
 		return nil
 	}
 	m := make(map[model.MetaKey]string, len(req.Entries))
+	var chapterIDs []model.ChapterID
+	var mangaIDs []model.MangaID
 	for _, e := range req.Entries {
 		key := fromAPIMetaKey(e.MetaKey)
 		switch key.Scope {
 		case model.MetaChapter:
-			if err := s.checkLocalState(r, 0, model.ChapterID(key.TargetID)); err != nil {
-				return err
-			}
+			chapterIDs = append(chapterIDs, model.ChapterID(key.TargetID))
 		case model.MetaManga:
-			if err := s.checkLocalState(r, model.MangaID(key.TargetID), 0); err != nil {
-				return err
-			}
+			mangaIDs = append(mangaIDs, model.MangaID(key.TargetID))
 		}
 		m[key] = e.Value
+	}
+	if err := s.checkLocalChapters(r, chapterIDs); err != nil {
+		return err
+	}
+	if err := s.checkLocalManga(r, mangaIDs); err != nil {
+		return err
 	}
 	uid := currentUser(r).ID
 	if err := s.DB.SetMeta(r.Context(), uid, m); err != nil {

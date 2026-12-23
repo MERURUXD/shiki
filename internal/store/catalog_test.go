@@ -160,3 +160,109 @@ func TestActiveLocalBooks(t *testing.T) {
 		t.Fatalf("ActiveLocalBooks after marking local:a missing = %+v, want local:b only", active)
 	}
 }
+
+func TestHasChaptersAndMangaInSource(t *testing.T) {
+	ctx := t.Context()
+	db := openTest(t)
+
+	localSrc, err := db.UpsertSource(ctx, model.Source{Key: model.LocalSourceKey, Kind: model.SourceForeign, Name: "Local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteSrc, err := db.UpsertSource(ctx, model.Source{Key: "synthetic:remote", Kind: model.SourcePlugin, Name: "Remote"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localManga, err := db.AddBrowsedManga(ctx, localSrc, []model.MangaInfo{{URL: "local:book1", Title: "Local Book 1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteManga, err := db.AddBrowsedManga(ctx, remoteSrc, []model.MangaInfo{
+		{URL: "remote:book1", Title: "Remote Book 1"},
+		{URL: "remote:book2", Title: "Remote Book 2"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localCh, err := db.SyncChapters(ctx, localManga[0].ID, []model.ChapterInfo{
+		{URL: "local:ch1", Name: "Ch 1", Number: 1, SourceOrder: 0},
+		{URL: "local:ch2", Name: "Ch 2", Number: 2, SourceOrder: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteCh, err := db.SyncChapters(ctx, remoteManga[0].ID, []model.ChapterInfo{
+		{URL: "remote:ch1", Name: "Ch 1", Number: 1, SourceOrder: 0},
+		{URL: "remote:ch2", Name: "Ch 2", Number: 2, SourceOrder: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lm := localManga[0].ID
+	rm1, rm2 := remoteManga[0].ID, remoteManga[1].ID
+	lc1, lc2 := localCh.IDs[0], localCh.IDs[1]
+	rc1, rc2 := remoteCh.IDs[0], remoteCh.IDs[1]
+
+	chapterCases := []struct {
+		name   string
+		ids    []model.ChapterID
+		source model.SourceID
+		want   bool
+	}{
+		{"nil slice", nil, localSrc, false},
+		{"empty slice", []model.ChapterID{}, localSrc, false},
+		{"zero source", []model.ChapterID{lc1}, 0, false},
+		{"unknown IDs", []model.ChapterID{0, 999999}, localSrc, false},
+		{"remote only", []model.ChapterID{rc1, rc2}, localSrc, false},
+		{"local only", []model.ChapterID{lc1}, localSrc, true},
+		{"mixed remote and local", []model.ChapterID{rc1, lc2, rc2}, localSrc, true},
+		{"mixed unknown and local", []model.ChapterID{0, 999999, lc1}, localSrc, true},
+		{"duplicate remote", []model.ChapterID{rc1, rc1, rc2, rc2}, localSrc, false},
+		{"duplicate local", []model.ChapterID{lc1, lc1}, localSrc, true},
+		{"other source matches remote", []model.ChapterID{rc1}, remoteSrc, true},
+		{"other source ignores local", []model.ChapterID{lc1}, remoteSrc, false},
+	}
+	for _, tc := range chapterCases {
+		t.Run("chapters/"+tc.name, func(t *testing.T) {
+			got, err := db.HasChaptersInSource(ctx, tc.ids, tc.source)
+			if err != nil {
+				t.Fatalf("HasChaptersInSource(%v, %d): %v", tc.ids, tc.source, err)
+			}
+			if got != tc.want {
+				t.Fatalf("HasChaptersInSource(%v, %d) = %v, want %v", tc.ids, tc.source, got, tc.want)
+			}
+		})
+	}
+
+	mangaCases := []struct {
+		name   string
+		ids    []model.MangaID
+		source model.SourceID
+		want   bool
+	}{
+		{"nil slice", nil, localSrc, false},
+		{"empty slice", []model.MangaID{}, localSrc, false},
+		{"zero source", []model.MangaID{lm}, 0, false},
+		{"unknown IDs", []model.MangaID{0, 999999}, localSrc, false},
+		{"remote only", []model.MangaID{rm1, rm2}, localSrc, false},
+		{"local only", []model.MangaID{lm}, localSrc, true},
+		{"mixed remote and local", []model.MangaID{rm1, lm, rm2}, localSrc, true},
+		{"mixed unknown and local", []model.MangaID{0, 999999, lm}, localSrc, true},
+		{"duplicate remote", []model.MangaID{rm1, rm1, rm2}, localSrc, false},
+		{"duplicate local", []model.MangaID{lm, lm}, localSrc, true},
+		{"other source matches remote", []model.MangaID{rm2}, remoteSrc, true},
+		{"other source ignores local", []model.MangaID{lm}, remoteSrc, false},
+	}
+	for _, tc := range mangaCases {
+		t.Run("manga/"+tc.name, func(t *testing.T) {
+			got, err := db.HasMangaInSource(ctx, tc.ids, tc.source)
+			if err != nil {
+				t.Fatalf("HasMangaInSource(%v, %d): %v", tc.ids, tc.source, err)
+			}
+			if got != tc.want {
+				t.Fatalf("HasMangaInSource(%v, %d) = %v, want %v", tc.ids, tc.source, got, tc.want)
+			}
+		})
+	}
+}

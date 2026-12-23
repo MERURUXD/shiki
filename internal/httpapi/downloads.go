@@ -158,10 +158,8 @@ func (s *server) downloadIDs(w http.ResponseWriter, r *http.Request) ([]model.Ch
 		return nil, badRequest("chapterIds must list at most %d chapters", maxBatch)
 	}
 	ids := typed[model.ChapterID](req.ChapterIDs)
-	for _, cid := range ids {
-		if err := s.checkLocalState(r, 0, cid); err != nil {
-			return nil, err
-		}
+	if err := s.checkLocalChapters(r, ids); err != nil {
+		return nil, err
 	}
 	return ids, nil
 }
@@ -302,12 +300,14 @@ func (s *server) downloadAhead(w http.ResponseWriter, r *http.Request) error {
 	uid := currentUser(r).ID
 	var choices []store.DownloadChoice
 	if len(req.ChapterIDs) > 0 {
-		for _, id := range append(req.ChapterIDs, req.Anchor) {
-			if err := s.checkLocalState(r, 0, model.ChapterID(id)); err != nil {
-				return err
-			}
+		chapters := typed[model.ChapterID](req.ChapterIDs)
+		checkIDs := make([]model.ChapterID, len(chapters)+1)
+		copy(checkIDs, chapters)
+		checkIDs[len(chapters)] = model.ChapterID(req.Anchor)
+		if err := s.checkLocalChapters(r, checkIDs); err != nil {
+			return err
 		}
-		choices, err = s.Settings.PlanAhead(r.Context(), uid, model.ChapterID(req.Anchor), typed[model.ChapterID](req.ChapterIDs))
+		choices, err = s.Settings.PlanAhead(r.Context(), uid, model.ChapterID(req.Anchor), chapters)
 		if err != nil {
 			return err
 		}

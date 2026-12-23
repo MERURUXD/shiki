@@ -118,3 +118,39 @@ func (s *server) checkLocalState(r *http.Request, mid model.MangaID, cid model.C
 	}
 	return err
 }
+
+func (s *server) checkLocalChapters(r *http.Request, ids []model.ChapterID) error {
+	if len(ids) == 0 || currentUser(r).Role == model.RoleAdmin || s.LocalComics == nil {
+		return nil
+	}
+	src := s.LocalComics.SourceID()
+	if src == 0 {
+		return nil
+	}
+	local, err := s.DB.HasChaptersInSource(r.Context(), ids, src)
+	if err != nil {
+		return err
+	}
+	if local {
+		return model.ErrNotFound
+	}
+	return nil
+}
+
+func (s *server) checkLocalManga(r *http.Request, ids []model.MangaID) error {
+	if len(ids) == 0 || currentUser(r).Role == model.RoleAdmin || s.LocalComics == nil {
+		return nil
+	}
+	src := s.LocalComics.SourceID()
+	if src == 0 {
+		return nil
+	}
+	local, err := s.DB.HasMangaInSource(r.Context(), ids, src)
+	if err != nil {
+		return err
+	}
+	if local {
+		return model.ErrNotFound
+	}
+	return nil
+}
