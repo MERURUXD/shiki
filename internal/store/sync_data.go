@@ -242,7 +242,7 @@ func (s SyncTx) applySync(ctx context.Context, b *mihon.Backup, skipLibrary map[
 				fetched = stamp
 			}
 			var cid model.ChapterID
-			err := st.chapter.QueryRowContext(ctx, mid, url, c.Name, c.Scanlator, c.ChapterNumber, c.SourceOrder,
+			err := st.chapter.QueryRowContext(ctx, mid, url, c.Name, c.Scanlator, mihon.Decimal(c.ChapterNumber), c.SourceOrder,
 				sql.NullInt64{Int64: c.DateUpload, Valid: c.DateUpload > 0}, fetched).Scan(&cid)
 			if err != nil {
 				return err
