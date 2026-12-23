@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/MERURUXD/shiki/internal/chapteralias"
 	"github.com/MERURUXD/shiki/internal/model"
 )
 
@@ -691,4 +692,61 @@ func TestInstallPluginPrunesOrphanedSourceSettings(t *testing.T) {
 			t.Fatalf("settings after rename = %v, want only mirror=keep-me", got)
 		}
 	})
+}
+
+func TestMihonIDsExcludesImportAliases(t *testing.T) {
+	ctx := t.Context()
+	f := newFixture(t)
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "fiction-alias", Version: "1.0.0"}, []PluginSource{{
+		Key:      "fiction-site",
+		Name:     "虚构站点",
+		Lang:     "zh",
+		MihonIDs: []int64{200002, 200001},
+		MihonImportAliases: []MihonImportAlias{{
+			ID:             100001,
+			ChapterURLRule: chapteralias.ComicUUIDPath,
+		}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	foreignID, err := f.db.ResolveMihonSource(ctx, 300001, "虚构外来源")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sources, err := f.db.Sources(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pluginSourceID model.SourceID
+	for _, s := range sources {
+		if s.Key == "fiction-site" {
+			pluginSourceID = s.ID
+		}
+	}
+	if pluginSourceID == 0 {
+		t.Fatal("installed source fiction-site not found")
+	}
+
+	got, err := f.db.MihonIDs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPlugin := []int64{200001, 200002}
+	if !slices.Equal(got[pluginSourceID], wantPlugin) {
+		t.Fatalf("DB.MihonIDs[fiction-site] = %v, want %v", got[pluginSourceID], wantPlugin)
+	}
+	wantForeign := []int64{300001}
+	if !slices.Equal(got[foreignID], wantForeign) {
+		t.Fatalf("DB.MihonIDs[foreign] = %v, want %v", got[foreignID], wantForeign)
+	}
+
+	// Import-only alias must still resolve with its chapter URL rewrite rule.
+	resolvedID, rule, err := f.db.ResolveMihonBackupSource(ctx, 100001, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolvedID != pluginSourceID || rule != chapteralias.ComicUUIDPath {
+		t.Fatalf("ResolveMihonBackupSource(100001) = (%d, %q), want (%d, %q)", resolvedID, rule, pluginSourceID, chapteralias.ComicUUIDPath)
+	}
 }

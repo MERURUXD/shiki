@@ -45,10 +45,11 @@ func (db *DB) Sources(ctx context.Context) ([]model.Source, error) {
 	return out, rows.Err()
 }
 
-// MihonIDs maps each source to the Mihon source ids it answers to, in
-// ascending order; sources answering to none are left out.
+// MihonIDs maps each source to the canonical Mihon source ids it directly
+// answers to (excluding import-only aliases that carry a chapter URL rewrite
+// rule), in ascending order; sources answering to none are left out.
 func (db *DB) MihonIDs(ctx context.Context) (map[model.SourceID][]int64, error) {
-	rows, err := db.r.QueryContext(ctx, `SELECT source_id, mihon_id FROM source_alias ORDER BY source_id, mihon_id`)
+	rows, err := db.r.QueryContext(ctx, `SELECT source_id, mihon_id FROM source_alias WHERE chapter_url_rule = '' ORDER BY source_id, mihon_id`)
 	if err != nil {
 		return nil, err
 	}
