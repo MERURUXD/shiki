@@ -226,8 +226,17 @@ func (m *Manager) replace(id string, g *grant) error {
 		return errInvalid
 	}
 	m.roots = next
-	m.cache.invalidateRoot(id)
+	if g == nil {
+		m.cache.invalidateRoot(id)
+	}
 	return nil
+}
+
+func (m *Manager) withRootLock(rootID string, fn func(exists bool)) {
+	m.mu.RLock()
+	_, ok := m.roots[rootID]
+	fn(ok)
+	m.mu.RUnlock()
 }
 
 func (m *Manager) Add(path string) (Root, error) {

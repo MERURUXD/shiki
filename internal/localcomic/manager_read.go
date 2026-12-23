@@ -2,6 +2,7 @@ package localcomic
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"slices"
@@ -153,7 +154,17 @@ func (m *Manager) PageImage(ctx context.Context, id model.ChapterID, index int) 
 func (m *Manager) readPage(ctx context.Context, rootID string, r *os.Root, p Page) (*images.Image, error) {
 	var data []byte
 	var mime string
+	var sum [sha256.Size]byte
 	var err error
+	verify := func(sum [sha256.Size]byte) (bool, func()) {
+		if m.cache.isPageVerified(sum) {
+			return false, nil
+		}
+		m.cache.fullDecodes.Add(1)
+		return true, func() {
+			m.cache.markPageVerified(sum)
+		}
+	}
 	switch {
 	case p.Entry == "" && isImage(p.Path):
 		f, e := openLocal(r, p.Path, false)
@@ -165,27 +176,13 @@ func (m *Manager) readPage(ctx context.Context, rootID string, r *os.Root, p Pag
 		if e != nil {
 			return nil, errInvalid
 		}
-		vkey := verifiedPageKey{
-			rootID:  rootID,
-			path:    p.Path,
-			size:    st.Size(),
-			modTime: st.ModTime().UnixNano(),
-		}
-		verified, epoch := m.cache.isPageVerified(vkey, st)
-		fullDecode := !verified
-		if fullDecode {
-			m.cache.fullDecodes.Add(1)
-		}
-		data, mime, err = contentWithDecode(ctx, f, st.Size(), false, fullDecode)
-		if err == nil && fullDecode {
-			m.cache.markPageVerified(vkey, st, epoch)
-		}
+		data, mime, sum, err = contentWithVerify(ctx, f, st.Size(), false, verify)
 	case isArchive(p.Path) && isImage(p.Entry) && validName(p.Entry):
 		info, e := statLocal(r, p.Path)
 		if e != nil {
 			return nil, errInvalid
 		}
-		ca, e := m.cache.acquireArchive(ctx, rootID, r, p.Path, info)
+		ca, e := m.cache.acquireArchive(ctx, rootID, r, p.Path, info, m.withRootLock)
 		if e != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -197,22 +194,7 @@ func (m *Manager) readPage(ctx context.Context, rootID string, r *os.Root, p Pag
 		if entry == nil {
 			return nil, errInvalid
 		}
-		vkey := verifiedPageKey{
-			rootID:  rootID,
-			path:    p.Path,
-			entry:   p.Entry,
-			size:    ca.key.size,
-			modTime: ca.key.modTime,
-		}
-		verified, epoch := m.cache.isPageVerified(vkey, ca.info)
-		fullDecode := !verified
-		if fullDecode {
-			m.cache.fullDecodes.Add(1)
-		}
-		data, mime, err = memberWithDecode(ctx, entry, false, fullDecode)
-		if err == nil && fullDecode {
-			m.cache.markPageVerified(vkey, ca.info, epoch)
-		}
+		data, mime, sum, err = memberWithVerify(ctx, entry, false, verify)
 	default:
 		return nil, errInvalid
 	}
@@ -222,5 +204,5 @@ func (m *Manager) readPage(ctx context.Context, rootID string, r *os.Root, p Pag
 	if err != nil {
 		return nil, errInvalid
 	}
-	return images.FromBytes(mime, data, time.Time{}), nil
+	return images.FromSum(mime, data, sum, time.Time{}), nil
 }

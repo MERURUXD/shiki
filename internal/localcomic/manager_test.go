@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/store"
@@ -1071,6 +1072,7 @@ func TestManagerReadCacheEquivalenceAndSecurity(t *testing.T) {
 	rootDir := t.TempDir()
 
 	pngBytes := syntheticPNG(t, 12, 16)
+	loosePNG := syntheticPNG(t, 14, 18)
 	jpgBytes := syntheticJPEG(t, 24, 32)
 	gifBytes := syntheticGIF(t, 12, 16)
 	webpBytes := syntheticWebP()
@@ -1082,7 +1084,7 @@ func TestManagerReadCacheEquivalenceAndSecurity(t *testing.T) {
 		"04.webp": webpBytes,
 	})
 	putFixture(t, rootDir, "MultiFormat/Ch01.cbz", cbz)
-	putFixture(t, rootDir, "LooseSeries/Ch01/01.png", pngBytes)
+	putFixture(t, rootDir, "LooseSeries/Ch01/01.png", loosePNG)
 	putFixture(t, rootDir, "LooseSeries/Ch01/02.jpg", jpgBytes)
 
 	m := mustOpen(t, db, dir, true)
@@ -1178,11 +1180,32 @@ func TestManagerReadCacheEquivalenceAndSecurity(t *testing.T) {
 	// Loose image cold + warm read equivalence.
 	lb1, lct1, let1 := readAll(looseChs[0].ID, 0)
 	lb2, lct2, let2 := readAll(looseChs[0].ID, 0)
-	if !bytes.Equal(lb1, pngBytes) || !bytes.Equal(lb2, pngBytes) || lct1 != "image/png" || lct2 != "image/png" || let1 != let2 {
+	if !bytes.Equal(lb1, loosePNG) || !bytes.Equal(lb2, loosePNG) || lct1 != "image/png" || lct2 != "image/png" || let1 != let2 {
 		t.Fatalf("loose image mismatch: ct=%q/%q etag=%q/%q", lct1, lct2, let1, let2)
 	}
 	if got := m.cache.fullDecodes.Load(); got != 5 {
 		t.Fatalf("want 5 full decodes after loose page warm hit, got %d", got)
+	}
+
+	// Security: overwriting a cached loose image in-place with same-length corrupted
+	// bytes and preserving its mtime must still trigger full decode and return errInvalid.
+	loosePath := filepath.Join(rootDir, "LooseSeries", "Ch01", "01.png")
+	origStat, err := os.Stat(loosePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameLenCorrupt := append([]byte(nil), loosePNG...)
+	for i := len(sameLenCorrupt) - 16; i < len(sameLenCorrupt); i++ {
+		sameLenCorrupt[i] ^= 0xff
+	}
+	if err := os.WriteFile(loosePath, sameLenCorrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(loosePath, origStat.ModTime(), origStat.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.PageImage(ctx, looseChs[0].ID, 0); !errors.Is(err, errInvalid) {
+		t.Fatalf("same-size same-mtime corrupted loose image = %v, want errInvalid", err)
 	}
 
 	// Security: replacing CBZ after scan with truncated image must fail with errInvalid and not cache.
@@ -1342,6 +1365,348 @@ func TestManagerConcurrentReadRescanRemoveClose(t *testing.T) {
 		m.Close()
 	}()
 	wg.Wait()
+}
+
+func countOpenFDsForPath(target string) (int, bool) {
+	if runtime.GOOS != "linux" {
+		return 0, false
+	}
+	resolvedTarget, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		resolvedTarget = target
+	}
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return 0, false
+	}
+	count := 0
+	for _, entry := range entries {
+		link, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
+		if err != nil {
+			continue
+		}
+		if link == resolvedTarget || link == target {
+			count++
+		}
+	}
+	return count, true
+}
+
+func TestManagerArchiveIdleCloseReleasesHandle(t *testing.T) {
+	ctx := t.Context()
+	db, dir := managerDB(t)
+	rootDir := t.TempDir()
+	jpg := syntheticJPEG(t, 32, 32)
+	cbz := syntheticCBZ(t, 4, "jpg", jpg)
+	putFixture(t, rootDir, "IdleSeries/Vol01.cbz", cbz)
+	cbzPath := filepath.Join(rootDir, "IdleSeries", "Vol01.cbz")
+
+	m := mustOpen(t, db, dir, true)
+	m.cache.idleTTL = 40 * time.Millisecond
+
+	root, err := m.Add(rootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
+		t.Fatalf("rescan: n=%d f=%d err=%v", n, f, e)
+	}
+	books, _, err := m.Browse(ctx, "", 1)
+	if err != nil || len(books) != 1 {
+		t.Fatalf("browse: %+v %v", books, err)
+	}
+	chs, err := db.Chapters(ctx, books[0].ID)
+	if err != nil || len(chs) != 1 {
+		t.Fatalf("chapters: %+v %v", chs, err)
+	}
+	cid := chs[0].ID
+
+	im, err := m.PageImage(ctx, cid, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(im.Body); err != nil {
+		im.Close()
+		t.Fatal(err)
+	}
+	im.Close()
+
+	var cachedFile *os.File
+	m.cache.mu.Lock()
+	for _, entry := range m.cache.archives {
+		cachedFile = entry.archive.file
+	}
+	m.cache.mu.Unlock()
+	if cachedFile == nil {
+		t.Fatal("expected archive entry in cache right after PageImage")
+	}
+	if _, err := cachedFile.Stat(); err != nil {
+		t.Fatalf("expected cached archive handle open before idle timeout: %v", err)
+	}
+	if fds, ok := countOpenFDsForPath(cbzPath); ok && fds == 0 {
+		t.Fatalf("expected open fd for %s before idle timeout, got 0", cbzPath)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		m.cache.mu.Lock()
+		nArchives := len(m.cache.archives)
+		nByPath := len(m.cache.byPath)
+		m.cache.mu.Unlock()
+		if nArchives == 0 && nByPath == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("archive not evicted after idle TTL: archives=%d byPath=%d", nArchives, nByPath)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if _, err := cachedFile.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("expected cached archive handle closed after idle TTL, got err=%v", err)
+	}
+	if fds, ok := countOpenFDsForPath(cbzPath); ok && fds != 0 {
+		t.Fatalf("expected 0 open fds for %s after idle timeout, got %d", cbzPath, fds)
+	}
+
+	// Reading again after idle eviction must transparently reopen the archive.
+	im2, err := m.PageImage(ctx, cid, 1)
+	if err != nil {
+		t.Fatalf("PageImage after idle eviction: %v", err)
+	}
+	im2.Close()
+	if got := m.cache.archiveOpens.Load(); got != 2 {
+		t.Fatalf("want 2 archive opens after idle reopen, got %d", got)
+	}
+}
+
+func TestManagerConcurrentPageImageAndRemoveLeavesNoRootCache(t *testing.T) {
+	ctx := t.Context()
+
+	// Part 1: Deterministic reproduction of the exact window between m.mu.RUnlock()
+	// and acquireArchive when Remove runs in between.
+	t.Run("remove_between_unlock_and_read", func(t *testing.T) {
+		db, dir := managerDB(t)
+		rootDir := t.TempDir()
+		jpg := syntheticJPEG(t, 32, 32)
+		cbz := syntheticCBZ(t, 4, "jpg", jpg)
+		putFixture(t, rootDir, "RemovedSeries/Vol01.cbz", cbz)
+		cbzPath := filepath.Join(rootDir, "RemovedSeries", "Vol01.cbz")
+
+		m := mustOpen(t, db, dir, true)
+		root, err := m.Add(rootDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
+			t.Fatalf("rescan: n=%d f=%d err=%v", n, f, e)
+		}
+		books, _, err := m.Browse(ctx, "", 1)
+		if err != nil || len(books) != 1 {
+			t.Fatalf("browse: %+v %v", books, err)
+		}
+		chs, err := db.Chapters(ctx, books[0].ID)
+		if err != nil || len(chs) != 1 {
+			t.Fatalf("chapters: %+v %v", chs, err)
+		}
+
+		// Simulate PageImage releasing m.mu.RLock() before calling readPage/acquireArchive.
+		m.mu.RLock()
+		rootID, r, pages, err := m.pages(ctx, chs[0].ID)
+		if err != nil {
+			m.mu.RUnlock()
+			t.Fatal(err)
+		}
+		page := pages[0]
+		m.mu.RUnlock()
+		defer r.Close()
+
+		// Remove executes while PageImage is in-flight after RUnlock.
+		if err := m.Remove(root.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		im, err := m.readPage(ctx, rootID, r, page)
+		if err != nil {
+			t.Fatalf("in-flight readPage after Remove failed: %v", err)
+		}
+		im.Close()
+
+		m.cache.mu.Lock()
+		for k := range m.cache.archives {
+			if k.rootID == root.ID {
+				m.cache.mu.Unlock()
+				t.Fatalf("found cached archive for removed root %q", root.ID)
+			}
+		}
+		for pk := range m.cache.byPath {
+			if pk.rootID == root.ID {
+				m.cache.mu.Unlock()
+				t.Fatalf("found byPath entry for removed root %q", root.ID)
+			}
+		}
+		m.cache.mu.Unlock()
+
+		if fds, ok := countOpenFDsForPath(cbzPath); ok && fds != 0 {
+			t.Fatalf("expected 0 open fds for removed root %s, got %d", cbzPath, fds)
+		}
+	})
+
+	// Part 2: Repeated concurrent PageImage and Remove goroutines.
+	t.Run("concurrent_pageimage_and_remove", func(t *testing.T) {
+		db, dir := managerDB(t)
+		rootDir := t.TempDir()
+		jpg := syntheticJPEG(t, 32, 32)
+		cbz := syntheticCBZ(t, 6, "jpg", jpg)
+		putFixture(t, rootDir, "RaceRemove/Vol01.cbz", cbz)
+		cbzPath := filepath.Join(rootDir, "RaceRemove", "Vol01.cbz")
+
+		m := mustOpen(t, db, dir, true)
+		for round := range 15 {
+			root, err := m.Add(rootDir)
+			if err != nil {
+				t.Fatalf("round %d add: %v", round, err)
+			}
+			if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
+				t.Fatalf("round %d rescan: n=%d f=%d err=%v", round, n, f, e)
+			}
+			books, _, err := m.Browse(ctx, "", 1)
+			if err != nil || len(books) != 1 {
+				t.Fatalf("round %d browse: %+v %v", round, books, err)
+			}
+			chs, err := db.Chapters(ctx, books[0].ID)
+			if err != nil || len(chs) != 1 {
+				t.Fatalf("round %d chapters: %+v %v", round, chs, err)
+			}
+			cid := chs[0].ID
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for worker := range 6 {
+				wg.Add(1)
+				go func(id int) {
+					defer wg.Done()
+					<-start
+					for i := range 6 {
+						im, err := m.PageImage(ctx, cid, (id+i)%6)
+						if err == nil {
+							im.Close()
+						}
+					}
+				}(worker)
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = m.Remove(root.ID)
+			}()
+			close(start)
+			wg.Wait()
+
+			m.cache.mu.Lock()
+			for k := range m.cache.archives {
+				if k.rootID == root.ID {
+					m.cache.mu.Unlock()
+					t.Fatalf("round %d: found cached archive for removed root %q", round, root.ID)
+				}
+			}
+			for pk := range m.cache.byPath {
+				if pk.rootID == root.ID {
+					m.cache.mu.Unlock()
+					t.Fatalf("round %d: found byPath entry for removed root %q", round, root.ID)
+				}
+			}
+			m.cache.mu.Unlock()
+
+			if fds, ok := countOpenFDsForPath(cbzPath); ok && fds != 0 {
+				t.Fatalf("round %d: expected 0 open fds for removed root %s, got %d", round, cbzPath, fds)
+			}
+		}
+	})
+}
+
+func TestManagerColdCacheSingleFlightAndReplacedPathEviction(t *testing.T) {
+	ctx := t.Context()
+	db, dir := managerDB(t)
+	rootDir := t.TempDir()
+	jpg := syntheticJPEG(t, 48, 48)
+	cbz := syntheticCBZ(t, 8, "jpg", jpg)
+	putFixture(t, rootDir, "CoalesceSeries/Vol01.cbz", cbz)
+
+	m := mustOpen(t, db, dir, true)
+	root, err := m.Add(rootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
+		t.Fatalf("rescan: n=%d f=%d err=%v", n, f, e)
+	}
+	books, _, err := m.Browse(ctx, "", 1)
+	if err != nil || len(books) != 1 {
+		t.Fatalf("browse: %+v %v", books, err)
+	}
+	chs, err := db.Chapters(ctx, books[0].ID)
+	if err != nil || len(chs) != 1 {
+		t.Fatalf("chapters: %+v %v", chs, err)
+	}
+	cid := chs[0].ID
+
+	// Concurrent cold reads of the same archive coalesce into a single openArchive call.
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, 6)
+	for worker := range 6 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			im, err := m.PageImage(ctx, cid, idx)
+			if err != nil {
+				errs <- err
+				return
+			}
+			im.Close()
+		}(worker)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent cold read failed: %v", err)
+	}
+	if got := m.cache.archiveOpens.Load(); got != 1 {
+		t.Fatalf("want 1 archive open with single-flight, got %d", got)
+	}
+
+	var oldFile *os.File
+	m.cache.mu.Lock()
+	for _, entry := range m.cache.archives {
+		oldFile = entry.archive.file
+	}
+	m.cache.mu.Unlock()
+	if oldFile == nil {
+		t.Fatal("expected cached archive handle")
+	}
+
+	// Replacing the CBZ with a different-sized file must immediately evict and close the old handle.
+	jpg2 := syntheticJPEG(t, 64, 64)
+	putFixture(t, rootDir, "CoalesceSeries/Vol01.cbz", syntheticCBZ(t, 8, "jpg", jpg2))
+	im, err := m.PageImage(ctx, cid, 0)
+	if err != nil {
+		t.Fatalf("read replaced CBZ: %v", err)
+	}
+	im.Close()
+
+	m.cache.mu.Lock()
+	nArchives := len(m.cache.archives)
+	m.cache.mu.Unlock()
+	if nArchives != 1 {
+		t.Fatalf("want 1 cached archive after path replacement, got %d", nArchives)
+	}
+	if _, err := oldFile.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("expected old replaced archive handle closed, got err=%v", err)
+	}
 }
 
 func BenchmarkLocalComicPageRead(b *testing.B) {

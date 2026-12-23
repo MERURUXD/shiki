@@ -3,6 +3,7 @@ package localcomic
 import (
 	"archive/zip"
 	"context"
+	"crypto/sha256"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -28,7 +29,7 @@ func (r *zipReader) ReadAt(p []byte, off int64) (int, error) {
 	if r.indexed.Load() {
 		return r.file.ReadAt(p, off)
 	}
-	if r.ctx.Err() != nil || len(p) > r.remaining {
+	if (r.ctx != nil && r.ctx.Err() != nil) || len(p) > r.remaining {
 		return 0, errInvalid
 	}
 	r.remaining -= len(p)
@@ -86,17 +87,18 @@ func (a *archive) index(ctx context.Context) bool {
 }
 
 func member(ctx context.Context, f *zip.File, metadata bool) ([]byte, string, error) {
-	return memberWithDecode(ctx, f, metadata, true)
+	data, mime, _, err := memberWithVerify(ctx, f, metadata, nil)
+	return data, mime, err
 }
 
-func memberWithDecode(ctx context.Context, f *zip.File, metadata, fullDecode bool) ([]byte, string, error) {
+func memberWithVerify(ctx context.Context, f *zip.File, metadata bool, verify func([sha256.Size]byte) (bool, func())) ([]byte, string, [sha256.Size]byte, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, "", err
+		return nil, "", [sha256.Size]byte{}, err
 	}
 	r, err := f.Open()
 	if err != nil {
-		return nil, "", errInvalid
+		return nil, "", [sha256.Size]byte{}, errInvalid
 	}
 	defer r.Close()
-	return contentWithDecode(ctx, r, int64(f.UncompressedSize64), metadata, fullDecode)
+	return contentWithVerify(ctx, r, int64(f.UncompressedSize64), metadata, verify)
 }
