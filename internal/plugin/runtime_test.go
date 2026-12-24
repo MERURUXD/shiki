@@ -393,7 +393,9 @@ func TestPanicAndMalformedReplyDestroyInstance(t *testing.T) {
 	})
 
 	t.Run("instance counts clean across crash, timeout, and cancel", func(t *testing.T) {
-		rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), MaxInstances: 1, CallTimeout: 150 * time.Millisecond})
+		// The timeout also bounds starting the instance and reading the manifest,
+		// so it must leave room for a busy machine; only the spin call uses it up.
+		rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), MaxInstances: 1, CallTimeout: 3 * time.Second})
 		p := load(t, rt, nil)
 		ctx := context.Background()
 
@@ -688,7 +690,8 @@ func TestPoolConcurrencyAndIdle(t *testing.T) {
 // instances, which must be able to finish and give theirs back meanwhile.
 func TestSlowStartBlocksNoRelease(t *testing.T) {
 	t.Parallel()
-	const start = 200 * time.Millisecond
+	// Long enough that a scheduling delay on a busy machine stays below start/2.
+	const start = time.Second
 	rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), MaxInstances: 2})
 	p := load(t, rt, map[string]string{"initSleep": start.String()})
 	// The first call keeps the instance Load left idle, until cancelled.
