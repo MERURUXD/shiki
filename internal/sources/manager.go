@@ -525,6 +525,7 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 	prev := m.loaded[man.ID]
 	m.loaded[man.ID] = p
 	m.mu.Unlock()
+	m.invalidatePageLists(res.AffectedSources...)
 	if prev != nil {
 		prev.Close()
 	}
@@ -547,6 +548,16 @@ func (m *Manager) Uninstall(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	srcs, err := m.cfg.DB.Sources(ctx)
+	if err != nil {
+		return err
+	}
+	var affected []model.SourceID
+	for _, s := range srcs {
+		if s.PluginID == id {
+			affected = append(affected, s.ID)
+		}
+	}
 	if err := m.cfg.DB.UninstallPlugin(ctx, id); err != nil {
 		return err
 	}
@@ -557,6 +568,7 @@ func (m *Manager) Uninstall(ctx context.Context, id string) error {
 		m.cold.uninstalled = true
 	}
 	m.mu.Unlock()
+	m.invalidatePageLists(affected...)
 	if p != nil {
 		p.Close()
 	}
@@ -1020,15 +1032,20 @@ func (m *Manager) SetSettings(ctx context.Context, id model.SourceID, patch map[
 	return err
 }
 
-func (m *Manager) invalidatePageLists(sourceID model.SourceID) {
-	m.listMu.Lock()
-	for k, l := range m.lists {
-		if l.snap.sourceID == sourceID {
-			delete(m.lists, k)
-		}
+func (m *Manager) invalidatePageLists(sourceIDs ...model.SourceID) {
+	if len(sourceIDs) == 0 {
+		return
 	}
-	delete(m.prefHash, sourceID)
-	m.prefGen[sourceID]++
+	m.listMu.Lock()
+	for _, sourceID := range sourceIDs {
+		for k, l := range m.lists {
+			if l.snap.sourceID == sourceID {
+				delete(m.lists, k)
+			}
+		}
+		delete(m.prefHash, sourceID)
+		m.prefGen[sourceID]++
+	}
 	m.listMu.Unlock()
 }
 
