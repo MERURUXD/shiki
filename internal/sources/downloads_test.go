@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -588,6 +589,108 @@ func TestDiskFullDownloadWaits(t *testing.T) {
 	if got := r.states(e.chapter); slices.Contains(got, store.DownloadFailed) {
 		t.Fatalf("reports = %v", got)
 	}
+}
+
+// TestUnstoredDownloadEndIsRetried: a download whose end the database
+// refuses to store does not stay "downloading" until a restart.
+func TestUnstoredDownloadEndIsRetried(t *testing.T) {
+	t.Parallel()
+	// refuse has the database refuse to put downloads back in the queue
+	// until allow; refused waits for it to have done so.
+	refuse := func(t *testing.T, e *imageEnv) (refused, allow func()) {
+		t.Helper()
+		logs := &logCaptureHandler{}
+		e.cfg.Log = slog.New(logs)
+		e.restart(t)
+		sources.SetDownloadSettleRetry(e.m, 5*time.Millisecond)
+		raw, err := sql.Open("sqlite", filepath.Join(e.dir, "shiki.db")+"?_pragma=busy_timeout(5000)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { raw.Close() })
+		if _, err := raw.Exec(`CREATE TRIGGER refuse_requeue BEFORE UPDATE ON download
+			WHEN OLD.state = 'downloading' AND NEW.state = 'queued'
+			BEGIN SELECT RAISE(ABORT, 'synthetic requeue failure'); END`); err != nil {
+			t.Fatal(err)
+		}
+		return func() {
+				t.Helper()
+				waitFor(t, "a refused write", func() bool { return logs.contains("ERROR:") })
+				if d := e.download(t); d.State != store.DownloadDownloading {
+					t.Fatalf("download after a refused write = %+v", d)
+				}
+			}, func() {
+				t.Helper()
+				if _, err := raw.Exec(`DROP TRIGGER refuse_requeue`); err != nil {
+					t.Fatal(err)
+				}
+			}
+	}
+	enqueue := func(t *testing.T, e *imageEnv) {
+		t.Helper()
+		if n, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil || n != 1 {
+			t.Fatalf("enqueue = %d, %v", n, err)
+		}
+	}
+	for name, failure := range map[string]error{"failed": errors.New("synthetic write failure"), "disk_full": sources.ErrDiskFull} {
+		t.Run(name, func(t *testing.T) {
+			e := newImageEnv(t, 3, true)
+			e.cfg.DownloadRetries = []time.Duration{time.Millisecond}
+			e.cfg.DiskFullRetry = time.Millisecond
+			refused, allow := refuse(t, e)
+			var failing atomic.Bool
+			failing.Store(true)
+			sources.SetDownloadCreate(e.m, func(dir, pattern string) (*os.File, error) {
+				if failing.Swap(false) {
+					return nil, &os.PathError{Op: "open", Path: filepath.Join(dir, pattern), Err: failure}
+				}
+				return os.CreateTemp(dir, pattern)
+			})
+			enqueue(t, e)
+			refused()
+			allow()
+			e.waitState(t, store.DownloadDone)
+		})
+	}
+	pause := func(t *testing.T, e *imageEnv, refused, allow func()) {
+		t.Helper()
+		refused()
+		allow()
+		if d := e.waitState(t, store.DownloadQueued); d.Tries != 0 {
+			t.Fatalf("paused download = %+v", d)
+		}
+		if err := e.m.ResumeDownloads(); err != nil {
+			t.Fatal(err)
+		}
+		e.waitState(t, store.DownloadDone)
+	}
+	t.Run("paused", func(t *testing.T) {
+		e := newImageEnv(t, 3, true)
+		refused, allow := refuse(t, e)
+		e.site.gated.Store(true)
+		enqueue(t, e)
+		waitFor(t, "the first page request", func() bool { return e.site.hit("p0.png") > 0 })
+		if err := e.m.PauseDownloads(); err != nil {
+			t.Fatal(err)
+		}
+		e.site.gated.Store(false)
+		close(e.site.gate)
+		pause(t, e, refused, allow)
+	})
+	t.Run("paused_at_start", func(t *testing.T) {
+		e := newImageEnv(t, 3, true)
+		refused, allow := refuse(t, e)
+		var once sync.Once
+		sources.SetAfterDownloadStart(e.m, func(model.ChapterID) {
+			once.Do(func() {
+				if err := e.m.PauseDownloads(); err != nil {
+					t.Errorf("PauseDownloads: %v", err)
+				}
+			})
+		})
+		enqueue(t, e)
+		pause(t, e, refused, allow)
+	})
 }
 
 // TestCancelStopsARunningDownload: the row goes at once, and the file

@@ -4,6 +4,7 @@ import (
 	"context"
 	"maps"
 	"os"
+	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
 )
@@ -21,6 +22,10 @@ func SetDownloadDirSync(m *Manager, f func(string) error) { m.dl.syncDir = f }
 func SetDownloadCreate(m *Manager, f func(dir, pattern string) (*os.File, error)) {
 	m.dl.createTemp = f
 }
+
+// SetDownloadSettleRetry changes the wait between tries to store how a
+// download ended. Set it before queueing.
+func SetDownloadSettleRetry(m *Manager, d time.Duration) { m.dl.settleRetry = d }
 
 // SetBeforeDownloadStart sets a function that runs in dispatch immediately
 // before StartDownload (after cancel handle pre-registration).
