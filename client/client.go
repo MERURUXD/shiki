@@ -119,21 +119,28 @@ func (c *Client) token(ctx context.Context) (string, error) {
 }
 
 // retryToken decides what to do after the server rejected used: retry with a
-// token another caller has meanwhile obtained, or refresh. ok is false when
-// there is nothing to retry with.
-func (c *Client) retryToken(ctx context.Context, used string) (tok string, ok bool) {
+// token another caller has meanwhile obtained, or refresh. A nil error with an
+// empty token means there is no refresh token (or no replacement access token)
+// to retry with, so the caller should return the original 401 error; a non-nil
+// error came from refreshing (such as context cancellation, a transient
+// gateway/network failure, or 401 from /api/v1/auth/refresh) and should be
+// returned to the caller.
+func (c *Client) retryToken(ctx context.Context, used string) (tok string, err error) {
 	c.mu.Lock()
 	s := c.session
 	c.mu.Unlock()
 	if s.AccessToken != used && s.AccessToken != "" {
-		return s.AccessToken, true
+		return s.AccessToken, nil
 	}
-	if s.RefreshToken == "" || c.refresh(ctx, s.RefreshToken) != nil {
-		return "", false
+	if s.RefreshToken == "" {
+		return "", nil
+	}
+	if err := c.refresh(ctx, s.RefreshToken); err != nil {
+		return "", err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.session.AccessToken, true
+	return c.session.AccessToken, nil
 }
 
 // refreshTimeout bounds a refresh, which runs apart from its callers.
@@ -225,7 +232,8 @@ type errReader struct{ err error }
 func (r errReader) Read([]byte) (int, error) { return 0, r.err }
 
 // call sends an authenticated request, refreshing and retrying once if the
-// server says the access token has expired.
+// server says the access token has expired. If refreshing fails, the refresh
+// error is returned instead of the initial 401.
 func (c *Client) call(ctx context.Context, method, path string, in body, out any) error {
 	tok, err := c.token(ctx)
 	if err != nil {
@@ -235,8 +243,11 @@ func (c *Client) call(ctx context.Context, method, path string, in body, out any
 	if !IsCode(err, api.CodeUnauthorized) || tok == "" {
 		return err
 	}
-	retry, ok := c.retryToken(ctx, tok)
-	if !ok {
+	retry, refreshErr := c.retryToken(ctx, tok)
+	if refreshErr != nil {
+		return refreshErr
+	}
+	if retry == "" {
 		return err
 	}
 	return c.send(ctx, method, path, retry, in, out)
@@ -731,8 +742,11 @@ func (c *Client) streamWith(ctx context.Context, path string, in body) (*http.Re
 	if !IsCode(err, api.CodeUnauthorized) || tok == "" {
 		return resp, err
 	}
-	retry, ok := c.retryToken(ctx, tok)
-	if !ok {
+	retry, refreshErr := c.retryToken(ctx, tok)
+	if refreshErr != nil {
+		return nil, refreshErr
+	}
+	if retry == "" {
 		return nil, err
 	}
 	return c.do(ctx, "GET", path, retry, in)
