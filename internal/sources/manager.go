@@ -770,6 +770,25 @@ func (m *Manager) source(ctx context.Context, id model.SourceID) (model.Source, 
 	return src, nil, plugin.SourceInfo{}, fmt.Errorf("%w: plugin %s no longer serves %s", model.ErrUnavailable, src.PluginID, src.Key)
 }
 
+// withSource runs call with the plugin serving a source. An install or
+// uninstall closes the plugin it replaces, and calls into that one from then
+// on return plugin.ErrClosed without having run; call then starts over with
+// what serves the source now.
+func (m *Manager) withSource(ctx context.Context, id model.SourceID, call func(model.Source, *plugin.Plugin, plugin.SourceInfo) error) error {
+	var closed *plugin.Plugin
+	for {
+		src, p, info, err := m.source(ctx, id)
+		if err != nil {
+			return err
+		}
+		// The same plugin again was not replaced: the runtime is closing.
+		if err = call(src, p, info); !errors.Is(err, plugin.ErrClosed) || p == closed {
+			return err
+		}
+		closed = p
+	}
+}
+
 type Listing string
 
 const (
@@ -790,32 +809,11 @@ func (m *Manager) Browse(ctx context.Context, id model.SourceID, req BrowseReque
 	if req.Page < 1 {
 		return nil, false, fmt.Errorf("%w: page starts at 1", model.ErrInvalid)
 	}
-	src, p, info, err := m.source(ctx, id)
-	if err != nil {
-		return nil, false, err
-	}
-	prefs, err := m.cfg.DB.SourceSettings(ctx, src.ID)
-	if err != nil {
-		return nil, false, err
-	}
 	var page plugin.MangaPage
-	switch req.Listing {
-	case Popular:
-		page, err = p.Popular(ctx, src.Key, prefs, req.Page)
-	case Latest:
-		if !info.HasLatest {
-			return nil, false, fmt.Errorf("%w: %s has no latest listing", model.ErrInvalid, src.Name)
-		}
-		page, err = p.Latest(ctx, src.Key, prefs, req.Page)
-	case Search:
-		if err := checkValues(info.Filters, req.Filters); err != nil {
-			return nil, false, err
-		}
-		page, err = p.Search(ctx, src.Key, prefs, plugin.SearchQuery{Query: req.Query, Page: req.Page,
-			Filters: plugin.WithDefaults(info.Filters, req.Filters)})
-	default:
-		return nil, false, fmt.Errorf("%w: unknown listing %q", model.ErrInvalid, req.Listing)
-	}
+	err := m.withSource(ctx, id, func(src model.Source, p *plugin.Plugin, info plugin.SourceInfo) (err error) {
+		page, err = m.browse(ctx, src, p, info, req)
+		return err
+	})
 	if err != nil {
 		return nil, false, err
 	}
@@ -823,8 +821,31 @@ func (m *Manager) Browse(ctx context.Context, id model.SourceID, req BrowseReque
 	for _, pm := range page.Manga {
 		infos = append(infos, mangaInfo(pm))
 	}
-	out, err := m.cfg.DB.AddBrowsedManga(ctx, src.ID, infos)
+	out, err := m.cfg.DB.AddBrowsedManga(ctx, id, infos)
 	return out, page.HasNext, err
+}
+
+func (m *Manager) browse(ctx context.Context, src model.Source, p *plugin.Plugin, info plugin.SourceInfo, req BrowseRequest) (plugin.MangaPage, error) {
+	prefs, err := m.cfg.DB.SourceSettings(ctx, src.ID)
+	if err != nil {
+		return plugin.MangaPage{}, err
+	}
+	switch req.Listing {
+	case Popular:
+		return p.Popular(ctx, src.Key, prefs, req.Page)
+	case Latest:
+		if !info.HasLatest {
+			return plugin.MangaPage{}, fmt.Errorf("%w: %s has no latest listing", model.ErrInvalid, src.Name)
+		}
+		return p.Latest(ctx, src.Key, prefs, req.Page)
+	case Search:
+		if err := checkValues(info.Filters, req.Filters); err != nil {
+			return plugin.MangaPage{}, err
+		}
+		return p.Search(ctx, src.Key, prefs, plugin.SearchQuery{Query: req.Query, Page: req.Page,
+			Filters: plugin.WithDefaults(info.Filters, req.Filters)})
+	}
+	return plugin.MangaPage{}, fmt.Errorf("%w: unknown listing %q", model.ErrInvalid, req.Listing)
 }
 
 func mangaInfo(pm plugin.Manga) model.MangaInfo {
@@ -899,19 +920,21 @@ func (m *Manager) Refresh(ctx context.Context, id model.MangaID) (store.SyncResu
 // reports whether it got as far as storing the chapter list, refused or
 // not.
 func (m *Manager) refresh(ctx context.Context, manga model.Manga) (res store.SyncResult, synced bool, err error) {
-	src, p, sourceInfo, err := m.source(ctx, manga.SourceID)
-	if err != nil {
-		return res, false, err
-	}
-	prefs, err := m.cfg.DB.SourceSettings(ctx, src.ID)
-	if err != nil {
-		return res, false, err
-	}
-	d, err := p.Details(ctx, src.Key, prefs, manga.URL)
-	if err != nil {
-		return res, false, err
-	}
-	chs, err := p.Chapters(ctx, src.Key, prefs, manga.URL)
+	var sourceInfo plugin.SourceInfo
+	var d plugin.Manga
+	var chs []plugin.Chapter
+	err = m.withSource(ctx, manga.SourceID, func(src model.Source, p *plugin.Plugin, info plugin.SourceInfo) error {
+		sourceInfo = info
+		prefs, err := m.cfg.DB.SourceSettings(ctx, src.ID)
+		if err != nil {
+			return err
+		}
+		if d, err = p.Details(ctx, src.Key, prefs, manga.URL); err != nil {
+			return err
+		}
+		chs, err = p.Chapters(ctx, src.Key, prefs, manga.URL)
+		return err
+	})
 	if err != nil {
 		return res, false, err
 	}
@@ -972,16 +995,18 @@ func (m *Manager) sourcePages(ctx context.Context, c model.Chapter) ([]plugin.Pa
 	if err != nil {
 		return nil, plugin.SourceInfo{}, 0, err
 	}
-	src, p, info, err := m.source(ctx, manga.SourceID)
-	if err != nil {
-		return nil, plugin.SourceInfo{}, 0, err
-	}
-	prefs, err := m.cfg.DB.SourceSettings(ctx, src.ID)
-	if err != nil {
-		return nil, plugin.SourceInfo{}, 0, err
-	}
-	pages, err := p.Pages(ctx, src.Key, prefs, c.URL)
-	return pages, info, src.ID, err
+	var pages []plugin.Page
+	var served plugin.SourceInfo
+	err = m.withSource(ctx, manga.SourceID, func(src model.Source, p *plugin.Plugin, info plugin.SourceInfo) error {
+		served = info
+		prefs, err := m.cfg.DB.SourceSettings(ctx, src.ID)
+		if err != nil {
+			return err
+		}
+		pages, err = p.Pages(ctx, src.Key, prefs, c.URL)
+		return err
+	})
+	return pages, served, manga.SourceID, err
 }
 
 // Setting is one preference of a source as an admin sees it. Secret values
@@ -1062,32 +1087,11 @@ func (m *Manager) invalidatePageLists(sourceIDs ...model.SourceID) {
 // stores the secret preferences the plugin gets for them, such as a token.
 // The form itself is handed to the plugin and forgotten.
 func (m *Manager) Login(ctx context.Context, id model.SourceID, form map[string]string) error {
-	src, p, info, err := m.source(ctx, id)
-	if err != nil {
+	var keep map[string]string
+	err := m.withSource(ctx, id, func(src model.Source, p *plugin.Plugin, info plugin.SourceInfo) (err error) {
+		keep, err = m.login(ctx, src, p, info, form)
 		return err
-	}
-	if len(info.Login) == 0 {
-		return fmt.Errorf("%w: %s has no login", model.ErrInvalid, src.Name)
-	}
-	values := make(map[string]string, len(info.Login))
-	for _, f := range info.Login {
-		values[f.Key] = f.Default
-	}
-	for k, v := range form {
-		f, ok := findField(info.Login, k)
-		if !ok {
-			return fmt.Errorf("%w: unknown login field %q", model.ErrInvalid, k)
-		}
-		if !f.ValidValue(v) {
-			return fmt.Errorf("%w: invalid value for login field %q", model.ErrInvalid, k)
-		}
-		values[k] = v
-	}
-	prefs, err := m.cfg.DB.SourceSettings(ctx, src.ID)
-	if err != nil {
-		return err
-	}
-	keep, err := p.Login(ctx, src.Key, prefs, values)
+	})
 	if err != nil {
 		return err
 	}
@@ -1096,6 +1100,31 @@ func (m *Manager) Login(ctx context.Context, id model.SourceID, form map[string]
 		patch[k] = &v
 	}
 	return m.SetSettings(ctx, id, patch)
+}
+
+func (m *Manager) login(ctx context.Context, src model.Source, p *plugin.Plugin, info plugin.SourceInfo, form map[string]string) (map[string]string, error) {
+	if len(info.Login) == 0 {
+		return nil, fmt.Errorf("%w: %s has no login", model.ErrInvalid, src.Name)
+	}
+	values := make(map[string]string, len(info.Login))
+	for _, f := range info.Login {
+		values[f.Key] = f.Default
+	}
+	for k, v := range form {
+		f, ok := findField(info.Login, k)
+		if !ok {
+			return nil, fmt.Errorf("%w: unknown login field %q", model.ErrInvalid, k)
+		}
+		if !f.ValidValue(v) {
+			return nil, fmt.Errorf("%w: invalid value for login field %q", model.ErrInvalid, k)
+		}
+		values[k] = v
+	}
+	prefs, err := m.cfg.DB.SourceSettings(ctx, src.ID)
+	if err != nil {
+		return nil, err
+	}
+	return p.Login(ctx, src.Key, prefs, values)
 }
 
 // declared returns what the serving plugin's stored manifest says about a
