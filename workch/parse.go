@@ -66,25 +66,25 @@ const (
 )
 
 // For patterns passed to compile and find, group 1 is the span to remove, group 2 the number, and optional group 3 the part in "第10-1话".
-// The English word boundary (?:^|[^a-z]) is outside group 1. Skip a pattern unless the name contains a character from its hint.
+// The English word boundary (?:^|[^a-z]) is outside group 1. See pattern for the marks that let find skip a regex.
 var (
 	seasonRes = compile(
-		"季", `(第\s*`+numPat+`\s*季)`,
-		"部", `(第\s*`+numPat+`\s*部)(?:[^分]|$)`, // "第1部分" is a part, not a season.
-		"s", `(?:^|[^a-z])(season\s*\.?\s*`+arabicPat+`)`,
-		"s", `(?:^|[^a-z])(s\.?`+arabicPat+`)`,
+		markOrdinal|markSeason, markOrdinal, `(第\s*`+numPat+`\s*季)`,
+		markOrdinal|markBu, markOrdinal, `(第\s*`+numPat+`\s*部)(?:[^分]|$)`, // "第1部分" is a part, not a season.
+		markS|markDigit, markS, `(?:^|[^a-z])(season\s*\.?\s*`+arabicPat+`)`,
+		markS|markDigit, markS, `(?:^|[^a-z])(s\.?`+arabicPat+`)`,
 	)
 	volumeRes = compile(
-		"卷巻册冊", `(第\s*`+numPat+`\s*[卷巻册冊])`,
-		"卷巻册冊", `(?:^|[^0-9.\-~])(([0-9]+)[卷巻册冊])(?:[^末]|$)`, // "01卷附录" names a volume; "12卷末附录" is chapter 12, and "1-3卷" is a range.
-		"v", `(?:^|[^a-z])(vol(?:ume)?\s*\.?\s*`+arabicPat+`)`,
+		markOrdinal|markVolume, markOrdinal, `(第\s*`+numPat+`\s*[卷巻册冊])`,
+		markVolume|markDigit, markDigit, `(?:^|[^0-9.\-~])(([0-9]+)[卷巻册冊])(?:[^末]|$)`, // "01卷附录" names a volume; "12卷末附录" is chapter 12, and "1-3卷" is a range.
+		markV|markDigit, markV, `(?:^|[^a-z])(vol(?:ume)?\s*\.?\s*`+arabicPat+`)`,
 	)
 	// Try explicit chapter markers first: prefer the earliest match, using pattern order for ties. Fall back to bare numbers only if none match.
 	chapterRes = compile(
-		"第", `(第\s*`+numPat+`\s*(?:-\s*([0-9]+)\s*)?[话話回章集节節])`,
-		"ce", `(?:^|[^a-z])((?:chapter|chap|ch|episode|ep|e)\s*[.:]?\s*`+arabicPat+`(?:-([0-9]+))?)`,
-		"#", `(#\s*`+arabicPat+`)`,
-		"话話回", `(`+arabicPat+`\s*[话話回])`, // This suffix form takes ASCII digits only; "最后一话" is not chapter 1.
+		markOrdinal, markOrdinal, `(第\s*`+numPat+`\s*(?:-\s*([0-9]+)\s*)?[话話回章集节節])`,
+		markCE|markDigit, markCE, `(?:^|[^a-z])((?:chapter|chap|ch|episode|ep|e)\s*[.:]?\s*`+arabicPat+`(?:-([0-9]+))?)`,
+		markHash|markDigit, markHash, `(#\s*`+arabicPat+`)`,
+		markChapter|markDigit, markDigit, `(`+arabicPat+`\s*[话話回])`, // This suffix form takes ASCII digits only; "最后一话" is not chapter 1.
 	)
 	bareRe = regexp.MustCompile(`([0-9]+(?:\.[0-9]+)?)(?:-([0-9]+))?`) // In "10-1", 1 is a part index, as in "第10-1话".
 	// quantityRe matches what follows a number that counts something else, as in "100万部突破" or "5周年纪念".
@@ -95,21 +95,74 @@ var (
 	// Groups 1 and 2 hold the bracketed span and marker; groups 3 and 4 hold their unbracketed counterparts.
 	partWordRe = regexp.MustCompile(`^\s*(?:([(\[【]\s*(` + partWords + `)\s*[)\]】])|((` + partWords + `))(?:$|[\s:\-~·、,.!?]))`)
 	partTagRes = compile(
-		"p", `^\s*[-:,]?\s*((?:part|pt)\s*\.?\s*([0-9]+))`,
-		"分", `^\s*(第\s*`+numPat+`\s*部分)`,
+		markP|markDigit, markP, `^\s*[-:,]?\s*((?:part|pt)\s*\.?\s*([0-9]+))`,
+		markOrdinal|markFen, markOrdinal, `^\s*(第\s*`+numPat+`\s*部分)`,
 	)
 )
 
-type pattern struct {
-	hint string
-	re   *regexp.Regexp
+// marks is a set of characters that chapter markers are made of. Checking it takes one pass over a name, while each regex takes
+// several times that, and most names contain none of the markers that most patterns look for.
+type marks uint16
+
+const (
+	markDigit   marks = 1 << iota // ASCII digits.
+	markS                         // s, for "season" and "s2".
+	markV                         // v, for "vol".
+	markCE                        // c or e, for "ch" and "ep".
+	markP                         // p, for "part".
+	markHash                      // #
+	markOrdinal                   // 第
+	markSeason                    // 季
+	markBu                        // 部
+	markVolume                    // 卷巻册冊
+	markChapter                   // 话話回
+	markFen                       // 分
+)
+
+func marksOf(s string) marks {
+	var m marks
+	for _, r := range s {
+		switch r {
+		case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+			m |= markDigit
+		case 's':
+			m |= markS
+		case 'v':
+			m |= markV
+		case 'c', 'e':
+			m |= markCE
+		case 'p':
+			m |= markP
+		case '#':
+			m |= markHash
+		case '第':
+			m |= markOrdinal
+		case '季':
+			m |= markSeason
+		case '部':
+			m |= markBu
+		case '卷', '巻', '册', '冊':
+			m |= markVolume
+		case '话', '話', '回':
+			m |= markChapter
+		case '分':
+			m |= markFen
+		}
+	}
+	return m
 }
 
-// compile takes alternating hint and regex strings.
-func compile(pairs ...string) []pattern {
-	ps := make([]pattern, len(pairs)/2)
+// pattern is a regex that matches only names with all marks in needs, and whose group 1 always begins with a mark in start.
+type pattern struct {
+	needs, start marks
+	re           *regexp.Regexp
+}
+
+// compile takes alternating needs, start and regex values.
+func compile(args ...any) []pattern {
+	ps := make([]pattern, len(args)/3)
 	for i := range ps {
-		ps[i] = pattern{hint: pairs[2*i], re: regexp.MustCompile(pairs[2*i+1])}
+		ps[i] = pattern{needs: args[3*i].(marks), start: args[3*i+1].(marks), re: regexp.MustCompile(args[3*i+2].(string))}
 	}
 	return ps
 }
@@ -130,28 +183,30 @@ var keywords = []struct {
 	{"prologue", Prologue},
 }
 
+// keywordsAt lists the indexes of the keywords that begin with each byte.
+var keywordsAt = func() (at [256][]int) {
+	for i, k := range keywords {
+		at[k.text[0]] = append(at[k.text[0]], i)
+	}
+	return at
+}()
+
 // findKeyword returns the leftmost valid special or prologue marker, using table order for ties.
 func findKeyword(s string) (kind Kind, a, b int) {
-	a = -1
-	for _, k := range keywords {
-		for off := 0; ; {
-			i := strings.Index(s[off:], k.text)
-			if i < 0 {
-				break
-			}
-			i += off
-			j := i + len(k.text)
-			if k.text[0] < utf8.RuneSelf && (i > 0 && isLower(s[i-1]) || j < len(s) && isLower(s[j])) {
-				off = i + 1
+	for i := range len(s) {
+		for _, at := range keywordsAt[s[i]] {
+			k := &keywords[at]
+			if !strings.HasPrefix(s[i:], k.text) {
 				continue
 			}
-			if a < 0 || i < a {
-				kind, a, b = k.kind, i, j
+			j := i + len(k.text)
+			if k.text[0] < utf8.RuneSelf && (i > 0 && isLower(s[i-1]) || j < len(s) && isLower(s[j])) {
+				continue
 			}
-			break
+			return k.kind, i, j
 		}
 	}
-	return kind, a, b
+	return Unknown, -1, 0
 }
 
 func isLower(c byte) bool { return 'a' <= c && c <= 'z' }
@@ -364,12 +419,16 @@ type hit struct {
 func find(ps []pattern, s string) (hit, bool) {
 	var best hit
 	found := false
+	have := marksOf(s)
+	before := have // The marks before the best match.
 	for _, p := range ps {
-		if !strings.ContainsAny(s, p.hint) {
+		// Only an earlier match can replace the best one.
+		if have&p.needs != p.needs || before&p.start == 0 {
 			continue
 		}
 		if m := p.re.FindStringSubmatchIndex(s); m != nil && (!found || m[2] < best.a) {
 			best, found = hit{a: m[2], b: m[3], num: s[m[4]:m[5]]}, true
+			before = marksOf(s[:best.a])
 			if len(m) >= 8 && m[6] >= 0 {
 				best.extra = s[m[6]:m[7]]
 			}
@@ -410,11 +469,20 @@ func chapterNumber(s string) (numHit, bool) {
 // readPart reads a split suffix after the chapter number, blanks the matched span, and returns its location.
 func (l *label) readPart(s string, end int) (string, span) {
 	rest := s[end:]
-	if m := partNumRe.FindStringSubmatchIndex(rest); m != nil {
-		l.part = small8(rest[m[4]:m[5]])
-		return blank(s, end+m[2], end+m[3]), span{end + m[2], end + m[3]}
+	// Both expressions allow only whitespace before the bracket or word.
+	next, _ := utf8.DecodeRuneInString(strings.TrimLeft(rest, " \t\n\f\r"))
+	bracket := next == '(' || next == '[' || next == '【'
+	if bracket {
+		if m := partNumRe.FindStringSubmatchIndex(rest); m != nil {
+			l.part = small8(rest[m[4]:m[5]])
+			return blank(s, end+m[2], end+m[3]), span{end + m[2], end + m[3]}
+		}
 	}
-	if m := partWordRe.FindStringSubmatchIndex(rest); m != nil {
+	var m []int
+	if bracket || strings.ContainsRune("上中下前后後", next) {
+		m = partWordRe.FindStringSubmatchIndex(rest)
+	}
+	if m != nil {
 		if m[2] < 0 {
 			m = append(m[:2], m[6:]...) // For an unbracketed marker, move groups 3 and 4 into the slots for groups 1 and 2.
 		}
@@ -484,6 +552,7 @@ func isWordRune(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) 
 
 // normTitle keeps only Unicode letters and digits, in Simplified characters, so punctuation, spacing, and script do not affect subtitle comparisons.
 func normTitle(s string) string {
+	s = strings.TrimSpace(s) // Often all there is to remove, which saves a copy.
 	s = strings.Map(func(r rune) rune {
 		if isWordRune(r) {
 			return r
