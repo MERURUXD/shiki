@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/store"
@@ -42,6 +44,16 @@ func (m *Manager) VerifyDownloads(ctx context.Context, progress func(done, total
 	if err != nil {
 		return rep, err
 	}
+	seenManga := map[model.MangaID]struct{}{}
+	defer func() {
+		if rep.Requeued == 0 {
+			return
+		}
+		m.queueChanged()
+		if len(seenManga) > 0 {
+			m.mangaChanged(slices.Sorted(maps.Keys(seenManga)))
+		}
+	}()
 	for i, d := range list {
 		if err := ctx.Err(); err != nil {
 			return rep, err
@@ -59,6 +71,7 @@ func (m *Manager) VerifyDownloads(ctx context.Context, progress func(done, total
 			}
 			if ok {
 				rep.Requeued++
+				seenManga[d.MangaID] = struct{}{}
 			} else {
 				rep.Kept = append(rep.Kept, d.ChapterID)
 			}
@@ -68,10 +81,6 @@ func (m *Manager) VerifyDownloads(ctx context.Context, progress func(done, total
 		}
 	}
 	progress(len(list), len(list))
-	if rep.Requeued > 0 {
-		m.report(DownloadProgress{})
-		m.wakeDownloads()
-	}
 	return rep, nil
 }
 
