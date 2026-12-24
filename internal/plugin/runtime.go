@@ -111,7 +111,12 @@ type Error struct {
 	Err     error
 }
 
-func (e *Error) Error() string { return fmt.Sprintf("plugin %s: %s", e.Plugin, e.Message) }
+func (e *Error) Error() string {
+	if e.Plugin == "" {
+		return fmt.Sprintf("plugin: %s", e.Message)
+	}
+	return fmt.Sprintf("plugin %s: %s", e.Plugin, e.Message)
+}
 
 func (e *Error) Unwrap() error { return e.Err }
 
@@ -610,31 +615,37 @@ func (p *Plugin) readManifest(ctx context.Context) (Manifest, error) {
 	if err != nil {
 		return Manifest{}, err
 	}
+	healthy := false
+	defer func() { p.release(in, healthy) }()
 	ctx, cancel := context.WithTimeout(ctx, p.rt.cfg.CallTimeout)
 	defer cancel()
 	unbind := in.serve(ctx)
 	res, err := in.mod.ExportedFunction("shiki_abi").Call(ctx)
 	unbind()
 	if err != nil {
-		p.release(in, false)
 		return Manifest{}, fmt.Errorf("plugin: read ABI: %w", err)
 	}
 	if abi := int(uint32(res[0])); abi < MinABI || abi > MaxABI {
-		p.release(in, false)
 		return Manifest{}, fmt.Errorf("plugin ABI %d not supported (host runs %d–%d)", abi, MinABI, MaxABI)
 	}
 	out, err := in.invoke(ctx, mustJSON(call{Method: "manifest"}), maxManifestReply)
-	p.release(in, err == nil)
 	if err != nil {
 		return Manifest{}, fmt.Errorf("plugin: read manifest: %w", err)
 	}
 	var rep reply[Manifest]
-	if err := json.Unmarshal(out, &rep); err != nil || rep.Result == nil {
-		return Manifest{}, fmt.Errorf("plugin: bad manifest reply: %v", err)
+	if err := json.Unmarshal(out, &rep); err != nil {
+		return Manifest{}, fmt.Errorf("plugin: bad manifest reply: %w", err)
+	}
+	if rep.Error != nil {
+		return Manifest{}, &Error{Code: rep.Error.Code, Message: redactURLs(rep.Error.Message)}
+	}
+	if rep.Result == nil {
+		return Manifest{}, errors.New("plugin: empty manifest reply")
 	}
 	if err := rep.Result.validate(p.rt.log); err != nil {
 		return Manifest{}, fmt.Errorf("plugin manifest: %w", err)
 	}
+	healthy = true
 	return *rep.Result, nil
 }
 

@@ -798,6 +798,223 @@ func TestLoadRejectsBigManifest(t *testing.T) {
 	}
 }
 
+func buildManifestErrorSDKPlugin(t *testing.T, dir, mode string) []byte {
+	t.Helper()
+	sdkDir, err := filepath.Abs(filepath.Join("..", "..", "sdk"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	goMod := fmt.Sprintf("module shiki.test/manifesterr\n\ngo 1.27.3\n\nrequire github.com/MERURUXD/shiki/sdk v0.0.0\n\nreplace github.com/MERURUXD/shiki/sdk => %s\n", filepath.ToSlash(sdkDir))
+	mainGo := `package main
+
+import (
+	"errors"
+
+	"github.com/MERURUXD/shiki/sdk"
+)
+
+var mode = "no_register"
+
+func init() {
+	switch mode {
+	case "bad_login":
+		sdk.Register(sdk.Plugin{ID: "bad-login", Version: "1.0.0", Sources: []sdk.Source{badLoginSource{}}})
+	case "panic_info":
+		sdk.Register(sdk.Plugin{ID: "panic-info", Version: "1.0.0", Sources: []sdk.Source{panicInfoSource{}}})
+	case "no_register":
+		// intentionally omit sdk.Register
+	}
+}
+
+func main() {}
+
+type stubSource struct{}
+
+func (stubSource) Popular(*sdk.Env, int) (sdk.MangaPage, error)        { return sdk.MangaPage{}, errors.New("unused") }
+func (stubSource) Latest(*sdk.Env, int) (sdk.MangaPage, error)         { return sdk.MangaPage{}, errors.New("unused") }
+func (stubSource) Search(*sdk.Env, sdk.SearchQuery) (sdk.MangaPage, error) { return sdk.MangaPage{}, errors.New("unused") }
+func (stubSource) Details(*sdk.Env, string) (sdk.Manga, error)         { return sdk.Manga{}, errors.New("unused") }
+func (stubSource) Chapters(*sdk.Env, string) ([]sdk.Chapter, error)    { return nil, errors.New("unused") }
+func (stubSource) Pages(*sdk.Env, string) ([]sdk.Page, error)          { return nil, errors.New("unused") }
+
+type badLoginSource struct{ stubSource }
+
+func (badLoginSource) Info() sdk.SourceInfo {
+	return sdk.SourceInfo{
+		Key:   "bad-login",
+		Name:  "Bad Login",
+		Lang:  "en",
+		Hosts: []string{"api.fiction.test"},
+		Login: []sdk.Field{{Key: "user", Type: sdk.FieldText, Name: "User"}},
+	}
+}
+
+type panicInfoSource struct{ stubSource }
+
+func (panicInfoSource) Info() sdk.SourceInfo {
+	panic("info failed at https://user:secret@api.fiction.test/info?token=topsecret#frag")
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainGo), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return plugintest.Build(t, dir, map[string]string{"mode": mode})
+}
+
+func buildRawManifestReplyPlugin(t *testing.T, dir, mode string) []byte {
+	t.Helper()
+	goMod := "module shiki.test/rawmanifest\n\ngo 1.27.3\n"
+	mainGo := `package main
+
+import "unsafe"
+
+var mode = "empty"
+
+var pinned = map[uint32][]byte{}
+
+//go:wasmexport shiki_abi
+func shikiABI() uint32 { return 1 }
+
+//go:wasmexport shiki_alloc
+func shikiAlloc(size uint32) uint32 {
+	if size == 0 {
+		size = 1
+	}
+	return pin(make([]byte, size))
+}
+
+//go:wasmexport shiki_free
+func shikiFree(p uint32) { delete(pinned, p) }
+
+//go:wasmexport shiki_call
+func shikiCall(p, n uint32) uint64 {
+	var out []byte
+	switch mode {
+	case "empty":
+		out = []byte(` + "`" + `{"result":null,"error":null}` + "`" + `)
+	case "malformed":
+		out = []byte("{not-json")
+	}
+	return uint64(pin(out))<<32 | uint64(len(out))
+}
+
+func pin(b []byte) uint32 {
+	p := uint32(uintptr(unsafe.Pointer(unsafe.SliceData(b))))
+	pinned[p] = b
+	return p
+}
+
+func main() {}
+`
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainGo), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return plugintest.Build(t, dir, map[string]string{"mode": mode})
+}
+
+// TestLoadManifestSDKErrors verifies that structured SDK errors during manifest
+// loading are preserved (with URLs redacted) instead of being swallowed as
+// "bad manifest reply: <nil>", and that empty/malformed manifest replies return
+// clear diagnostics.
+func TestLoadManifestSDKErrors(t *testing.T) {
+	rt := newRuntime(t, plugin.Config{})
+	ctx := context.Background()
+	sdkDir := t.TempDir()
+	rawDir := t.TempDir()
+
+	sdkCases := []struct {
+		name        string
+		mode        string
+		wantCode    string
+		wantContain string
+		forbid      []string
+	}{
+		{
+			name:        "bad_login",
+			mode:        "bad_login",
+			wantCode:    "failed",
+			wantContain: "has a login form but no Login method",
+			forbid:      []string{"bad manifest reply", "<nil>", "plugin : "},
+		},
+		{
+			name:        "panic_info_redacts_url",
+			mode:        "panic_info",
+			wantCode:    "panic",
+			wantContain: "https://api.fiction.test/info",
+			forbid:      []string{"bad manifest reply", "<nil>", "plugin : ", "user:secret", "topsecret", "#frag"},
+		},
+		{
+			name:        "no_register",
+			mode:        "no_register",
+			wantCode:    "failed",
+			wantContain: "no plugin registered",
+			forbid:      []string{"bad manifest reply", "<nil>", "plugin : "},
+		},
+	}
+
+	for _, tc := range sdkCases {
+		t.Run(tc.name, func(t *testing.T) {
+			wasm := buildManifestErrorSDKPlugin(t, sdkDir, tc.mode)
+			_, err := rt.Load(ctx, wasm)
+			if err == nil {
+				t.Fatal("Load succeeded, want error")
+			}
+			var pe *plugin.Error
+			if !errors.As(err, &pe) {
+				t.Fatalf("Load err = %T (%v), want *plugin.Error", err, err)
+			}
+			if pe.Code != tc.wantCode {
+				t.Errorf("Error.Code = %q, want %q (err=%v)", pe.Code, tc.wantCode, err)
+			}
+			if !strings.Contains(pe.Message, tc.wantContain) {
+				t.Errorf("Error.Message = %q, want substring %q", pe.Message, tc.wantContain)
+			}
+			if !strings.HasPrefix(err.Error(), "plugin: ") {
+				t.Errorf("Error() = %q, want prefix %q", err.Error(), "plugin: ")
+			}
+			for _, bad := range tc.forbid {
+				if strings.Contains(err.Error(), bad) || strings.Contains(pe.Message, bad) {
+					t.Errorf("err %q must not contain %q", err.Error(), bad)
+				}
+			}
+		})
+	}
+
+	t.Run("empty_reply", func(t *testing.T) {
+		wasm := buildRawManifestReplyPlugin(t, rawDir, "empty")
+		_, err := rt.Load(ctx, wasm)
+		if err == nil {
+			t.Fatal("Load succeeded, want error")
+		}
+		if !strings.Contains(err.Error(), "empty manifest reply") {
+			t.Errorf("Load err = %q, want substring %q", err.Error(), "empty manifest reply")
+		}
+		if strings.Contains(err.Error(), "<nil>") {
+			t.Errorf("Load err = %q, must not contain <nil>", err.Error())
+		}
+	})
+
+	t.Run("malformed_json", func(t *testing.T) {
+		wasm := buildRawManifestReplyPlugin(t, rawDir, "malformed")
+		_, err := rt.Load(ctx, wasm)
+		if err == nil {
+			t.Fatal("Load succeeded, want error")
+		}
+		if !strings.Contains(err.Error(), "bad manifest reply") {
+			t.Errorf("Load err = %q, want substring %q", err.Error(), "bad manifest reply")
+		}
+		if strings.Contains(err.Error(), "<nil>") {
+			t.Errorf("Load err = %q, must not contain <nil>", err.Error())
+		}
+	})
+}
+
 // TestLoadRejectsMalformedABI feeds modules that export every required
 // name but not in a shape the host can drive; Load must refuse them
 // instead of panicking on the results.
