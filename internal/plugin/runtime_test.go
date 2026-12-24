@@ -774,6 +774,74 @@ func TestCrashStderr(t *testing.T) {
 	}
 }
 
+func TestCrashStderrRedactsURLsAndSecrets(t *testing.T) {
+	const (
+		markerToken = "FICTIONAL_QUERY_TOKEN_98765"
+		markerPass  = "FICTIONAL_USERINFO_PASS_43210"
+		secretPref  = "fictional-pref-secret-11111"
+	)
+	var buf syncBuffer
+	rt := newRuntime(t, plugin.Config{Log: slog.New(slog.NewJSONHandler(&buf, nil))})
+	p := load(t, rt, nil)
+	diagnostic := "fetch failed (" + secretPref + "): https://demo:" + markerPass + "@cdn.fiction.test/ch/1?token=" + markerToken + "#frag\n"
+	_, err := p.Search(t.Context(), "fiction", map[string]string{"token": secretPref}, plugin.SearchQuery{Query: "exit:" + diagnostic})
+	var pe *plugin.Error
+	if !errors.As(err, &pe) || pe.Code != "crashed" {
+		t.Fatalf("exit: %v; want a plugin crash", err)
+	}
+	var line map[string]any
+	if err := json.Unmarshal([]byte(buf.String()), &line); err != nil {
+		t.Fatalf("log %q: %v", buf.String(), err)
+	}
+	want := "fetch failed (***): https://cdn.fiction.test/ch/1\n"
+	if line["msg"] != "plugin crashed" || line["stderr"] != want {
+		t.Fatalf("crash log = %v; want stderr %q", line, want)
+	}
+	for _, leak := range []string{markerToken, markerPass, secretPref} {
+		if strings.Contains(buf.String(), leak) {
+			t.Fatalf("crash log leaked %q: %s", leak, buf.String())
+		}
+	}
+}
+
+func TestHostLogRedactsURLs(t *testing.T) {
+	const (
+		markerToken = "FICTIONAL_QUERY_TOKEN_98765"
+		markerPass  = "FICTIONAL_USERINFO_PASS_43210"
+	)
+	var buf syncBuffer
+	rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), Log: slog.New(slog.NewJSONHandler(&buf, nil))})
+	p := load(t, rt, nil)
+
+	msg := "fetch failed: https://demo:" + markerPass + "@cdn.fiction.test/ch/1?token=" + markerToken + "#frag"
+	if _, err := p.Search(t.Context(), "fiction", nil, plugin.SearchQuery{Query: "log:" + msg}); err != nil {
+		t.Fatal(err)
+	}
+	var line map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace([]byte(buf.String())), &line); err != nil {
+		t.Fatalf("log %q: %v", buf.String(), err)
+	}
+	if line["msg"] != "plugin log" || line["text"] != "fetch failed: https://cdn.fiction.test/ch/1" {
+		t.Fatalf("host log = %v", line)
+	}
+	for _, leak := range []string{markerToken, markerPass} {
+		if strings.Contains(buf.String(), leak) {
+			t.Fatalf("host log leaked %q: %s", leak, buf.String())
+		}
+	}
+
+	// Truncation boundary: cut before '@' in userinfo past maxLogLine (2 KiB).
+	prevLen := len(buf.String())
+	longMsg := strings.Repeat("a", 2030) + " https://demo:" + markerPass + "@cdn.fiction.test/ch/2?token=" + markerToken
+	if _, err := p.Search(t.Context(), "fiction", nil, plugin.SearchQuery{Query: "log:" + longMsg}); err != nil {
+		t.Fatal(err)
+	}
+	second := buf.String()[prevLen:]
+	if strings.Contains(second, "demo:") || strings.Contains(second, "FICTIONAL_") {
+		t.Fatalf("truncated host log leaked URL credentials: %s", second)
+	}
+}
+
 func TestLoadRejects(t *testing.T) {
 	rt := newRuntime(t, plugin.Config{})
 	ctx := context.Background()
@@ -1107,10 +1175,12 @@ func TestLogRedactsSecrets(t *testing.T) {
 	rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), Log: slog.New(slog.NewJSONHandler(&buf, nil))})
 	p := load(t, rt, nil)
 	if _, err := p.Search(context.Background(), "fiction", map[string]string{"token": "tok-secret"},
-		plugin.SearchQuery{Query: "log:GET /list?auth=tok-secret"}); err != nil {
+		plugin.SearchQuery{Query: "log:auth tok-secret for GET /list?auth=tok-secret"}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(buf.String(), "GET /list?auth=***") || strings.Contains(buf.String(), "tok-secret") {
+	if !strings.Contains(buf.String(), "auth *** for GET /list") ||
+		strings.Contains(buf.String(), "tok-secret") ||
+		strings.Contains(buf.String(), "auth=") {
 		t.Fatalf("log = %s", buf.String())
 	}
 }
