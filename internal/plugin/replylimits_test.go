@@ -111,3 +111,88 @@ func TestReplyLimitMessage(t *testing.T) {
 		t.Fatalf("err = %v, want it to say %q", err, want)
 	}
 }
+
+func TestDecodeReplyBadReply(t *testing.T) {
+	p := &Plugin{man: Manifest{ID: "badjson"}}
+
+	t.Run("malformed envelope", func(t *testing.T) {
+		err := p.decodeReply("search", []byte("{not-json"), nil, new(MangaPage))
+		var pe *Error
+		if !errors.As(err, &pe) {
+			t.Fatalf("err = %T (%v), want *Error", err, err)
+		}
+		if pe.Plugin != "badjson" || pe.Code != "bad_reply" {
+			t.Fatalf("pe = %+v, want Plugin=badjson Code=bad_reply", pe)
+		}
+		if !strings.Contains(pe.Message, "bad reply") {
+			t.Fatalf("Message = %q, want it to mention %q", pe.Message, "bad reply")
+		}
+		if errors.Unwrap(err) == nil {
+			t.Fatal("Unwrap(err) = nil, want underlying json error")
+		}
+		if replyHealthy(err) {
+			t.Fatal("replyHealthy(bad_reply envelope) = true, want false")
+		}
+	})
+
+	t.Run("type mismatch result", func(t *testing.T) {
+		err := p.decodeReply("search", []byte(`{"result":123}`), nil, new(MangaPage))
+		var pe *Error
+		if !errors.As(err, &pe) {
+			t.Fatalf("err = %T (%v), want *Error", err, err)
+		}
+		if pe.Plugin != "badjson" || pe.Code != "bad_reply" {
+			t.Fatalf("pe = %+v, want Plugin=badjson Code=bad_reply", pe)
+		}
+		if !strings.Contains(pe.Message, "bad search result") {
+			t.Fatalf("Message = %q, want it to mention %q", pe.Message, "bad search result")
+		}
+		if errors.Unwrap(err) == nil {
+			t.Fatal("Unwrap(err) = nil, want underlying json error")
+		}
+		if replyHealthy(err) {
+			t.Fatal("replyHealthy(bad_reply result) = true, want false")
+		}
+	})
+
+	t.Run("redacts secrets and URLs in decode message", func(t *testing.T) {
+		const secret = "s3cr3t-api-key"
+		raw := replyOf(`[{"url":"/c/1","name":"ch1","uploadedAt":"https://user:pass@site.test/c?token=` + secret + `#frag"}]`)
+		err := p.decodeReply("chapters", raw, []string{secret}, new([]Chapter))
+		var pe *Error
+		if !errors.As(err, &pe) || pe.Code != "bad_reply" {
+			t.Fatalf("err = %v, want *Error{Code: bad_reply}", err)
+		}
+		if errors.Unwrap(err) == nil {
+			t.Fatal("Unwrap(err) = nil, want underlying time parse error")
+		}
+		for _, leaked := range []string{secret, "user:pass", "token=", "#frag"} {
+			if strings.Contains(pe.Message, leaked) {
+				t.Fatalf("Message = %q leaked %q", pe.Message, leaked)
+			}
+		}
+		if !strings.Contains(pe.Message, "https://site.test/c") {
+			t.Fatalf("Message = %q, want redacted URL host/path preserved", pe.Message)
+		}
+	})
+
+	t.Run("replyHealthy policy", func(t *testing.T) {
+		cases := []struct {
+			name string
+			err  error
+			want bool
+		}{
+			{"nil", nil, true},
+			{"failed", &Error{Plugin: "p", Code: "failed", Message: "oops"}, true},
+			{"unsupported", &Error{Plugin: "p", Code: "unsupported", Message: "no"}, true},
+			{"panic", &Error{Plugin: "p", Code: "panic", Message: "boom"}, false},
+			{"bad_reply", &Error{Plugin: "p", Code: "bad_reply", Message: "bad reply"}, false},
+			{"untyped", errors.New("plain error"), false},
+		}
+		for _, tc := range cases {
+			if got := replyHealthy(tc.err); got != tc.want {
+				t.Errorf("replyHealthy(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		}
+	})
+}

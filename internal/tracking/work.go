@@ -101,24 +101,6 @@ func (s *Service) savedWork(ctx context.Context, uid model.UserID, id model.Work
 	return WorkRecord{}, fmt.Errorf("%w: the work's binding is gone", model.ErrNotFound)
 }
 
-// savedWorkMember stores tr as the binding of every member of the work and
-// returns the record of manga.
-func (s *Service) savedWorkMember(ctx context.Context, uid model.UserID, id model.WorkID, manga model.MangaID, tr model.Track) (Record, error) {
-	if _, err := s.db.SaveWorkTrack(ctx, uid, id, tr); err != nil {
-		return Record{}, err
-	}
-	recs, err := s.Records(ctx, uid, manga)
-	if err != nil {
-		return Record{}, err
-	}
-	for _, r := range recs {
-		if r.Tracker == tr.Tracker && r.RemoteID == tr.RemoteID {
-			return r, nil
-		}
-	}
-	return Record{}, fmt.Errorf("%w: the work's binding is gone", model.ErrNotFound)
-}
-
 // BindWork binds the work to remoteID on the tracker, as Bind does a manga.
 // chapter is the progress the client worked out across the members; the
 // server cannot, as chapter numbers of different sources do not compare.

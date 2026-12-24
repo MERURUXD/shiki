@@ -436,8 +436,8 @@ func (s *Service) record(tr model.Track, logins []model.TrackerLogin) Record {
 	return r
 }
 
-func (s *Service) saved(ctx context.Context, uid model.UserID, tr model.Track) (Record, error) {
-	tr, err := s.db.SaveTrack(ctx, tr)
+func (s *Service) saved(ctx context.Context, uid model.UserID, manga model.MangaID, tr model.Track) (Record, error) {
+	tr, err := s.db.SaveMangaTrack(ctx, uid, manga, tr)
 	if err != nil {
 		return Record{}, err
 	}
@@ -491,10 +491,7 @@ func (s *Service) Bind(ctx context.Context, uid model.UserID, manga model.MangaI
 		return Record{}, err
 	}
 	tr.UserID, tr.MangaID, tr.Tracker, tr.RemoteID = uid, manga, id, remoteID
-	if work.ID != 0 {
-		return s.savedWorkMember(ctx, uid, work.ID, manga, tr)
-	}
-	return s.saved(ctx, uid, tr)
+	return s.saved(ctx, uid, manga, tr)
 }
 
 // bind takes over or adds the user's entry for remoteID and brings it up
@@ -609,12 +606,12 @@ func (s *Service) Update(ctx context.Context, uid model.UserID, id model.TrackID
 		if wtr, err = s.update(ctx, uid, wt, wtr, p, true); err != nil {
 			return Record{}, err
 		}
-		return s.savedWorkMember(ctx, uid, work.ID, tr.MangaID, wtr)
+		return s.saved(ctx, uid, tr.MangaID, wtr)
 	}
 	if tr, err = s.update(ctx, uid, t, tr, p, false); err != nil {
 		return Record{}, err
 	}
-	return s.saved(ctx, uid, tr)
+	return s.saved(ctx, uid, tr.MangaID, tr)
 }
 
 // update applies p to the binding tr and sends the whole entry. With fresh
@@ -709,7 +706,7 @@ func (s *Service) Refresh(ctx context.Context, uid model.UserID, id model.TrackI
 		if err != nil {
 			return Record{}, err
 		}
-		return s.savedWorkMember(ctx, uid, work.ID, tr.MangaID, wtr)
+		return s.saved(ctx, uid, tr.MangaID, wtr)
 	}
 	err = s.call(ctx, uid, t, func(ss Session, _ model.TrackerLogin) (err error) {
 		tr, err = s.fetch(ctx, ss, t, tr)
@@ -718,7 +715,7 @@ func (s *Service) Refresh(ctx context.Context, uid model.UserID, id model.TrackI
 	if err != nil {
 		return Record{}, err
 	}
-	return s.saved(ctx, uid, tr)
+	return s.saved(ctx, uid, tr.MangaID, tr)
 }
 
 // fetch returns the tracker's entry for tr's binding.
@@ -753,20 +750,12 @@ func (s *Service) Unbind(ctx context.Context, uid model.UserID, id model.TrackID
 	if err != nil {
 		return err
 	}
-	work, err := s.db.WorkForManga(ctx, uid, tr.MangaID)
-	if err != nil && !errors.Is(err, model.ErrNotFound) {
-		return err
-	}
 	if deleteRemote && t.Info().Delete {
 		if err := s.call(ctx, uid, t, func(ss Session, _ model.TrackerLogin) error { return t.Delete(ctx, ss, tr) }); err != nil {
 			return err
 		}
 	}
-	if work.ID != 0 {
-		_, err := s.db.DeleteWorkTrack(ctx, uid, work.ID, tr.Tracker, tr.RemoteID)
-		return err
-	}
-	return s.db.DeleteTrack(ctx, uid, id)
+	return s.db.DeleteMangaTrack(ctx, uid, tr.MangaID, tr.Tracker, tr.RemoteID)
 }
 
 func (s *Service) loadRecord(ctx context.Context, uid model.UserID, id model.TrackID) (model.Track, Tracker, error) {

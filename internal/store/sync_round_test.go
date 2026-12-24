@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -944,5 +945,312 @@ func TestSyncSanitizesNonFiniteChapterNumbers(t *testing.T) {
 	}
 	if _, err := json.Marshal(chs); err != nil {
 		t.Fatalf("bob json.Marshal(chapters) failed: %v", err)
+	}
+}
+
+func syncPersistedState(t *testing.T, db *DB, user model.UserID) syncIndex {
+	t.Helper()
+	var data []byte
+	if err := db.r.QueryRow("SELECT state FROM syncyomi WHERE user_id=? AND active=1", user).Scan(&data); err != nil {
+		t.Fatal(err)
+	}
+	idx := syncIndex{}
+	if len(data) > 0 {
+		if err := json.Unmarshal(data, &idx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return idx
+}
+
+func syncRemovalCount(t *testing.T, db *DB, user model.UserID) int {
+	t.Helper()
+	var n int
+	if err := db.r.QueryRow("SELECT COUNT(*) FROM syncyomi_removal WHERE user_id=?", user).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestSyncLocalDeletionEvictsStateAndAllowsSameTimestampRestore(t *testing.T) {
+	ctx := t.Context()
+	f, prepare := syncFixture(t)
+	clearSyncPresets(t, f)
+
+	cat, err := f.db.CreateCategory(ctx, f.alice, "TempShelf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	readAt := time.Unix(1700001234, 0)
+	if err := f.db.PatchChapterStates(ctx, f.alice, f.chapters[:1], StatePatch{ReadAt: readAt}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 1: initial sync records both the category ('k') and history ('h') keys in syncyomi.state.
+	r1 := prepare()
+	if len(r1.Request.Backup.Categories) != 1 || len(r1.Request.Backup.Manga) != 1 || len(r1.Request.Backup.Manga[0].History) != 1 {
+		t.Fatalf("unexpected round 1 payload: cats=%d manga=%+v", len(r1.Request.Backup.Categories), r1.Request.Backup.Manga)
+	}
+	if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 5, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Delete the category and clear reading history locally.
+	if err := f.db.DeleteCategory(ctx, f.alice, cat.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ClearHistory(ctx, f.alice, HistoryClear{All: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 2: sends deletion tombstones for both category and history, then commits an empty server reply.
+	r2 := prepare()
+	if len(r2.Request.Deletions) != 2 {
+		t.Fatalf("expected 2 outgoing deletions, got %+v", r2.Request.Deletions)
+	}
+	if err := f.db.CommitSync(ctx, r2, syncyomi.Response{Cursor: 6, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Persisted syncyomi.state must no longer retain the deleted 'k' or 'h' keys.
+	state := syncPersistedState(t, f.db, f.alice)
+	for k := range state {
+		if strings.HasPrefix(k, "k") || strings.HasPrefix(k, "h") {
+			t.Fatalf("stale deleted key %q leaked in syncyomi.state: %+v", k, state)
+		}
+	}
+	if n := syncRemovalCount(t, f.db, f.alice); n != 0 {
+		t.Fatalf("expected syncyomi_removal to be cleared, got %d rows", n)
+	}
+
+	// Restore reading history with the exact same original readAt timestamp.
+	if err := f.db.PatchChapterStates(ctx, f.alice, f.chapters[:1], StatePatch{ReadAt: readAt}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 3: incremental sync must include and upload the restored history record.
+	r3 := prepare()
+	if r3.Request.Full || r3.Request.Cursor != 6 {
+		t.Fatalf("expected incremental round 3 from cursor 6, got Full=%v Cursor=%d", r3.Request.Full, r3.Request.Cursor)
+	}
+	if len(r3.Request.Backup.Manga) != 1 || len(r3.Request.Backup.Manga[0].History) != 1 {
+		t.Fatalf("restored same-timestamp history was dropped: manga=%+v", r3.Request.Backup.Manga)
+	}
+	if got := r3.Request.Backup.Manga[0].History[0].LastRead; got != readAt.UnixMilli() {
+		t.Fatalf("restored history LastRead=%d, want %d", got, readAt.UnixMilli())
+	}
+}
+
+func TestSyncLocalDeletionRollbackPreservesRemovalsAndRetries(t *testing.T) {
+	ctx := t.Context()
+	f, prepare := syncFixture(t)
+	clearSyncPresets(t, f)
+
+	cat, err := f.db.CreateCategory(ctx, f.alice, "RollbackShelf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	readAt := time.Unix(1700002345, 0)
+	if err := f.db.PatchChapterStates(ctx, f.alice, f.chapters[:1], StatePatch{ReadAt: readAt}); err != nil {
+		t.Fatal(err)
+	}
+
+	r1 := prepare()
+	if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 10, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.DeleteCategory(ctx, f.alice, cat.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ClearHistory(ctx, f.alice, HistoryClear{All: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 2: CommitSync fails due to an invalid remote payload and rolls back.
+	r2 := prepare()
+	if len(r2.Request.Deletions) != 2 {
+		t.Fatalf("expected 2 deletions in round 2, got %+v", r2.Request.Deletions)
+	}
+	bad := &mihon.SyncBackup{}
+	bad.Manga = []mihon.Manga{{Source: 9, URL: "/comic/fiction", Chapters: []mihon.Chapter{{URL: ""}}}}
+	if err := f.db.CommitSync(ctx, r2, syncyomi.Response{Cursor: 11, Backup: bad}); err == nil {
+		t.Fatal("expected CommitSync to fail on invalid remote payload")
+	}
+
+	// Rollback must preserve syncyomi_removal rows and the unacknowledged k/h keys in syncyomi.state.
+	if n := syncRemovalCount(t, f.db, f.alice); n != 2 {
+		t.Fatalf("expected 2 pending syncyomi_removal rows after rollback, got %d", n)
+	}
+	stateAfterRollback := syncPersistedState(t, f.db, f.alice)
+	hasK, hasH := false, false
+	for k := range stateAfterRollback {
+		if strings.HasPrefix(k, "k") {
+			hasK = true
+		}
+		if strings.HasPrefix(k, "h") {
+			hasH = true
+		}
+	}
+	if !hasK || !hasH {
+		t.Fatalf("rollback lost pre-commit state keys (hasK=%v, hasH=%v): %+v", hasK, hasH, stateAfterRollback)
+	}
+
+	// Retry PrepareSync must still resend both deletion tombstones.
+	retry := prepare()
+	if !retry.Request.Full || len(retry.Request.Deletions) != 2 {
+		t.Fatalf("retry lost deletion tombstones: Full=%v Deletions=%+v", retry.Request.Full, retry.Request.Deletions)
+	}
+	if err := f.db.CommitSync(ctx, retry, syncyomi.Response{Cursor: 12, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatal(err)
+	}
+	stateAfterCommit := syncPersistedState(t, f.db, f.alice)
+	for k := range stateAfterCommit {
+		if strings.HasPrefix(k, "k") || strings.HasPrefix(k, "h") {
+			t.Fatalf("stale deleted key %q remained after retry commit: %+v", k, stateAfterCommit)
+		}
+	}
+	if n := syncRemovalCount(t, f.db, f.alice); n != 0 {
+		t.Fatalf("expected 0 syncyomi_removal rows after retry commit, got %d", n)
+	}
+}
+
+func TestSyncLocalDeletionWithRemoteUpdateSameRound(t *testing.T) {
+	ctx := t.Context()
+	f, prepare := syncFixture(t)
+	clearSyncPresets(t, f)
+
+	cat, err := f.db.CreateCategory(ctx, f.alice, "SharedShelf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldReadAt := time.Unix(1700003000, 0)
+	if err := f.db.PatchChapterStates(ctx, f.alice, f.chapters[:1], StatePatch{ReadAt: oldReadAt}); err != nil {
+		t.Fatal(err)
+	}
+
+	r1 := prepare()
+	_, _, catUID := mihon.SyncVersion(r1.Request.Backup.Categories[0].Unknown, "category")
+	if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 20, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatal(err)
+	}
+	oldState := syncPersistedState(t, f.db, f.alice)
+	var oldCatKey string
+	for k := range oldState {
+		if strings.HasPrefix(k, "k") {
+			oldCatKey = k
+		}
+	}
+	if oldCatKey == "" {
+		t.Fatal("missing initial category key in syncyomi.state")
+	}
+
+	// Locally delete both category and history.
+	if err := f.db.DeleteCategory(ctx, f.alice, cat.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ClearHistory(ctx, f.alice, HistoryClear{All: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 2: remote responds in the SAME round with a newer version of the category and a newer history timestamp.
+	r2 := prepare()
+	if len(r2.Request.Deletions) != 2 {
+		t.Fatalf("expected 2 outgoing deletions, got %+v", r2.Request.Deletions)
+	}
+	newReadAt := time.Unix(1700004000, 0)
+	reply := &mihon.SyncBackup{}
+	reply.Categories = []mihon.Category{{
+		Name:    "SharedShelf Updated",
+		Order:   77,
+		Unknown: mihon.SetSyncVersion(nil, "category", 5, 1700004000, catUID),
+	}}
+	reply.Manga = []mihon.Manga{{
+		Source:   9,
+		URL:      "/comic/fiction",
+		Favorite: true,
+		History:  []mihon.History{{URL: "fiction/1", LastRead: newReadAt.UnixMilli()}},
+	}}
+	if err := f.db.CommitSync(ctx, r2, syncyomi.Response{Cursor: 21, Backup: reply}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify old category key was evicted, while remote's new category and history are persisted in DB and syncyomi.state.
+	state := syncPersistedState(t, f.db, f.alice)
+	if _, leaked := state[oldCatKey]; leaked {
+		t.Fatalf("old deleted category key %q leaked alongside new remote category: %+v", oldCatKey, state)
+	}
+	kCount := 0
+	for k := range state {
+		if strings.HasPrefix(k, "k") {
+			kCount++
+		}
+	}
+	if kCount != 1 {
+		t.Fatalf("expected exactly 1 category key in syncyomi.state, got %d: %+v", kCount, state)
+	}
+	const histKey = "h9|/comic/fiction\x1ffiction/1"
+	if got := state[histKey].Value; got != "1700004000000" {
+		t.Fatalf("remote history state=%q, want 1700004000000", got)
+	}
+	cats, err := f.db.Categories(ctx, f.alice)
+	if err != nil || len(cats) != 1 || cats[0].Name != "SharedShelf Updated" {
+		t.Fatalf("unexpected local categories after same-round remote update: %+v, err=%v", cats, err)
+	}
+	states, err := f.db.ChapterStates(ctx, f.alice, f.manga)
+	if err != nil || !states[f.chapters[0]].LastReadAt.Equal(newReadAt) {
+		t.Fatalf("unexpected local history after same-round remote update: %+v, err=%v", states[f.chapters[0]], err)
+	}
+
+	// Next incremental round must be clean (no spurious re-uploads or deletions).
+	r3 := prepare()
+	if len(r3.Request.Deletions) != 0 || len(r3.Request.Backup.Manga) != 0 {
+		t.Fatalf("expected clean round 3 after same-round remote update, got deletions=%+v manga=%+v", r3.Request.Deletions, r3.Request.Backup.Manga)
+	}
+}
+
+func TestSyncLocalDeletionConcurrentSameTimestampRecreate(t *testing.T) {
+	ctx := t.Context()
+	f, prepare := syncFixture(t)
+	clearSyncPresets(t, f)
+
+	readAt := time.Unix(1700005000, 0)
+	if err := f.db.PatchChapterStates(ctx, f.alice, f.chapters[:1], StatePatch{ReadAt: readAt}); err != nil {
+		t.Fatal(err)
+	}
+	r1 := prepare()
+	if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 30, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Clear history locally, prepare round 2 (which emits a deletion tombstone).
+	if _, err := f.db.ClearHistory(ctx, f.alice, HistoryClear{All: true}); err != nil {
+		t.Fatal(err)
+	}
+	r2 := prepare()
+	if len(r2.Request.Deletions) != 1 || r2.Request.Deletions[0].Kind != "history" {
+		t.Fatalf("expected 1 history deletion, got %+v", r2.Request.Deletions)
+	}
+
+	// While round 2 is in flight, concurrently restore history locally with the exact same timestamp.
+	if err := f.db.PatchChapterStates(ctx, f.alice, f.chapters[:1], StatePatch{ReadAt: readAt}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Even if remote echoes a history deletion tombstone, the concurrently restored local history must survive.
+	reply := &mihon.SyncBackup{
+		Deletions: []mihon.Deletion{{Kind: "history", Key: "9|/comic/fiction\x1ffiction/1"}},
+	}
+	if err := f.db.CommitSync(ctx, r2, syncyomi.Response{Cursor: 31, Backup: reply}); err != nil {
+		t.Fatal(err)
+	}
+	states, err := f.db.ChapterStates(ctx, f.alice, f.manga)
+	if err != nil || !states[f.chapters[0]].LastReadAt.Equal(readAt) {
+		t.Fatalf("concurrently restored local history was wiped: %+v, err=%v", states[f.chapters[0]], err)
+	}
+
+	// Round 3 must upload the concurrently restored history.
+	r3 := prepare()
+	if len(r3.Request.Backup.Manga) != 1 || len(r3.Request.Backup.Manga[0].History) != 1 {
+		t.Fatalf("concurrently restored history was not uploaded on next round: %+v", r3.Request.Backup.Manga)
 	}
 }

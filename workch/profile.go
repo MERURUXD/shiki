@@ -81,6 +81,8 @@ type local struct {
 	chs   []chapter
 	// titles holds normalized subtitles used only by this numbered local within the source.
 	titles []string
+	// pair is one more than the row that this entry of a conflicting group matches by name; see splitNames.
+	pair int
 }
 
 func (l local) kind() Kind { return l.chs[0].kind }
@@ -97,10 +99,14 @@ type profile struct {
 }
 
 func profileOf(s Source) *profile {
-	chs, scheme := chaptersOf(s)
-	p := &profile{manga: s.Manga, scheme: scheme, season: firstSeason(s.Title, chs)}
+	chs, scheme, _, foldedTitle := parseSource(s, false)
+	return profileFromParsed(s.Manga, foldedTitle, chs, scheme)
+}
+
+func profileFromParsed(manga int, foldedTitle string, chs []chapter, scheme Scheme) *profile {
+	p := &profile{manga: manga, scheme: scheme, season: firstSeason(foldedTitle, chs)}
 	p.locals = localsOf(chs)
-	p.unitAt = map[group]int{}
+	p.unitAt = make(map[group]int, len(p.locals))
 	unit := unitClass(p.scheme)
 	for i, l := range p.locals {
 		if _, seen := p.unitAt[l.group]; l.class == unit && !seen {
@@ -112,13 +118,51 @@ func profileOf(s Source) *profile {
 
 // chaptersOf parses chapter names, derives numbering scopes and the scheme, and resolves final-part markers such as "下 / 后篇".
 func chaptersOf(s Source) ([]chapter, Scheme) {
+	chs, scheme, _, _ := parseSource(s, false)
+	return chs, scheme
+}
+
+// parseSource folds s.Title once and runs scan once per chapter, deriving the numbering scheme and resolving final-part markers.
+// When withHeads is true, it also builds display headings from the same scan pass without re-scanning.
+func parseSource(s Source, withHeads bool) ([]chapter, Scheme, []Heading, string) {
+	if len(s.Chapters) == 0 {
+		var hs []Heading
+		if withHeads {
+			hs = []Heading{}
+		}
+		return nil, Continuous, hs, ""
+	}
+	foldedTitle := fold(s.Title)
 	chs := make([]chapter, len(s.Chapters))
+	var hs []Heading
+	var at []int
+	var b strings.Builder
+	if withHeads {
+		hs = make([]Heading, len(s.Chapters))
+	}
 	for i, c := range s.Chapters {
-		chs[i] = chapter{ref: Ref{Manga: s.Manga, Chapter: c.ID}, scan: strings.TrimSpace(c.Scanlator), label: parse(s.Title, c.Name)}
+		folded, same := foldMapped(c.Name)
+		l, used := scan(folded, foldedTitle)
+		chs[i] = chapter{ref: Ref{Manga: s.Manga, Chapter: c.ID}, scan: strings.TrimSpace(c.Scanlator), label: l}
+		if withHeads {
+			hs[i] = Heading{
+				Kind: l.kind,
+				Num:  l.num,
+				Part: l.part,
+				Rest: headingRest(c.Name, folded, same, used, &at, &b),
+			}
+		}
 	}
 	scheme := schemeOf(chs)
 	resolveParts(chs)
-	return chs, scheme
+	if withHeads {
+		for i := range hs {
+			if hs[i].Kind == Part {
+				hs[i].Part = chs[i].part
+			}
+		}
+	}
+	return chs, scheme, hs, foldedTitle
 }
 
 // schemeOf detects numbering and records season and volume scope in ctx.
@@ -203,6 +247,22 @@ func ctxOf(chs []chapter, marker func(*chapter) int16, inherit bool, within []in
 // repeats detects the same numbered class and number within one outer scope and across different nonzero inner scopes.
 // Whole chapters and their parts count together: "S1 E1 Part 1" and "S2 E1" are evidence of a reset.
 func repeats(chs []chapter, outer, inner []int16) bool {
+	var seen int16
+	distinct := false
+	for _, v := range inner {
+		if v == 0 {
+			continue
+		}
+		if seen == 0 {
+			seen = v
+		} else if v != seen {
+			distinct = true
+			break
+		}
+	}
+	if !distinct {
+		return false
+	}
 	type key struct {
 		outer int16
 		class Kind
@@ -223,8 +283,8 @@ func repeats(chs []chapter, outer, inner []int16) bool {
 	return false
 }
 
-func firstSeason(title string, chs []chapter) int16 {
-	if h, ok := find(seasonRes, fold(title)); ok {
+func firstSeason(foldedTitle string, chs []chapter) int16 {
+	if h, ok := find(seasonRes, foldedTitle); ok {
 		if n := small(h.num); n > 0 {
 			return n
 		}
@@ -248,12 +308,24 @@ func resolveParts(chs []chapter) {
 		ctx scope
 		num Num
 	}
-	top := map[key]int8{}
+	var top map[key]int8
+	hasLast := false
 	for _, c := range chs {
-		if c.kind == Part && !c.last {
-			k := key{c.ctx, c.num}
-			top[k] = max(top[k], c.part)
+		if c.kind != Part {
+			continue
 		}
+		if c.last {
+			hasLast = true
+			continue
+		}
+		if top == nil {
+			top = map[key]int8{}
+		}
+		k := key{c.ctx, c.num}
+		top[k] = max(top[k], c.part)
+	}
+	if !hasLast {
+		return
 	}
 	for i := range chs {
 		if c := &chs[i]; c.kind == Part && c.last {
@@ -273,36 +345,46 @@ func localsOf(chs []chapter) []local {
 	}
 	at := make(map[key]int, len(chs))
 	ls := make([]local, 0, len(chs))
-	var scattered map[int]bool // Returning to a key other than the last-created local makes its candidates ambiguous. The key includes the part index.
+	repeated := false
+	prev := -1 // The local of the preceding chapter.
 	for i, c := range chs {
 		// Most chapters have one version. Limit this subslice of chs to capacity 1 so append allocates rather than overwriting the next chapter.
 		one := chs[i : i+1 : i+1]
 		g := group{class: classOf(c.kind), ctx: c.ctx, num: c.num}
 		if g.class == Unknown {
+			prev = len(ls)
 			ls = append(ls, local{group: g, chs: one})
 			continue
 		}
 		k := key{g, c.part}
 		if j, ok := at[k]; ok {
-			if j != len(ls)-1 {
-				if scattered == nil {
-					scattered = map[int]bool{}
-				}
-				scattered[j] = true
+			if j != prev {
+				ls[j].match = Ambiguous // Gathered from nonadjacent chapters; joinLabelled may still accept it.
 			}
 			ls[j].chs = append(ls[j].chs, c)
+			prev, repeated = j, true
 			continue
 		}
-		at[k] = len(ls)
+		prev = len(ls)
+		at[k] = prev
 		ls = append(ls, local{group: g, part: c.part, chs: one})
+	}
+	if repeated {
+		ls = joinLabelled(chs, ls)
 	}
 
 	// A subtitle shared by different numbered locals is not evidence; for example, every chapter may repeat the work title.
-	owner := make(map[string]int, len(ls))
+	var owner map[string]int
 	for i, l := range ls {
+		if l.class == Unknown {
+			continue
+		}
 		for _, c := range l.chs {
-			if c.title == "" || l.class == Unknown {
+			if c.title == "" {
 				continue
+			}
+			if owner == nil {
+				owner = make(map[string]int, len(ls))
 			}
 			if o, ok := owner[c.title]; !ok {
 				owner[c.title] = i
@@ -312,10 +394,23 @@ func localsOf(chs []chapter) []local {
 		}
 	}
 	mixed := mixedLayouts(ls)
+	// A whole chapter overlaps every part, even under the same label.
+	for _, l := range ls {
+		if l.part != 0 {
+			if _, ok := at[key{group: l.group}]; ok {
+				if mixed == nil {
+					mixed = map[group]bool{}
+				}
+				mixed[l.group] = true
+			}
+		}
+	}
 	for i := range ls {
 		l := &ls[i]
-		l.match = matchOf(l.chs)
-		if scattered[i] || mixed[l.group] {
+		if l.match == Single {
+			l.match = matchOf(l.chs)
+		}
+		if mixed[l.group] {
 			l.match = Ambiguous
 		}
 		for _, c := range l.chs {
@@ -327,36 +422,108 @@ func localsOf(chs []chapter) []local {
 	return ls
 }
 
-// A whole chapter overlaps every part, even under the same scanlator label.
-// Different split layouts conflict when they share at least one part.
-// The overlapping indices are not interchangeable versions; every part in the group stays ambiguous, as with conflicting splits across sources.
-func mixedLayouts(ls []local) map[group]bool {
-	layouts := map[group]map[string][]int8{}
+// joinLabelled accepts nonadjacent candidates as versions of one chapter when the source lists its chapters label by label,
+// for example "第24话" and "第25话" from one scanlator, then "第1话" onward from another. Equal numbers are then never adjacent.
+// The names must match, the labels must be distinct, and the chapter must not be split. Otherwise a missed numbering reset
+// is still the likelier explanation. Chapters without a label form a run like any other, provided that some chapter does repeat
+// at a distance: a repeat only where two runs meet may just be missing its label. The version from the longest run comes first and sets the position, so a few early translations
+// do not move their chapters to the front. This includes the chapter where two runs meet, whose versions happen to be adjacent.
+func joinLabelled(chs []chapter, ls []local) []local {
+	run := map[string]int{} // Chapters per label.
+	for i, c := range chs {
+		if run[c.scan] > 0 && chs[i-1].scan != c.scan {
+			return ls // This label has more than one run.
+		}
+		run[c.scan]++
+	}
+	split := map[group]bool{}
+	apart := false
 	for _, l := range ls {
-		if l.class == Unknown {
+		if l.part != 0 {
+			split[l.group] = true
+		}
+		apart = apart || l.match == Ambiguous
+	}
+	distinct := func(vs []chapter) bool {
+		seen := map[string]bool{}
+		for _, c := range vs {
+			if seen[c.scan] || c.scan == "" && !apart {
+				return false
+			}
+			seen[c.scan] = true
+		}
+		return true
+	}
+	at := make(map[Ref]int, len(chs))
+	for i, c := range chs {
+		at[c.ref] = i
+	}
+	moved := false
+	for i := range ls {
+		l := &ls[i]
+		if len(l.chs) < 2 || split[l.group] || !distinct(l.chs) ||
+			slices.ContainsFunc(l.chs, func(c chapter) bool { return c.title != l.chs[0].title }) {
 			continue
 		}
-		if layouts[l.group] == nil {
-			layouts[l.group] = map[string][]int8{}
-		}
-		for _, c := range l.chs {
-			layouts[l.group][c.scan] = append(layouts[l.group][c.scan], l.part)
-		}
+		l.match = Same
+		slices.SortStableFunc(l.chs, func(a, b chapter) int { return run[b.scan] - run[a.scan] })
+		moved = true
 	}
-	mixed := make(map[group]bool)
-	for g, byScan := range layouts {
-		var seen [][]int8
-		var whole, split bool
-		for _, parts := range byScan {
-			slices.Sort(parts)
-			whole = whole || slices.Contains(parts, 0)
-			split = split || slices.ContainsFunc(parts, func(p int8) bool { return p != 0 })
-			if whole && split {
-				mixed[g] = true
+	if moved {
+		slices.SortStableFunc(ls, func(a, b local) int { return at[a.chs[0].ref] - at[b.chs[0].ref] })
+	}
+	return ls
+}
+
+// mixedLayouts flags groups where distinct scanlator labels have unequal sorted part lists with one or more common indices.
+// The overlapping indices are not interchangeable versions; every part in the group stays ambiguous, as with conflicting splits across sources.
+// Disjoint part lists do not trigger this rule because their parts could not be treated as alternate versions.
+func mixedLayouts(ls []local) map[group]bool {
+	// Two scanlators can share a common part index only if both appear in the same (group, part) local.
+	// Skip all nested allocations for groups without such a multi-scanlator overlap.
+	var cand map[group]bool
+	for _, l := range ls {
+		if l.class == Unknown || len(l.chs) < 2 {
+			continue
+		}
+		first := l.chs[0].scan
+		for _, c := range l.chs[1:] {
+			if c.scan != first {
+				if cand == nil {
+					cand = map[group]bool{}
+				}
+				cand[l.group] = true
 				break
 			}
+		}
+	}
+	if len(cand) == 0 {
+		return nil
+	}
+	layouts := make(map[group]map[string][]int8, len(cand))
+	for _, l := range ls {
+		if !cand[l.group] {
+			continue
+		}
+		byScan := layouts[l.group]
+		if byScan == nil {
+			byScan = map[string][]int8{}
+			layouts[l.group] = byScan
+		}
+		for _, c := range l.chs {
+			byScan[c.scan] = append(byScan[c.scan], l.part)
+		}
+	}
+	var mixed map[group]bool
+	for g, byScan := range layouts {
+		var seen [][]int8
+		for _, parts := range byScan {
+			slices.Sort(parts)
 			for _, o := range seen {
 				if !slices.Equal(o, parts) && slices.ContainsFunc(o, func(x int8) bool { return slices.Contains(parts, x) }) {
+					if mixed == nil {
+						mixed = map[group]bool{}
+					}
 					mixed[g] = true
 				}
 			}

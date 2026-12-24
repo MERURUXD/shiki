@@ -141,6 +141,10 @@ func render(root string) (string, error) {
 		}
 		return nil
 	}
+	dict := filepath.Join(root, "internal", "hanzi", "opencc")
+	if err := add("OpenCC (dictionary data)", dict, dict); err != nil {
+		return "", err
+	}
 	// walk collects dir and its parents up to and including boundary.
 	walk := func(name, dir, boundary, base string) error {
 		for {

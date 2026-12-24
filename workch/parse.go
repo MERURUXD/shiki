@@ -11,11 +11,13 @@ package workch
 
 import (
 	"regexp"
-
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/MERURUXD/shiki/internal/hanzi"
 )
 
 // Kind classifies an entry by its chapter name.
@@ -26,7 +28,7 @@ const (
 	Unknown Kind = iota
 	// Regular is a whole chapter, including "第0话".
 	Regular
-	// Decimal is a fractional chapter such as 10.5. Cross-source merging requires matching normalized subtitles.
+	// Decimal is a fractional chapter such as 10.5. Cross-source merging requires the same normalized name apart from the number.
 	Decimal
 	// Part is one segment of a split chapter, such as "10上", "10-1", "10 (1)", or "前篇".
 	Part
@@ -74,6 +76,7 @@ var (
 	)
 	volumeRes = compile(
 		"卷巻册冊", `(第\s*`+numPat+`\s*[卷巻册冊])`,
+		"卷巻册冊", `(?:^|[^0-9.\-~])(([0-9]+)[卷巻册冊])(?:[^末]|$)`, // "01卷附录" names a volume; "12卷末附录" is chapter 12, and "1-3卷" is a range.
 		"v", `(?:^|[^a-z])(vol(?:ume)?\s*\.?\s*`+arabicPat+`)`,
 	)
 	// Try explicit chapter markers first: prefer the earliest match, using pattern order for ties. Fall back to bare numbers only if none match.
@@ -84,6 +87,8 @@ var (
 		"话話回", `(`+arabicPat+`\s*[话話回])`, // This suffix form takes ASCII digits only; "最后一话" is not chapter 1.
 	)
 	bareRe = regexp.MustCompile(`([0-9]+(?:\.[0-9]+)?)(?:-([0-9]+))?`) // In "10-1", 1 is a part index, as in "第10-1话".
+	// quantityRe matches what follows a number that counts something else, as in "100万部突破" or "5周年纪念".
+	quantityRe = regexp.MustCompile(`^(?:\s*[万萬亿億]\s*[部册冊本]|[周週]年)`)
 	// A bracketed part number can follow the chapter number with optional whitespace.
 	partNumRe = regexp.MustCompile(`^\s*([(\[【]\s*([0-9]+)\s*[)\]】])`)
 	// Parentheses let "(上)" touch the subtitle. Bare "上" needs a delimiter or end of input, so "上半" does not match.
@@ -153,17 +158,41 @@ func isLower(c byte) bool { return 'a' <= c && c <= 'z' }
 
 // parse removes a recognized work-title prefix so digits in that prefix do not become a chapter number.
 func parse(title, name string) label {
-	s := stripTitle(fold(name), fold(title))
+	l, _ := scan(fold(name), fold(title))
+	return l
+}
+
+// span is a half-open byte range in folded text.
+type span struct{ a, b int }
+
+// cuts records the marker spans shown separately from the display title.
+// from is the starting byte offset after stripping any work-title prefix.
+type cuts struct {
+	from int
+	n    int
+	at   [3]span
+}
+
+func (c *cuts) add(a, b int) {
+	c.at[c.n] = span{c.from + a, c.from + b}
+	c.n++
+}
+
+// scan returns the parsed label and the display cuts for a folded chapter name and title.
+func scan(name, title string) (label, cuts) {
+	s := stripTitle(name, title)
+	used := cuts{from: len(name) - len(s)}
 	var l label
 	// Blank the season and volume markers before looking for a chapter number.
 	if h, ok := find(seasonRes, s); ok {
 		l.season = small(h.num)
 		s = blank(s, h.a, h.b)
 	}
-
+	var vol span
 	if h, ok := find(volumeRes, s); ok {
 		l.volume = small(h.num)
 		s = blank(s, h.a, h.b)
+		vol = span{h.a, h.b}
 	}
 
 	at, end := -1, -1
@@ -173,9 +202,9 @@ func parse(title, name string) label {
 			l.part = small8(h.extra)
 		}
 	}
-
+	var part span
 	if at >= 0 && l.part == 0 {
-		s = l.readPart(s, end)
+		s, part = l.readPart(s, end)
 	}
 
 	// A special or prologue can precede the chapter number or appear without one. After any part suffix is blanked, only a special can follow the number with just whitespace between them ("12 extra", "第10话 番外").
@@ -184,7 +213,8 @@ func parse(title, name string) label {
 	if ka >= 0 && (at < 0 || ka < at || kind == Special && ka >= end && strings.TrimSpace(s[end:ka]) == "") {
 		l.kind, l.num, l.part, l.last = kind, 0, 0, false
 		l.title = normTitle(blank(s, ka, kb))
-		return l
+		used.add(ka, kb)
+		return l, used
 	}
 
 	switch {
@@ -196,13 +226,132 @@ func parse(title, name string) label {
 		l.kind = Regular
 	case l.volume > 0:
 		l.kind, l.num = Volume, Num(l.volume)*whole
+		used.add(vol.a, vol.b)
 	}
 	if at >= 0 {
 		s = blank(s, at, end)
+		used.add(at, end)
+		if part.b > part.a {
+			used.add(part.a, part.b)
+		}
 	}
 	l.title = normTitle(s)
-	return l
+	return l, used
 }
+
+// Heading separates a source chapter's displayed number or kind from the remaining name.
+type Heading struct {
+	Kind Kind
+	Num  Num  // Chapter number for Regular, Decimal, or Part; volume number for Volume.
+	Part int8 // One-based part index as in Key.Part; an unresolved "下 / 后篇" uses 127.
+	// Rest keeps the source text after removing a recognized work-title prefix and the consumed markers. Season and contextual volume markers remain.
+	// Rest is empty if no letters or digits remain.
+	Rest string
+}
+
+// Heads extracts headings for each chapter of one source in a single parse pass and resolves final-part markers such as "下 / 后篇" as in the unified view.
+// That resolution uses the other identified parts of the same chapter and season or volume scope.
+func Heads(s Source) []Heading {
+	_, _, hs, _ := parseSource(s, true)
+	return hs
+}
+
+// Head parses the number and remaining display text from one name. A final-part marker such as "下" uses 127 until the rest of the source is available.
+func Head(title, name string) Heading {
+	folded, same := foldMapped(name)
+	l, used := scan(folded, fold(title))
+	h := Heading{Kind: l.kind, Num: l.num, Part: l.part}
+	if l.kind == Part && l.last {
+		h.Part = loneLast
+	}
+	var b strings.Builder
+	h.Rest = headingRest(name, folded, same, used, nil, &b)
+	return h
+}
+
+// headingRest builds the display subtitle from the original chapter name by removing the stripped prefix and marker spans in used.
+// When sameOffsets is true, folded byte offsets match name byte offsets directly and rune decoding is skipped.
+// When atBuf is non-nil, its backing array is reused across chapters in a source.
+func headingRest(name, folded string, sameOffsets bool, used cuts, atBuf *[]int, b *strings.Builder) string {
+	cut := used.at[:used.n]
+	if len(cut) == 1 && used.from == cut[0].a && cut[0].b == len(folded) {
+		return ""
+	}
+	var rest string
+	if len(cut) == 0 && used.from == 0 {
+		rest = name
+	} else if len(cut) == 1 && sameOffsets && len(folded) == len(name) && (used.from == cut[0].a || cut[0].b == len(folded)) {
+		if used.from == cut[0].a {
+			rest = name[cut[0].b:]
+		} else {
+			rest = name[used.from:cut[0].a]
+		}
+	} else {
+		if len(cut) > 1 {
+			slices.SortFunc(cut, func(x, y span) int { return x.a - y.a })
+		}
+		b.Reset()
+		from := used.from
+		if sameOffsets && len(folded) == len(name) {
+			for _, c := range cut {
+				b.WriteString(name[from:c.a])
+				b.WriteByte(' ')
+				from = c.b
+			}
+			b.WriteString(name[from:])
+		} else {
+			// fold preserves the rune count, so map its byte offsets back to the original name rune by rune.
+			need := len(folded) + 1
+			var at []int
+			if atBuf != nil {
+				at = *atBuf
+			}
+			if cap(at) < need {
+				at = make([]int, need)
+			} else {
+				at = at[:need]
+			}
+			for i, j := 0, 0; i < len(name); {
+				_, n := utf8.DecodeRuneInString(name[i:])
+				_, m := utf8.DecodeRuneInString(folded[j:])
+				at[j] = i
+				i, j = i+n, j+m
+			}
+			at[len(folded)] = len(name)
+			if atBuf != nil {
+				*atBuf = at
+			}
+			for _, c := range cut {
+				b.WriteString(name[at[from]:at[c.a]])
+				b.WriteByte(' ')
+				from = c.b
+			}
+			b.WriteString(name[at[from]:])
+		}
+		rest = b.String()
+	}
+	if strings.ContainsAny(rest, "([【（［") {
+		rest = emptyBrackets.ReplaceAllString(rest, " ")
+	}
+	rest = collapseSpaces(rest)
+	rest = strings.TrimFunc(rest, func(r rune) bool { return strings.ContainsRune(restTrim, r) })
+	if strings.ContainsFunc(rest, isWordRune) {
+		return rest
+	}
+	return ""
+}
+
+func collapseSpaces(s string) string {
+	s = strings.TrimFunc(s, unicode.IsSpace)
+	if !strings.ContainsFunc(s, unicode.IsSpace) {
+		return s
+	}
+	return strings.Join(strings.Fields(s), " ")
+}
+
+var emptyBrackets = regexp.MustCompile(`[(\[【（［]\s*[)\]】）］]`)
+
+const restTrim = " \t-–—:：·・|｜_,，.。、~～/"
 
 type hit struct {
 	a, b  int
@@ -235,13 +384,13 @@ type numHit struct {
 	extra string
 }
 
-// chapterNumber tries explicit markers first. Only if none match, accept the first bare number when no letter or digit precedes it or there is just one bare-number match.
+// chapterNumber tries explicit markers first. Only if none match, ignore quantities (see quantityRe) and accept the first bare number when no letter or digit precedes it or there is just one bare-number match.
 func chapterNumber(s string) (numHit, bool) {
 	if h, ok := find(chapterRes, s); ok {
 		n, ok := parseNum(h.num)
 		return numHit{h.a, h.b, n, h.extra}, ok
 	}
-	locs := bareRe.FindAllStringSubmatchIndex(s, -1)
+	locs := slices.DeleteFunc(bareRe.FindAllStringSubmatchIndex(s, -1), func(m []int) bool { return quantityRe.MatchString(s[m[1]:]) })
 	if len(locs) == 0 {
 		return numHit{}, false
 	}
@@ -258,12 +407,12 @@ func chapterNumber(s string) (numHit, bool) {
 	return h, ok
 }
 
-// readPart reads a split suffix after the chapter number and blanks the matched span.
-func (l *label) readPart(s string, end int) string {
+// readPart reads a split suffix after the chapter number, blanks the matched span, and returns its location.
+func (l *label) readPart(s string, end int) (string, span) {
 	rest := s[end:]
 	if m := partNumRe.FindStringSubmatchIndex(rest); m != nil {
 		l.part = small8(rest[m[4]:m[5]])
-		return blank(s, end+m[2], end+m[3])
+		return blank(s, end+m[2], end+m[3]), span{end + m[2], end + m[3]}
 	}
 	if m := partWordRe.FindStringSubmatchIndex(rest); m != nil {
 		if m[2] < 0 {
@@ -277,28 +426,41 @@ func (l *label) readPart(s string, end int) string {
 		default:
 			l.last = true
 		}
-		return blank(s, end+m[2], end+m[3])
+		return blank(s, end+m[2], end+m[3]), span{end + m[2], end + m[3]}
 	}
 	if h, ok := find(partTagRes, rest); ok {
 		if n, ok := parseNum(h.num); ok && n%whole == 0 {
 			l.part = int8(min(n/whole, Num(loneLast)-1))
-			return blank(s, end+h.a, end+h.b)
+			return blank(s, end+h.a, end+h.b), span{end + h.a, end + h.b}
 		}
 	}
-	return s
+	return s, span{}
 }
 
 // fold maps fullwidth ASCII forms and the ideographic space to ASCII, then applies Unicode lowercase.
 func fold(s string) string {
-	return strings.Map(func(r rune) rune {
+	folded, _ := foldMapped(s)
+	return folded
+}
+
+// foldMapped applies fold and reports whether every rune kept its original UTF-8 byte length.
+func foldMapped(s string) (string, bool) {
+	same := true
+	out := strings.Map(func(r rune) rune {
+		orig := r
 		switch {
 		case r >= '！' && r <= '～':
 			r -= 0xFEE0
 		case r == '\u3000':
 			r = ' '
 		}
-		return unicode.ToLower(r)
+		r = unicode.ToLower(r)
+		if r != orig && utf8.RuneLen(r) != utf8.RuneLen(orig) {
+			same = false
+		}
+		return r
 	}, s)
+	return out, same
 }
 
 // stripTitle skips leading non-word runes while looking for the work-title prefix. It strips a match only if the next rune exists and is neither a letter nor a digit.
@@ -320,14 +482,18 @@ func stripTitle(name, title string) string {
 
 func isWordRune(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
 
-// normTitle keeps only Unicode letters and digits so punctuation and spacing do not affect subtitle comparisons.
+// normTitle keeps only Unicode letters and digits, in Simplified characters, so punctuation, spacing, and script do not affect subtitle comparisons.
 func normTitle(s string) string {
-	return strings.Map(func(r rune) rune {
+	s = strings.Map(func(r rune) rune {
 		if isWordRune(r) {
 			return r
 		}
 		return -1
 	}, s)
+	if s == "" {
+		return ""
+	}
+	return hanzi.Simplified(s)
 }
 
 // blank replaces s[a:b] with the same number of spaces, preserving all other byte offsets.

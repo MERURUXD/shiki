@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
 	"slices"
 	"testing"
@@ -316,5 +317,172 @@ func TestShelvesAndDownloadWorkIncludeExternalMemberCategories(t *testing.T) {
 	var inLib int
 	if err := f.db.r.QueryRowContext(ctx, `SELECT count(*) FROM library_entry WHERE user_id = ? AND manga_id = ?`, f.alice, m2).Scan(&inLib); err != nil || inLib != 0 {
 		t.Fatalf("m2 library_entry count = %d, err = %v; want 0", inLib, err)
+	}
+}
+
+func TestSaveWorkPreservesShelfOverrides(t *testing.T) {
+	f := newFixture(t)
+	db, ctx, alice, bob := f.db, t.Context(), f.alice, f.bob
+
+	// Shelves: incShelf (never matches by rule) and excShelf / conflictShelf (always match by rule).
+	incShelf, err := db.SaveShelf(ctx, alice, Shelf{
+		Name: "ManualInclude", Match: "all",
+		Rules: []ShelfRule{{Field: "unread", Op: "gte", Number: 1000}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	excShelf, err := db.SaveShelf(ctx, alice, Shelf{
+		Name: "ManualExclude", Match: "all",
+		Rules: []ShelfRule{{Field: "unread", Op: "gte", Number: 0}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conflictShelf, err := db.SaveShelf(ctx, alice, Shelf{
+		Name: "ConflictUpgrade", Match: "all",
+		Rules: []ShelfRule{{Field: "unread", Op: "gte", Number: 0}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobShelf, err := db.SaveShelf(ctx, bob, Shelf{
+		Name: "BobShelf", Match: "all",
+		Rules: []ShelfRule{{Field: "unread", Op: "gte", Number: 1000}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	overrideMode := func(uid model.UserID, shelf int64, mid model.MangaID) string {
+		t.Helper()
+		var mode string
+		err := db.r.QueryRowContext(ctx, `SELECT mode FROM smart_shelf_override WHERE user_id = ? AND shelf_id = ? AND manga_id = ?`, uid, shelf, mid).Scan(&mode)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ""
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return mode
+	}
+
+	// 1. In-library work [a, b]: a (in library) has include, exclude, and exclude on conflictShelf;
+	// b (outside library) has include on conflictShelf. Bob also has an override on a.
+	a := f.manga
+	b := addWorkManga(t, db, f.source, "/work-override/inlib-b")
+	for _, tc := range []struct {
+		uid   model.UserID
+		shelf int64
+		mid   model.MangaID
+		mode  string
+	}{
+		{alice, incShelf.ID, a, ShelfInclude},
+		{alice, excShelf.ID, a, ShelfExclude},
+		{alice, conflictShelf.ID, a, ShelfExclude},
+		{alice, conflictShelf.ID, b, ShelfInclude},
+		{bob, bobShelf.ID, a, ShelfInclude},
+	} {
+		if err := db.SetShelfOverrides(ctx, tc.uid, tc.shelf, []model.MangaID{tc.mid}, tc.mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := createTestWork(t, db, alice, b, a, b)
+
+	// Detach a, leaving [b].
+	if _, _, err := db.SaveWork(ctx, alice, w.ID, w.Revision, b, []model.MangaID{b}); err != nil {
+		t.Fatal(err)
+	}
+	if got := overrideMode(alice, incShelf.ID, b); got != ShelfInclude {
+		t.Fatalf("in-library keeper include override = %q, want %q", got, ShelfInclude)
+	}
+	if got := overrideMode(alice, excShelf.ID, b); got != ShelfExclude {
+		t.Fatalf("in-library keeper exclude override = %q, want %q", got, ShelfExclude)
+	}
+	if got := overrideMode(alice, conflictShelf.ID, b); got != ShelfExclude {
+		t.Fatalf("in-library keeper conflict override = %q, want %q (exclude must win over include)", got, ShelfExclude)
+	}
+	// Detached source a keeps its own overrides.
+	if got := overrideMode(alice, incShelf.ID, a); got != ShelfInclude {
+		t.Fatalf("detached manga a include override = %q, want %q", got, ShelfInclude)
+	}
+	if got := overrideMode(alice, excShelf.ID, a); got != ShelfExclude {
+		t.Fatalf("detached manga a exclude override = %q, want %q", got, ShelfExclude)
+	}
+	if got := overrideMode(alice, conflictShelf.ID, a); got != ShelfExclude {
+		t.Fatalf("detached manga a conflict override = %q, want %q", got, ShelfExclude)
+	}
+	// Multi-user isolation: Bob's override on a is untouched and b received none for Bob.
+	if got := overrideMode(bob, bobShelf.ID, a); got != ShelfInclude {
+		t.Fatalf("bob override on a = %q, want %q", got, ShelfInclude)
+	}
+	if got := overrideMode(bob, bobShelf.ID, b); got != "" {
+		t.Fatalf("bob unexpectedly got override on b = %q", got)
+	}
+	// Shelf evaluation reflects preserved overrides on both a and b.
+	if got := shelfResult(t, db, alice, incShelf.ID); !slices.Equal(got.Matched, []model.MangaID{a, b}) {
+		t.Fatalf("incShelf Matched = %v, want [%d %d]", got.Matched, a, b)
+	}
+	if got := shelfResult(t, db, alice, excShelf.ID); len(got.Matched) != 0 {
+		t.Fatalf("excShelf Matched = %v, want empty", got.Matched)
+	}
+	if got := shelfResult(t, db, alice, conflictShelf.ID); len(got.Matched) != 0 {
+		t.Fatalf("conflictShelf Matched = %v, want empty", got.Matched)
+	}
+
+	// 2. Pure outside-library work [c, d]: c has include, exclude, and conflict exclude; d has conflict include.
+	c := addWorkManga(t, db, f.source, "/work-override/ext-c")
+	d := addWorkManga(t, db, f.source, "/work-override/ext-d")
+	for _, tc := range []struct {
+		shelf int64
+		mid   model.MangaID
+		mode  string
+	}{
+		{incShelf.ID, c, ShelfInclude},
+		{excShelf.ID, c, ShelfExclude},
+		{conflictShelf.ID, c, ShelfExclude},
+		{conflictShelf.ID, d, ShelfInclude},
+	} {
+		if err := db.SetShelfOverrides(ctx, alice, tc.shelf, []model.MangaID{tc.mid}, tc.mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wExt := createTestWork(t, db, alice, d, c, d)
+	if _, _, err := db.SaveWork(ctx, alice, wExt.ID, wExt.Revision, d, []model.MangaID{d}); err != nil {
+		t.Fatal(err)
+	}
+	if got := overrideMode(alice, incShelf.ID, d); got != ShelfInclude {
+		t.Fatalf("outside-library keeper include override = %q, want %q", got, ShelfInclude)
+	}
+	if got := overrideMode(alice, excShelf.ID, d); got != ShelfExclude {
+		t.Fatalf("outside-library keeper exclude override = %q, want %q", got, ShelfExclude)
+	}
+	if got := overrideMode(alice, conflictShelf.ID, d); got != ShelfExclude {
+		t.Fatalf("outside-library keeper conflict override = %q, want %q", got, ShelfExclude)
+	}
+	// Pure outside-library work must NOT be added to library_entry.
+	var extInLib int
+	if err := db.r.QueryRowContext(ctx, `SELECT count(*) FROM library_entry WHERE user_id = ? AND manga_id IN (?, ?)`, alice, c, d).Scan(&extInLib); err != nil || extInLib != 0 {
+		t.Fatalf("outside-library work added to library_entry: count=%d, err=%v", extInLib, err)
+	}
+
+	// 3. Transaction atomicity: a failure after preserveWorkLibrary rolls back override writes.
+	e := addWorkManga(t, db, f.source, "/work-override/rollback-e")
+	g := addWorkManga(t, db, f.source, "/work-override/rollback-g")
+	if err := db.SetShelfOverrides(ctx, alice, incShelf.ID, []model.MangaID{e}, ShelfInclude); err != nil {
+		t.Fatal(err)
+	}
+	wRB := createTestWork(t, db, alice, g, e, g)
+	if _, err := db.w.ExecContext(ctx, `CREATE TEMP TRIGGER fail_save_work_after_preserve
+		BEFORE DELETE ON user_meta WHEN OLD.key LIKE 'sukimi.work.link.%'
+		BEGIN SELECT RAISE(ABORT, 'injected rollback'); END`); err != nil {
+		t.Fatal(err)
+	}
+	defer db.w.ExecContext(ctx, `DROP TRIGGER IF EXISTS temp.fail_save_work_after_preserve`)
+	if _, _, err := db.SaveWork(ctx, alice, wRB.ID, wRB.Revision, g, []model.MangaID{g}); err == nil {
+		t.Fatal("expected SaveWork to fail due to injected trigger")
+	}
+	if got := overrideMode(alice, incShelf.ID, g); got != "" {
+		t.Fatalf("override on g leaked after rollback: %q", got)
 	}
 }

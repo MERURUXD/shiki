@@ -171,6 +171,9 @@ jobs:
           # The action's default body adds a `thinking` field that strict
           # OpenAI-compatible APIs reject, so send none unless one is configured.
           llm_extra_body: ${{ vars.OCR_LLM_EXTRA_BODY || '{}' }}
+          # Command Code's Provider API rejects requests without a session id.
+          # One per run attempt; other providers ignore the header.
+          llm_extra_headers: CommandCode-Session-Id=ocr-${{ github.run_id }}-${{ github.run_attempt }}
           language: Chinese
           # Empty on pull_request events, where the action reads the event.
           pr_number: ${{ steps.pr.outputs.number }}

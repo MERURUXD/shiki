@@ -206,19 +206,28 @@ func (m *Manager) RepoIcon(ctx context.Context, repoID int64, pluginID string) (
 	if err != nil {
 		return nil, err
 	}
-	b, err := fetch(ctx, client, u, plugin.MaxIconSize)
+	f, err := m.fetches.Do(ctx, key, m.cache != nil, func(ctx context.Context) (fetched, error) {
+		ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+		defer cancel()
+		b, err := fetch(ctx, client, u, plugin.MaxIconSize)
+		if err != nil {
+			return fetched{}, err
+		}
+		if digest(b) != e.Icon.SHA256 {
+			return fetched{}, &FetchError{URL: u, Err: errors.New("icon does not match the signed index")}
+		}
+		typ := plugin.IconType(b)
+		if typ == "" {
+			return fetched{}, &FetchError{URL: u, Err: errors.New("icon is not a PNG, JPEG or WebP")}
+		}
+		f := fetched{contentType: typ, data: b, at: time.Now()}
+		m.store(key, f)
+		return f, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	if digest(b) != e.Icon.SHA256 {
-		return nil, &FetchError{URL: u, Err: errors.New("icon does not match the signed index")}
-	}
-	typ := plugin.IconType(b)
-	if typ == "" {
-		return nil, &FetchError{URL: u, Err: errors.New("icon is not a PNG, JPEG or WebP")}
-	}
-	m.store(key, fetched{contentType: typ, data: b, at: time.Now()})
-	return images.FromBytes(typ, b, time.Time{}), nil
+	return images.FromBytes(f.contentType, f.data, f.at), nil
 }
 
 // Close stops background work and unloads every plugin. The runtime and

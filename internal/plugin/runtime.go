@@ -101,9 +101,9 @@ var ErrClosed = errors.New("plugin: closed")
 var ErrUnsupported = errors.New("plugin: unsupported")
 
 // Error is a failed plugin call: one the plugin reported (codes
-// unsupported, http, failed, panic), or one the host saw (timeout, crashed).
-// Message is safe to show: URLs in it keep no query, fragment or user
-// info. Err holds the host-side cause.
+// unsupported, http, failed, panic), or one the host saw (timeout, crashed,
+// bad_reply). Message is safe to show: URLs in it keep no query, fragment
+// or user info. Err holds the host-side cause.
 type Error struct {
 	Plugin  string
 	Code    string
@@ -111,7 +111,12 @@ type Error struct {
 	Err     error
 }
 
-func (e *Error) Error() string { return fmt.Sprintf("plugin %s: %s", e.Plugin, e.Message) }
+func (e *Error) Error() string {
+	if e.Plugin == "" {
+		return fmt.Sprintf("plugin: %s", e.Message)
+	}
+	return fmt.Sprintf("plugin %s: %s", e.Plugin, e.Message)
+}
 
 func (e *Error) Unwrap() error { return e.Err }
 
@@ -610,31 +615,37 @@ func (p *Plugin) readManifest(ctx context.Context) (Manifest, error) {
 	if err != nil {
 		return Manifest{}, err
 	}
+	healthy := false
+	defer func() { p.release(in, healthy) }()
 	ctx, cancel := context.WithTimeout(ctx, p.rt.cfg.CallTimeout)
 	defer cancel()
 	unbind := in.serve(ctx)
 	res, err := in.mod.ExportedFunction("shiki_abi").Call(ctx)
 	unbind()
 	if err != nil {
-		p.release(in, false)
 		return Manifest{}, fmt.Errorf("plugin: read ABI: %w", err)
 	}
 	if abi := int(uint32(res[0])); abi < MinABI || abi > MaxABI {
-		p.release(in, false)
 		return Manifest{}, fmt.Errorf("plugin ABI %d not supported (host runs %d–%d)", abi, MinABI, MaxABI)
 	}
 	out, err := in.invoke(ctx, mustJSON(call{Method: "manifest"}), maxManifestReply)
-	p.release(in, err == nil)
 	if err != nil {
 		return Manifest{}, fmt.Errorf("plugin: read manifest: %w", err)
 	}
 	var rep reply[Manifest]
-	if err := json.Unmarshal(out, &rep); err != nil || rep.Result == nil {
-		return Manifest{}, fmt.Errorf("plugin: bad manifest reply: %v", err)
+	if err := json.Unmarshal(out, &rep); err != nil {
+		return Manifest{}, fmt.Errorf("plugin: bad manifest reply: %w", err)
+	}
+	if rep.Error != nil {
+		return Manifest{}, &Error{Code: rep.Error.Code, Message: redactURLs(rep.Error.Message)}
+	}
+	if rep.Result == nil {
+		return Manifest{}, errors.New("plugin: empty manifest reply")
 	}
 	if err := rep.Result.validate(p.rt.log); err != nil {
 		return Manifest{}, fmt.Errorf("plugin manifest: %w", err)
 	}
+	healthy = true
 	return *rep.Result, nil
 }
 
@@ -1161,7 +1172,7 @@ func (p *Plugin) do(ctx context.Context, c call, out any) error {
 		if ctx.Err() != nil {
 			return &Error{Plugin: p.man.ID, Code: "timeout", Message: c.Method + " did not finish in time", Err: ctx.Err()}
 		}
-		p.rt.log.Warn("plugin crashed", "plugin", p.man.ID, "method", c.Method, "err", err, "stderr", redactSecrets(in.stderr.String(), secrets))
+		p.rt.log.Warn("plugin crashed", "plugin", p.man.ID, "method", c.Method, "err", err, "stderr", redactURLs(redactSecrets(in.stderr.String(), secrets)))
 		return &Error{Plugin: p.man.ID, Code: "crashed", Message: c.Method + " crashed", Err: err}
 	}
 	err = p.decodeReply(c.Method, raw, secrets, out)
@@ -1170,16 +1181,17 @@ func (p *Plugin) do(ctx context.Context, c call, out any) error {
 }
 
 // replyHealthy reports whether an instance whose call ended with decodeReply
-// result err can safely be returned to the idle pool. A nil error or a
-// non-panic *Error came from a well-formed protocol reply; a "panic" *Error
-// means guest Go code unwound through recover with possibly corrupted state
-// or held locks, and any other error means the guest spoke malformed JSON.
+// result err can safely be returned to the idle pool. A nil error or an
+// *Error other than "panic" or "bad_reply" came from a well-formed protocol
+// reply; a "panic" *Error means guest Go code unwound through recover with
+// possibly corrupted state or held locks, and "bad_reply" or any other error
+// means the guest spoke malformed JSON.
 func replyHealthy(err error) bool {
 	if err == nil {
 		return true
 	}
 	var pe *Error
-	return errors.As(err, &pe) && pe.Code != "panic"
+	return errors.As(err, &pe) && pe.Code != "panic" && pe.Code != "bad_reply"
 }
 
 // decodeReply decodes the guest's reply to a method call into out.
@@ -1189,7 +1201,7 @@ func (p *Plugin) decodeReply(method string, raw []byte, secrets []string, out an
 		Error  *callError      `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &rep); err != nil {
-		return fmt.Errorf("plugin %s: bad reply: %w", p.man.ID, err)
+		return &Error{Plugin: p.man.ID, Code: "bad_reply", Message: redactURLs(redactSecrets("bad reply: "+err.Error(), secrets)), Err: err}
 	}
 	if rep.Error != nil {
 		return &Error{Plugin: p.man.ID, Code: rep.Error.Code, Message: redactURLs(redactSecrets(rep.Error.Message, secrets))}
@@ -1200,7 +1212,7 @@ func (p *Plugin) decodeReply(method string, raw []byte, secrets []string, out an
 		}
 	}
 	if err := json.Unmarshal(rep.Result, out); err != nil {
-		return fmt.Errorf("plugin %s: bad %s result: %w", p.man.ID, method, err)
+		return &Error{Plugin: p.man.ID, Code: "bad_reply", Message: redactURLs(redactSecrets(fmt.Sprintf("bad %s result: %v", method, err), secrets)), Err: err}
 	}
 	return nil
 }

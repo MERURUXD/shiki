@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -61,6 +62,10 @@ func randomSource(r *rand.Rand, manga int) Source {
 				names = append(names, "休刊公告")
 			case k < 11:
 				names = append(names, subtitlePool[r.IntN(len(subtitlePool))]+"？")
+			case k < 17: // Entries that share the chapter's number.
+				names = append(names, fmt.Sprintf("推图%02d", n))
+			case k < 20:
+				names = append(names, fmt.Sprintf("人气投票%d", n), fmt.Sprintf("推图%d", n))
 			}
 		}
 	}
@@ -69,11 +74,84 @@ func randomSource(r *rand.Rand, manga int) Source {
 		i := r.IntN(len(names) - 1)
 		names[i], names[i+1] = names[i+1], names[i]
 	}
+	// Some sources list their chapters label by label, repeating a few names in a shorter run at the front.
+	if r.IntN(5) == 0 {
+		label := []string{"|丁组", ""}[r.IntN(2)]
+		var early []string
+		for i, n := range names {
+			n, _, _ = strings.Cut(n, "|")
+			names[i] = n + label
+			if len(early) < 4 && r.IntN(3) == 0 {
+				early = append(early, n+"|丙组")
+			}
+		}
+		names = append(early, names...)
+	}
 	return source(manga, "灯塔之歌", names...)
 }
 
+// Check outOfOrder against every subsequence of short random inputs.
+func TestOutOfOrderMatchesBruteForce(t *testing.T) {
+	type item struct{ at, weight int }
+	for seed := range uint64(2000) {
+		r := rand.New(rand.NewPCG(seed, 1))
+		items := make([]*item, 1+r.IntN(8))
+		for i := range items {
+			items[i] = &item{r.IntN(6), 1 + r.IntN(3)}
+		}
+		best, every := 0, 0 // The greatest weight, and the items present in every subsequence reaching it.
+		for set := 1; set < 1<<len(items); set++ {
+			last, sum, ok := 0, 0, true
+			for i, it := range items {
+				if set&(1<<i) != 0 {
+					ok = ok && it.at >= last
+					last, sum = it.at, sum+it.weight
+				}
+			}
+			switch {
+			case !ok || sum < best:
+			case sum > best:
+				best, every = sum, set
+			default:
+				every &= set
+			}
+		}
+		out, unsure := outOfOrder(items, func(it *item) int { return it.at }, func(it *item) int { return it.weight })
+		sum, last := 0, 0
+		for i, it := range items {
+			if slices.Contains(out, it) {
+				continue
+			}
+			if it.at < last {
+				t.Fatalf("seed %d: kept items are out of order", seed)
+			}
+			sum, last = sum+it.weight, it.at
+			if got, want := slices.Contains(unsure, it), every&(1<<i) == 0; got != want {
+				t.Fatalf("seed %d: item %d unsure = %v; want %v", seed, i, got, want)
+			}
+		}
+		if sum != best {
+			t.Fatalf("seed %d: kept weight %d; want %d", seed, sum, best)
+		}
+	}
+}
+
+// ascending reports whether a source lists its numbered chapters in numeric order.
+func ascending(ls []local) bool {
+	var last pos
+	for _, l := range ls {
+		if p, ok := l.pos(); ok {
+			if p.cmp(last) < 0 {
+				return false
+			}
+			last = p
+		}
+	}
+	return true
+}
+
 // Every real chapter appears once; match state agrees with version count; only Ambiguous rows carry a conflict group.
-// Row keys are unique and agree with IndexOf, ordered inputs keep their order, and permuting sources does not change the result.
+// Row keys are unique and agree with IndexOf, ordered inputs keep their order apart from strays, and permuting sources does not change the result.
 func TestRandomSourcesKeepInvariants(t *testing.T) {
 	for seed := range uint64(300) {
 		r := rand.New(rand.NewPCG(seed, 0))
@@ -123,18 +201,26 @@ func TestRandomSourcesKeepInvariants(t *testing.T) {
 		}
 
 		// Same-numbered rows with the same split pattern cluster at the first occurrence. Compare only the first entry for each logical chapter.
+		// Only a minority may be out of order, and only if some member lists its own numbers out of order. The first member sets the order.
 		for _, src := range srcs {
 			for _, s := range u.Sequences {
 				if !slices.Contains(s.Members, src.Manga) {
 					continue
 				}
-				last := -1
-				for _, l := range profileOf(src).locals {
-					at := s.IndexOf(l.chs[0].ref)
-					if at < last {
-						fail("source %d chapter %d is ordered before the preceding chapter", src.Manga, l.chs[0].ref.Chapter)
-					}
-					last = at
+				ls := profileOf(src).locals
+				strays, _ := outOfOrder(ls, func(l local) int { return s.IndexOf(l.chs[0].ref) }, func(local) int { return 1 })
+				if len(strays) == 0 {
+					continue
+				}
+				placed := 0 // Entries sharing a number can be matched one by one.
+				for _, l := range ls {
+					placed += len(l.chs)
+				}
+				shuffled := slices.ContainsFunc(srcs, func(o Source) bool {
+					return slices.Contains(s.Members, o.Manga) && !ascending(profileOf(o).locals)
+				})
+				if src.Manga == s.Members[0] || !shuffled || 2*len(strays) >= placed {
+					fail("source %d has %d of %d chapters out of order, starting with %d", src.Manga, len(strays), placed, strays[0].chs[0].ref.Chapter)
 				}
 			}
 		}
@@ -168,5 +254,28 @@ func BenchmarkUnify3x1000(b *testing.B) {
 	}
 	for b.Loop() {
 		Unify(1, srcs, nil)
+	}
+}
+
+func TestSingleSourceGroupedOrder(t *testing.T) {
+	for seed := range uint64(300) {
+		src := randomSource(rand.New(rand.NewPCG(seed, 2)), 1)
+		if len(src.Chapters) == 0 {
+			continue
+		}
+		entries := Unify(1, []Source{src}, nil).Sequences[0].Entries
+		if slices.ContainsFunc(entries, func(e Entry) bool { return len(e.Versions) > 1 }) {
+			continue
+		}
+		var order, got []Ref
+		for _, l := range profileOf(src).locals {
+			order = append(order, refs(l.chs)...)
+		}
+		for _, e := range entries {
+			got = append(got, e.Versions[0])
+		}
+		if !slices.Equal(got, order) {
+			t.Fatalf("seed %d: got %v, want %v", seed, got, order)
+		}
 	}
 }
