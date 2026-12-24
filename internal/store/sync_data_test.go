@@ -310,27 +310,43 @@ func TestSyncDataSanitizesOutOfRangeTimestamps(t *testing.T) {
 			{URL: "fiction/ok-ts", Name: "OK", ChapterNumber: 12, DateFetch: 1700000000000, DateUpload: 1700000000000},
 		},
 	}
+	beforeOver := now()
 	if err := s.Apply(ctx, &mihon.Backup{Manga: []mihon.Manga{m}}); err != nil {
 		t.Fatal(err)
 	}
+	afterOver := now()
 
 	var addedAt, catAddedAt int64
 	if err := s.tx.QueryRowContext(ctx, `SELECT added_at FROM library_entry WHERE user_id = ? AND manga_id = ?`, f.alice, f.manga).Scan(&addedAt); err != nil {
 		t.Fatal(err)
 	}
-	if addedAt != 0 {
-		t.Errorf("library_entry.added_at for >maxMillis = %d, want 0", addedAt)
+	if addedAt < beforeOver || addedAt > afterOver {
+		t.Errorf("library_entry.added_at for >maxMillis = %d, want within [%d, %d]", addedAt, beforeOver, afterOver)
 	}
 	if err := s.tx.QueryRowContext(ctx, `SELECT added_at FROM category_manga WHERE user_id = ? AND category_id = ? AND manga_id = ?`, f.alice, cat.ID, f.manga).Scan(&catAddedAt); err != nil {
 		t.Fatal(err)
 	}
-	if catAddedAt != 0 {
-		t.Errorf("category_manga.added_at for >maxMillis = %d, want 0", catAddedAt)
+	if catAddedAt < beforeOver || catAddedAt > afterOver {
+		t.Errorf("category_manga.added_at for >maxMillis = %d, want within [%d, %d]", catAddedAt, beforeOver, afterOver)
 	}
 
-	// Negative DateAdded also clamps to 0.
+	// Negative DateAdded also falls back to stamp.
 	m.DateAdded = -12345
 	m.Chapters = nil
+	beforeNeg := now()
+	if err := s.Apply(ctx, &mihon.Backup{Manga: []mihon.Manga{m}}); err != nil {
+		t.Fatal(err)
+	}
+	afterNeg := now()
+	if err := s.tx.QueryRowContext(ctx, `SELECT added_at FROM library_entry WHERE user_id = ? AND manga_id = ?`, f.alice, f.manga).Scan(&addedAt); err != nil {
+		t.Fatal(err)
+	}
+	if addedAt < beforeNeg || addedAt > afterNeg {
+		t.Errorf("library_entry.added_at for <0 = %d, want within [%d, %d]", addedAt, beforeNeg, afterNeg)
+	}
+
+	// DateAdded == 0 preserves existing behavior.
+	m.DateAdded = 0
 	if err := s.Apply(ctx, &mihon.Backup{Manga: []mihon.Manga{m}}); err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +354,7 @@ func TestSyncDataSanitizesOutOfRangeTimestamps(t *testing.T) {
 		t.Fatal(err)
 	}
 	if addedAt != 0 {
-		t.Errorf("library_entry.added_at for <0 = %d, want 0", addedAt)
+		t.Errorf("library_entry.added_at for 0 = %d, want 0", addedAt)
 	}
 
 	// Check chapter fetched_at and uploaded_at bounds.
@@ -381,27 +397,43 @@ func TestSyncDataSanitizesOutOfRangeTimestamps(t *testing.T) {
 }
 
 func TestMigrationSanitizesNonFiniteChapterNumbers(t *testing.T) {
+	beforeMig := now()
 	db := upgradeFrom(t, 43,
 		`INSERT INTO users (id, name, role, created_at) VALUES (1, 'alice', 'user', 0), (2, 'bob', 'user', 0)`,
 		`INSERT INTO source (id, key, kind, name) VALUES (1, 'fiction', 'plugin', 'Fiction')`,
-		`INSERT INTO manga (id, source_id, url, title, created_at) VALUES (1, 1, '/a', 'A', 0)`,
-		`INSERT INTO chapter (id, manga_id, url, name, number, fetched_at) VALUES
-			(1, 1, '/posinf', '+Inf', 9e999, 1000),
-			(2, 1, '/neginf', '-Inf', -9e999, 1000),
-			(3, 1, '/dec', '63.2', 63.2, 1000),
-			(4, 1, '/unknown', 'Extra', -1, 1000),
-			(5, 1, '/zero', 'Zero', 0, 1000)`,
+		`INSERT INTO manga (id, source_id, url, title, created_at) VALUES (1, 1, '/a', 'A', 0), (2, 1, '/b', 'B', 0), (3, 1, '/c', 'C', 0)`,
+		`INSERT INTO category (id, user_id, name, sort) VALUES (10, 1, 'Shelf', 0)`,
+		`INSERT INTO library_entry (user_id, manga_id, added_at) VALUES
+			(1, 1, 253402300800999),
+			(1, 2, -5000),
+			(1, 3, 1700000000000)`,
+		`INSERT INTO category_manga (user_id, category_id, manga_id, added_at) VALUES
+			(1, 10, 1, 253402300800999),
+			(1, 10, 2, -5000),
+			(1, 10, 3, 1700000000000)`,
+		`INSERT INTO chapter (id, manga_id, url, name, number, fetched_at, uploaded_at) VALUES
+			(1, 1, '/posinf', '+Inf', 9e999, 253402300800999, 253402300800999),
+			(2, 1, '/neginf', '-Inf', -9e999, -100, -100),
+			(3, 1, '/dec', '63.2', 63.2, 1000, 0),
+			(4, 1, '/unknown', 'Extra', -1, 1000, 1700000000000),
+			(5, 1, '/zero', 'Zero', 0, 0, NULL)`,
 	)
-	want := map[int]float64{
-		1: -1,
-		2: -1,
-		3: 63.2,
-		4: -1,
-		5: 0,
+	afterMig := now()
+	type wantChapter struct {
+		num      float64
+		fetched  int64
+		uploaded sql.NullInt64
+	}
+	want := map[int]wantChapter{
+		1: {-1, 0, sql.NullInt64{}},
+		2: {-1, 0, sql.NullInt64{}},
+		3: {63.2, 1000, sql.NullInt64{}},
+		4: {-1, 1000, sql.NullInt64{Int64: 1700000000000, Valid: true}},
+		5: {0, 0, sql.NullInt64{}},
 	}
 	checkRows := func(label string) {
 		t.Helper()
-		rows, err := db.r.Query(`SELECT id, number FROM chapter ORDER BY id`)
+		rows, err := db.r.Query(`SELECT id, number, fetched_at, uploaded_at FROM chapter ORDER BY id`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -410,25 +442,85 @@ func TestMigrationSanitizesNonFiniteChapterNumbers(t *testing.T) {
 		for rows.Next() {
 			var id int
 			var num float64
-			if err := rows.Scan(&id, &num); err != nil {
+			var fetched int64
+			var uploaded sql.NullInt64
+			if err := rows.Scan(&id, &num, &fetched, &uploaded); err != nil {
 				t.Fatal(err)
 			}
 			n++
-			if math.IsNaN(num) || math.IsInf(num, 0) || num != want[id] {
-				t.Errorf("%s: chapter %d number = %v, want %v", label, id, num, want[id])
+			w := want[id]
+			if math.IsNaN(num) || math.IsInf(num, 0) || num != w.num {
+				t.Errorf("%s: chapter %d number = %v, want %v", label, id, num, w.num)
+			}
+			if fetched != w.fetched {
+				t.Errorf("%s: chapter %d fetched_at = %d, want %d", label, id, fetched, w.fetched)
+			}
+			if uploaded != w.uploaded {
+				t.Errorf("%s: chapter %d uploaded_at = %+v, want %+v", label, id, uploaded, w.uploaded)
 			}
 		}
 		if err := rows.Err(); err != nil || n != len(want) {
 			t.Fatalf("%s: read %d rows, err=%v", label, n, err)
 		}
+
+		for _, table := range []string{"library_entry", "category_manga"} {
+			for _, mid := range []int{1, 2} {
+				var added int64
+				if err := db.r.QueryRow(`SELECT added_at FROM `+table+` WHERE user_id = 1 AND manga_id = ?`, mid).Scan(&added); err != nil {
+					t.Fatalf("%s: query %s manga %d: %v", label, table, mid, err)
+				}
+				if added < beforeMig || added > afterMig {
+					t.Errorf("%s: %s manga %d added_at = %d, want within [%d, %d]", label, table, mid, added, beforeMig, afterMig)
+				}
+			}
+			var okAdded int64
+			if err := db.r.QueryRow(`SELECT added_at FROM `+table+` WHERE user_id = 1 AND manga_id = 3`).Scan(&okAdded); err != nil {
+				t.Fatalf("%s: query %s manga 3: %v", label, table, err)
+			}
+			if okAdded != 1700000000000 {
+				t.Errorf("%s: %s manga 3 added_at = %d, want 1700000000000", label, table, okAdded)
+			}
+		}
 	}
 	checkRows("after migration 0044")
 
+	// Capture sanitized added_at values to confirm idempotent replay leaves them unchanged.
+	var lib1Before, cat1Before int64
+	if err := db.r.QueryRow(`SELECT added_at FROM library_entry WHERE user_id = 1 AND manga_id = 1`).Scan(&lib1Before); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.r.QueryRow(`SELECT added_at FROM category_manga WHERE user_id = 1 AND manga_id = 1`).Scan(&cat1Before); err != nil {
+		t.Fatal(err)
+	}
+
 	// Re-running the migration SQL must be a no-op (idempotent).
-	if _, err := db.w.Exec(`UPDATE chapter SET number = -1 WHERE abs(number) = 9e999`); err != nil {
+	sqlBytes, err := migrationFS.ReadFile("migrations/0044_sanitize_chapter_number.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.w.Exec(string(sqlBytes)); err != nil {
 		t.Fatal(err)
 	}
 	checkRows("after idempotent replay")
+	var lib1After, cat1After int64
+	if err := db.r.QueryRow(`SELECT added_at FROM library_entry WHERE user_id = 1 AND manga_id = 1`).Scan(&lib1After); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.r.QueryRow(`SELECT added_at FROM category_manga WHERE user_id = 1 AND manga_id = 1`).Scan(&cat1After); err != nil {
+		t.Fatal(err)
+	}
+	if lib1After != lib1Before || cat1After != cat1Before {
+		t.Errorf("idempotent replay modified added_at: library_entry %d->%d, category_manga %d->%d", lib1Before, lib1After, cat1Before, cat1After)
+	}
+
+	// Sanitized chapters must not flood Updates.
+	updates, _, err := db.Updates(t.Context(), 1, UpdateCursor{}, 20)
+	if err != nil {
+		t.Fatalf("Updates after migration 0044: %v", err)
+	}
+	if len(updates) != 0 {
+		t.Errorf("Updates after migration 0044 returned %d entries, want 0", len(updates))
+	}
 
 	// Cross-account chapter read and JSON marshaling must succeed.
 	chs, _, err := db.ChaptersOf(t.Context(), 2, []model.MangaID{1})

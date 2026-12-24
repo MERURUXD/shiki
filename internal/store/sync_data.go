@@ -234,7 +234,7 @@ func (s SyncTx) applySync(ctx context.Context, b *mihon.Backup, skipLibrary map[
 			return err
 		}
 		if !skipLibrary[mangaKey(m)] {
-			if err := s.syncMembership(ctx, mid, m); err != nil {
+			if err := s.syncMembership(ctx, mid, m, stamp); err != nil {
 				return err
 			}
 		}
@@ -292,14 +292,14 @@ func finiteChapterNumber(v float32) float64 {
 	return -1
 }
 
-func (s SyncTx) syncMembership(ctx context.Context, mid model.MangaID, m mihon.Manga) error {
+func (s SyncTx) syncMembership(ctx context.Context, mid model.MangaID, m mihon.Manga, stamp int64) error {
 	if !m.Favorite {
 		_, err := s.tx.ExecContext(ctx, `DELETE FROM library_entry WHERE user_id = ? AND manga_id = ?`, s.userID, mid)
 		return err
 	}
 	addedAt := m.DateAdded
 	if addedAt < 0 || addedAt > maxMillis {
-		addedAt = 0
+		addedAt = stamp // keep unknown joins out of the chapter updates feed
 	}
 	if _, err := s.tx.ExecContext(ctx, `INSERT INTO library_entry(user_id, manga_id, added_at) VALUES(?, ?, ?)
 		ON CONFLICT (user_id, manga_id) DO UPDATE SET added_at = excluded.added_at`, s.userID, mid, addedAt); err != nil {
