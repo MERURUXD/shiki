@@ -261,11 +261,18 @@ func (m *Manager) syncBook(ctx context.Context, id string, g *grant, url, stamp 
 	if err != nil {
 		return indexedBook{}, err
 	}
+	var updates map[model.ChapterID]int
 	for _, c := range stored {
 		if n := len(book.Chapters[c.URL]); n > 0 && n != c.PageCount {
-			if err = m.db.SetChapterPageCount(ctx, c.ID, n); err != nil {
-				return indexedBook{}, err
+			if updates == nil {
+				updates = make(map[model.ChapterID]int)
 			}
+			updates[c.ID] = n
+		}
+	}
+	if len(updates) > 0 {
+		if err = m.db.SetChapterPageCounts(ctx, updates); err != nil {
+			return indexedBook{}, err
 		}
 	}
 	return book, nil
