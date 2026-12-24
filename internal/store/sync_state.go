@@ -37,6 +37,7 @@ type SyncRound struct {
 	user    model.UserID
 	scope   []byte
 	sent    syncIndex
+	evict   []string
 	high    int64
 	ids     map[int64]string
 }
@@ -251,8 +252,10 @@ func (r *SyncRound) build(b *mihon.Backup, ids map[int64]string, removed map[str
 				r.Request.Deletions = append(r.Request.Deletions, mihon.Deletion{Kind: "category", Key: st.Replaced, At: at})
 			}
 			r.Request.Deletions = append(r.Request.Deletions, mihon.Deletion{Kind: "category", Key: st.categoryKey(), At: at})
+			r.evict = append(r.evict, k)
 		case 'h':
 			r.Request.Deletions = append(r.Request.Deletions, mihon.Deletion{Kind: "history", Key: key, At: at})
+			r.evict = append(r.evict, k)
 		}
 	}
 	return nil
