@@ -66,7 +66,9 @@ type downloads struct {
 	syncDir func(string) error
 	// createTemp creates the file a chapter is written to.
 	createTemp func(dir, pattern string) (*os.File, error)
-	wake       chan struct{}
+	// settleRetry spaces the tries to store how a download ended.
+	settleRetry time.Duration
+	wake        chan struct{}
 	// atOnce is how many chapters download at once, never two of one
 	// source: with pagesAtOnce, the queue is the only throttle on image
 	// requests, at most pagesAtOnce in flight per source.
@@ -609,24 +611,27 @@ func (m *Manager) dispatch() {
 					afterStart(d.ChapterID)
 				}
 				if ctx.Err() != nil {
-					m.dl.mu.Lock()
-					paused = m.dl.paused
-					delete(m.dl.running, d.ChapterID)
-					m.dl.mu.Unlock()
-					cancel()
+					var tr store.DownloadTransition
+					var err error
 					if m.ctx.Err() == nil {
-						tr, err := m.cfg.DB.RequeueDownload(m.ctx, d.ChapterID)
-						if err != nil && m.ctx.Err() == nil {
-							m.log.Error("putting a download back in the queue failed", "chapter", d.ChapterID, "err", err)
-						}
+						tr, err = m.cfg.DB.RequeueDownload(m.ctx, d.ChapterID)
+					}
+					// If that was not stored, download below, which stops at
+					// once for its cancelled ctx, keeps trying.
+					if err == nil || m.ctx.Err() != nil {
+						m.dl.mu.Lock()
+						paused = m.dl.paused
+						delete(m.dl.running, d.ChapterID)
+						m.dl.mu.Unlock()
+						cancel()
 						if tr == store.DownloadRemoved {
 							m.report(DownloadProgress{})
 						}
+						if paused || m.ctx.Err() != nil {
+							break
+						}
+						continue
 					}
-					if paused || m.ctx.Err() != nil {
-						break
-					}
-					continue
 				}
 				busy[d.SourceID] = true
 				running++
@@ -705,10 +710,7 @@ func (m *Manager) download(ctx context.Context, d store.Download) {
 	case ctx.Err() != nil:
 		// Paused, or cancelled. A cancel has deleted the row and reported
 		// it, so only a pause finds it to put back.
-		tr, err := m.cfg.DB.RequeueDownload(m.ctx, id)
-		if err != nil && m.ctx.Err() == nil {
-			m.log.Error("putting a paused download back in the queue failed", "chapter", id, "err", err)
-		}
+		tr := m.settle(id, func() (store.DownloadTransition, error) { return m.cfg.DB.RequeueDownload(m.ctx, id) })
 		switch tr {
 		case store.DownloadUpdated:
 			m.report(DownloadProgress{ChapterID: id, State: store.DownloadQueued})
@@ -725,10 +727,7 @@ func (m *Manager) download(ctx context.Context, d store.Download) {
 		again := time.Now().Add(wait)
 		msg := "the disk is full: " + err.Error()
 		m.log.Warn("download failed: the disk is full", "chapter", id, "err", err, "retryAt", again)
-		tr, ferr := m.cfg.DB.PostponeDownload(m.ctx, id, msg, again)
-		if ferr != nil && m.ctx.Err() == nil {
-			m.log.Error("recording a failed download failed", "chapter", id, "err", ferr)
-		}
+		tr := m.settle(id, func() (store.DownloadTransition, error) { return m.cfg.DB.PostponeDownload(m.ctx, id, msg, again) })
 		switch tr {
 		case store.DownloadUpdated:
 			m.report(DownloadProgress{ChapterID: id, State: store.DownloadQueued, Error: msg, RetryAt: again})
@@ -746,10 +745,7 @@ func (m *Manager) download(ctx context.Context, d store.Download) {
 			again = time.Now().Add(waits[failed-1])
 		}
 		m.log.Warn("download failed", "chapter", id, "err", err, "retry", !again.IsZero())
-		tr, ferr := m.cfg.DB.FailDownload(m.ctx, id, err.Error(), again)
-		if ferr != nil && m.ctx.Err() == nil {
-			m.log.Error("recording a failed download failed", "chapter", id, "err", ferr)
-		}
+		tr := m.settle(id, func() (store.DownloadTransition, error) { return m.cfg.DB.FailDownload(m.ctx, id, err.Error(), again) })
 		switch {
 		case tr == store.DownloadRemoved:
 			m.report(DownloadProgress{})
@@ -758,6 +754,24 @@ func (m *Manager) download(ctx context.Context, d store.Download) {
 			m.report(DownloadProgress{ChapterID: id, State: store.DownloadFailed, Error: err.Error()})
 		default:
 			m.report(DownloadProgress{ChapterID: id, State: store.DownloadQueued, Error: err.Error(), RetryAt: again})
+		}
+	}
+}
+
+// settle stores how a running download ended, trying again until that
+// works or the manager closes: the write can fail too, on a full disk for
+// one, and nothing before a restart picks up a row left "downloading".
+func (m *Manager) settle(id model.ChapterID, write func() (store.DownloadTransition, error)) store.DownloadTransition {
+	for {
+		tr, err := write()
+		if err == nil || m.ctx.Err() != nil {
+			return tr
+		}
+		m.log.Error("recording how a download ended failed; trying again", "chapter", id, "err", err)
+		select {
+		case <-m.ctx.Done():
+			return store.DownloadUnchanged
+		case <-time.After(m.dl.settleRetry):
 		}
 	}
 }
