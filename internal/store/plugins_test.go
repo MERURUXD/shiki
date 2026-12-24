@@ -750,3 +750,58 @@ func TestMihonIDsExcludesImportAliases(t *testing.T) {
 		t.Fatalf("ResolveMihonBackupSource(100001) = (%d, %q), want (%d, %q)", resolvedID, rule, pluginSourceID, chapteralias.ComicUUIDPath)
 	}
 }
+
+func TestInstallPluginAffectedSources(t *testing.T) {
+	ctx := t.Context()
+	f := newFixture(t)
+
+	// 1. Taking over a foreign source reports both the foreign and claiming source IDs.
+	foreignID, err := f.db.ResolveMihonSource(ctx, 9001, "外来源")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res1, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.0.0"}, []PluginSource{
+		{Key: "site-a", Name: "站点A", MihonIDs: []int64{9001}},
+		{Key: "site-b", Name: "站点B"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	siteA, err := f.db.ResolveMihonSource(ctx, 9001, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var siteB model.SourceID
+	all, err := f.db.Sources(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range all {
+		if s.Key == "site-b" {
+			siteB = s.ID
+		}
+	}
+	want1 := []model.SourceID{foreignID, siteA, siteB}
+	slices.Sort(want1)
+	if !slices.Equal(res1.AffectedSources, want1) {
+		t.Fatalf("install AffectedSources = %v, want %v", res1.AffectedSources, want1)
+	}
+
+	// 2. Renaming site-a (via Mihon ID) and releasing site-b reports old site-a,
+	// released site-b, and newly created site-a2.
+	res2, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.1.0"}, []PluginSource{
+		{Key: "site-a2", Name: "站点A2", MihonIDs: []int64{9001}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	siteA2, err := f.db.ResolveMihonSource(ctx, 9001, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want2 := []model.SourceID{siteA, siteB, siteA2}
+	slices.Sort(want2)
+	if !slices.Equal(res2.AffectedSources, want2) {
+		t.Fatalf("rename+release AffectedSources = %v, want %v", res2.AffectedSources, want2)
+	}
+}
