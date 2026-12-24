@@ -167,6 +167,37 @@ func TestDamagedEntriesAreMisses(t *testing.T) {
 	}
 }
 
+// TestOpenSkipsUnreadableDirectories: a directory in the cache that cannot be
+// read does not keep the cache, and the server with it, from opening.
+func TestOpenSkipsUnreadableDirectories(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	c, err := Open(dir, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Put("a", "image/png", []byte("fictional image")); err != nil {
+		t.Fatal(err)
+	}
+	size := c.Size()
+	// It sorts before the entries, so stopping at it would miss them.
+	locked := filepath.Join(dir, "!locked")
+	if err := os.Mkdir(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o700) })
+	if _, err := os.ReadDir(locked); err == nil {
+		t.Skip("this user or system reads directories whatever their mode")
+	}
+	if c, err = Open(dir, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	if c.Size() != size {
+		t.Fatalf("size = %d, want %d", c.Size(), size)
+	}
+	read(t, c, "a")
+}
+
 func TestDamagedEntryCleanupKeepsReplacement(t *testing.T) {
 	t.Parallel()
 	// Keep the previous file at a different path so the same replacement
