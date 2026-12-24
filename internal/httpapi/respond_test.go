@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/plugin"
 )
 
 // TestServeContentErrorsAreAPIErrors: the ranges and preconditions
@@ -91,6 +92,51 @@ func TestWriteJSONEncodeFailure(t *testing.T) {
 	if err := writeJSON(w, http.StatusCreated, struct{ A int }{1}); err != nil || w.Code != http.StatusCreated ||
 		w.Body.String() != "{\"A\":1}\n" || w.Header().Get("Content-Type") != "application/json" {
 		t.Errorf("ok: %v %d %q", err, w.Code, w.Body.String())
+	}
+}
+
+func TestPluginBadReplyMapsToBadGateway(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantCode   string
+	}{
+		{
+			name:       "bad_reply maps to 502 upstream",
+			err:        &plugin.Error{Plugin: "badjson", Code: "bad_reply", Message: "bad reply: invalid character"},
+			wantStatus: http.StatusBadGateway,
+			wantCode:   api.CodeUpstream,
+		},
+		{
+			name:       "timeout maps to 504 upstream",
+			err:        &plugin.Error{Plugin: "slow", Code: "timeout", Message: "search did not finish in time"},
+			wantStatus: http.StatusGatewayTimeout,
+			wantCode:   api.CodeUpstream,
+		},
+		{
+			name:       "unsupported maps to 400 invalid",
+			err:        &plugin.Error{Plugin: "simple", Code: "unsupported", Message: "not supported"},
+			wantStatus: http.StatusBadRequest,
+			wantCode:   api.CodeInvalid,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			s := &server{log: slog.New(slog.NewTextHandler(&logs, nil))}
+			w := httptest.NewRecorder()
+			s.handle(func(http.ResponseWriter, *http.Request) error {
+				return tc.err
+			})(w, httptest.NewRequest("POST", "/api/v1/sources/1/browse", nil))
+			var e api.Error
+			if w.Code != tc.wantStatus || json.Unmarshal(w.Body.Bytes(), &e) != nil || e.Code != tc.wantCode {
+				t.Fatalf("got %d %q, want status %d code %q", w.Code, w.Body.String(), tc.wantStatus, tc.wantCode)
+			}
+			if logs.Len() != 0 {
+				t.Fatalf("unexpected internal error log: %q", logs.String())
+			}
+		})
 	}
 }
 
