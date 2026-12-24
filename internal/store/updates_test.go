@@ -2,6 +2,9 @@ package store
 
 import (
 	"context"
+	"fmt"
+	"math/rand/v2"
+	"slices"
 	"testing"
 	"time"
 
@@ -170,4 +173,92 @@ func TestUpdatesUnreadURLChange(t *testing.T) {
 			t.Fatalf("work member moved FetchedAt = %v, want predecessor %v", moved.FetchedAt, before.FetchedAt)
 		}
 	})
+}
+
+// TestUpdatesPagesMatchFullScan pages through random libraries, with equal
+// times, withdrawn chapters and another user's manga, and compares every
+// entry with a plain scan of all chapters.
+func TestUpdatesPagesMatchFullScan(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for seed := range uint64(8) {
+		rng := rand.New(rand.NewPCG(seed, 1))
+		f := newFixture(t)
+		first, err := f.db.Manga(ctx, f.manga)
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+		// Few distinct times, so many chapters tie across manga and pages.
+		span := []int64{3, 40, 1000}[seed%3]
+		for i := range 25 {
+			var id int64
+			if err := f.db.w.QueryRowContext(ctx, `INSERT INTO manga (source_id, url, title, created_at) VALUES (?, ?, 'M', 0) RETURNING id`,
+				first.SourceID, fmt.Sprint("/m/", i)).Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			for _, uid := range []model.UserID{f.alice, f.bob} {
+				if rng.IntN(4) > 0 {
+					if _, err := f.db.w.ExecContext(ctx, `INSERT INTO library_entry (user_id, manga_id, added_at) VALUES (?, ?, ?)`,
+						uid, id, base+rng.Int64N(span)-span/2); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			for j := range rng.IntN(20) {
+				var missing any
+				if rng.IntN(4) == 0 {
+					missing = base
+				}
+				if _, err := f.db.w.ExecContext(ctx, `INSERT INTO chapter (manga_id, url, name, fetched_at, missing_since) VALUES (?, ?, 'C', ?, ?)`,
+					id, fmt.Sprint(j), base+rng.Int64N(span), missing); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		rows, err := f.db.r.QueryContext(ctx, `SELECT c.id FROM chapter c JOIN library_entry e ON e.user_id = ? AND e.manga_id = c.manga_id
+			WHERE c.missing_since IS NULL AND c.fetched_at > e.added_at
+				AND c.fetched_at > (SELECT min(f.fetched_at) FROM chapter f WHERE f.manga_id = c.manga_id)
+			ORDER BY c.fetched_at DESC, c.id DESC`, f.alice)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want []model.ChapterID
+		for rows.Next() {
+			var id model.ChapterID
+			if err := rows.Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			want = append(want, id)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if len(want) < 20 {
+			t.Fatalf("seed %d: only %d updates", seed, len(want))
+		}
+		for _, limit := range []int{1, 2, 7, 24, 500} {
+			var got []model.ChapterID
+			var after UpdateCursor
+			for {
+				page, next, err := f.db.Updates(ctx, f.alice, after, limit)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, e := range page {
+					got = append(got, e.Chapter.ID)
+				}
+				if next.FetchedAt.IsZero() {
+					break
+				}
+				if len(page) != limit || len(got) > len(want) {
+					t.Fatalf("seed %d, limit %d: page of %d after %d entries", seed, limit, len(page), len(got))
+				}
+				after = next
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("seed %d, limit %d: updates = %v, want %v", seed, limit, got, want)
+			}
+		}
+	}
 }

@@ -460,3 +460,30 @@ func TestSummaryQueryPlans(t *testing.T) {
 		}
 	}
 }
+
+// TestUpdatesReadOnlyThePage: a page of updates takes each manga's latest
+// update from the index and then reads only the chapters between the page's
+// bounds. Reading and sorting every update of the library took hundreds of
+// milliseconds per page.
+func TestUpdatesReadOnlyThePage(t *testing.T) {
+	t.Parallel()
+	db := openTest(t)
+	for name, tc := range map[string]struct {
+		after UpdateCursor
+		index string
+	}{
+		"first page": {UpdateCursor{}, "SEARCH c USING INDEX chapter_manga_fetched (manga_id=? AND fetched_at>?)"},
+		"next page":  {UpdateCursor{FetchedAt: time.UnixMilli(1000), Chapter: 1}, "SEARCH c USING INDEX chapter_manga_fetched (manga_id=? AND fetched_at>? AND fetched_at<?)"},
+	} {
+		q, args := updatesQuery(1, tc.after, 50)
+		plan := queryPlan(t, db, q, args...)
+		// Once for the latest update of each manga, once for the page.
+		if strings.Count(plan, tc.index) != 2 || strings.Contains(plan, "SCAN c") {
+			t.Errorf("%s: %s", name, plan)
+		}
+		latest, _, ok := strings.Cut(plan, "MATERIALIZE oldest")
+		if !ok || strings.Contains(latest, "TEMP B-TREE") {
+			t.Errorf("%s sorts to find the latest updates: %s", name, plan)
+		}
+	}
+}
