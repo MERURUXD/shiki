@@ -190,8 +190,9 @@ type SyncResult struct {
 	LatestBefore float64
 }
 
-// Changed reports whether the sync changed the stored chapter list.
-func (r SyncResult) Changed() bool { return r.Added+r.Missing+r.Updated > 0 }
+// Changed reports whether the sync changed the stored chapter list or moved
+// user data between its chapters.
+func (r SyncResult) Changed() bool { return r.Added+r.Missing+r.Updated+r.Transferred > 0 }
 
 // SyncChapters makes the stored chapter list of a manga match a fresh one
 // from its source, keyed by URL. Stored chapters keep their ids; chapters
@@ -199,9 +200,10 @@ func (r SyncResult) Changed() bool { return r.Added+r.Missing+r.Updated > 0 }
 // carry user data. A newly listed chapter may take over after a URL change
 // if the number and scanlator yield a unique pairing. A chapter that was
 // already listed can also take over when an older matching URL disappears
-// after an overlap and their identifying metadata agrees. Transferring user
-// data leaves the predecessor marked missing so a replay of the old list
-// cannot make it look like a newly listed chapter.
+// after an overlap and their identifying metadata agrees, or when a user
+// writes to that older chapter after it disappeared. Transferring user data
+// leaves the predecessor marked missing so a replay of the old list cannot
+// make it look like a newly listed chapter.
 //
 // An empty list for a manga with listed chapters is refused: it is far more
 // likely a broken response than a manga that lost every chapter.
@@ -426,7 +428,7 @@ func reconcile(ctx context.Context, tx *sql.Tx, listed []syncListing, gone []syn
 			continue
 		}
 		var predecessor syncChapter
-		matches, eligible := 0, false
+		matches, eligible, late := 0, false, false
 		for _, g := range goneByNumber[c.number] {
 			if !successor(c.syncChapter, g) {
 				continue
@@ -435,8 +437,18 @@ func reconcile(ctx context.Context, tx *sql.Tx, listed []syncListing, gone []syn
 			matches++
 			// A retained URL must have overlapped its predecessor. Newer IDs
 			// keep older lists from moving progress back to a previous URL.
-			eligible = eligible || c.added || (!g.missing && g.id < c.id && c.name != "" &&
-				c.name == g.name && c.scanlator == g.scanlator && !conflictingUploadDates(c.uploaded, g.uploaded))
+			agrees := g.id < c.id && c.name != "" && c.name == g.name && c.scanlator == g.scanlator &&
+				!conflictingUploadDates(c.uploaded, g.uploaded)
+			eligible = eligible || c.added || (!g.missing && agrees)
+			late = late || (g.missing && agrees)
+		}
+		if !eligible && late && matches == 1 {
+			// A reader that opened the chapter under its previous URL keeps
+			// writing to that ID after the list has moved on.
+			var err error
+			if eligible, err = writtenSinceMissing(ctx, tx, predecessor.id); err != nil {
+				return nil, err
+			}
 		}
 		// Any plausible edition can make a pair ambiguous, regardless of
 		// whether it carries data or can itself take over a missing chapter.
@@ -466,6 +478,17 @@ func reconcile(ctx context.Context, tx *sql.Tx, listed []syncListing, gone []syn
 		}
 	}
 	return fresh, nil
+}
+
+// writtenSinceMissing reports whether a user saved state or a page bookmark
+// on a chapter after its source stopped listing it.
+func writtenSinceMissing(ctx context.Context, tx *sql.Tx, id int64) (bool, error) {
+	var late bool
+	err := tx.QueryRowContext(ctx, `SELECT
+		EXISTS (SELECT 1 FROM chapter_state s WHERE s.chapter_id = c.id AND s.updated_at > c.missing_since) OR
+		EXISTS (SELECT 1 FROM page_bookmark p WHERE p.chapter_id = c.id AND p.created_at > c.missing_since)
+		FROM chapter c WHERE c.id = ?`, id).Scan(&late)
+	return late, err
 }
 
 // Chapter returns one chapter.
