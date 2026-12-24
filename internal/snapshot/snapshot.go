@@ -133,11 +133,11 @@ func Write(ctx context.Context, src Source, dst string) (Manifest, error) {
 	if err := addBytes(zw, manifestName, mb); err != nil {
 		return Manifest{}, err
 	}
-	if err := addFile(zw, &budget, dbName, dbFile); err != nil {
+	if err := addFile(ctx, zw, &budget, dbName, dbFile); err != nil {
 		return Manifest{}, err
 	}
 	for _, p := range man.Plugins {
-		if err := addFile(zw, &budget, pluginsDir+"/"+p, filepath.Join(tmp, p)); err != nil {
+		if err := addFile(ctx, zw, &budget, pluginsDir+"/"+p, filepath.Join(tmp, p)); err != nil {
 			return Manifest{}, err
 		}
 	}
@@ -237,7 +237,7 @@ func addBytes(zw *zip.Writer, name string, b []byte) error {
 	return err
 }
 
-func addFile(zw *zip.Writer, budget *archiveBudget, name, file string) error {
+func addFile(ctx context.Context, zw *zip.Writer, budget *archiveBudget, name, file string) error {
 	f, err := os.Open(file)
 	if err != nil {
 		return err
@@ -254,7 +254,7 @@ func addFile(zw *zip.Writer, budget *archiveBudget, name, file string) error {
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(w, f)
+	_, err = io.Copy(w, ctxReader{ctx, f})
 	return err
 }
 
@@ -553,7 +553,8 @@ func copyMember(ctx context.Context, dst io.Writer, f *zip.File) error {
 	return nil
 }
 
-// ctxReader stops a long copy, such as a large database, once ctx ends.
+// ctxReader stops a long copy, such as a large database, once ctx ends: a
+// server that shuts down waits for the backup it is making.
 type ctxReader struct {
 	ctx context.Context
 	r   io.Reader

@@ -187,6 +187,28 @@ func TestWriteUsesSnapshotPluginCatalog(t *testing.T) {
 	}
 }
 
+// TestWriteStopsWhilePacking: a server shutting down waits for its backup,
+// so packing what was staged must end with the context too.
+func TestWriteStopsWhilePacking(t *testing.T) {
+	t.Parallel()
+	s := newServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// The files are let go once everything is staged, just before packing.
+	s.src.PinPluginFiles = func() func() { return cancel }
+	dir := t.TempDir()
+	if _, err := snapshot.Write(ctx, s.src, filepath.Join(dir, "cancelled.zip")); !errors.Is(err, context.Canceled) {
+		t.Errorf("write cancelled while packing = %v, want context.Canceled", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("left behind = %v, want nothing", entries)
+	}
+}
+
 func TestRestoreRefusesWrongPluginContent(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
