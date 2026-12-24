@@ -333,16 +333,18 @@ func TestPanicAndMalformedReplyDestroyInstance(t *testing.T) {
 		ctx := context.Background()
 
 		// Malformed JSON envelope.
-		if _, err := p.Search(ctx, "badjson", nil, plugin.SearchQuery{Query: "bad-envelope"}); err == nil {
-			t.Fatal("bad-envelope returned nil error")
+		var pe *plugin.Error
+		if _, err := p.Search(ctx, "badjson", nil, plugin.SearchQuery{Query: "bad-envelope"}); !errors.As(err, &pe) || pe.Code != "bad_reply" || errors.Unwrap(err) == nil {
+			t.Fatalf("bad-envelope = %v, want *plugin.Error{Code: bad_reply} wrapping decode error", err)
 		}
 		if live, idle := plugin.PoolCounts(p); live != 0 || idle != 0 {
 			t.Fatalf("after bad-envelope: live=%d idle=%d, want 0/0", live, idle)
 		}
 
 		// Valid JSON envelope but unmarshalable result shape.
-		if _, err := p.Search(ctx, "badjson", nil, plugin.SearchQuery{Query: "bad-result"}); err == nil {
-			t.Fatal("bad-result returned nil error")
+		pe = nil
+		if _, err := p.Search(ctx, "badjson", nil, plugin.SearchQuery{Query: "bad-result"}); !errors.As(err, &pe) || pe.Code != "bad_reply" || errors.Unwrap(err) == nil {
+			t.Fatalf("bad-result = %v, want *plugin.Error{Code: bad_reply} wrapping decode error", err)
 		}
 		if live, idle := plugin.PoolCounts(p); live != 0 || idle != 0 {
 			t.Fatalf("after bad-result: live=%d idle=%d, want 0/0", live, idle)
