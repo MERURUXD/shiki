@@ -147,9 +147,7 @@ func TestProbeWasmMemoryAndDiskCacheUnbounded(t *testing.T) {
 		if _, err := m.InstallFile(ctx, wasm); err != nil {
 			t.Fatalf("install probe-mem-%d: %v", i+1, err)
 		}
-		wasms[i] = nil
 	}
-	wasms = nil
 
 	// Wait > 6x IdleTimeout so the reaper drops all idle instances and compiled modules.
 	time.Sleep(8 * idleTimeout)
@@ -157,6 +155,9 @@ func TestProbeWasmMemoryAndDiskCacheUnbounded(t *testing.T) {
 	goruntime.GC()
 	var after goruntime.MemStats
 	goruntime.ReadMemStats(&after)
+	// Keep the input buffers alive across both heap samples so collecting them
+	// cannot offset raw WASM retained by the runtime.
+	goruntime.KeepAlive(wasms)
 
 	var netHeapDelta int64
 	if after.HeapAlloc > before.HeapAlloc {

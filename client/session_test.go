@@ -255,7 +255,6 @@ func TestFailedRefreshReportsUnauthorized(t *testing.T) {
 }
 
 func TestEventsEndWithContext(t *testing.T) {
-	t.Parallel()
 	_, c := apiServer(t, time.Hour)
 	before := runtime.NumGoroutine()
 	ctx, cancel := context.WithCancel(context.Background())

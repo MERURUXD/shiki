@@ -312,6 +312,7 @@ func TestRepoIconUncachedCancelAbortsUpstream(t *testing.T) {
 
 func TestRepoIconErrorsNotCachedAndRetryable(t *testing.T) {
 	t.Run("digest_mismatch", func(t *testing.T) {
+		t.Parallel()
 		const concurrency = 8
 		iconSum := sha(minimalPNG)
 		var serveGood atomic.Bool
@@ -320,7 +321,7 @@ func TestRepoIconErrorsNotCachedAndRetryable(t *testing.T) {
 		env := newRepoIconEnv(t, true, iconSum, func(w http.ResponseWriter, r *http.Request) {
 			hits.Add(1)
 			select {
-			case <-time.After(150 * time.Millisecond):
+			case <-time.After(400 * time.Millisecond):
 			case <-r.Context().Done():
 				return
 			}
@@ -373,6 +374,7 @@ func TestRepoIconErrorsNotCachedAndRetryable(t *testing.T) {
 	})
 
 	t.Run("invalid_format", func(t *testing.T) {
+		t.Parallel()
 		const concurrency = 8
 		badPayload := []byte("<html>not an image</html>")
 		badSum := sha(badPayload)
@@ -381,7 +383,7 @@ func TestRepoIconErrorsNotCachedAndRetryable(t *testing.T) {
 		env := newRepoIconEnv(t, true, badSum, func(w http.ResponseWriter, r *http.Request) {
 			hits.Add(1)
 			select {
-			case <-time.After(150 * time.Millisecond):
+			case <-time.After(400 * time.Millisecond):
 			case <-r.Context().Done():
 				return
 			}
@@ -417,6 +419,7 @@ func TestRepoIconErrorsNotCachedAndRetryable(t *testing.T) {
 	})
 
 	t.Run("upstream_http_error", func(t *testing.T) {
+		t.Parallel()
 		const concurrency = 8
 		iconSum := sha(minimalPNG)
 		var serveGood atomic.Bool
@@ -425,7 +428,7 @@ func TestRepoIconErrorsNotCachedAndRetryable(t *testing.T) {
 		env := newRepoIconEnv(t, true, iconSum, func(w http.ResponseWriter, r *http.Request) {
 			hits.Add(1)
 			select {
-			case <-time.After(150 * time.Millisecond):
+			case <-time.After(400 * time.Millisecond):
 			case <-r.Context().Done():
 				return
 			}

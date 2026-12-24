@@ -82,6 +82,65 @@ const (
 	instantiateTimeout = 30 * time.Second
 )
 
+type sharedCacheKey struct {
+	dir string
+	sha string
+}
+
+type sharedCacheEntry struct {
+	warmed atomic.Bool
+	mu     sync.Mutex
+}
+
+// sharedCacheEntries ensures only the first (cold) compile for a given
+// (CacheDir, wasmSHA) writes to wazero's file cache at a time—avoiding
+// duplicate cold compiles and concurrent os.Rename collisions on Windows—
+// while subsequent cache hits run lock-free in parallel.
+var sharedCacheEntries sync.Map // sharedCacheKey -> *sharedCacheEntry
+
+func compileWithSharedCache(dir, sha string, compile func() (wazero.CompiledModule, error)) (wazero.CompiledModule, error) {
+	if dir == "" || sha == "" {
+		return compile()
+	}
+	v, _ := sharedCacheEntries.LoadOrStore(sharedCacheKey{dir: dir, sha: sha}, &sharedCacheEntry{})
+	e := v.(*sharedCacheEntry)
+	if e.warmed.Load() {
+		return compile()
+	}
+	e.mu.Lock()
+	if !e.warmed.Load() {
+		c, err := compile()
+		if err == nil {
+			e.warmed.Store(true)
+		}
+		e.mu.Unlock()
+		return c, err
+	}
+	e.mu.Unlock()
+	return compile()
+}
+
+// wazeroVersionOnce serializes the first wazero.NewCompilationCacheWithDir
+// call because wazero's internal GetWazeroVersion caches its result in an
+// unsynchronized package variable on first call.
+var (
+	wazeroCacheInitMu sync.Mutex
+	wazeroCacheInited atomic.Bool
+)
+
+func openCompilationCache(absDir string) (wazero.CompilationCache, error) {
+	if wazeroCacheInited.Load() {
+		return wazero.NewCompilationCacheWithDir(absDir)
+	}
+	wazeroCacheInitMu.Lock()
+	defer wazeroCacheInitMu.Unlock()
+	cache, err := wazero.NewCompilationCacheWithDir(absDir)
+	if err == nil {
+		wazeroCacheInited.Store(true)
+	}
+	return cache, err
+}
+
 // compileModule is a seam for tests that hold a compile in progress.
 var compileModule = func(ctx context.Context, rt wazero.Runtime, wasm []byte) (wazero.CompiledModule, error) {
 	return rt.CompileModule(ctx, wasm)
@@ -133,6 +192,7 @@ type Runtime struct {
 	cache          wazero.CompilationCache
 	cacheDir       string
 	cacheSubdir    string
+	sharedCacheDir string
 	cacheMu        sync.Mutex
 	cacheKeys      map[string][]string
 	cacheCompiling int
@@ -193,12 +253,14 @@ func NewRuntime(ctx context.Context, cfg Config) (*Runtime, error) {
 		if err != nil {
 			return nil, err
 		}
-		cache, err := wazero.NewCompilationCacheWithDir(absDir)
+		cache, err := openCompilationCache(absDir)
 		if err != nil {
 			return nil, err
 		}
 		r.cache = cache
-		if !cfg.SharedCache {
+		if cfg.SharedCache {
+			r.sharedCacheDir = absDir
+		} else {
 			r.cacheDir = absDir
 			if sub := filepath.Join(absDir, wazeroCacheSubdirName()); isDir(sub) {
 				r.cacheSubdir = sub
@@ -968,7 +1030,14 @@ func (p *Plugin) compile(deadline time.Time) *compileCall {
 				defer func() {
 					p.rt.finishCacheCompile(wasmSHA, before, tracked, compiledOK)
 				}()
-				c, err = compileModule(experimental.WithCompilationWorkers(cctx, compileWorkers), p.rt.rt, wasm)
+				run := func() (wazero.CompiledModule, error) {
+					return compileModule(experimental.WithCompilationWorkers(cctx, compileWorkers), p.rt.rt, wasm)
+				}
+				if p.rt.sharedCacheDir != "" {
+					c, err = compileWithSharedCache(p.rt.sharedCacheDir, wasmSHA, run)
+				} else {
+					c, err = run()
+				}
 				compiledOK = err == nil
 			}()
 			if err == nil {
