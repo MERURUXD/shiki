@@ -474,7 +474,7 @@ func TestMigrationSanitizesNonFiniteChapterNumbers(t *testing.T) {
 				}
 			}
 			var okAdded int64
-			if err := db.r.QueryRow(`SELECT added_at FROM `+table+` WHERE user_id = 1 AND manga_id = 3`).Scan(&okAdded); err != nil {
+			if err := db.r.QueryRow(`SELECT added_at FROM ` + table + ` WHERE user_id = 1 AND manga_id = 3`).Scan(&okAdded); err != nil {
 				t.Fatalf("%s: query %s manga 3: %v", label, table, err)
 			}
 			if okAdded != 1700000000000 {
