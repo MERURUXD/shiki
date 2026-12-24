@@ -14,10 +14,18 @@ import (
 // leave a failure unretried for days.
 const maxRetryWait = time.Hour
 
+// recheck is how often a waiting loop looks at the clock. Timers stand still
+// while the machine sleeps, so one set for the whole wait would run the task
+// late by as long as the machine slept.
+const recheck = time.Minute
+
 // Loop runs one task on a period.
 type Loop struct {
 	last func() (time.Time, bool)
 	run  func(ctx context.Context) error
+	// now is the wall clock, with no monotonic reading, which stands still
+	// during sleep as timers do.
+	now func() time.Time
 
 	mu    sync.Mutex
 	every time.Duration
@@ -32,8 +40,12 @@ type Loop struct {
 // pauses the loop until SetEvery. A failed run is retried after every or an
 // hour, whichever is shorter.
 func Start(every time.Duration, last func() (time.Time, bool), run func(ctx context.Context) error) *Loop {
+	return start(every, last, run, func() time.Time { return time.Now().Round(0) })
+}
+
+func start(every time.Duration, last func() (time.Time, bool), run func(ctx context.Context) error, now func() time.Time) *Loop {
 	ctx, cancel := context.WithCancel(context.Background())
-	l := &Loop{last: last, run: run, every: every, retime: make(chan struct{}, 1), cancel: cancel, done: make(chan struct{})}
+	l := &Loop{last: last, run: run, now: now, every: every, retime: make(chan struct{}, 1), cancel: cancel, done: make(chan struct{})}
 	go l.loop(ctx)
 	return l
 }
@@ -64,32 +76,54 @@ func (l *Loop) loop(ctx context.Context) {
 		l.mu.Lock()
 		every := l.every
 		l.mu.Unlock()
-		var due <-chan time.Time
-		stop := func() bool { return false }
+		var wait time.Duration
 		if every > 0 {
-			var wait time.Duration
 			if last, ok := l.last(); ok {
-				wait = time.Until(last.Add(every))
+				wait = last.Add(every).Sub(l.now())
 			}
 			if !failed.IsZero() {
-				wait = max(wait, time.Until(failed.Add(min(every, maxRetryWait))))
+				wait = max(wait, failed.Add(min(every, maxRetryWait)).Sub(l.now()))
 			}
-			t := time.NewTimer(max(wait, 0))
-			due, stop = t.C, t.Stop
+		}
+		if !l.sleep(ctx, every > 0, wait) {
+			if ctx.Err() != nil {
+				return
+			}
+			continue
+		}
+		if err := l.run(ctx); err != nil {
+			failed = l.now()
+		} else {
+			failed = time.Time{}
+		}
+	}
+}
+
+// sleep waits until the task is due: once wait has passed by the clock or by
+// the timers, whichever is first, so a clock set back does not put the task
+// off. It reports false when ctx ends or the period changes before that,
+// which is all it waits for when due is false.
+func (l *Loop) sleep(ctx context.Context, due bool, wait time.Duration) bool {
+	timer, clock := time.Now().Add(wait), l.now().Add(wait)
+	for {
+		var wake <-chan time.Time
+		stop := func() bool { return false }
+		if due {
+			left := min(time.Until(timer), clock.Sub(l.now()))
+			t := time.NewTimer(min(max(left, 0), recheck))
+			wake, stop = t.C, t.Stop
 		}
 		select {
 		case <-ctx.Done():
 			stop()
-			return
+			return false
 		case <-l.retime:
 			stop()
-			continue
-		case <-due:
-		}
-		if err := l.run(ctx); err != nil {
-			failed = time.Now()
-		} else {
-			failed = time.Time{}
+			return false
+		case <-wake:
+			if time.Until(timer) <= 0 || !l.now().Before(clock) {
+				return true
+			}
 		}
 	}
 }
