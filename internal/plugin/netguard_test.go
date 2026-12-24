@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/netproxy"
@@ -193,20 +194,22 @@ func TestFakeIP(t *testing.T) {
 // last one that went out, not from the one that never did.
 func TestLimiterCancelReturnsSlot(t *testing.T) {
 	t.Parallel()
-	l := newLimiter(5) // 200ms spacing
-	if err := l.wait(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	start := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	if err := l.wait(ctx); err == nil {
-		t.Fatal("wait outlived its context")
-	}
-	if err := l.wait(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if d := time.Since(start); d > 350*time.Millisecond {
-		t.Fatalf("next request waited %v after a cancelled one; want about 200ms", d)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		l := newLimiter(1) // one per second
+		if err := l.wait(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		if err := l.wait(ctx); err == nil {
+			t.Fatal("wait outlived its context")
+		}
+		if err := l.wait(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if d := time.Since(start); d != time.Second {
+			t.Fatalf("next request waited %v after a cancelled one; want 1s", d)
+		}
+	})
 }

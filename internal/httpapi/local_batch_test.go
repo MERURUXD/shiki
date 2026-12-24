@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -474,6 +475,7 @@ func TestLocalBatchPermissionCheckNoNPlusOne(t *testing.T) {
 	}
 	readTrue := true
 
+	const maxExtraAllocs = 500
 	measureExtraAllocs := func(t *testing.T, name, method, path string, body any, wantStatus int) float64 {
 		t.Helper()
 		payload, err := json.Marshal(body)
@@ -492,8 +494,20 @@ func TestLocalBatchPermissionCheckNoNPlusOne(t *testing.T) {
 		// Warm up.
 		runOnce(fix.adminToken)
 		runOnce(fix.userToken)
-		adminAllocs := testing.AllocsPerRun(5, func() { runOnce(fix.adminToken) })
-		userAllocs := testing.AllocsPerRun(5, func() { runOnce(fix.userToken) })
+		// AllocsPerRun counts the whole process, so a garbage collection or background work can add a thousand or more
+		// allocations to a run. They only ever add, while a query per item raises every run: compare the lowest counts.
+		lowest := func(token string, runs int, enough func(float64) bool) float64 {
+			low := math.Inf(1)
+			for range runs {
+				low = min(low, testing.AllocsPerRun(1, func() { runOnce(token) }))
+				if enough(low) {
+					break
+				}
+			}
+			return low
+		}
+		adminAllocs := lowest(fix.adminToken, 5, func(float64) bool { return false })
+		userAllocs := lowest(fix.userToken, 20, func(n float64) bool { return n-adminAllocs <= maxExtraAllocs })
 		extra := userAllocs - adminAllocs
 		t.Logf("%s: admin=%.0f allocs/op, user=%.0f allocs/op, extra=%.0f allocs/op", name, adminAllocs, userAllocs, extra)
 		return extra
@@ -502,8 +516,8 @@ func TestLocalBatchPermissionCheckNoNPlusOne(t *testing.T) {
 	t.Run("patchChapters", func(t *testing.T) {
 		extra := measureExtraAllocs(t, "patchChapters(200)", http.MethodPatch, "/api/v1/chapters/state",
 			api.PatchChapters{ChapterIDs: chIDs, Read: &readTrue}, http.StatusOK)
-		if extra > 500 {
-			t.Fatalf("patchChapters(200) local permission check triggered N+1 overhead: extra=%.0f allocs/op (want <= 500)", extra)
+		if extra > maxExtraAllocs {
+			t.Fatalf("patchChapters(200) local permission check triggered N+1 overhead: extra=%.0f allocs/op (want <= %d)", extra, maxExtraAllocs)
 		}
 	})
 
@@ -523,8 +537,8 @@ func TestLocalBatchPermissionCheckNoNPlusOne(t *testing.T) {
 		}
 		extra := measureExtraAllocs(t, "setMeta(204)", http.MethodPut, "/api/v1/meta",
 			api.MetaList{Entries: entries}, http.StatusNoContent)
-		if extra > 500 {
-			t.Fatalf("setMeta(204) local permission check triggered N+1 overhead: extra=%.0f allocs/op (want <= 500)", extra)
+		if extra > maxExtraAllocs {
+			t.Fatalf("setMeta(204) local permission check triggered N+1 overhead: extra=%.0f allocs/op (want <= %d)", extra, maxExtraAllocs)
 		}
 	})
 
@@ -540,16 +554,16 @@ func TestLocalBatchPermissionCheckNoNPlusOne(t *testing.T) {
 		}
 		extra := measureExtraAllocs(t, "recordReading(200)", http.MethodPost, "/api/v1/reading/sessions",
 			api.ReadingSessions{Sessions: sessions}, http.StatusOK)
-		if extra > 500 {
-			t.Fatalf("recordReading(200) local permission check triggered N+1 overhead: extra=%.0f allocs/op (want <= 500)", extra)
+		if extra > maxExtraAllocs {
+			t.Fatalf("recordReading(200) local permission check triggered N+1 overhead: extra=%.0f allocs/op (want <= %d)", extra, maxExtraAllocs)
 		}
 	})
 
 	t.Run("cancelDownloads", func(t *testing.T) {
 		extra := measureExtraAllocs(t, "cancelDownloads(200)", http.MethodPost, "/api/v1/downloads/cancel",
 			api.DownloadRequest{ChapterIDs: chIDs}, http.StatusNoContent)
-		if extra > 500 {
-			t.Fatalf("cancelDownloads(200) local permission check triggered N+1 overhead: extra=%.0f allocs/op (want <= 500)", extra)
+		if extra > maxExtraAllocs {
+			t.Fatalf("cancelDownloads(200) local permission check triggered N+1 overhead: extra=%.0f allocs/op (want <= %d)", extra, maxExtraAllocs)
 		}
 	})
 
@@ -562,8 +576,8 @@ func TestLocalBatchPermissionCheckNoNPlusOne(t *testing.T) {
 		}
 		extra := measureExtraAllocs(t, "downloadAhead(50)", http.MethodPut, "/api/v1/downloads/ahead",
 			api.DownloadAhead{Anchor: anchor, ChapterIDs: successors}, http.StatusOK)
-		if extra > 500 {
-			t.Fatalf("downloadAhead(50) local permission check triggered N+1 overhead: extra=%.0f allocs/op (want <= 500)", extra)
+		if extra > maxExtraAllocs {
+			t.Fatalf("downloadAhead(50) local permission check triggered N+1 overhead: extra=%.0f allocs/op (want <= %d)", extra, maxExtraAllocs)
 		}
 	})
 }
