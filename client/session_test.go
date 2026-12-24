@@ -3,6 +3,7 @@ package client_test
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -86,8 +87,16 @@ func TestRefreshReplyLost(t *testing.T) {
 	var saved []api.Session
 	r.OnSession = func(s api.Session) { saved = append(saved, s) }
 	r.SetSession(api.Session{AccessToken: "shk_a_dead", RefreshToken: s.RefreshToken, ExpiresIn: 3600})
-	if _, err := r.Me(ctx); err == nil {
+	_, err = r.Me(ctx)
+	if err == nil {
 		t.Fatal("call succeeded through a lost refresh reply")
+	}
+	if client.IsCode(err, api.CodeUnauthorized) {
+		t.Fatalf("lost refresh reply reported unauthorized: %v", err)
+	}
+	var ce *client.Error
+	if !errors.As(err, &ce) || ce.Status != http.StatusBadGateway || ce.Code != api.CodeUpstream {
+		t.Fatalf("got %v, want 502 %s", err, api.CodeUpstream)
 	}
 	if len(saved) != 0 {
 		t.Fatalf("session reported from a lost reply: %+v", saved)
@@ -275,5 +284,401 @@ func TestInProcessCancelledRequest(t *testing.T) {
 	cancel()
 	if _, err := c.Me(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v", err)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func callAuthPath(ctx context.Context, c *client.Client, stream bool) error {
+	if stream {
+		resp, err := c.Open(ctx, "/api/v1/me", "")
+		if err != nil {
+			return err
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return resp.Body.Close()
+	}
+	_, err := c.Me(ctx)
+	return err
+}
+
+// TestRefreshOn401WaitIsCancellable checks that cancelling while waiting on a
+// 401-triggered refresh returns context.Canceled (never unauthorized) on both
+// call and streamWith paths, while the background refresh still finishes and
+// persists the rotated session once.
+func TestRefreshOn401WaitIsCancellable(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		name := "call"
+		if stream {
+			name = "streamWith"
+		}
+		t.Run(name, func(t *testing.T) {
+			h, c := apiServer(t, time.Hour)
+			s, err := c.Login(context.Background(), "admin", "admin-pass-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			entered, release, refreshDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			t.Cleanup(func() {
+				unblock()
+				select {
+				case <-entered:
+					<-refreshDone
+				default:
+				}
+			})
+
+			var refreshes atomic.Int32
+			slow := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path == "/api/v1/auth/refresh" {
+					if refreshes.Add(1) == 1 {
+						defer close(refreshDone)
+						close(entered)
+					}
+					<-release
+				}
+				h.ServeHTTP(w, req)
+			})
+
+			r := client.NewInProcess(slow)
+			savedCh := make(chan api.Session, 2)
+			var sessions atomic.Int32
+			r.OnSession = func(next api.Session) {
+				sessions.Add(1)
+				savedCh <- next
+			}
+			r.SetSession(api.Session{AccessToken: "shk_a_dead", RefreshToken: s.RefreshToken, ExpiresIn: 3600})
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() {
+				done <- callAuthPath(ctx, r, stream)
+			}()
+
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("refresh request never started")
+			}
+
+			cancel()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("got %v, want context.Canceled", err)
+				}
+				if client.IsCode(err, api.CodeUnauthorized) {
+					t.Fatalf("cancelled 401 refresh reported unauthorized: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("cancelled caller kept waiting for 401-triggered refresh")
+			}
+
+			unblock()
+			var rotated api.Session
+			select {
+			case rotated = <-savedCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("background refresh did not persist rotated session")
+			}
+			if rotated.RefreshToken == "" || rotated.RefreshToken == s.RefreshToken {
+				t.Fatalf("unexpected rotated session: %+v", rotated)
+			}
+
+			if err := callAuthPath(context.Background(), r, stream); err != nil {
+				t.Fatalf("subsequent call after background rotation failed: %v", err)
+			}
+			if n, m := refreshes.Load(), sessions.Load(); n != 1 || m != 1 {
+				t.Fatalf("%d refresh requests, %d sessions; want 1 each", n, m)
+			}
+		})
+	}
+}
+
+// TestRefreshOn401TransientErrors checks that transient 502 and transport drop
+// failures during a 401-triggered refresh are returned verbatim instead of
+// falling back to the initial 401 unauthorized error.
+func TestRefreshOn401TransientErrors(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		pathName := "call"
+		if stream {
+			pathName = "streamWith"
+		}
+		t.Run(pathName+"/502", func(t *testing.T) {
+			h, c := apiServer(t, time.Hour)
+			s, err := c.Login(context.Background(), "admin", "admin-pass-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var failed atomic.Bool
+			proxy := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path == "/api/v1/auth/refresh" && failed.CompareAndSwap(false, true) {
+					http.Error(w, "bad gateway", http.StatusBadGateway)
+					return
+				}
+				h.ServeHTTP(w, req)
+			})
+			r := client.NewInProcess(proxy)
+			r.SetSession(api.Session{AccessToken: "shk_a_dead", RefreshToken: s.RefreshToken, ExpiresIn: 3600})
+
+			err = callAuthPath(context.Background(), r, stream)
+			if err == nil {
+				t.Fatal("expected error on 502 refresh")
+			}
+			if client.IsCode(err, api.CodeUnauthorized) {
+				t.Fatalf("502 refresh reported unauthorized: %v", err)
+			}
+			var ce *client.Error
+			if !errors.As(err, &ce) || ce.Status != http.StatusBadGateway || ce.Code != api.CodeUpstream {
+				t.Fatalf("got %v, want 502 %s", err, api.CodeUpstream)
+			}
+		})
+
+		t.Run(pathName+"/dropped_connection", func(t *testing.T) {
+			h, c := apiServer(t, time.Hour)
+			s, err := c.Login(context.Background(), "admin", "admin-pass-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			base := client.InProcess(h)
+			var dropped atomic.Bool
+			hc := &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if req.URL.Path == "/api/v1/auth/refresh" && dropped.CompareAndSwap(false, true) {
+						return nil, io.ErrUnexpectedEOF
+					}
+					return base.RoundTrip(req)
+				}),
+			}
+			r := client.New("http://shiki.in-process", hc)
+			r.SetSession(api.Session{AccessToken: "shk_a_dead", RefreshToken: s.RefreshToken, ExpiresIn: 3600})
+
+			err = callAuthPath(context.Background(), r, stream)
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("got %v, want io.ErrUnexpectedEOF", err)
+			}
+			if client.IsCode(err, api.CodeUnauthorized) {
+				t.Fatalf("dropped refresh reported unauthorized: %v", err)
+			}
+		})
+	}
+}
+
+// TestRefreshOn401UnauthorizedPreserved checks that 401 unauthorized is still
+// returned when there is no refresh token or when /api/v1/auth/refresh itself
+// rejects the refresh token with 401.
+func TestRefreshOn401UnauthorizedPreserved(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		pathName := "call"
+		if stream {
+			pathName = "streamWith"
+		}
+		t.Run(pathName+"/no_refresh_token", func(t *testing.T) {
+			h, _ := apiServer(t, time.Hour)
+			var refreshes atomic.Int32
+			spy := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path == "/api/v1/auth/refresh" {
+					refreshes.Add(1)
+				}
+				h.ServeHTTP(w, req)
+			})
+			r := client.NewInProcess(spy)
+			r.SetSession(api.Session{AccessToken: "shk_a_dead", ExpiresIn: 3600})
+
+			err := callAuthPath(context.Background(), r, stream)
+			if !client.IsCode(err, api.CodeUnauthorized) {
+				t.Fatalf("got %v, want %s", err, api.CodeUnauthorized)
+			}
+			if n := refreshes.Load(); n != 0 {
+				t.Fatalf("got %d refresh requests, want 0", n)
+			}
+		})
+
+		t.Run(pathName+"/refresh_returns_401", func(t *testing.T) {
+			h, _ := apiServer(t, time.Hour)
+			r := client.NewInProcess(h)
+			r.SetSession(api.Session{AccessToken: "shk_a_dead", RefreshToken: "shk_r_unknown", ExpiresIn: 3600})
+
+			err := callAuthPath(context.Background(), r, stream)
+			if !client.IsCode(err, api.CodeUnauthorized) {
+				t.Fatalf("got %v, want %s", err, api.CodeUnauthorized)
+			}
+		})
+	}
+}
+
+// TestConcurrent401RefreshWithCancellationAndReuse exercises concurrent 401
+// callers where some cancel while waiting on refresh, others stay and succeed,
+// and a caller whose 401 arrives after rotation reuses the new token directly
+// without triggering another refresh.
+func TestConcurrent401RefreshWithCancellationAndReuse(t *testing.T) {
+	h, c := apiServer(t, time.Hour)
+	s, err := c.Login(context.Background(), "admin", "admin-pass-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	refreshEntered := make(chan struct{})
+	releaseRefresh := make(chan struct{})
+	refreshDone := make(chan struct{})
+	late401Entered := make(chan struct{})
+	releaseLate401 := make(chan struct{})
+	all401Served := make(chan struct{})
+	var releaseRefreshOnce, releaseLateOnce sync.Once
+	unblockRefresh := func() { releaseRefreshOnce.Do(func() { close(releaseRefresh) }) }
+	unblockLate := func() { releaseLateOnce.Do(func() { close(releaseLate401) }) }
+	t.Cleanup(func() {
+		unblockRefresh()
+		unblockLate()
+		select {
+		case <-refreshEntered:
+			<-refreshDone
+		default:
+		}
+	})
+
+	const nCancel = 6
+	const nStay = 6
+	var refreshes atomic.Int32
+	var served401 atomic.Int32
+	var heldLate atomic.Bool
+	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/api/v1/auth/refresh" {
+			if refreshes.Add(1) == 1 {
+				defer close(refreshDone)
+				close(refreshEntered)
+			}
+			<-releaseRefresh
+			h.ServeHTTP(w, req)
+			return
+		}
+		if req.URL.Path == "/api/v1/me" && req.Header.Get("Authorization") == "Bearer shk_a_dead" {
+			if req.Header.Get("If-None-Match") == `"late-401"` && heldLate.CompareAndSwap(false, true) {
+				close(late401Entered)
+				<-releaseLate401
+				h.ServeHTTP(w, req)
+				return
+			}
+			h.ServeHTTP(w, req)
+			if served401.Add(1) == nCancel+nStay {
+				close(all401Served)
+			}
+			return
+		}
+		h.ServeHTTP(w, req)
+	})
+
+	r := client.NewInProcess(handler)
+	var sessions atomic.Int32
+	r.OnSession = func(api.Session) { sessions.Add(1) }
+	r.SetSession(api.Session{AccessToken: "shk_a_dead", RefreshToken: s.RefreshToken, ExpiresIn: 3600})
+
+	// Launch a caller whose initial 401 will be delayed until after refresh completes.
+	lateDone := make(chan error, 1)
+	go func() {
+		resp, err := r.Open(context.Background(), "/api/v1/me", `"late-401"`)
+		if err != nil {
+			lateDone <- err
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		lateDone <- resp.Body.Close()
+	}()
+	select {
+	case <-late401Entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("late 401 request never reached handler")
+	}
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cancelErrs := make(chan error, nCancel)
+	stayErrs := make(chan error, nStay)
+	var cancelWG, stayWG sync.WaitGroup
+
+	for i := range nCancel {
+		stream := i%2 == 1
+		cancelWG.Go(func() {
+			cancelErrs <- callAuthPath(cancelCtx, r, stream)
+		})
+	}
+	for i := range nStay {
+		stream := i%2 == 1
+		stayWG.Go(func() {
+			stayErrs <- callAuthPath(context.Background(), r, stream)
+		})
+	}
+
+	select {
+	case <-refreshEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("refresh never started")
+	}
+	select {
+	case <-all401Served:
+	case <-time.After(5 * time.Second):
+		t.Fatal("not all concurrent callers reached initial 401")
+	}
+
+	cancel()
+	cancelDone := make(chan struct{})
+	go func() {
+		cancelWG.Wait()
+		close(cancelDone)
+	}()
+	select {
+	case <-cancelDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled callers did not return promptly")
+	}
+	close(cancelErrs)
+	for err := range cancelErrs {
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled caller got %v, want context.Canceled", err)
+		}
+		if client.IsCode(err, api.CodeUnauthorized) {
+			t.Fatalf("cancelled caller got unauthorized: %v", err)
+		}
+	}
+
+	unblockRefresh()
+	stayDone := make(chan struct{})
+	go func() {
+		stayWG.Wait()
+		close(stayDone)
+	}()
+	select {
+	case <-stayDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("staying callers did not complete")
+	}
+	close(stayErrs)
+	for err := range stayErrs {
+		if err != nil {
+			t.Fatalf("staying caller failed: %v", err)
+		}
+	}
+
+	// Now let the delayed 401 return; it must reuse the rotated AccessToken directly.
+	unblockLate()
+	select {
+	case err := <-lateDone:
+		if err != nil {
+			t.Fatalf("late 401 caller failed to reuse rotated token: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("late 401 caller did not complete")
+	}
+
+	if n, m := refreshes.Load(), sessions.Load(); n != 1 || m != 1 {
+		t.Fatalf("%d refresh requests, %d sessions; want 1 each", n, m)
 	}
 }
