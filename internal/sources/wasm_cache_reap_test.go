@@ -143,10 +143,17 @@ func TestProbeWasmMemoryAndDiskCacheUnbounded(t *testing.T) {
 	var before goruntime.MemStats
 	goruntime.ReadMemStats(&before)
 
+	// Let each plugin go idle before the next loads. wazero v1.12.0 leaves a
+	// stale pointer to a closed module in its engine's sorted module list, one
+	// per module that was open at once at most, and how many distinct modules
+	// those pointers keep depends on the addresses the modules were mapped at.
+	// With one open at a time that is a single module, so the heap shows what
+	// the plugins themselves retain.
 	for i, wasm := range wasms {
 		if _, err := m.InstallFile(ctx, wasm); err != nil {
 			t.Fatalf("install probe-mem-%d: %v", i+1, err)
 		}
+		time.Sleep(4 * idleTimeout)
 	}
 
 	// Wait > 6x IdleTimeout so the reaper drops all idle instances and compiled modules.
