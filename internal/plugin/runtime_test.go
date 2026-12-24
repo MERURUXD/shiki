@@ -1292,6 +1292,88 @@ func TestSetLoaderIdleReapAndReload(t *testing.T) {
 	}
 }
 
+// TestBadCompilationCacheIsRebuilt: a plugin whose compiled artifact is
+// damaged, or cannot be stored, still loads, and the artifact is made again.
+func TestBadCompilationCacheIsRebuilt(t *testing.T) {
+	wasm := plugintest.ManifestStub(`{"abi":1,"id":"bad-cache","version":"1.0.0","sources":[{"key":"bad-cache","name":"A","lang":"zh"}]}`)
+	open := func(t *testing.T, dir string) *plugin.Runtime {
+		t.Helper()
+		rt, err := plugin.NewRuntime(context.Background(), plugin.Config{CacheDir: dir, Transport: fictionSite(t, nil)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { rt.Close(context.Background()) })
+		return rt
+	}
+	load := func(t *testing.T, rt *plugin.Runtime) {
+		t.Helper()
+		p, err := rt.Load(context.Background(), wasm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Close()
+	}
+	artifacts := func(t *testing.T, dir string) []string {
+		t.Helper()
+		files, err := filepath.Glob(filepath.Join(dir, "wazero-*", "*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return files
+	}
+	for name, damage := range map[string]func([]byte) []byte{
+		"empty":     func([]byte) []byte { return nil },
+		"truncated": func(b []byte) []byte { return b[:len(b)/2] },
+		"foreign":   func(b []byte) []byte { return bytes.Repeat([]byte{0}, len(b)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			rt := open(t, dir)
+			load(t, rt)
+			rt.Close(context.Background())
+			files := artifacts(t, dir)
+			if len(files) != 1 {
+				t.Fatalf("artifacts = %v, want one", files)
+			}
+			good, err := os.ReadFile(files[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(files[0], damage(bytes.Clone(good)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			load(t, open(t, dir))
+			if again, err := os.ReadFile(files[0]); err != nil || !bytes.Equal(again, good) {
+				t.Fatalf("the artifact was not made again: %d bytes, %v", len(again), err)
+			}
+		})
+	}
+	t.Run("not_stored", func(t *testing.T) {
+		dir := t.TempDir()
+		rt := open(t, dir)
+		subs, err := filepath.Glob(filepath.Join(dir, "wazero-*"))
+		if err != nil || len(subs) != 1 {
+			t.Fatalf("cache directories = %v, %v", subs, err)
+		}
+		// Without its directory the artifact cannot be written, as on a
+		// full disk.
+		if err := os.Remove(subs[0]); err != nil {
+			t.Fatal(err)
+		}
+		load(t, rt)
+	})
+	t.Run("bad_module", func(t *testing.T) {
+		compiles := 0
+		defer plugin.HookCompiles(func() { compiles++ }, nil)()
+		if _, err := open(t, t.TempDir()).Load(context.Background(), []byte("not wasm")); err == nil {
+			t.Fatal("a module that is not wasm loaded")
+		}
+		if compiles != 1 {
+			t.Fatalf("compiles = %d, want 1", compiles)
+		}
+	})
+}
+
 // TestConcurrentCompileCacheRecordingAndPrune verifies that:
 //  1. Two plugins compiling concurrently into the same CacheDir both have their
 //     cache artifacts recorded and preserved by PruneCache.
