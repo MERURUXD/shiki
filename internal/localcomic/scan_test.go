@@ -100,6 +100,40 @@ func TestScanBooks(t *testing.T) {
 	}
 }
 
+// Finder stores the extended attributes of each file it compresses under
+// __MACOSX, in an AppleDouble file that keeps the original's extension.
+func TestScanFinderArchive(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	pic := fixturePNG(t)
+	attrs := append([]byte{0x00, 0x05, 0x16, 0x07, 0x00, 0x02, 0x00, 0x00}, "Mac OS X        "...)
+	files := map[string][]byte{
+		"Book/1.png": pic, "Book/2.png": pic, "Book/.DS_Store": attrs,
+		"Book/ComicInfo.xml":    []byte("\ufeff<?xml version=\"1.0\" encoding=\"utf-8\"?><ComicInfo><Series>Moon</Series></ComicInfo>"),
+		"__MACOSX/Book/._1.png": attrs, "__MACOSX/Book/._2.png": attrs, "__MACOSX/Book/._ComicInfo.xml": attrs,
+	}
+	putFixture(t, root, "Book.zip", packFixture(t, files))
+	books, failed, err := Scan(t.Context(), root, nil)
+	if err != nil || failed != 0 || len(books) != 1 || books[0].Title != "Moon" {
+		t.Fatalf("Scan = %+v, %d failed, %v; want one book and no failures", books, failed, err)
+	}
+	want := []Page{{"Book.zip", "Book/1.png"}, {"Book.zip", "Book/2.png"}}
+	if got := books[0].Chapters[0].Pages; !reflect.DeepEqual(got, want) {
+		t.Fatalf("pages = %v, want %v", got, want)
+	}
+
+	// Hidden files alone are not a book, and a damaged page still fails one.
+	putFixture(t, root, "Book.zip", packFixture(t, map[string][]byte{"__MACOSX/._1.png": attrs}))
+	if books, failed, err = Scan(t.Context(), root, nil); err != nil || failed != 1 || len(books) != 0 {
+		t.Fatalf("hidden files only: Scan = %+v, %d failed, %v; want one failure", books, failed, err)
+	}
+	files["Book/2.png"] = pic[:len(pic)-12]
+	putFixture(t, root, "Book.zip", packFixture(t, files))
+	if _, failed, err = Scan(t.Context(), root, nil); err != nil || failed != 1 {
+		t.Fatalf("damaged page: %d failed, %v; want one failure", failed, err)
+	}
+}
+
 func TestScanInvalid(t *testing.T) {
 	t.Parallel()
 	pic := fixturePNG(t)

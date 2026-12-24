@@ -163,7 +163,9 @@ func (s *scanner) chapter(b *Book, src item, top bool) {
 		}
 		s.remaining -= len(a.files)
 		for name, f := range a.files {
-			if f.Mode().IsRegular() {
+			// Skip hidden files as list does. Archives made by macOS Finder
+			// hold a "._" companion, named like an image, for each page.
+			if f.Mode().IsRegular() && !strings.HasPrefix(path.Base(name), ".") {
 				entries = append(entries, item{name: name})
 			}
 		}
