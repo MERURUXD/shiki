@@ -218,3 +218,160 @@ func TestWorkDetachKeeperAddedAt(t *testing.T) {
 		t.Fatalf("existing keeper entry added_at = %d, want 300", at)
 	}
 }
+
+func TestSaveWorkPreservesExternalCategories(t *testing.T) {
+	f := newFixture(t)
+	db, ctx, alice, bob := f.db, t.Context(), f.alice, f.bob
+
+	makeExtCat := func(uid model.UserID, name string) model.Category {
+		t.Helper()
+		cat, err := db.CreateCategory(ctx, uid, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		allow := true
+		cat, err = db.UpdateCategory(ctx, uid, cat.ID, CategoryPatch{AllowOutsideLibrary: &allow, Revision: &cat.Revision})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cat
+	}
+	putExternal := func(uid model.UserID, mid model.MangaID, catID model.CategoryID) {
+		t.Helper()
+		if err := db.AddToLibrary(ctx, uid, mid); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.SetMangaCategories(ctx, uid, mid, []model.CategoryID{catID}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.RemoveFromLibrary(ctx, uid, mid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rowCount := func(table string, uid model.UserID, mid model.MangaID, catID model.CategoryID) int {
+		t.Helper()
+		var n int
+		if err := db.r.QueryRowContext(ctx, `SELECT count(*) FROM `+table+` WHERE user_id = ? AND manga_id = ? AND category_id = ?`, uid, mid, catID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	extCat := makeExtCat(alice, "CustomExternal")
+	bobCat := makeExtCat(bob, "BobExternal")
+
+	// 1. Pure outside-library work [p1, p2]: p1 has extCat in category_external_manga; Bob also has bobCat on p1.
+	p1 := addWorkManga(t, db, f.source, "/ext-detach/pure-1")
+	p2 := addWorkManga(t, db, f.source, "/ext-detach/pure-2")
+	putExternal(alice, p1, extCat.ID)
+	putExternal(bob, p1, bobCat.ID)
+
+	wPure := createTestWork(t, db, alice, p2, p1, p2)
+	if _, _, err := db.SaveWork(ctx, alice, wPure.ID, wPure.Revision, p2, []model.MangaID{p2}); err != nil {
+		t.Fatal(err)
+	}
+	if n := rowCount("category_external_manga", alice, p2, extCat.ID); n != 1 {
+		t.Fatalf("pure outside-library keeper external category count = %d, want 1", n)
+	}
+	if n := rowCount("category_external_manga", alice, p1, extCat.ID); n != 1 {
+		t.Fatalf("detached p1 external category count = %d, want 1", n)
+	}
+	var pureInLib int
+	if err := db.r.QueryRowContext(ctx, `SELECT count(*) FROM library_entry WHERE user_id = ? AND manga_id IN (?, ?)`, alice, p1, p2).Scan(&pureInLib); err != nil || pureInLib != 0 {
+		t.Fatalf("pure outside-library work added to library_entry: count=%d, err=%v", pureInLib, err)
+	}
+	// Multi-user isolation: Bob's row on p1 untouched and p2 has no row for Bob.
+	if n := rowCount("category_external_manga", bob, p1, bobCat.ID); n != 1 {
+		t.Fatalf("bob external category on p1 = %d, want 1", n)
+	}
+	if n := rowCount("category_external_manga", bob, p2, bobCat.ID); n != 0 {
+		t.Fatalf("bob unexpectedly got external category on p2 = %d", n)
+	}
+
+	// 2. Mixed in-library work [m1, m2]: m1 is in library, m2 is outside library with extCat.
+	// Detaching m2 must route extCat into category_manga on m1 (never category_external_manga),
+	// and subsequent EditWorkLibrary must be able to remove it cleanly.
+	m1 := f.manga
+	m2 := addWorkManga(t, db, f.source, "/ext-detach/mixed-2")
+	putExternal(alice, m2, extCat.ID)
+
+	wMixed := createTestWork(t, db, alice, m1, m1, m2)
+	wMixed, _, err := db.SaveWork(ctx, alice, wMixed.ID, wMixed.Revision, m1, []model.MangaID{m1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := rowCount("category_manga", alice, m1, extCat.ID); n != 1 {
+		t.Fatalf("in-library keeper category_manga count = %d, want 1", n)
+	}
+	if n := rowCount("category_external_manga", alice, m1, extCat.ID); n != 0 {
+		t.Fatalf("in-library keeper category_external_manga count = %d, want 0", n)
+	}
+	cards, err := db.LibraryWorks(ctx, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, card := range cards {
+		if card.PrimaryMangaID == m1 {
+			found = true
+			if !slices.Contains(card.Categories, extCat.ID) {
+				t.Fatalf("card %d missing extCat %d in %v", m1, extCat.ID, card.Categories)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("card for m1 (%d) not found in %+v", m1, cards)
+	}
+	if _, err := db.EditWorkLibrary(ctx, alice, WorkLibraryEdit{
+		Action:  "change",
+		Targets: []WorkLibraryTarget{{MangaID: m1, WorkID: wMixed.ID, Revision: wMixed.Revision}},
+		Remove:  []model.CategoryID{extCat.ID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n := rowCount("category_manga", alice, m1, extCat.ID); n != 0 {
+		t.Fatalf("category_manga still has extCat after EditWorkLibrary remove: %d", n)
+	}
+	if n := rowCount("category_external_manga", alice, m1, extCat.ID); n != 0 {
+		t.Fatalf("category_external_manga still has extCat after EditWorkLibrary remove: %d", n)
+	}
+
+	// 3. Replacing an outside-library member with an already-in-library member:
+	// before=[r1, r2] (both outside library, r1 has extCat) -> after=[r2, r3] (r3 in library).
+	// Keeper is r3 (already in library), so extCat must land in category_manga, not category_external_manga.
+	r1 := addWorkManga(t, db, f.source, "/ext-detach/replace-1")
+	r2 := addWorkManga(t, db, f.source, "/ext-detach/replace-2")
+	r3 := addWorkManga(t, db, f.source, "/ext-detach/replace-3")
+	putExternal(alice, r1, extCat.ID)
+	if err := db.AddToLibrary(ctx, alice, r3); err != nil {
+		t.Fatal(err)
+	}
+	wReplace := createTestWork(t, db, alice, r2, r1, r2)
+	if _, _, err := db.SaveWork(ctx, alice, wReplace.ID, wReplace.Revision, r2, []model.MangaID{r2, r3}); err != nil {
+		t.Fatal(err)
+	}
+	if n := rowCount("category_manga", alice, r3, extCat.ID); n != 1 {
+		t.Fatalf("in-library replacement keeper r3 category_manga count = %d, want 1", n)
+	}
+	if n := rowCount("category_external_manga", alice, r3, extCat.ID); n != 0 {
+		t.Fatalf("in-library replacement keeper r3 category_external_manga count = %d, want 0", n)
+	}
+
+	// 4. Transaction atomicity: failure after preserveWorkLibrary rolls back external category copy.
+	rb1 := addWorkManga(t, db, f.source, "/ext-detach/rb-1")
+	rb2 := addWorkManga(t, db, f.source, "/ext-detach/rb-2")
+	putExternal(alice, rb1, extCat.ID)
+	wRB := createTestWork(t, db, alice, rb2, rb1, rb2)
+	if _, err := db.w.ExecContext(ctx, `CREATE TEMP TRIGGER fail_save_work_ext_cat_rollback
+		BEFORE DELETE ON user_meta WHEN OLD.key LIKE 'sukimi.work.link.%'
+		BEGIN SELECT RAISE(ABORT, 'injected rollback'); END`); err != nil {
+		t.Fatal(err)
+	}
+	defer db.w.ExecContext(ctx, `DROP TRIGGER IF EXISTS temp.fail_save_work_ext_cat_rollback`)
+	if _, _, err := db.SaveWork(ctx, alice, wRB.ID, wRB.Revision, rb2, []model.MangaID{rb2}); err == nil {
+		t.Fatal("expected SaveWork to fail due to injected trigger")
+	}
+	if n := rowCount("category_external_manga", alice, rb2, extCat.ID); n != 0 {
+		t.Fatalf("external category leaked on rb2 after rollback: %d", n)
+	}
+}
