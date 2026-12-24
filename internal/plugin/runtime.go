@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/cookiejar"
@@ -582,6 +583,48 @@ func (r *Runtime) finishCacheCompile(wasmSHA string, before map[string]struct{},
 	}
 }
 
+// compileCached compiles a module through the compilation cache and records
+// which artifacts it wrote there.
+func (r *Runtime) compileCached(ctx context.Context, wasmSHA string, wasm []byte) (c wazero.CompiledModule, err error) {
+	before, tracked := r.beginCacheCompile(wasmSHA)
+	compiledOK := false
+	defer func() { r.finishCacheCompile(wasmSHA, before, tracked, compiledOK) }()
+	run := func() (wazero.CompiledModule, error) {
+		return compileModule(experimental.WithCompilationWorkers(ctx, compileWorkers), r.rt, wasm)
+	}
+	if r.sharedCacheDir != "" {
+		c, err = compileWithSharedCache(r.sharedCacheDir, wasmSHA, run)
+	} else {
+		c, err = run()
+	}
+	compiledOK = err == nil
+	return c, err
+}
+
+// dropBadCache reports whether a compile that failed with err may have failed
+// for the compilation cache and not the module, so that it is worth another
+// try. wazero fails a compile whose artifact is damaged or unreadable, every
+// time, and one whose artifact it cannot store, once: it has the module in
+// memory by then. The module's recorded artifacts are removed, to be made
+// again; only a module that compiled before has any.
+func (r *Runtime) dropBadCache(wasmSHA string, err error) bool {
+	var pathErr *fs.PathError
+	var linkErr *os.LinkError
+	bad := errors.As(err, &pathErr) || errors.As(err, &linkErr)
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+	for _, name := range r.cacheKeys[wasmSHA] {
+		if os.Remove(filepath.Join(r.cacheSubdir, name)) == nil {
+			bad = true
+		}
+	}
+	delete(r.cacheKeys, wasmSHA)
+	if bad {
+		r.log.Warn("the plugin compilation cache failed; compiling again", "err", err)
+	}
+	return bad
+}
+
 // PruneCache removes orphaned compiled module artifacts from Config.CacheDir
 // that do not correspond to any SHA-256 digest in activeSHA256. It only
 // touches wazero cache directories and index.json inside Config.CacheDir.
@@ -1024,22 +1067,10 @@ func (p *Plugin) compile(deadline time.Time) *compileCall {
 			// the deadline if need be, so compiles that overran cannot pile up.
 			// wazero checks for cancellation between functions only when it
 			// compiles with several workers.
-			before, tracked := p.rt.beginCacheCompile(wasmSHA)
-			compiledOK := false
-			func() {
-				defer func() {
-					p.rt.finishCacheCompile(wasmSHA, before, tracked, compiledOK)
-				}()
-				run := func() (wazero.CompiledModule, error) {
-					return compileModule(experimental.WithCompilationWorkers(cctx, compileWorkers), p.rt.rt, wasm)
-				}
-				if p.rt.sharedCacheDir != "" {
-					c, err = compileWithSharedCache(p.rt.sharedCacheDir, wasmSHA, run)
-				} else {
-					c, err = run()
-				}
-				compiledOK = err == nil
-			}()
+			c, err = p.rt.compileCached(cctx, wasmSHA, wasm)
+			if err != nil && cctx.Err() == nil && p.rt.dropBadCache(wasmSHA, err) {
+				c, err = p.rt.compileCached(cctx, wasmSHA, wasm)
+			}
 			if err == nil {
 				if err = checkExports(c); err != nil {
 					_ = c.Close(context.Background())
