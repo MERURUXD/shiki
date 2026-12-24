@@ -95,13 +95,16 @@ func redactSecrets(msg string, secrets []string) string {
 var urlText = regexp.MustCompile(`[^?#/@]+`)
 
 // redactLine keeps the first limit bytes of line with every secret that
-// starts among them masked whole. It cuts at the original offset: cutting
-// after masking would let masks shorten the text and pull the start of a
-// secret cut off at the end of line into what is kept.
+// starts among them masked whole, then drops URL queries, fragments and
+// user info. It cuts at the original offset: cutting after masking or URL
+// redaction would shorten the text and pull the start of a secret cut off
+// at the end of line into what is kept. If the cut lands inside URL user
+// info before "@", the truncated user info is still dropped.
 func redactLine(line string, secrets []string, limit int) string {
 	secrets = slices.SortedFunc(slices.Values(secrets), func(a, b string) int { return cmp.Compare(len(b), len(a)) })
 	var out strings.Builder
-	for i := 0; i < len(line) && i < limit; {
+	i := 0
+	for i < len(line) && i < limit {
 		matched := false
 		for _, v := range secrets {
 			if v != "" && strings.HasPrefix(line[i:], v) {
@@ -116,5 +119,35 @@ func redactLine(line string, secrets []string, limit int) string {
 			i++
 		}
 	}
-	return out.String()
+	s := out.String()
+	if i < len(line) && truncatedUserinfo(s, line[i:]) {
+		s += "@"
+	}
+	return redactURLs(s)
+}
+
+// truncatedUserinfo reports whether prefix ends inside a URL authority
+// (after "//" and before any "/", "?", "#", or word boundary) whose "@"
+// falls in the cut-off suffix rest before that authority ends.
+func truncatedUserinfo(prefix, rest string) bool {
+	const wordEnd = " \t\n\f\r\"<>`"
+	const authEnd = wordEnd + "/?#"
+	if k := strings.IndexAny(rest, authEnd); k >= 0 {
+		rest = rest[:k]
+	}
+	if !strings.ContainsRune(rest, '@') {
+		return false
+	}
+	word := prefix
+	if k := strings.LastIndexAny(word, wordEnd); k >= 0 {
+		word = word[k+1:]
+	}
+	if strings.ContainsAny(word, "?#") {
+		return false
+	}
+	j := strings.LastIndex(word, "//")
+	if j < 0 {
+		return false
+	}
+	return !strings.ContainsRune(word[j+2:], '/')
 }

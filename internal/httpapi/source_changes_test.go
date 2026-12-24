@@ -7,10 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/jobs"
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/plugin"
 	"github.com/MERURUXD/shiki/internal/sources"
@@ -370,6 +372,156 @@ func TestDeleteDownloadsBroadcastsToFullAudience(t *testing.T) {
 	} {
 		if got := collectMangaEvents(t, e.s, sub.uid, sub.events); len(got) != 0 {
 			t.Fatalf("%s received manga events when no download was deleted: %+v", sub.name, got)
+		}
+	}
+}
+
+func TestVerifyDownloadsBroadcastsReloadAndMangaAudience(t *testing.T) {
+	e, dlDir := newDownloadsEnv(t)
+	admin, direct := e.twoUsers()
+	e.want(201, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "workmember", Password: "workmember-pass", Role: "user"}, nil)
+	workMember := e.login("workmember", "workmember-pass").AccessToken
+	e.want(201, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "bystander", Password: "bystander-pass", Role: "user"}, nil)
+	bystander := e.login("bystander", "bystander-pass").AccessToken
+
+	var adminUser, directUser, workMemberUser, bystanderUser api.User
+	e.want(200, "GET", "/api/v1/me", admin, nil, &adminUser)
+	e.want(200, "GET", "/api/v1/me", direct, nil, &directUser)
+	e.want(200, "GET", "/api/v1/me", workMember, nil, &workMemberUser)
+	e.want(200, "GET", "/api/v1/me", bystander, nil, &bystanderUser)
+
+	primary, _ := e.seedManga("synthetic verify primary", 1)
+	mangaA, chaptersA := e.seedManga("synthetic verify manga A", 1)
+	_, chaptersB := e.seedManga("synthetic verify manga B", 1)
+
+	// admin and direct follow mangaA directly; workMember links mangaA via work_member.
+	for _, tok := range []string{admin, direct} {
+		e.want(204, "PUT", "/api/v1/library/"+itoa(mangaA), tok, nil, nil)
+	}
+	e.want(204, "PUT", "/api/v1/library/"+itoa(primary), workMember, nil, nil)
+	e.want(200, "POST", "/api/v1/works", workMember, api.SaveWork{
+		PrimaryMangaID: primary, MangaIDs: []int64{primary, mangaA},
+	}, nil)
+
+	// Seed two damaged downloads (synthetic non-zip payloads). mangaA's chapter is
+	// queued first so it is requeued before cancellation hits chapter 2 (mangaB).
+	seedFinishedDownload(t, e.db, dlDir, chaptersA[0], "verify-a-ch0.cbz")
+	seedFinishedDownload(t, e.db, dlDir, chaptersB[0], "verify-b-ch0.cbz")
+
+	// Pause downloader so we observe the VerifyDownloads reload signal cleanly without
+	// unrelated plugin-missing download failures racing the SSE stream.
+	if err := e.s.Sources.PauseDownloads(); err != nil {
+		t.Fatal(err)
+	}
+
+	adminEvents := e.sse(admin)
+	directEvents := e.sse(direct)
+	workMemberEvents := e.sse(workMember)
+	bystanderEvents := e.sse(bystander)
+
+	// Deterministically cancel the verify job after chapter 1 (mangaA) has been
+	// requeued and progress(1, 2) fires for chapter 2 (mangaB).
+	e.s.jobs.ProgressInterval = 0
+	origOnChange := e.s.jobs.OnChange
+	atSecond := make(chan struct{})
+	resume := make(chan struct{})
+	var once sync.Once
+	e.s.jobs.OnChange = func(j jobs.Job) {
+		if origOnChange != nil {
+			origOnChange(j)
+		}
+		if j.Kind == jobDownloadsVerify && j.State == jobs.Running && j.Done == 1 && j.Total == 2 {
+			once.Do(func() {
+				close(atSecond)
+				select {
+				case <-resume:
+				case <-time.After(5 * time.Second):
+				}
+			})
+		}
+	}
+
+	var job api.Job
+	e.want(202, "POST", "/api/v1/downloads/verify", admin, struct{}{}, &job)
+
+	select {
+	case <-atSecond:
+	case <-time.After(5 * time.Second):
+		t.Fatal("verify job did not reach second chapter")
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		e.s.jobs.Close()
+		close(closeDone)
+	}()
+	// Wait until jobs.Close() has cancelled its context before letting progress(1, 2) return.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := e.s.jobs.Start(jobs.Everyone, "verify-cancel-probe", func(context.Context, func(int, int)) (any, error) {
+			return nil, nil
+		}); err != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("jobs.Close did not cancel manager context in time")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(resume)
+	select {
+	case <-closeDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("jobs.Close did not finish in time")
+	}
+
+	collectVerifyEvents := func(uid model.UserID, stream <-chan api.Event) (reloads int, manga []api.Event) {
+		t.Helper()
+		const marker = "test-verify-downloads-marker"
+		e.s.bus.Publish(uid, api.Event{Type: marker})
+		timer := time.After(5 * time.Second)
+		for {
+			select {
+			case ev := <-stream:
+				switch ev.Type {
+				case marker:
+					return reloads, manga
+				case api.EventDownload:
+					if ev.Download != nil && ev.Download.ChapterID == 0 {
+						reloads++
+					}
+				case api.EventManga:
+					manga = append(manga, ev)
+				}
+			case <-timer:
+				t.Fatalf("user %d did not receive marker event", uid)
+			}
+		}
+	}
+
+	for _, sub := range []struct {
+		name   string
+		uid    model.UserID
+		events <-chan api.Event
+		want   []int64
+	}{
+		{"admin", model.UserID(adminUser.ID), adminEvents, []int64{mangaA}},
+		{"direct follower", model.UserID(directUser.ID), directEvents, []int64{mangaA}},
+		{"work_member follower", model.UserID(workMemberUser.ID), workMemberEvents, []int64{mangaA}},
+		{"bystander", model.UserID(bystanderUser.ID), bystanderEvents, nil},
+	} {
+		reloads, mangaEvs := collectVerifyEvents(sub.uid, sub.events)
+		if reloads == 0 {
+			t.Fatalf("%s did not receive EventDownload queue reload signal", sub.name)
+		}
+		if sub.want == nil {
+			if len(mangaEvs) != 0 {
+				t.Fatalf("%s received unexpected EventManga: %+v", sub.name, mangaEvs)
+			}
+			continue
+		}
+		if len(mangaEvs) != 1 || mangaEvs[0].Changed == nil || !slices.Equal(mangaEvs[0].Changed.MangaIDs, sub.want) {
+			t.Fatalf("%s manga events = %+v, want one event for %v", sub.name, mangaEvs, sub.want)
 		}
 	}
 }

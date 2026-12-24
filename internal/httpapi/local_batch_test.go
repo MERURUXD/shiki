@@ -104,8 +104,8 @@ func newLocalBatchFixture(tb testing.TB, withSources bool, remoteMangaCount, cha
 	if err != nil {
 		tb.Fatal(err)
 	}
-	if n, f, err := lc.Rescan(ctx, root.ID, nil); err != nil || n != 1 || f != 0 {
-		tb.Fatalf("rescan: n=%d f=%d err=%v", n, f, err)
+	if res, err := lc.Rescan(ctx, root.ID, nil); err != nil || res.Books != 1 || res.Failed != 0 {
+		tb.Fatalf("rescan: %+v err=%v", res, err)
 	}
 	books, _, err := lc.Browse(ctx, "", 1)
 	if err != nil || len(books) != 1 {

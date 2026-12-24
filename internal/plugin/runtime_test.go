@@ -333,16 +333,18 @@ func TestPanicAndMalformedReplyDestroyInstance(t *testing.T) {
 		ctx := context.Background()
 
 		// Malformed JSON envelope.
-		if _, err := p.Search(ctx, "badjson", nil, plugin.SearchQuery{Query: "bad-envelope"}); err == nil {
-			t.Fatal("bad-envelope returned nil error")
+		var pe *plugin.Error
+		if _, err := p.Search(ctx, "badjson", nil, plugin.SearchQuery{Query: "bad-envelope"}); !errors.As(err, &pe) || pe.Code != "bad_reply" || errors.Unwrap(err) == nil {
+			t.Fatalf("bad-envelope = %v, want *plugin.Error{Code: bad_reply} wrapping decode error", err)
 		}
 		if live, idle := plugin.PoolCounts(p); live != 0 || idle != 0 {
 			t.Fatalf("after bad-envelope: live=%d idle=%d, want 0/0", live, idle)
 		}
 
 		// Valid JSON envelope but unmarshalable result shape.
-		if _, err := p.Search(ctx, "badjson", nil, plugin.SearchQuery{Query: "bad-result"}); err == nil {
-			t.Fatal("bad-result returned nil error")
+		pe = nil
+		if _, err := p.Search(ctx, "badjson", nil, plugin.SearchQuery{Query: "bad-result"}); !errors.As(err, &pe) || pe.Code != "bad_reply" || errors.Unwrap(err) == nil {
+			t.Fatalf("bad-result = %v, want *plugin.Error{Code: bad_reply} wrapping decode error", err)
 		}
 		if live, idle := plugin.PoolCounts(p); live != 0 || idle != 0 {
 			t.Fatalf("after bad-result: live=%d idle=%d, want 0/0", live, idle)
@@ -772,6 +774,74 @@ func TestCrashStderr(t *testing.T) {
 	}
 }
 
+func TestCrashStderrRedactsURLsAndSecrets(t *testing.T) {
+	const (
+		markerToken = "FICTIONAL_QUERY_TOKEN_98765"
+		markerPass  = "FICTIONAL_USERINFO_PASS_43210"
+		secretPref  = "fictional-pref-secret-11111"
+	)
+	var buf syncBuffer
+	rt := newRuntime(t, plugin.Config{Log: slog.New(slog.NewJSONHandler(&buf, nil))})
+	p := load(t, rt, nil)
+	diagnostic := "fetch failed (" + secretPref + "): https://demo:" + markerPass + "@cdn.fiction.test/ch/1?token=" + markerToken + "#frag\n"
+	_, err := p.Search(t.Context(), "fiction", map[string]string{"token": secretPref}, plugin.SearchQuery{Query: "exit:" + diagnostic})
+	var pe *plugin.Error
+	if !errors.As(err, &pe) || pe.Code != "crashed" {
+		t.Fatalf("exit: %v; want a plugin crash", err)
+	}
+	var line map[string]any
+	if err := json.Unmarshal([]byte(buf.String()), &line); err != nil {
+		t.Fatalf("log %q: %v", buf.String(), err)
+	}
+	want := "fetch failed (***): https://cdn.fiction.test/ch/1\n"
+	if line["msg"] != "plugin crashed" || line["stderr"] != want {
+		t.Fatalf("crash log = %v; want stderr %q", line, want)
+	}
+	for _, leak := range []string{markerToken, markerPass, secretPref} {
+		if strings.Contains(buf.String(), leak) {
+			t.Fatalf("crash log leaked %q: %s", leak, buf.String())
+		}
+	}
+}
+
+func TestHostLogRedactsURLs(t *testing.T) {
+	const (
+		markerToken = "FICTIONAL_QUERY_TOKEN_98765"
+		markerPass  = "FICTIONAL_USERINFO_PASS_43210"
+	)
+	var buf syncBuffer
+	rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), Log: slog.New(slog.NewJSONHandler(&buf, nil))})
+	p := load(t, rt, nil)
+
+	msg := "fetch failed: https://demo:" + markerPass + "@cdn.fiction.test/ch/1?token=" + markerToken + "#frag"
+	if _, err := p.Search(t.Context(), "fiction", nil, plugin.SearchQuery{Query: "log:" + msg}); err != nil {
+		t.Fatal(err)
+	}
+	var line map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace([]byte(buf.String())), &line); err != nil {
+		t.Fatalf("log %q: %v", buf.String(), err)
+	}
+	if line["msg"] != "plugin log" || line["text"] != "fetch failed: https://cdn.fiction.test/ch/1" {
+		t.Fatalf("host log = %v", line)
+	}
+	for _, leak := range []string{markerToken, markerPass} {
+		if strings.Contains(buf.String(), leak) {
+			t.Fatalf("host log leaked %q: %s", leak, buf.String())
+		}
+	}
+
+	// Truncation boundary: cut before '@' in userinfo past maxLogLine (2 KiB).
+	prevLen := len(buf.String())
+	longMsg := strings.Repeat("a", 2030) + " https://demo:" + markerPass + "@cdn.fiction.test/ch/2?token=" + markerToken
+	if _, err := p.Search(t.Context(), "fiction", nil, plugin.SearchQuery{Query: "log:" + longMsg}); err != nil {
+		t.Fatal(err)
+	}
+	second := buf.String()[prevLen:]
+	if strings.Contains(second, "demo:") || strings.Contains(second, "FICTIONAL_") {
+		t.Fatalf("truncated host log leaked URL credentials: %s", second)
+	}
+}
+
 func TestLoadRejects(t *testing.T) {
 	rt := newRuntime(t, plugin.Config{})
 	ctx := context.Background()
@@ -794,6 +864,223 @@ func TestLoadRejectsBigManifest(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "manifest") {
 		t.Fatalf("Load = %v, want a manifest size error", err)
 	}
+}
+
+func buildManifestErrorSDKPlugin(t *testing.T, dir, mode string) []byte {
+	t.Helper()
+	sdkDir, err := filepath.Abs(filepath.Join("..", "..", "sdk"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	goMod := fmt.Sprintf("module shiki.test/manifesterr\n\ngo 1.27.3\n\nrequire github.com/MERURUXD/shiki/sdk v0.0.0\n\nreplace github.com/MERURUXD/shiki/sdk => %s\n", filepath.ToSlash(sdkDir))
+	mainGo := `package main
+
+import (
+	"errors"
+
+	"github.com/MERURUXD/shiki/sdk"
+)
+
+var mode = "no_register"
+
+func init() {
+	switch mode {
+	case "bad_login":
+		sdk.Register(sdk.Plugin{ID: "bad-login", Version: "1.0.0", Sources: []sdk.Source{badLoginSource{}}})
+	case "panic_info":
+		sdk.Register(sdk.Plugin{ID: "panic-info", Version: "1.0.0", Sources: []sdk.Source{panicInfoSource{}}})
+	case "no_register":
+		// intentionally omit sdk.Register
+	}
+}
+
+func main() {}
+
+type stubSource struct{}
+
+func (stubSource) Popular(*sdk.Env, int) (sdk.MangaPage, error)        { return sdk.MangaPage{}, errors.New("unused") }
+func (stubSource) Latest(*sdk.Env, int) (sdk.MangaPage, error)         { return sdk.MangaPage{}, errors.New("unused") }
+func (stubSource) Search(*sdk.Env, sdk.SearchQuery) (sdk.MangaPage, error) { return sdk.MangaPage{}, errors.New("unused") }
+func (stubSource) Details(*sdk.Env, string) (sdk.Manga, error)         { return sdk.Manga{}, errors.New("unused") }
+func (stubSource) Chapters(*sdk.Env, string) ([]sdk.Chapter, error)    { return nil, errors.New("unused") }
+func (stubSource) Pages(*sdk.Env, string) ([]sdk.Page, error)          { return nil, errors.New("unused") }
+
+type badLoginSource struct{ stubSource }
+
+func (badLoginSource) Info() sdk.SourceInfo {
+	return sdk.SourceInfo{
+		Key:   "bad-login",
+		Name:  "Bad Login",
+		Lang:  "en",
+		Hosts: []string{"api.fiction.test"},
+		Login: []sdk.Field{{Key: "user", Type: sdk.FieldText, Name: "User"}},
+	}
+}
+
+type panicInfoSource struct{ stubSource }
+
+func (panicInfoSource) Info() sdk.SourceInfo {
+	panic("info failed at https://user:secret@api.fiction.test/info?token=topsecret#frag")
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainGo), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return plugintest.Build(t, dir, map[string]string{"mode": mode})
+}
+
+func buildRawManifestReplyPlugin(t *testing.T, dir, mode string) []byte {
+	t.Helper()
+	goMod := "module shiki.test/rawmanifest\n\ngo 1.27.3\n"
+	mainGo := `package main
+
+import "unsafe"
+
+var mode = "empty"
+
+var pinned = map[uint32][]byte{}
+
+//go:wasmexport shiki_abi
+func shikiABI() uint32 { return 1 }
+
+//go:wasmexport shiki_alloc
+func shikiAlloc(size uint32) uint32 {
+	if size == 0 {
+		size = 1
+	}
+	return pin(make([]byte, size))
+}
+
+//go:wasmexport shiki_free
+func shikiFree(p uint32) { delete(pinned, p) }
+
+//go:wasmexport shiki_call
+func shikiCall(p, n uint32) uint64 {
+	var out []byte
+	switch mode {
+	case "empty":
+		out = []byte(` + "`" + `{"result":null,"error":null}` + "`" + `)
+	case "malformed":
+		out = []byte("{not-json")
+	}
+	return uint64(pin(out))<<32 | uint64(len(out))
+}
+
+func pin(b []byte) uint32 {
+	p := uint32(uintptr(unsafe.Pointer(unsafe.SliceData(b))))
+	pinned[p] = b
+	return p
+}
+
+func main() {}
+`
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainGo), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return plugintest.Build(t, dir, map[string]string{"mode": mode})
+}
+
+// TestLoadManifestSDKErrors verifies that structured SDK errors during manifest
+// loading are preserved (with URLs redacted) instead of being swallowed as
+// "bad manifest reply: <nil>", and that empty/malformed manifest replies return
+// clear diagnostics.
+func TestLoadManifestSDKErrors(t *testing.T) {
+	rt := newRuntime(t, plugin.Config{})
+	ctx := context.Background()
+	sdkDir := t.TempDir()
+	rawDir := t.TempDir()
+
+	sdkCases := []struct {
+		name        string
+		mode        string
+		wantCode    string
+		wantContain string
+		forbid      []string
+	}{
+		{
+			name:        "bad_login",
+			mode:        "bad_login",
+			wantCode:    "failed",
+			wantContain: "has a login form but no Login method",
+			forbid:      []string{"bad manifest reply", "<nil>", "plugin : "},
+		},
+		{
+			name:        "panic_info_redacts_url",
+			mode:        "panic_info",
+			wantCode:    "panic",
+			wantContain: "https://api.fiction.test/info",
+			forbid:      []string{"bad manifest reply", "<nil>", "plugin : ", "user:secret", "topsecret", "#frag"},
+		},
+		{
+			name:        "no_register",
+			mode:        "no_register",
+			wantCode:    "failed",
+			wantContain: "no plugin registered",
+			forbid:      []string{"bad manifest reply", "<nil>", "plugin : "},
+		},
+	}
+
+	for _, tc := range sdkCases {
+		t.Run(tc.name, func(t *testing.T) {
+			wasm := buildManifestErrorSDKPlugin(t, sdkDir, tc.mode)
+			_, err := rt.Load(ctx, wasm)
+			if err == nil {
+				t.Fatal("Load succeeded, want error")
+			}
+			var pe *plugin.Error
+			if !errors.As(err, &pe) {
+				t.Fatalf("Load err = %T (%v), want *plugin.Error", err, err)
+			}
+			if pe.Code != tc.wantCode {
+				t.Errorf("Error.Code = %q, want %q (err=%v)", pe.Code, tc.wantCode, err)
+			}
+			if !strings.Contains(pe.Message, tc.wantContain) {
+				t.Errorf("Error.Message = %q, want substring %q", pe.Message, tc.wantContain)
+			}
+			if !strings.HasPrefix(err.Error(), "plugin: ") {
+				t.Errorf("Error() = %q, want prefix %q", err.Error(), "plugin: ")
+			}
+			for _, bad := range tc.forbid {
+				if strings.Contains(err.Error(), bad) || strings.Contains(pe.Message, bad) {
+					t.Errorf("err %q must not contain %q", err.Error(), bad)
+				}
+			}
+		})
+	}
+
+	t.Run("empty_reply", func(t *testing.T) {
+		wasm := buildRawManifestReplyPlugin(t, rawDir, "empty")
+		_, err := rt.Load(ctx, wasm)
+		if err == nil {
+			t.Fatal("Load succeeded, want error")
+		}
+		if !strings.Contains(err.Error(), "empty manifest reply") {
+			t.Errorf("Load err = %q, want substring %q", err.Error(), "empty manifest reply")
+		}
+		if strings.Contains(err.Error(), "<nil>") {
+			t.Errorf("Load err = %q, must not contain <nil>", err.Error())
+		}
+	})
+
+	t.Run("malformed_json", func(t *testing.T) {
+		wasm := buildRawManifestReplyPlugin(t, rawDir, "malformed")
+		_, err := rt.Load(ctx, wasm)
+		if err == nil {
+			t.Fatal("Load succeeded, want error")
+		}
+		if !strings.Contains(err.Error(), "bad manifest reply") {
+			t.Errorf("Load err = %q, want substring %q", err.Error(), "bad manifest reply")
+		}
+		if strings.Contains(err.Error(), "<nil>") {
+			t.Errorf("Load err = %q, must not contain <nil>", err.Error())
+		}
+	})
 }
 
 // TestLoadRejectsMalformedABI feeds modules that export every required
@@ -888,10 +1175,12 @@ func TestLogRedactsSecrets(t *testing.T) {
 	rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), Log: slog.New(slog.NewJSONHandler(&buf, nil))})
 	p := load(t, rt, nil)
 	if _, err := p.Search(context.Background(), "fiction", map[string]string{"token": "tok-secret"},
-		plugin.SearchQuery{Query: "log:GET /list?auth=tok-secret"}); err != nil {
+		plugin.SearchQuery{Query: "log:auth tok-secret for GET /list?auth=tok-secret"}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(buf.String(), "GET /list?auth=***") || strings.Contains(buf.String(), "tok-secret") {
+	if !strings.Contains(buf.String(), "auth *** for GET /list") ||
+		strings.Contains(buf.String(), "tok-secret") ||
+		strings.Contains(buf.String(), "auth=") {
 		t.Fatalf("log = %s", buf.String())
 	}
 }

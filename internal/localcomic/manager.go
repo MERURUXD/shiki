@@ -26,6 +26,14 @@ type Root struct {
 	Books   int    `json:"books"`
 }
 
+// ScanResult reports the outcome of a Rescan, including whether any database
+// or local index mutation was persisted.
+type ScanResult struct {
+	Books   int
+	Failed  int
+	Changed bool
+}
+
 type grant struct {
 	Path, Identity string
 	Books          map[string]indexedBook
@@ -289,10 +297,10 @@ func (m *Manager) keepBooksLocked() map[string]model.MangaID {
 	return keep
 }
 
-func (m *Manager) markMissingExcept(ctx context.Context, keep map[string]model.MangaID) error {
+func (m *Manager) markMissingExcept(ctx context.Context, keep map[string]model.MangaID) (bool, error) {
 	active, err := m.db.ActiveLocalBooks(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	missing := make(map[string]model.MangaID)
 	for url, mid := range active {
@@ -300,7 +308,13 @@ func (m *Manager) markMissingExcept(ctx context.Context, keep map[string]model.M
 			missing[url] = mid
 		}
 	}
-	return m.db.MarkLocalBooksMissing(ctx, missing)
+	if len(missing) == 0 {
+		return false, nil
+	}
+	if err := m.db.MarkLocalBooksMissing(ctx, missing); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (m *Manager) Remove(id string) error {
@@ -329,7 +343,8 @@ func (m *Manager) Remove(id string) error {
 	}
 	m.mu.Unlock()
 	if lockedScan {
-		return m.markMissingExcept(context.Background(), keep)
+		_, err := m.markMissingExcept(context.Background(), keep)
+		return err
 	}
 	return m.db.MarkLocalBooksMissing(context.Background(), removed)
 }

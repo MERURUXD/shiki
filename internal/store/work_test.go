@@ -618,3 +618,75 @@ func TestLibraryWorksIncludesExternalMemberCategories(t *testing.T) {
 		t.Fatalf("work card Categories = %v, want %v (ordered by sort,id and deduplicated)", cards[1].Categories, wantCats)
 	}
 }
+
+func TestSaveAndDeleteMangaTrack(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	a := f.manga
+	source := mustManga(t, f.db, a).SourceID
+	b := addWorkManga(t, f.db, source, "/manga-track/b")
+	c := addWorkManga(t, f.db, source, "/manga-track/c")
+
+	// Unknown manga fails with ErrNotFound.
+	if _, err := f.db.SaveMangaTrack(ctx, f.alice, 999_999, model.Track{
+		Tracker: model.TrackerAniList, RemoteID: 1001, Title: "Missing",
+	}); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("SaveMangaTrack unknown manga = %v, want ErrNotFound", err)
+	}
+
+	// Standalone save writes only that manga and returns its assigned TrackID.
+	solo, err := f.db.SaveMangaTrack(ctx, f.alice, c, model.Track{
+		Tracker: model.TrackerAniList, RemoteID: 1002, Title: "Solo", LastChapterRead: 4,
+	})
+	if err != nil || solo.ID <= 0 || solo.MangaID != c || solo.RemoteID != 1002 || solo.LastChapterRead != 4 {
+		t.Fatalf("standalone SaveMangaTrack = %+v, %v", solo, err)
+	}
+
+	// Work member save syncs all members, returns target member's own Track, and invalidates UndoWorkLink.
+	work := createTestWork(t, f.db, f.alice, a, a, b)
+	savedB, err := f.db.SaveMangaTrack(ctx, f.alice, b, model.Track{
+		Tracker: model.TrackerAniList, RemoteID: 1001, Title: "Work", LastChapterRead: 5,
+	})
+	if err != nil || savedB.ID <= 0 || savedB.MangaID != b || savedB.RemoteID != 1001 || savedB.LastChapterRead != 5 {
+		t.Fatalf("work member SaveMangaTrack = %+v, %v", savedB, err)
+	}
+	tracks, err := f.db.Tracks(ctx, f.alice, a, b)
+	if err != nil || len(tracks) != 2 || tracks[0].RemoteID != 1001 || tracks[1].RemoteID != 1001 {
+		t.Fatalf("work member tracks = %+v, %v", tracks, err)
+	}
+	if err := f.db.UndoWorkLink(ctx, f.alice, work.ID, work.Revision); !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("UndoWorkLink after SaveMangaTrack = %v, want ErrConflict", err)
+	}
+
+	// Conflicting work member save fails atomically with ErrConflict.
+	if _, err := f.db.SaveMangaTrack(ctx, f.alice, a, model.Track{
+		Tracker: model.TrackerAniList, RemoteID: 9999, Title: "Conflict",
+	}); !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("conflicting SaveMangaTrack = %v, want ErrConflict", err)
+	}
+
+	// DeleteMangaTrack on standalone manga removes only that manga and returns ErrNotFound on repeat.
+	if err := f.db.DeleteMangaTrack(ctx, f.alice, c, model.TrackerAniList, 1002); err != nil {
+		t.Fatalf("standalone DeleteMangaTrack = %v", err)
+	}
+	if err := f.db.DeleteMangaTrack(ctx, f.alice, c, model.TrackerAniList, 1002); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("repeat standalone DeleteMangaTrack = %v, want ErrNotFound", err)
+	}
+
+	// DeleteMangaTrack on work member removes all members' matching bindings and invalidates UndoWorkLink.
+	work2 := createTestWork(t, f.db, f.alice, c, c, addWorkManga(t, f.db, source, "/manga-track/d"))
+	if _, err := f.db.SaveMangaTrack(ctx, f.alice, c, model.Track{
+		Tracker: model.TrackerAniList, RemoteID: 1003, Title: "Work2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.DeleteMangaTrack(ctx, f.alice, c, model.TrackerAniList, 1003); err != nil {
+		t.Fatalf("work member DeleteMangaTrack = %v", err)
+	}
+	if _, tracks, err := f.db.WorkTracks(ctx, f.alice, work2.ID); err != nil || len(tracks) != 0 {
+		t.Fatalf("work2 tracks after DeleteMangaTrack = %+v, %v; want empty", tracks, err)
+	}
+	if err := f.db.DeleteMangaTrack(ctx, f.alice, c, model.TrackerAniList, 1003); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("repeat work DeleteMangaTrack = %v, want ErrNotFound", err)
+	}
+}

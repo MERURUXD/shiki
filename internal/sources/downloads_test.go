@@ -1927,3 +1927,242 @@ func TestFinishDownloadOrphanRemoveFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifyDownloadsEarlyReturnWakesAndNotifies(t *testing.T) {
+	waitChapterDone := func(t *testing.T, e *imageEnv, id model.ChapterID, prevFile string) store.Download {
+		t.Helper()
+		var d store.Download
+		waitFor(t, fmt.Sprintf("chapter %d done", id), func() bool {
+			var err error
+			d, err = e.db.Download(e.ctx, id)
+			return err == nil && d.State == store.DownloadDone && (prevFile == "" || d.File != prevFile)
+		})
+		return d
+	}
+	corruptDownload := func(t *testing.T, e *imageEnv, d store.Download) {
+		t.Helper()
+		file := filepath.Join(e.cfg.Downloads, d.File)
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		flipFirstPage(t, data)
+		if err := os.WriteFile(file, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hasReloadSince := func(rep *reports, from int) bool {
+		rep.mu.Lock()
+		defer rep.mu.Unlock()
+		for _, p := range rep.all[from:] {
+			if p.ChapterID == 0 {
+				return true
+			}
+		}
+		return false
+	}
+	reportCount := func(rep *reports) int {
+		rep.mu.Lock()
+		defer rep.mu.Unlock()
+		return len(rep.all)
+	}
+
+	t.Run("cancel_at_loop_check", func(t *testing.T) {
+		e := newImageEnv(t, 2, false)
+		c1, err := e.db.Chapter(e.ctx, e.chapter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := e.db.SyncChapters(e.ctx, e.manga, []model.ChapterInfo{
+			{URL: c1.URL, Name: c1.Name, Number: c1.Number},
+			{URL: strings.TrimSuffix(c1.URL, "c1") + "c2", Name: "第2话", Number: 2},
+			{URL: strings.TrimSuffix(c1.URL, "c1") + "c3", Name: "第3话", Number: 3},
+		})
+		if err != nil || len(res.IDs) != 3 {
+			t.Fatalf("sync chapters = %+v, %v", res, err)
+		}
+		ch1, ch2, ch3 := res.IDs[0], res.IDs[1], res.IDs[2]
+		if n, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{ch1, ch2, ch3}); err != nil || n != 3 {
+			t.Fatalf("enqueue = %d, %v", n, err)
+		}
+		old1 := waitChapterDone(t, e, ch1, "")
+		_ = waitChapterDone(t, e, ch2, "")
+		old3 := waitChapterDone(t, e, ch3, "")
+
+		// Damage ch1 and ch3, leave ch2 healthy so cancelling during progress(1, 3)
+		// hits ctx.Err() at the top of iteration 2.
+		corruptDownload(t, e, old1)
+		corruptDownload(t, e, old3)
+
+		var rep reports
+		e.m.OnDownload(rep.add)
+		var mangaMu sync.Mutex
+		var mangaCalls [][]model.MangaID
+		e.m.OnMangaChange(func(ids []model.MangaID) {
+			mangaMu.Lock()
+			mangaCalls = append(mangaCalls, slices.Clone(ids))
+			mangaMu.Unlock()
+		})
+		before := reportCount(&rep)
+
+		vctx, cancel := context.WithCancel(e.ctx)
+		defer cancel()
+		vrep, verr := e.m.VerifyDownloads(vctx, func(done, total int) {
+			if done == 1 && total == 3 {
+				cancel()
+			}
+		})
+		if !errors.Is(verr, context.Canceled) {
+			t.Fatalf("VerifyDownloads err = %v, want context.Canceled", verr)
+		}
+		if vrep.Requeued != 1 {
+			t.Fatalf("VerifyDownloads report = %+v, want Requeued=1", vrep)
+		}
+
+		// Requeued ch1 must be automatically picked up and re-downloaded.
+		repaired := waitChapterDone(t, e, ch1, old1.File)
+		if repaired.File == old1.File {
+			t.Fatalf("ch1 was not re-downloaded: %+v", repaired)
+		}
+		if !hasReloadSince(&rep, before) {
+			t.Fatal("OnDownload did not receive empty DownloadProgress{} reload signal after early cancel")
+		}
+		mangaMu.Lock()
+		gotManga := slices.Clone(mangaCalls)
+		mangaMu.Unlock()
+		if len(gotManga) != 1 || !slices.Equal(gotManga[0], []model.MangaID{e.manga}) {
+			t.Fatalf("OnMangaChange calls = %v, want [[%d]]", gotManga, e.manga)
+		}
+	})
+
+	t.Run("error_in_requeueDamaged", func(t *testing.T) {
+		e := newImageEnv(t, 2, false)
+		c1, err := e.db.Chapter(e.ctx, e.chapter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := e.db.SyncChapters(e.ctx, e.manga, []model.ChapterInfo{
+			{URL: c1.URL, Name: c1.Name, Number: c1.Number},
+			{URL: strings.TrimSuffix(c1.URL, "c1") + "c2", Name: "第2话", Number: 2},
+		})
+		if err != nil || len(res.IDs) != 2 {
+			t.Fatalf("sync chapters = %+v, %v", res, err)
+		}
+		ch1, ch2 := res.IDs[0], res.IDs[1]
+		if n, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{ch1, ch2}); err != nil || n != 2 {
+			t.Fatalf("enqueue = %d, %v", n, err)
+		}
+		old1 := waitChapterDone(t, e, ch1, "")
+		old2 := waitChapterDone(t, e, ch2, "")
+
+		// Damage both chapters: cancelling during progress(1, 2) happens after the
+		// loop-top ctx.Err() check for i=1, so requeueDamaged(ctx, ch2) errors out.
+		corruptDownload(t, e, old1)
+		corruptDownload(t, e, old2)
+
+		var rep reports
+		e.m.OnDownload(rep.add)
+		var mangaMu sync.Mutex
+		var mangaCalls [][]model.MangaID
+		e.m.OnMangaChange(func(ids []model.MangaID) {
+			mangaMu.Lock()
+			mangaCalls = append(mangaCalls, slices.Clone(ids))
+			mangaMu.Unlock()
+		})
+		before := reportCount(&rep)
+
+		vctx, cancel := context.WithCancel(e.ctx)
+		defer cancel()
+		vrep, verr := e.m.VerifyDownloads(vctx, func(done, total int) {
+			if done == 1 && total == 2 {
+				cancel()
+			}
+		})
+		if !errors.Is(verr, context.Canceled) {
+			t.Fatalf("VerifyDownloads err = %v, want context.Canceled", verr)
+		}
+		if vrep.Requeued != 1 {
+			t.Fatalf("VerifyDownloads report = %+v, want Requeued=1", vrep)
+		}
+
+		repaired := waitChapterDone(t, e, ch1, old1.File)
+		if repaired.File == old1.File {
+			t.Fatalf("ch1 was not re-downloaded: %+v", repaired)
+		}
+		if !hasReloadSince(&rep, before) {
+			t.Fatal("OnDownload did not receive empty DownloadProgress{} reload signal after requeueDamaged error")
+		}
+		mangaMu.Lock()
+		gotManga := slices.Clone(mangaCalls)
+		mangaMu.Unlock()
+		if len(gotManga) != 1 || !slices.Equal(gotManga[0], []model.MangaID{e.manga}) {
+			t.Fatalf("OnMangaChange calls = %v, want [[%d]]", gotManga, e.manga)
+		}
+	})
+
+	t.Run("dedup_and_no_requeue_noop", func(t *testing.T) {
+		e := newImageEnv(t, 2, false)
+		c1, err := e.db.Chapter(e.ctx, e.chapter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := e.db.SyncChapters(e.ctx, e.manga, []model.ChapterInfo{
+			{URL: c1.URL, Name: c1.Name, Number: c1.Number},
+			{URL: strings.TrimSuffix(c1.URL, "c1") + "c2", Name: "第2话", Number: 2},
+		})
+		if err != nil || len(res.IDs) != 2 {
+			t.Fatalf("sync chapters = %+v, %v", res, err)
+		}
+		ch1, ch2 := res.IDs[0], res.IDs[1]
+		if n, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{ch1, ch2}); err != nil || n != 2 {
+			t.Fatalf("enqueue = %d, %v", n, err)
+		}
+		old1 := waitChapterDone(t, e, ch1, "")
+		old2 := waitChapterDone(t, e, ch2, "")
+
+		var rep reports
+		e.m.OnDownload(rep.add)
+		var mangaMu sync.Mutex
+		var mangaCalls [][]model.MangaID
+		e.m.OnMangaChange(func(ids []model.MangaID) {
+			mangaMu.Lock()
+			mangaCalls = append(mangaCalls, slices.Clone(ids))
+			mangaMu.Unlock()
+		})
+
+		// Healthy archives: rep.Requeued == 0 must not emit reload or manga change.
+		before := reportCount(&rep)
+		vrep, verr := e.m.VerifyDownloads(e.ctx, func(int, int) {})
+		if verr != nil || vrep.Requeued != 0 {
+			t.Fatalf("healthy verify = %+v, %v", vrep, verr)
+		}
+		if hasReloadSince(&rep, before) {
+			t.Fatal("healthy verify emitted unexpected reload signal")
+		}
+		mangaMu.Lock()
+		if len(mangaCalls) != 0 {
+			t.Fatalf("healthy verify emitted unexpected OnMangaChange: %v", mangaCalls)
+		}
+		mangaMu.Unlock()
+
+		// Corrupt both chapters of the same manga: OnMangaChange must deduplicate e.manga.
+		corruptDownload(t, e, old1)
+		corruptDownload(t, e, old2)
+		before = reportCount(&rep)
+		vrep, verr = e.m.VerifyDownloads(e.ctx, func(int, int) {})
+		if verr != nil || vrep.Requeued != 2 {
+			t.Fatalf("damaged verify = %+v, %v", vrep, verr)
+		}
+		if !hasReloadSince(&rep, before) {
+			t.Fatal("damaged verify did not emit reload signal")
+		}
+		mangaMu.Lock()
+		gotManga := slices.Clone(mangaCalls)
+		mangaMu.Unlock()
+		if len(gotManga) != 1 || !slices.Equal(gotManga[0], []model.MangaID{e.manga}) {
+			t.Fatalf("OnMangaChange calls = %v, want deduplicated [[%d]]", gotManga, e.manga)
+		}
+		_ = waitChapterDone(t, e, ch1, old1.File)
+		_ = waitChapterDone(t, e, ch2, old2.File)
+	})
+}

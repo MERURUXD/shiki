@@ -143,27 +143,34 @@ func (db *DB) Track(ctx context.Context, uid model.UserID, id model.TrackID) (mo
 // imported backup entry is kept unless t is bound to another entry.
 func (db *DB) SaveTrack(ctx context.Context, t model.Track) (model.Track, error) {
 	err := db.tx(ctx, func(tx *sql.Tx) error {
-		var one int
-		err := tx.QueryRowContext(ctx, `SELECT 1 FROM manga WHERE id = ?`, t.MangaID).Scan(&one)
-		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("%w: manga %d", model.ErrNotFound, t.MangaID)
-		}
-		if err != nil {
-			return err
-		}
-		return tx.QueryRowContext(ctx, `INSERT INTO track (user_id, manga_id, tracker, remote_id, library_id, title, url,
-				status, last_chapter_read, total_chapters, score, started_at, finished_at, private)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT (user_id, manga_id, tracker) DO UPDATE SET remote_id = excluded.remote_id,
-				library_id = excluded.library_id, title = excluded.title, url = excluded.url,
-				status = excluded.status, last_chapter_read = excluded.last_chapter_read,
-				total_chapters = excluded.total_chapters, score = excluded.score,
-				started_at = excluded.started_at, finished_at = excluded.finished_at, private = excluded.private,
-				backup = iif(remote_id = excluded.remote_id, backup, NULL)
-			RETURNING id`,
-			t.UserID, t.MangaID, t.Tracker, t.RemoteID, t.LibraryID, t.Title, t.URL, t.Status, t.LastChapterRead,
-			t.TotalChapters, t.Score, nullMillis(t.StartedAt), nullMillis(t.FinishedAt), t.Private).Scan(&t.ID)
+		var err error
+		t, err = saveTrack(ctx, tx, t)
+		return err
 	})
+	return t, err
+}
+
+func saveTrack(ctx context.Context, tx *sql.Tx, t model.Track) (model.Track, error) {
+	var one int
+	err := tx.QueryRowContext(ctx, `SELECT 1 FROM manga WHERE id = ?`, t.MangaID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.Track{}, fmt.Errorf("%w: manga %d", model.ErrNotFound, t.MangaID)
+	}
+	if err != nil {
+		return model.Track{}, err
+	}
+	err = tx.QueryRowContext(ctx, `INSERT INTO track (user_id, manga_id, tracker, remote_id, library_id, title, url,
+			status, last_chapter_read, total_chapters, score, started_at, finished_at, private)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (user_id, manga_id, tracker) DO UPDATE SET remote_id = excluded.remote_id,
+			library_id = excluded.library_id, title = excluded.title, url = excluded.url,
+			status = excluded.status, last_chapter_read = excluded.last_chapter_read,
+			total_chapters = excluded.total_chapters, score = excluded.score,
+			started_at = excluded.started_at, finished_at = excluded.finished_at, private = excluded.private,
+			backup = iif(remote_id = excluded.remote_id, backup, NULL)
+		RETURNING id`,
+		t.UserID, t.MangaID, t.Tracker, t.RemoteID, t.LibraryID, t.Title, t.URL, t.Status, t.LastChapterRead,
+		t.TotalChapters, t.Score, nullMillis(t.StartedAt), nullMillis(t.FinishedAt), t.Private).Scan(&t.ID)
 	return t, err
 }
 

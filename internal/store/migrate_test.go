@@ -994,3 +994,389 @@ func TestMigrateMangaSmartShelfOverridesConflictKeepAndRollback(t *testing.T) {
 		}
 	}
 }
+
+type categoryMemberRow struct {
+	categoryID model.CategoryID
+	mangaID    model.MangaID
+	addedAt    int64
+}
+
+func listCategoryMemberRows(t *testing.T, db *DB, table string, uid model.UserID, manga model.MangaID) []categoryMemberRow {
+	t.Helper()
+	rows, err := db.r.QueryContext(context.Background(),
+		`SELECT category_id, manga_id, added_at FROM `+table+` WHERE user_id = ? AND manga_id = ? ORDER BY category_id`, uid, manga)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []categoryMemberRow
+	for rows.Next() {
+		var r categoryMemberRow
+		if err := rows.Scan(&r.categoryID, &r.mangaID, &r.addedAt); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func inLibrary(t *testing.T, db *DB, uid model.UserID, manga model.MangaID) bool {
+	t.Helper()
+	var exists bool
+	if err := db.r.QueryRowContext(context.Background(),
+		`SELECT EXISTS (SELECT 1 FROM library_entry WHERE user_id = ? AND manga_id = ?)`, uid, manga).Scan(&exists); err != nil {
+		t.Fatal(err)
+	}
+	return exists
+}
+
+func enableOutsideCategory(t *testing.T, db *DB, uid model.UserID, cat model.Category) model.Category {
+	t.Helper()
+	allow := true
+	updated, err := db.UpdateCategory(context.Background(), uid, cat.ID, CategoryPatch{
+		AllowOutsideLibrary: &allow,
+		Revision:            &cat.Revision,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return updated
+}
+
+func findPresetCategory(t *testing.T, db *DB, uid model.UserID, preset string) model.Category {
+	t.Helper()
+	for _, c := range mustCategories(t, db, uid) {
+		if c.Preset == preset {
+			return c
+		}
+	}
+	t.Fatalf("preset category %q not found for user %d", preset, uid)
+	return model.Category{}
+}
+
+func putOutsideCategories(t *testing.T, db *DB, uid model.UserID, manga model.MangaID, cats []model.CategoryID) {
+	t.Helper()
+	ctx := context.Background()
+	if err := db.AddToLibrary(ctx, uid, manga); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetMangaCategories(ctx, uid, manga, cats); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RemoveFromLibrary(ctx, uid, manga); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMigrateMangaExternalCategoriesPathAAndPathB(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+
+	// Alice's shelves that allow outside-library memberships:
+	// customEarlierSrc, customEarlierDst, and the discarded preset.
+	customEarlierSrc, err := f.db.CreateCategory(ctx, f.alice, "ExtCustomSrc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	customEarlierSrc = enableOutsideCategory(t, f.db, f.alice, customEarlierSrc)
+
+	customEarlierDst, err := f.db.CreateCategory(ctx, f.alice, "ExtCustomDst")
+	if err != nil {
+		t.Fatal(err)
+	}
+	customEarlierDst = enableOutsideCategory(t, f.db, f.alice, customEarlierDst)
+
+	discarded := enableOutsideCategory(t, f.db, f.alice, findPresetCategory(t, f.db, f.alice, "discarded"))
+
+	// Bob's own outside-library custom shelf for multi-user isolation checks.
+	bobCustom, err := f.db.CreateCategory(ctx, f.bob, "BobExtShelf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobCustom = enableOutsideCategory(t, f.db, f.bob, bobCustom)
+
+	t.Run("PathA", func(t *testing.T) {
+		// --- Path A: outside-library source migrated with removeOld=true ---
+		fromA := newMigrationTarget(t, f, "ext-src-a", "/ext-src-a")
+		toA := newMigrationTarget(t, f, "ext-dst-a", "/ext-dst-a")
+		if err := f.db.AddToLibrary(ctx, f.alice, toA); err != nil {
+			t.Fatal(err)
+		}
+
+		// Put fromA outside library in Alice's custom shelves and discarded preset.
+		putOutsideCategories(t, f.db, f.alice, fromA, []model.CategoryID{customEarlierSrc.ID, customEarlierDst.ID, discarded.ID})
+		// Put toA in customEarlierSrc (later added_at) and customEarlierDst (earlier added_at) to verify conflict merge.
+		if err := f.db.ChangeMangaCategories(ctx, f.alice, []model.MangaID{toA},
+			[]model.CategoryID{customEarlierSrc.ID, customEarlierDst.ID}, nil); err != nil {
+			t.Fatal(err)
+		}
+		// Set deterministic timestamps so earliest-wins merging is directly verifiable.
+		for _, u := range []struct {
+			table string
+			cat   model.CategoryID
+			manga model.MangaID
+			at    int64
+		}{
+			{"category_external_manga", customEarlierSrc.ID, fromA, 1000},
+			{"category_manga", customEarlierSrc.ID, toA, 2000},
+			{"category_external_manga", customEarlierDst.ID, fromA, 4000},
+			{"category_manga", customEarlierDst.ID, toA, 1500},
+			{"category_external_manga", discarded.ID, fromA, 3000},
+		} {
+			if _, err := f.db.w.ExecContext(ctx,
+				`UPDATE `+u.table+` SET added_at = ? WHERE user_id = ? AND category_id = ? AND manga_id = ?`,
+				u.at, f.alice, u.cat, u.manga); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Bob also holds fromA outside library in Bob's shelf.
+		putOutsideCategories(t, f.db, f.bob, fromA, []model.CategoryID{bobCustom.ID})
+		if _, err := f.db.w.ExecContext(ctx,
+			`UPDATE category_external_manga SET added_at = 7777 WHERE user_id = ? AND category_id = ? AND manga_id = ?`,
+			f.bob, bobCustom.ID, fromA); err != nil {
+			t.Fatal(err)
+		}
+		bobBeforeA := listCategoryMemberRows(t, f.db, "category_external_manga", f.bob, fromA)
+
+		// Migrate Path A twice with removeOld=true to verify migration, cleanup, and idempotency.
+		wantToA := []categoryMemberRow{
+			{categoryID: discarded.ID, mangaID: toA, addedAt: 3000},
+			{categoryID: customEarlierSrc.ID, mangaID: toA, addedAt: 1000},
+			{categoryID: customEarlierDst.ID, mangaID: toA, addedAt: 1500},
+		}
+		slices.SortFunc(wantToA, func(a, b categoryMemberRow) int {
+			if a.categoryID < b.categoryID {
+				return -1
+			}
+			if a.categoryID > b.categoryID {
+				return 1
+			}
+			return 0
+		})
+		for run := range 2 {
+			if _, err := f.db.MigrateManga(ctx, f.alice, fromA, toA, true); err != nil {
+				t.Fatalf("Path A run %d: MigrateManga: %v", run, err)
+			}
+			if !inLibrary(t, f.db, f.alice, toA) {
+				t.Fatalf("Path A run %d: target not in library", run)
+			}
+			if got := listCategoryMemberRows(t, f.db, "category_manga", f.alice, toA); !slices.Equal(got, wantToA) {
+				t.Fatalf("Path A run %d: target category_manga =\n got %+v\nwant %+v", run, got, wantToA)
+			}
+			if got := listCategoryMemberRows(t, f.db, "category_external_manga", f.alice, toA); len(got) != 0 {
+				t.Fatalf("Path A run %d: target unexpectedly in category_external_manga: %+v", run, got)
+			}
+			if inLibrary(t, f.db, f.alice, fromA) {
+				t.Fatalf("Path A run %d: source unexpectedly in library", run)
+			}
+			if got := listCategoryMemberRows(t, f.db, "category_manga", f.alice, fromA); len(got) != 0 {
+				t.Fatalf("Path A run %d: source still in category_manga: %+v", run, got)
+			}
+			if got := listCategoryMemberRows(t, f.db, "category_external_manga", f.alice, fromA); len(got) != 0 {
+				t.Fatalf("Path A run %d: source still in category_external_manga: %+v", run, got)
+			}
+			if run == 0 {
+				tick()
+			}
+		}
+		if bobAfterA := listCategoryMemberRows(t, f.db, "category_external_manga", f.bob, fromA); !slices.Equal(bobAfterA, bobBeforeA) {
+			t.Fatalf("Path A: bob external categories changed:\n got %+v\nwant %+v", bobAfterA, bobBeforeA)
+		}
+		if got := listCategoryMemberRows(t, f.db, "category_external_manga", f.bob, toA); len(got) != 0 {
+			t.Fatalf("Path A: bob unexpectedly received target external categories: %+v", got)
+		}
+	})
+
+	t.Run("PathB", func(t *testing.T) {
+		// --- Path B: in-library source in allow_outside_library=1 shelves migrated with removeOld=true ---
+		toB := newMigrationTarget(t, f, "ext-dst-b", "/ext-dst-b")
+		if err := f.db.SetMangaCategories(ctx, f.alice, f.manga, []model.CategoryID{customEarlierSrc.ID, discarded.ID}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.w.ExecContext(ctx,
+			`UPDATE category_manga SET added_at = 5000 WHERE user_id = ? AND category_id = ? AND manga_id = ?`,
+			f.alice, customEarlierSrc.ID, f.manga); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.w.ExecContext(ctx,
+			`UPDATE category_manga SET added_at = 6000 WHERE user_id = ? AND category_id = ? AND manga_id = ?`,
+			f.alice, discarded.ID, f.manga); err != nil {
+			t.Fatal(err)
+		}
+
+		// Bob holds f.manga outside library in Bob's shelf.
+		putOutsideCategories(t, f.db, f.bob, f.manga, []model.CategoryID{bobCustom.ID})
+		bobBeforeB := listCategoryMemberRows(t, f.db, "category_external_manga", f.bob, f.manga)
+
+		wantToB := []categoryMemberRow{
+			{categoryID: discarded.ID, mangaID: toB, addedAt: 6000},
+			{categoryID: customEarlierSrc.ID, mangaID: toB, addedAt: 5000},
+		}
+		slices.SortFunc(wantToB, func(a, b categoryMemberRow) int {
+			if a.categoryID < b.categoryID {
+				return -1
+			}
+			if a.categoryID > b.categoryID {
+				return 1
+			}
+			return 0
+		})
+		for run := range 2 {
+			if _, err := f.db.MigrateManga(ctx, f.alice, f.manga, toB, true); err != nil {
+				t.Fatalf("Path B run %d: MigrateManga: %v", run, err)
+			}
+			if !inLibrary(t, f.db, f.alice, toB) {
+				t.Fatalf("Path B run %d: target not in library", run)
+			}
+			if got := listCategoryMemberRows(t, f.db, "category_manga", f.alice, toB); !slices.Equal(got, wantToB) {
+				t.Fatalf("Path B run %d: target category_manga =\n got %+v\nwant %+v", run, got, wantToB)
+			}
+			if inLibrary(t, f.db, f.alice, f.manga) {
+				t.Fatalf("Path B run %d: source still in library", run)
+			}
+			if got := listCategoryMemberRows(t, f.db, "category_manga", f.alice, f.manga); len(got) != 0 {
+				t.Fatalf("Path B run %d: source still in category_manga: %+v", run, got)
+			}
+			if got := listCategoryMemberRows(t, f.db, "category_external_manga", f.alice, f.manga); len(got) != 0 {
+				t.Fatalf("Path B run %d: ghost copy left in category_external_manga: %+v", run, got)
+			}
+			if run == 0 {
+				tick()
+			}
+		}
+		if bobAfterB := listCategoryMemberRows(t, f.db, "category_external_manga", f.bob, f.manga); !slices.Equal(bobAfterB, bobBeforeB) {
+			t.Fatalf("Path B: bob external categories changed:\n got %+v\nwant %+v", bobAfterB, bobBeforeB)
+		}
+	})
+}
+
+func TestMigrateMangaExternalCategoriesKeepAndRollback(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+
+	customCat, err := f.db.CreateCategory(ctx, f.alice, "ExtKeep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	customCat = enableOutsideCategory(t, f.db, f.alice, customCat)
+	discarded := enableOutsideCategory(t, f.db, f.alice, findPresetCategory(t, f.db, f.alice, "discarded"))
+
+	// Setup Path A (outside library) and Path B (in library).
+	fromA := newMigrationTarget(t, f, "keep-src-a", "/keep-src-a")
+	toA := newMigrationTarget(t, f, "keep-dst-a", "/keep-dst-a")
+	toB := newMigrationTarget(t, f, "keep-dst-b", "/keep-dst-b")
+
+	putOutsideCategories(t, f.db, f.alice, fromA, []model.CategoryID{customCat.ID, discarded.ID})
+	if _, err := f.db.w.ExecContext(ctx,
+		`UPDATE category_external_manga SET added_at = 2100 WHERE user_id = ? AND category_id = ? AND manga_id = ?`,
+		f.alice, customCat.ID, fromA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.w.ExecContext(ctx,
+		`UPDATE category_external_manga SET added_at = 2200 WHERE user_id = ? AND category_id = ? AND manga_id = ?`,
+		f.alice, discarded.ID, fromA); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetMangaCategories(ctx, f.alice, f.manga, []model.CategoryID{customCat.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.w.ExecContext(ctx,
+		`UPDATE category_manga SET added_at = 3100 WHERE user_id = ? AND category_id = ? AND manga_id = ?`,
+		f.alice, customCat.ID, f.manga); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Verify removeOld=false preserves source state and is idempotent across repeated calls.
+	fromAExtBefore := listCategoryMemberRows(t, f.db, "category_external_manga", f.alice, fromA)
+	var toAFirst []categoryMemberRow
+	for run := range 2 {
+		if _, err := f.db.MigrateManga(ctx, f.alice, fromA, toA, false); err != nil {
+			t.Fatalf("Path A removeOld=false run %d: %v", run, err)
+		}
+		if inLibrary(t, f.db, f.alice, fromA) {
+			t.Fatalf("Path A removeOld=false run %d: source unexpectedly added to library", run)
+		}
+		if got := listCategoryMemberRows(t, f.db, "category_external_manga", f.alice, fromA); !slices.Equal(got, fromAExtBefore) {
+			t.Fatalf("Path A removeOld=false run %d: source external rows altered:\n got %+v\nwant %+v", run, got, fromAExtBefore)
+		}
+		toRows := listCategoryMemberRows(t, f.db, "category_manga", f.alice, toA)
+		if len(toRows) != 2 {
+			t.Fatalf("Path A removeOld=false run %d: target category_manga = %+v, want 2 rows", run, toRows)
+		}
+		if run == 0 {
+			toAFirst = toRows
+			tick()
+		} else if !slices.Equal(toRows, toAFirst) {
+			t.Fatalf("Path A removeOld=false repeated call changed target rows:\n got %+v\nwant %+v", toRows, toAFirst)
+		}
+	}
+
+	fromBCatBefore := listCategoryMemberRows(t, f.db, "category_manga", f.alice, f.manga)
+	var toBFirst []categoryMemberRow
+	for run := range 2 {
+		if _, err := f.db.MigrateManga(ctx, f.alice, f.manga, toB, false); err != nil {
+			t.Fatalf("Path B removeOld=false run %d: %v", run, err)
+		}
+		if !inLibrary(t, f.db, f.alice, f.manga) {
+			t.Fatalf("Path B removeOld=false run %d: source removed from library", run)
+		}
+		if got := listCategoryMemberRows(t, f.db, "category_manga", f.alice, f.manga); !slices.Equal(got, fromBCatBefore) {
+			t.Fatalf("Path B removeOld=false run %d: source category_manga altered:\n got %+v\nwant %+v", run, got, fromBCatBefore)
+		}
+		if got := listCategoryMemberRows(t, f.db, "category_external_manga", f.alice, f.manga); len(got) != 0 {
+			t.Fatalf("Path B removeOld=false run %d: source unexpectedly in category_external_manga: %+v", run, got)
+		}
+		toRows := listCategoryMemberRows(t, f.db, "category_manga", f.alice, toB)
+		if len(toRows) != 1 || toRows[0].categoryID != customCat.ID || toRows[0].addedAt != 3100 {
+			t.Fatalf("Path B removeOld=false run %d: target category_manga = %+v", run, toRows)
+		}
+		if run == 0 {
+			toBFirst = toRows
+			tick()
+		} else if !slices.Equal(toRows, toBFirst) {
+			t.Fatalf("Path B removeOld=false repeated call changed target rows:\n got %+v\nwant %+v", toRows, toBFirst)
+		}
+	}
+
+	// 2. Verify transaction atomicity: inject failure during category_external_manga cleanup.
+	toRollbackA := newMigrationTarget(t, f, "rb-dst-a", "/rb-dst-a")
+	toRollbackB := newMigrationTarget(t, f, "rb-dst-b", "/rb-dst-b")
+	if _, err := f.db.w.ExecContext(ctx, `CREATE TEMP TRIGGER fail_external_cat_cleanup BEFORE DELETE ON category_external_manga
+		BEGIN SELECT RAISE(ABORT, 'injected-external-cat-rollback'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.MigrateManga(ctx, f.alice, fromA, toRollbackA, true); err == nil || !strings.Contains(err.Error(), "injected-external-cat-rollback") {
+		t.Fatalf("Path A rollback MigrateManga = %v, want injected failure", err)
+	}
+	if _, err := f.db.MigrateManga(ctx, f.alice, f.manga, toRollbackB, true); err == nil || !strings.Contains(err.Error(), "injected-external-cat-rollback") {
+		t.Fatalf("Path B rollback MigrateManga = %v, want injected failure", err)
+	}
+	if _, err := f.db.w.ExecContext(ctx, `DROP TRIGGER temp.fail_external_cat_cleanup`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Path A rollback check: fromA external rows intact, toRollbackA untouched.
+	if got := listCategoryMemberRows(t, f.db, "category_external_manga", f.alice, fromA); !slices.Equal(got, fromAExtBefore) {
+		t.Fatalf("Path A rollback lost source external rows:\n got %+v\nwant %+v", got, fromAExtBefore)
+	}
+	if inLibrary(t, f.db, f.alice, toRollbackA) || len(listCategoryMemberRows(t, f.db, "category_manga", f.alice, toRollbackA)) != 0 {
+		t.Fatalf("Path A rollback left partial target state")
+	}
+	// Path B rollback check: f.manga still in library and category_manga with 0 external rows, toRollbackB untouched.
+	if !inLibrary(t, f.db, f.alice, f.manga) {
+		t.Fatalf("Path B rollback removed source from library")
+	}
+	if got := listCategoryMemberRows(t, f.db, "category_manga", f.alice, f.manga); !slices.Equal(got, fromBCatBefore) {
+		t.Fatalf("Path B rollback altered source category_manga:\n got %+v\nwant %+v", got, fromBCatBefore)
+	}
+	if got := listCategoryMemberRows(t, f.db, "category_external_manga", f.alice, f.manga); len(got) != 0 {
+		t.Fatalf("Path B rollback left ghost external rows: %+v", got)
+	}
+	if inLibrary(t, f.db, f.alice, toRollbackB) || len(listCategoryMemberRows(t, f.db, "category_manga", f.alice, toRollbackB)) != 0 {
+		t.Fatalf("Path B rollback left partial target state")
+	}
+}

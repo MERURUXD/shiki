@@ -393,7 +393,6 @@ func (db *DB) CommitSync(ctx context.Context, r *SyncRound, res syncyomi.Respons
 		if err != nil {
 			return err
 		}
-		dirty := r.concurrent(local)
 		var removed bool
 		if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM syncyomi_removal WHERE user_id=? AND scope=? AND id>?)", r.user, r.scope, r.high).Scan(&removed); err != nil {
 			return err
@@ -404,6 +403,10 @@ func (db *DB) CommitSync(ctx context.Context, r *SyncRound, res syncyomi.Respons
 		if err = s.canonicalSyncKeys(ctx, res.Backup); err != nil {
 			return err
 		}
+		for _, k := range r.evict {
+			delete(r.sent, k)
+		}
+		dirty := r.concurrent(local)
 		for _, d := range res.Backup.Deletions {
 			if err = r.remove(ctx, s, d, dirty); err != nil {
 				return err

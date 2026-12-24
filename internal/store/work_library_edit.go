@@ -200,9 +200,10 @@ func editLibraryCard(ctx context.Context, tx *sql.Tx, uid model.UserID, w Work, 
 	return dirty, metaChanged, nil
 }
 
-// Keep the card in the library with only the categories that would otherwise
-// leave it. Prefer an existing favorite, which keeps its date, falling back to
-// the new primary, which joins the library now.
+// Keep the card's library entry, smart shelf overrides, and categories that
+// would otherwise leave it. Prefer an existing favorite, which keeps its date,
+// falling back to the new primary, which joins the library only when the work
+// was already in it.
 // Detached editions keep their own entries. Deleting the grouping entirely
 // or undoing a link simply exposes the individual entries again.
 func preserveWorkLibrary(ctx context.Context, tx *sql.Tx, uid model.UserID, before, after Work) error {
@@ -212,23 +213,80 @@ func preserveWorkLibrary(ctx context.Context, tx *sql.Tx, uid model.UserID, befo
 	old, _ := json.Marshal(before.MangaIDs)
 	next, _ := json.Marshal(after.MangaIDs)
 	var inLibrary bool
-	var keeper model.MangaID
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM library_entry
-			WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?2))),coalesce((
-			SELECT manga_id FROM library_entry WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?3))
-			ORDER BY added_at,manga_id LIMIT 1),?4)`, uid, string(old), string(next), after.PrimaryMangaID).Scan(&inLibrary, &keeper)
-	if err != nil || !inLibrary {
+	var existingKeeper model.MangaID
+	err := tx.QueryRowContext(ctx, `SELECT
+			EXISTS (SELECT 1 FROM library_entry WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?2))),
+			coalesce((SELECT manga_id FROM library_entry WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?3))
+				ORDER BY added_at,manga_id LIMIT 1),0)`, uid, string(old), string(next)).Scan(&inLibrary, &existingKeeper)
+	if err != nil {
 		return err
 	}
-	// A keeper that joins the library now must not list its old chapters as
-	// updates, and an existing entry keeps its own time.
-	if _, err := tx.ExecContext(ctx, `INSERT INTO library_entry(user_id,manga_id,added_at)
-			VALUES (?,?,?) ON CONFLICT(user_id,manga_id) DO NOTHING`, uid, keeper, now()); err != nil {
+	keeper := existingKeeper
+	if keeper == 0 {
+		keeper = after.PrimaryMangaID
+	}
+	keeperInLibrary := inLibrary || existingKeeper != 0
+
+	// Preserve effective smart shelf overrides regardless of library status,
+	// with exclude winning over include as in loadShelfOverrides and MigrateManga.
+	if _, err := tx.ExecContext(ctx, `WITH prev AS (
+			SELECT shelf_id,
+				CASE WHEN max(mode = 'exclude') = 1 THEN 'exclude' ELSE 'include' END AS mode,
+				min(added_at) AS added_at
+			FROM smart_shelf_override
+			WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?2))
+			GROUP BY shelf_id
+		)
+		INSERT INTO smart_shelf_override(user_id,shelf_id,manga_id,mode,added_at)
+		SELECT ?1,p.shelf_id,?4,p.mode,p.added_at FROM prev p
+		WHERE NOT EXISTS (
+			SELECT 1 FROM smart_shelf_override cur
+			WHERE cur.user_id=?1 AND cur.shelf_id=p.shelf_id
+				AND cur.manga_id IN (SELECT value FROM json_each(?3))
+				AND (p.mode='include' OR cur.mode='exclude')
+		)
+		ON CONFLICT(user_id,shelf_id,manga_id) DO UPDATE SET
+			mode=CASE WHEN 'exclude' IN (mode,excluded.mode) THEN 'exclude' ELSE mode END`,
+		uid, string(old), string(next), keeper); err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO category_manga(user_id,manga_id,category_id,added_at)
-			SELECT ?1,?4,category_id,min(added_at) FROM category_manga WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?2))
-			AND category_id NOT IN (SELECT category_id FROM category_manga WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?3)))
-			GROUP BY category_id`, uid, string(old), string(next), keeper)
+
+	if inLibrary {
+		// A keeper that joins the library now must not list its old chapters as
+		// updates, and an existing entry keeps its own time.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO library_entry(user_id,manga_id,added_at)
+				VALUES (?,?,?) ON CONFLICT(user_id,manga_id) DO NOTHING`, uid, keeper, now()); err != nil {
+			return err
+		}
+	}
+	if keeperInLibrary {
+		_, err = tx.ExecContext(ctx, `INSERT INTO category_manga(user_id,manga_id,category_id,added_at)
+				SELECT ?1,?4,category_id,min(added_at) FROM (
+					SELECT category_id,added_at FROM category_manga
+					WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?2))
+					UNION ALL
+					SELECT category_id,added_at FROM category_external_manga
+					WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?2))
+				)
+				WHERE category_id NOT IN (
+					SELECT category_id FROM category_manga
+					WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?3))
+					UNION
+					SELECT category_id FROM category_external_manga
+					WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?3))
+				)
+				GROUP BY category_id
+				ON CONFLICT DO NOTHING`, uid, string(old), string(next), keeper)
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO category_external_manga(user_id,category_id,manga_id,added_at)
+			SELECT ?1,category_id,?4,min(added_at) FROM category_external_manga
+			WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?2))
+			AND category_id NOT IN (
+				SELECT category_id FROM category_external_manga
+				WHERE user_id=?1 AND manga_id IN (SELECT value FROM json_each(?3))
+			)
+			GROUP BY category_id
+			ON CONFLICT DO NOTHING`, uid, string(old), string(next), keeper)
 	return err
 }

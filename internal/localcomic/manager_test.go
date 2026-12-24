@@ -69,9 +69,9 @@ func TestManagerCatalog(t *testing.T) {
 	scan := func() {
 		t.Helper()
 		var reported int
-		n, f, e := m.Rescan(ctx, root.ID, func(d, _ int) { reported = d })
-		if n != 1 || reported != 1 || f != 0 || e != nil {
-			t.Fatal(n, reported, f, e)
+		res, e := m.Rescan(ctx, root.ID, func(d, _ int) { reported = d })
+		if res.Books != 1 || reported != 1 || res.Failed != 0 || e != nil {
+			t.Fatal(res, reported, e)
 		}
 	}
 	scan()
@@ -120,8 +120,8 @@ func TestManagerCatalog(t *testing.T) {
 	}
 	putFixture(t, path, "Fiction/1/2.png", []byte("damaged"))
 	putFixture(t, path, "Other/1.png", png)
-	if n, f, e := m.Rescan(ctx, root.ID, nil); n != 1 || f == 0 || e != nil {
-		t.Fatal(n, f, e)
+	if res, e := m.Rescan(ctx, root.ID, nil); res.Books != 1 || res.Failed == 0 || e != nil {
+		t.Fatal(res, e)
 	}
 	if n, e := m.PageCount(ctx, c.ID); n != 2 || e != nil {
 		t.Fatal(n, e)
@@ -141,8 +141,8 @@ func TestManagerCatalog(t *testing.T) {
 	if err != nil || again.ID != root.ID {
 		t.Fatal(again, err)
 	}
-	if n, f, e := m.Rescan(ctx, root.ID, nil); n != 2 || f != 0 || e != nil {
-		t.Fatal(n, f, e)
+	if res, e := m.Rescan(ctx, root.ID, nil); res.Books != 2 || res.Failed != 0 || e != nil {
+		t.Fatal(res, e)
 	}
 	if _, err = m.PageImage(ctx, c.ID, 0); err != nil {
 		t.Fatal(err)
@@ -169,7 +169,7 @@ func TestManagerAuthorization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = m.Rescan(ctx, root.ID, nil); err != nil {
+	if _, err = m.Rescan(ctx, root.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 	books, _, err := m.Browse(ctx, "", 1)
@@ -217,7 +217,7 @@ func TestManagerAuthorization(t *testing.T) {
 	if roots := m.Roots(); len(roots) != 1 || !roots[0].Offline || roots[0].Books != 1 {
 		t.Fatal(roots)
 	}
-	if _, _, err = m.Rescan(ctx, root.ID, nil); !errors.Is(err, errRoot) {
+	if _, err = m.Rescan(ctx, root.ID, nil); !errors.Is(err, errRoot) {
 		t.Fatal(err)
 	}
 	if err = os.Symlink(saved, path); err == nil {
@@ -265,7 +265,7 @@ func TestManagerOfflineRestartAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = m.Rescan(ctx, root.ID, nil); err != nil {
+	if _, err = m.Rescan(ctx, root.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err = os.Rename(path, saved); err != nil {
@@ -288,7 +288,7 @@ func TestManagerOfflineRestartAndRevocation(t *testing.T) {
 	paused, resume := make(chan struct{}), make(chan struct{})
 	result := make(chan error, 1)
 	go func() {
-		_, _, e := m.Rescan(ctx, root.ID, func(done, failed int) {
+		_, e := m.Rescan(ctx, root.ID, func(done, failed int) {
 			if done == 0 {
 				close(paused)
 				<-resume
@@ -324,8 +324,8 @@ func TestManagerPaginationAndDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, f, e := m.Rescan(ctx, root.ID, nil); n != 51 || f != 0 || e != nil {
-		t.Fatal(n, f, e)
+	if res, e := m.Rescan(ctx, root.ID, nil); res.Books != 51 || res.Failed != 0 || e != nil {
+		t.Fatal(res, e)
 	}
 	first, more, err := m.Browse(ctx, "series", 1)
 	if err != nil || !more || len(first) != 50 || first[1].Title != "Series 2" {
@@ -338,8 +338,8 @@ func TestManagerPaginationAndDeletion(t *testing.T) {
 	if err = os.Remove(filepath.Join(path, "Series 51/1.png")); err != nil {
 		t.Fatal(err)
 	}
-	if n, f, e := m.Rescan(ctx, root.ID, nil); n != 50 || f != 0 || e != nil {
-		t.Fatal(n, f, e)
+	if res, e := m.Rescan(ctx, root.ID, nil); res.Books != 50 || res.Failed != 0 || e != nil {
+		t.Fatal(res, e)
 	}
 	if rows, more, e := m.Browse(ctx, "series", 1); e != nil || more || len(rows) != 50 {
 		t.Fatal(len(rows), more, e)
@@ -365,8 +365,8 @@ func TestManagerIncrementalAcrossRoots(t *testing.T) {
 		if path == a {
 			first = r
 		}
-		if n, f, e := m.Rescan(ctx, r.ID, nil); n != 1 || f != 0 || e != nil {
-			t.Fatal(n, f, e)
+		if res, e := m.Rescan(ctx, r.ID, nil); res.Books != 1 || res.Failed != 0 || e != nil {
+			t.Fatal(res, e)
 		}
 	}
 	books, _, err := m.Browse(ctx, "", 1)
@@ -379,8 +379,8 @@ func TestManagerIncrementalAcrossRoots(t *testing.T) {
 		}
 	}
 	m = mustOpen(t, db, dir, true)
-	if n, f, e := m.Rescan(ctx, first.ID, nil); n != 1 || f != 0 || e != nil {
-		t.Fatal(n, f, e)
+	if res, e := m.Rescan(ctx, first.ID, nil); res.Books != 1 || res.Failed != 0 || e != nil {
+		t.Fatal(res, e)
 	}
 	for _, book := range books {
 		if row, e := db.Manga(ctx, book.ID); e != nil || row.Title != "Edited" {
@@ -388,8 +388,8 @@ func TestManagerIncrementalAcrossRoots(t *testing.T) {
 		}
 	}
 	putFixture(t, a, "Story/ComicInfo.xml", []byte("<ComicInfo><Series>New</Series></ComicInfo>"))
-	if n, f, e := m.Rescan(ctx, first.ID, nil); n != 1 || f != 0 || e != nil {
-		t.Fatal(n, f, e)
+	if res, e := m.Rescan(ctx, first.ID, nil); res.Books != 1 || res.Failed != 0 || e != nil {
+		t.Fatal(res, e)
 	}
 	if rows, _, e := m.Browse(ctx, "New", 1); e != nil || len(rows) != 1 || rows[0].Title != "New" {
 		t.Fatal(rows, e)
@@ -414,8 +414,8 @@ func TestManagerConfirmedRemoval(t *testing.T) {
 			}
 			scan := func(want int) {
 				t.Helper()
-				if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != want || f != 0 {
-					t.Fatal(n, f, e)
+				if res, e := m.Rescan(ctx, root.ID, nil); e != nil || res.Books != want || res.Failed != 0 {
+					t.Fatal(res, e)
 				}
 			}
 			scan(1)
@@ -456,7 +456,7 @@ func TestManagerConfirmedRemoval(t *testing.T) {
 			if err = os.Rename(path, offline); err != nil {
 				t.Fatal(err)
 			}
-			if _, _, err = m.Rescan(ctx, root.ID, nil); !errors.Is(err, errRoot) {
+			if _, err = m.Rescan(ctx, root.ID, nil); !errors.Is(err, errRoot) {
 				t.Fatal(err)
 			}
 			check(false)
@@ -464,8 +464,8 @@ func TestManagerConfirmedRemoval(t *testing.T) {
 				t.Fatal(err)
 			}
 			putFixture(t, path, "bad.cbz", []byte("broken"))
-			if _, f, e := m.Rescan(ctx, root.ID, nil); e != nil || f == 0 {
-				t.Fatal(f, e)
+			if res, e := m.Rescan(ctx, root.ID, nil); e != nil || res.Failed == 0 {
+				t.Fatal(res, e)
 			}
 			check(false)
 			if err = os.Remove(filepath.Join(path, "bad.cbz")); err != nil {
@@ -484,7 +484,7 @@ func TestManagerConfirmedRemoval(t *testing.T) {
 			if err = os.Rename(target, saved); err != nil {
 				t.Fatal(err)
 			}
-			_, _, err = m.Rescan(ctx, root.ID, func(int, int) {
+			_, err = m.Rescan(ctx, root.ID, func(int, int) {
 				if e := m.Remove(root.ID); e != nil {
 					t.Fatal(e)
 				}
@@ -510,8 +510,8 @@ func TestManagerReadErrorClassification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
-		t.Fatalf("rescan: n=%d f=%d err=%v", n, f, e)
+	if res, e := m.Rescan(ctx, root.ID, nil); e != nil || res.Books != 1 || res.Failed != 0 {
+		t.Fatalf("rescan: res=%+v err=%v", res, e)
 	}
 	books, _, err := m.Browse(ctx, "", 1)
 	if err != nil || len(books) != 1 {
@@ -564,8 +564,8 @@ func TestManagerReadErrorClassification(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(path, "FictionalBook/Ch01")); err != nil {
 		t.Fatal(err)
 	}
-	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 0 || f != 0 {
-		t.Fatalf("rescan after removal: n=%d f=%d err=%v", n, f, e)
+	if res, e := m.Rescan(ctx, root.ID, nil); e != nil || res.Books != 0 || res.Failed != 0 {
+		t.Fatalf("rescan after removal: res=%+v err=%v", res, e)
 	}
 	if _, err := m.PageCount(ctx, cid); !errors.Is(err, model.ErrNotFound) {
 		t.Errorf("missing chapter PageCount = %v, want model.ErrNotFound", err)
@@ -592,13 +592,13 @@ func TestManagerRescanCancelCheckpoint(t *testing.T) {
 	}
 	scanCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	done, failed, err := m.Rescan(scanCtx, root.ID, func(d, _ int) {
+	res, err := m.Rescan(scanCtx, root.ID, func(d, _ int) {
 		if d == 1 {
 			cancel()
 		}
 	})
-	if !errors.Is(err, context.Canceled) || done != 1 || failed != 0 {
-		t.Fatalf("want context.Canceled after 1 book, got done=%d failed=%d err=%v", done, failed, err)
+	if !errors.Is(err, context.Canceled) || res.Books != 1 || res.Failed != 0 || !res.Changed {
+		t.Fatalf("want context.Canceled with Changed=true after 1 book, got res=%+v err=%v", res, err)
 	}
 	// Reopen manager to ensure the checkpoint was durably persisted to localcomic.json.
 	m = mustOpen(t, db, dir, true)
@@ -630,8 +630,8 @@ func TestManagerRescanReconcilesSQLiteOrphans(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 2 || f != 0 {
-		t.Fatalf("initial scan: n=%d f=%d err=%v", n, f, e)
+	if res, e := m.Rescan(ctx, root.ID, nil); e != nil || res.Books != 2 || res.Failed != 0 {
+		t.Fatalf("initial scan: res=%+v err=%v", res, e)
 	}
 	addOrphan := func(name string) model.ChapterID {
 		t.Helper()
@@ -658,8 +658,8 @@ func TestManagerRescanReconcilesSQLiteOrphans(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, f, e := m.Rescan(ctx, root2.ID, nil); e != nil || n != 1 || f != 0 {
-		t.Fatalf("scan root2: n=%d f=%d err=%v", n, f, e)
+	if res, e := m.Rescan(ctx, root2.ID, nil); e != nil || res.Books != 1 || res.Failed != 0 {
+		t.Fatalf("scan root2: res=%+v err=%v", res, e)
 	}
 	offlineBooks, _, err := m.Browse(ctx, "OfflineBook", 1)
 	if err != nil || len(offlineBooks) != 1 {
@@ -677,8 +677,8 @@ func TestManagerRescanReconcilesSQLiteOrphans(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(path, "Gone")); err != nil {
 		t.Fatal(err)
 	}
-	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
-		t.Fatalf("reconcile scan: n=%d f=%d err=%v", n, f, e)
+	if res, e := m.Rescan(ctx, root.ID, nil); e != nil || res.Books != 1 || res.Failed != 0 {
+		t.Fatalf("reconcile scan: res=%+v err=%v", res, e)
 	}
 	c1, err := db.Chapter(ctx, orphan1)
 	if err != nil || c1.MissingSince.IsZero() {
@@ -691,16 +691,16 @@ func TestManagerRescanReconcilesSQLiteOrphans(t *testing.T) {
 	// Even when localcomic.json has no changes (old.Books == next.Books), a full
 	// rescan must still reconcile and mark SQLite-only orphans as missing.
 	orphan2 := addOrphan("CrashedUnchangedIndex")
-	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
-		t.Fatalf("unchanged-index reconcile scan: n=%d f=%d err=%v", n, f, e)
+	if res, e := m.Rescan(ctx, root.ID, nil); e != nil || res.Books != 1 || res.Failed != 0 {
+		t.Fatalf("unchanged-index reconcile scan: res=%+v err=%v", res, e)
 	}
 	c2, err := db.Chapter(ctx, orphan2)
 	if err != nil || c2.MissingSince.IsZero() {
 		t.Fatalf("want orphan2 marked missing, got chapter=%+v err=%v", c2, err)
 	}
 	// Repeated full rescan is idempotent and preserves existing missing timestamps.
-	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
-		t.Fatalf("idempotent scan: n=%d f=%d err=%v", n, f, e)
+	if res, e := m.Rescan(ctx, root.ID, nil); e != nil || res.Books != 1 || res.Failed != 0 {
+		t.Fatalf("idempotent scan: res=%+v err=%v", res, e)
 	}
 	c2After, err := db.Chapter(ctx, orphan2)
 	if err != nil || !c2After.MissingSince.Equal(c2.MissingSince) {
@@ -736,11 +736,11 @@ func TestManagerRemoveMarksMissingAndRestores(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, f, e := m.Rescan(ctx, rootA.ID, nil); e != nil || n != 1 || f != 0 {
-		t.Fatalf("scan A: n=%d f=%d err=%v", n, f, e)
+	if res, e := m.Rescan(ctx, rootA.ID, nil); e != nil || res.Books != 1 || res.Failed != 0 {
+		t.Fatalf("scan A: res=%+v err=%v", res, e)
 	}
-	if n, f, e := m.Rescan(ctx, rootB.ID, nil); e != nil || n != 1 || f != 0 {
-		t.Fatalf("scan B: n=%d f=%d err=%v", n, f, e)
+	if res, e := m.Rescan(ctx, rootB.ID, nil); e != nil || res.Books != 1 || res.Failed != 0 {
+		t.Fatalf("scan B: res=%+v err=%v", res, e)
 	}
 	booksA, _, err := m.Browse(ctx, "StoryA", 1)
 	if err != nil || len(booksA) != 1 {
@@ -789,8 +789,8 @@ func TestManagerRemoveMarksMissingAndRestores(t *testing.T) {
 	if err != nil || againA.ID != rootA.ID {
 		t.Fatalf("re-add rootA: %+v %v", againA, err)
 	}
-	if n, f, e := m.Rescan(ctx, rootA.ID, nil); e != nil || n != 1 || f != 0 {
-		t.Fatalf("rescan A: n=%d f=%d err=%v", n, f, e)
+	if res, e := m.Rescan(ctx, rootA.ID, nil); e != nil || res.Books != 1 || res.Failed != 0 {
+		t.Fatalf("rescan A: res=%+v err=%v", res, e)
 	}
 	cA, err = db.Chapter(ctx, cidA)
 	if err != nil || !cA.MissingSince.IsZero() {
@@ -821,8 +821,8 @@ func TestManagerRemoveSerializedWithRescan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, f, e := m.Rescan(ctx, rootA.ID, nil); e != nil || n != 1 || f != 0 {
-		t.Fatalf("scan A: n=%d f=%d err=%v", n, f, e)
+	if res, e := m.Rescan(ctx, rootA.ID, nil); e != nil || res.Books != 1 || res.Failed != 0 {
+		t.Fatalf("scan A: res=%+v err=%v", res, e)
 	}
 	booksA, _, err := m.Browse(ctx, "StoryA", 1)
 	if err != nil || len(booksA) != 1 {
@@ -835,7 +835,7 @@ func TestManagerRemoveSerializedWithRescan(t *testing.T) {
 	cidA := chsA[0].ID
 
 	var once sync.Once
-	if n, f, e := m.Rescan(ctx, rootB.ID, func(done, _ int) {
+	if res, e := m.Rescan(ctx, rootB.ID, func(done, _ int) {
 		if done == 1 {
 			once.Do(func() {
 				if e := m.Remove(rootA.ID); e != nil {
@@ -843,8 +843,8 @@ func TestManagerRemoveSerializedWithRescan(t *testing.T) {
 				}
 			})
 		}
-	}); e != nil || n != 1 || f != 0 {
-		t.Fatalf("scan B: n=%d f=%d err=%v", n, f, e)
+	}); e != nil || res.Books != 1 || res.Failed != 0 {
+		t.Fatalf("scan B: res=%+v err=%v", res, e)
 	}
 	cA, err := db.Chapter(ctx, cidA)
 	if err != nil || cA.MissingSince.IsZero() {
@@ -861,8 +861,8 @@ func TestManagerRemoveSerializedWithRescan(t *testing.T) {
 	if !chsB[0].MissingSince.IsZero() {
 		t.Fatalf("want StoryB chapter active after concurrent Remove(rootA), got MissingSince=%v", chsB[0].MissingSince)
 	}
-	if n, f, e := m.Rescan(ctx, rootB.ID, nil); e != nil || n != 1 || f != 0 {
-		t.Fatalf("second scan B: n=%d f=%d err=%v", n, f, e)
+	if res, e := m.Rescan(ctx, rootB.ID, nil); e != nil || res.Books != 1 || res.Failed != 0 {
+		t.Fatalf("second scan B: res=%+v err=%v", res, e)
 	}
 	cB, err := db.Chapter(ctx, chsB[0].ID)
 	if err != nil || !cB.MissingSince.IsZero() {
@@ -884,8 +884,8 @@ func TestManagerRescanFastPathHealsMissingChapters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
-		t.Fatalf("initial scan: n=%d f=%d err=%v", n, f, e)
+	if res, e := m.Rescan(ctx, root.ID, nil); e != nil || res.Books != 1 || res.Failed != 0 {
+		t.Fatalf("initial scan: res=%+v err=%v", res, e)
 	}
 	books, _, err := m.Browse(ctx, "Story", 1)
 	if err != nil || len(books) != 1 {
@@ -905,8 +905,8 @@ func TestManagerRescanFastPathHealsMissingChapters(t *testing.T) {
 	}
 	// Files on disk are untouched (same fingerprint), yet Rescan must skip the
 	// fast path and re-sync to clear the erroneous missing_since timestamp.
-	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
-		t.Fatalf("healing scan: n=%d f=%d err=%v", n, f, e)
+	if res, e := m.Rescan(ctx, root.ID, nil); e != nil || res.Books != 1 || res.Failed != 0 {
+		t.Fatalf("healing scan: res=%+v err=%v", res, e)
 	}
 	c, err := db.Chapter(ctx, chs[0].ID)
 	if err != nil || !c.MissingSince.IsZero() {
@@ -999,8 +999,8 @@ func TestManagerCBZPageReadAvoidsRedundantIndexAndFullDecode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
-		t.Fatalf("rescan: n=%d f=%d err=%v", n, f, e)
+	if res, e := m.Rescan(ctx, root.ID, nil); e != nil || res.Books != 1 || res.Failed != 0 {
+		t.Fatalf("rescan: res=%+v err=%v", res, e)
 	}
 	books, _, err := m.Browse(ctx, "", 1)
 	if err != nil || len(books) != 1 {
@@ -1094,8 +1094,8 @@ func TestManagerReadCacheEquivalenceAndSecurity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 2 || f != 0 {
-		t.Fatalf("rescan: n=%d f=%d err=%v", n, f, e)
+	if res, e := m.Rescan(ctx, root.ID, nil); e != nil || res.Books != 2 || res.Failed != 0 {
+		t.Fatalf("rescan: res=%+v err=%v", res, e)
 	}
 	books, _, err := m.Browse(ctx, "", 1)
 	if err != nil || len(books) != 2 {
@@ -1263,8 +1263,8 @@ func TestManagerArchiveCacheEvictionAndClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
-		t.Fatalf("rescan: n=%d f=%d err=%v", n, f, e)
+	if res, e := m.Rescan(ctx, root.ID, nil); e != nil || res.Books != 1 || res.Failed != 0 {
+		t.Fatalf("rescan: res=%+v err=%v", res, e)
 	}
 	books, _, err := m.Browse(ctx, "", 1)
 	if err != nil || len(books) != 1 {
@@ -1324,8 +1324,8 @@ func TestManagerConcurrentReadRescanRemoveClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
-		t.Fatalf("rescan: n=%d f=%d err=%v", n, f, e)
+	if res, e := m.Rescan(ctx, root.ID, nil); e != nil || res.Books != 1 || res.Failed != 0 {
+		t.Fatalf("rescan: res=%+v err=%v", res, e)
 	}
 	books, _, err := m.Browse(ctx, "", 1)
 	if err != nil || len(books) != 1 {
@@ -1362,7 +1362,7 @@ func TestManagerConcurrentReadRescanRemoveClose(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		_, _, _ = m.Rescan(ctx, root.ID, nil)
+		_, _ = m.Rescan(ctx, root.ID, nil)
 		_ = m.Remove(root.ID)
 		m.Close()
 	}()
@@ -1410,8 +1410,8 @@ func TestManagerArchiveIdleCloseReleasesHandle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
-		t.Fatalf("rescan: n=%d f=%d err=%v", n, f, e)
+	if res, e := m.Rescan(ctx, root.ID, nil); e != nil || res.Books != 1 || res.Failed != 0 {
+		t.Fatalf("rescan: res=%+v err=%v", res, e)
 	}
 	books, _, err := m.Browse(ctx, "", 1)
 	if err != nil || len(books) != 1 {
@@ -1502,8 +1502,8 @@ func TestManagerConcurrentPageImageAndRemoveLeavesNoRootCache(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
-			t.Fatalf("rescan: n=%d f=%d err=%v", n, f, e)
+		if res, e := m.Rescan(ctx, root.ID, nil); e != nil || res.Books != 1 || res.Failed != 0 {
+			t.Fatalf("rescan: res=%+v err=%v", res, e)
 		}
 		books, _, err := m.Browse(ctx, "", 1)
 		if err != nil || len(books) != 1 {
@@ -1571,8 +1571,8 @@ func TestManagerConcurrentPageImageAndRemoveLeavesNoRootCache(t *testing.T) {
 			if err != nil {
 				t.Fatalf("round %d add: %v", round, err)
 			}
-			if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
-				t.Fatalf("round %d rescan: n=%d f=%d err=%v", round, n, f, e)
+			if res, e := m.Rescan(ctx, root.ID, nil); e != nil || res.Books != 1 || res.Failed != 0 {
+				t.Fatalf("round %d rescan: res=%+v err=%v", round, res, e)
 			}
 			books, _, err := m.Browse(ctx, "", 1)
 			if err != nil || len(books) != 1 {
@@ -1643,8 +1643,8 @@ func TestManagerColdCacheSingleFlightAndReplacedPathEviction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
-		t.Fatalf("rescan: n=%d f=%d err=%v", n, f, e)
+	if res, e := m.Rescan(ctx, root.ID, nil); e != nil || res.Books != 1 || res.Failed != 0 {
+		t.Fatalf("rescan: res=%+v err=%v", res, e)
 	}
 	books, _, err := m.Browse(ctx, "", 1)
 	if err != nil || len(books) != 1 {
@@ -1742,8 +1742,8 @@ func BenchmarkLocalComicPageRead(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		if n, f, e := m.Rescan(ctx, root.ID, nil); e != nil || n != 1 || f != 0 {
-			b.Fatalf("rescan: n=%d f=%d err=%v", n, f, e)
+		if res, e := m.Rescan(ctx, root.ID, nil); e != nil || res.Books != 1 || res.Failed != 0 {
+			b.Fatalf("rescan: res=%+v err=%v", res, e)
 		}
 		books, _, err := m.Browse(ctx, "", 1)
 		if err != nil || len(books) != 1 {
@@ -1908,7 +1908,7 @@ func TestSyncBookBatchesPageCountWrites(t *testing.T) {
 
 	// 1. Initial sync: AddBrowsedManga + UpdateMangaDetails + SyncChaptersByURL + 1 batched page-count tx = 4.
 	before := walCommitCount(t, dbPath)
-	indexed, err := m.syncBook(ctx, root.ID, g, bookURL, "stamp-1", book)
+	indexed, _, err := m.syncBook(ctx, root.ID, g, bookURL, "stamp-1", book)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1932,7 +1932,7 @@ func TestSyncBookBatchesPageCountWrites(t *testing.T) {
 
 	// 2. Repeat sync with unchanged page counts: only UpdateMangaDetails modifies a page (new stamp), 0 page-count tx.
 	before = walCommitCount(t, dbPath)
-	if _, err := m.syncBook(ctx, root.ID, g, bookURL, "stamp-2", book); err != nil {
+	if _, _, err := m.syncBook(ctx, root.ID, g, bookURL, "stamp-2", book); err != nil {
 		t.Fatal(err)
 	}
 	if got := walCommitCount(t, dbPath) - before; got != 1 {
@@ -1944,7 +1944,7 @@ func TestSyncBookBatchesPageCountWrites(t *testing.T) {
 		book.Chapters[idx].Pages = append(book.Chapters[idx].Pages, Page{Path: fmt.Sprintf("ch-%04d/extra.png", idx+1)})
 	}
 	before = walCommitCount(t, dbPath)
-	indexed, err = m.syncBook(ctx, root.ID, g, bookURL, "stamp-3", book)
+	indexed, _, err = m.syncBook(ctx, root.ID, g, bookURL, "stamp-3", book)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1977,7 +1977,7 @@ func TestSyncBookBatchesPageCountWrites(t *testing.T) {
 
 			u := key(rBatch.ID, fmt.Sprintf("EquivBook-%d", n))
 			bk := syntheticBook(n, func(i int) int { return (i % 15) + 1 })
-			idx, err := mBatch.syncBook(ctx, rBatch.ID, gBatch, u, "stamp-eq", bk)
+			idx, _, err := mBatch.syncBook(ctx, rBatch.ID, gBatch, u, "stamp-eq", bk)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2068,10 +2068,122 @@ func BenchmarkSyncBookPageCounts(b *testing.B) {
 			for b.Loop() {
 				iter++
 				u := key(root.ID, fmt.Sprintf("BenchBook-%d", iter))
-				if _, err := m.syncBook(ctx, root.ID, g, u, "stamp", bk); err != nil {
+				if _, _, err := m.syncBook(ctx, root.ID, g, u, "stamp", bk); err != nil {
 					b.Fatal(err)
 				}
 			}
 		})
 	}
+}
+
+func TestManagerRescanChangedTracking(t *testing.T) {
+	ctx := t.Context()
+	png := fixturePNG(t)
+
+	t.Run("early_exits_not_changed", func(t *testing.T) {
+		db, dir := managerDB(t)
+		base := t.TempDir()
+		path := filepath.Join(base, "Shelf")
+		putFixture(t, path, "Alpha/1.png", png)
+		m := mustOpen(t, db, dir, true)
+		root, err := m.Add(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		res, err := m.Rescan(canceledCtx, root.ID, nil)
+		if !errors.Is(err, context.Canceled) || res.Changed || res.Books != 0 {
+			t.Fatalf("pre-canceled rescan = (%+v, %v), want Changed=false Canceled", res, err)
+		}
+
+		offline := filepath.Join(base, "ShelfOffline")
+		if err := os.Rename(path, offline); err != nil {
+			t.Fatal(err)
+		}
+		res, err = m.Rescan(ctx, root.ID, nil)
+		if !errors.Is(err, errRoot) || res.Changed || res.Books != 0 {
+			t.Fatalf("offline rescan = (%+v, %v), want Changed=false errRoot", res, err)
+		}
+	})
+
+	t.Run("fast_path_cancel_not_changed", func(t *testing.T) {
+		db, dir := managerDB(t)
+		path := t.TempDir()
+		putFixture(t, path, "Alpha/1.png", png)
+		putFixture(t, path, "Beta/1.png", png)
+		m := mustOpen(t, db, dir, true)
+		root, err := m.Add(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := m.Rescan(ctx, root.ID, nil)
+		if err != nil || res.Books != 2 || !res.Changed {
+			t.Fatalf("initial rescan = (%+v, %v), want Books=2 Changed=true", res, err)
+		}
+
+		res, err = m.Rescan(ctx, root.ID, nil)
+		if err != nil || res.Books != 2 || res.Changed {
+			t.Fatalf("idempotent rescan = (%+v, %v), want Books=2 Changed=false", res, err)
+		}
+
+		scanCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		res, err = m.Rescan(scanCtx, root.ID, func(d, _ int) {
+			if d == 1 {
+				cancel()
+			}
+		})
+		if !errors.Is(err, context.Canceled) || res.Books != 1 || res.Changed {
+			t.Fatalf("fast-path canceled rescan = (%+v, %v), want Books=1 Changed=false Canceled", res, err)
+		}
+	})
+
+	t.Run("concurrent_remove_marks_missing_changed", func(t *testing.T) {
+		db, dir := managerDB(t)
+		path := t.TempDir()
+		putFixture(t, path, "Alpha/1.png", png)
+		m := mustOpen(t, db, dir, true)
+		root, err := m.Add(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var once sync.Once
+		res, err := m.Rescan(ctx, root.ID, func(d, _ int) {
+			if d == 1 {
+				once.Do(func() {
+					if e := m.Remove(root.ID); e != nil {
+						t.Errorf("concurrent Remove: %v", e)
+					}
+				})
+			}
+		})
+		if !errors.Is(err, errRoot) || !res.Changed {
+			t.Fatalf("concurrent remove rescan = (%+v, %v), want Changed=true errRoot", res, err)
+		}
+	})
+
+	t.Run("all_books_deleted_changed", func(t *testing.T) {
+		db, dir := managerDB(t)
+		path := t.TempDir()
+		putFixture(t, path, "Alpha/1.png", png)
+		m := mustOpen(t, db, dir, true)
+		root, err := m.Add(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res, err := m.Rescan(ctx, root.ID, nil); err != nil || res.Books != 1 || !res.Changed {
+			t.Fatalf("initial rescan = (%+v, %v)", res, err)
+		}
+		if err := os.RemoveAll(filepath.Join(path, "Alpha")); err != nil {
+			t.Fatal(err)
+		}
+		res, err := m.Rescan(ctx, root.ID, nil)
+		if err != nil || res.Books != 0 || !res.Changed {
+			t.Fatalf("delete rescan = (%+v, %v), want Books=0 Changed=true", res, err)
+		}
+	})
 }
