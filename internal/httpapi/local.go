@@ -57,14 +57,16 @@ const jobLocalScan = "local.scan"
 func (s *server) scanLocalRoot(w http.ResponseWriter, r *http.Request) error {
 	id := r.PathValue("root")
 	j, err := s.jobs.Start(jobs.Admins, jobLocalScan, func(ctx context.Context, progress func(int, int)) (any, error) {
-		books, failed, err := s.LocalComics.Rescan(ctx, id, func(done, failed int) { progress(done+failed, 0) })
+		res, err := s.LocalComics.Rescan(ctx, id, func(done, failed int) { progress(done+failed, 0) })
+		if err == nil || res.Changed {
+			// A root scan can change many shared books. Invalidate library and detail
+			// subscribers without publishing local IDs to ordinary accounts.
+			s.sharedMangaChanged(nil)
+		}
 		if err != nil {
 			return nil, err
 		}
-		// A root scan can change many shared books. Invalidate library and detail
-		// subscribers without publishing local IDs to ordinary accounts.
-		s.sharedMangaChanged(nil)
-		return api.LocalScanResult{Books: books, Failed: failed}, nil
+		return api.LocalScanResult{Books: res.Books, Failed: res.Failed}, nil
 	})
 	if err != nil {
 		return err
