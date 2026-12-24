@@ -106,5 +106,8 @@ func DownloadPageForTest(ctx context.Context, m *Manager, id model.ChapterID, in
 	return f.data, f.contentType, f.cached, err
 }
 
+// FetchWaiting reports how many callers wait for the shared fetch of key.
+func FetchWaiting(m *Manager, key string) int { return m.fetches.Waiting(key) }
+
 // ErrDiskFull is the error the system reports for a full disk.
 var ErrDiskFull = errDiskFull

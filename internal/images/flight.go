@@ -144,6 +144,17 @@ func (g *Flight[T]) Do(ctx context.Context, key string, keep bool, fn func(conte
 	}
 }
 
+// Waiting reports how many callers wait for key's call. Tests use it to hold
+// a call open until every caller has joined.
+func (g *Flight[T]) Waiting(key string) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if c := g.calls[key]; c != nil {
+		return c.waiting
+	}
+	return 0
+}
+
 // join counts a caller in; g.mu must be held.
 func (c *flightCall[T]) join(keep bool) {
 	c.waiting++

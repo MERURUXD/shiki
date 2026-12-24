@@ -109,6 +109,16 @@ func newRepoIconEnv(t *testing.T, withCache bool, iconSum string, handler http.H
 	}
 }
 
+// waitJoined waits until n callers share the icon's fetch. A handler that
+// answers only afterwards serves them all with one request, however late the
+// scheduler runs some of them.
+func (e *repoIconEnv) waitJoined(t *testing.T, n int) {
+	t.Helper()
+	waitFor(t, "every caller to join the icon fetch", func() bool {
+		return sources.FetchWaiting(e.m, e.key) == n
+	})
+}
+
 func readIconBytes(t *testing.T, im *images.Image) []byte {
 	t.Helper()
 	defer im.Close()
@@ -129,6 +139,7 @@ func TestRepoIconSingleflightColdAndHotCache(t *testing.T) {
 		inFlight     atomic.Int32
 		maxInFlight  atomic.Int32
 	)
+	release := make(chan struct{})
 	env := newRepoIconEnv(t, true, iconSum, func(w http.ResponseWriter, r *http.Request) {
 		upstreamHits.Add(1)
 		n := inFlight.Add(1)
@@ -136,7 +147,7 @@ func TestRepoIconSingleflightColdAndHotCache(t *testing.T) {
 		for m := maxInFlight.Load(); n > m && !maxInFlight.CompareAndSwap(m, n); m = maxInFlight.Load() {
 		}
 		select {
-		case <-time.After(80 * time.Millisecond):
+		case <-release:
 		case <-r.Context().Done():
 			return
 		}
@@ -151,7 +162,8 @@ func TestRepoIconSingleflightColdAndHotCache(t *testing.T) {
 		err         error
 	}
 
-	runBurst := func() []result {
+	// afterStart runs once the callers are released, before runBurst waits for them.
+	runBurst := func(afterStart func()) []result {
 		start := make(chan struct{})
 		res := make([]result, concurrency)
 		var wg sync.WaitGroup
@@ -173,12 +185,16 @@ func TestRepoIconSingleflightColdAndHotCache(t *testing.T) {
 			}(i)
 		}
 		close(start)
+		afterStart()
 		wg.Wait()
 		return res
 	}
 
 	coldStart := time.Now()
-	cold := runBurst()
+	cold := runBurst(func() {
+		env.waitJoined(t, concurrency)
+		close(release)
+	})
 	coldElapsed := time.Since(coldStart)
 
 	t.Logf("cold burst concurrency=%d upstreamHits=%d maxInFlight=%d elapsed=%v",
@@ -217,7 +233,7 @@ func TestRepoIconSingleflightColdAndHotCache(t *testing.T) {
 
 	// Hot cache burst: must trigger 0 additional upstream requests.
 	hotStart := time.Now()
-	hot := runBurst()
+	hot := runBurst(func() {})
 	hotElapsed := time.Since(hotStart)
 	for i, r := range hot {
 		if r.err != nil {
@@ -282,8 +298,7 @@ func TestRepoIconUncachedCancelAbortsUpstream(t *testing.T) {
 	waitFor(t, "uncached icon request in flight", func() bool {
 		return inFlight.Load() >= 1
 	})
-	// Allow concurrent callers to join the in-flight request before cancelling.
-	time.Sleep(25 * time.Millisecond)
+	env.waitJoined(t, concurrency)
 
 	for _, cancel := range cancels {
 		cancel()
@@ -314,6 +329,7 @@ func TestRepoIconErrorsNotCachedAndRetryable(t *testing.T) {
 	t.Run("digest_mismatch", func(t *testing.T) {
 		t.Parallel()
 		const concurrency = 8
+		release := make(chan struct{})
 		iconSum := sha(minimalPNG)
 		var serveGood atomic.Bool
 		var hits atomic.Int32
@@ -321,7 +337,7 @@ func TestRepoIconErrorsNotCachedAndRetryable(t *testing.T) {
 		env := newRepoIconEnv(t, true, iconSum, func(w http.ResponseWriter, r *http.Request) {
 			hits.Add(1)
 			select {
-			case <-time.After(400 * time.Millisecond):
+			case <-release:
 			case <-r.Context().Done():
 				return
 			}
@@ -344,6 +360,8 @@ func TestRepoIconErrorsNotCachedAndRetryable(t *testing.T) {
 			}(i)
 		}
 		close(start)
+		env.waitJoined(t, concurrency)
+		close(release)
 		wg.Wait()
 
 		for i, err := range errs {
@@ -376,6 +394,7 @@ func TestRepoIconErrorsNotCachedAndRetryable(t *testing.T) {
 	t.Run("invalid_format", func(t *testing.T) {
 		t.Parallel()
 		const concurrency = 8
+		release := make(chan struct{})
 		badPayload := []byte("<html>not an image</html>")
 		badSum := sha(badPayload)
 		var hits atomic.Int32
@@ -383,7 +402,7 @@ func TestRepoIconErrorsNotCachedAndRetryable(t *testing.T) {
 		env := newRepoIconEnv(t, true, badSum, func(w http.ResponseWriter, r *http.Request) {
 			hits.Add(1)
 			select {
-			case <-time.After(400 * time.Millisecond):
+			case <-release:
 			case <-r.Context().Done():
 				return
 			}
@@ -402,6 +421,8 @@ func TestRepoIconErrorsNotCachedAndRetryable(t *testing.T) {
 			}(i)
 		}
 		close(start)
+		env.waitJoined(t, concurrency)
+		close(release)
 		wg.Wait()
 
 		for i, err := range errs {
@@ -421,6 +442,7 @@ func TestRepoIconErrorsNotCachedAndRetryable(t *testing.T) {
 	t.Run("upstream_http_error", func(t *testing.T) {
 		t.Parallel()
 		const concurrency = 8
+		release := make(chan struct{})
 		iconSum := sha(minimalPNG)
 		var serveGood atomic.Bool
 		var hits atomic.Int32
@@ -428,7 +450,7 @@ func TestRepoIconErrorsNotCachedAndRetryable(t *testing.T) {
 		env := newRepoIconEnv(t, true, iconSum, func(w http.ResponseWriter, r *http.Request) {
 			hits.Add(1)
 			select {
-			case <-time.After(400 * time.Millisecond):
+			case <-release:
 			case <-r.Context().Done():
 				return
 			}
@@ -451,6 +473,8 @@ func TestRepoIconErrorsNotCachedAndRetryable(t *testing.T) {
 			}(i)
 		}
 		close(start)
+		env.waitJoined(t, concurrency)
+		close(release)
 		wg.Wait()
 
 		for i, err := range errs {

@@ -471,11 +471,7 @@ func TestFlightCancelsAbandonedCalls(t *testing.T) {
 func waitWaiting(t *testing.T, g *Flight[int], n int) {
 	t.Helper()
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
-		g.mu.Lock()
-		c := g.calls["k"]
-		ok := c != nil && c.waiting == n
-		g.mu.Unlock()
-		if ok {
+		if g.Waiting("k") == n {
 			return
 		}
 		if time.Now().After(deadline) {
