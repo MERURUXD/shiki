@@ -690,7 +690,8 @@ func TestPoolConcurrencyAndIdle(t *testing.T) {
 // instances, which must be able to finish and give theirs back meanwhile.
 func TestSlowStartBlocksNoRelease(t *testing.T) {
 	t.Parallel()
-	const start = 200 * time.Millisecond
+	// Long enough that a scheduling delay on a busy machine stays below start/2.
+	const start = time.Second
 	rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), MaxInstances: 2})
 	p := load(t, rt, map[string]string{"initSleep": start.String()})
 	// The first call keeps the instance Load left idle, until cancelled.
