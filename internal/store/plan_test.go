@@ -487,3 +487,36 @@ func TestUpdatesReadOnlyThePage(t *testing.T) {
 		}
 	}
 }
+
+// TestShelfMembersReadWorksOnce: expanding the library into works and their
+// members reads the user's works once, not again for every card, which took
+// half a second in a library of a few thousand works before any shelf rule
+// was evaluated.
+func TestShelfMembersReadWorksOnce(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	spy := &querySpyConnector{drv: f.db.r.Driver(), dsn: dsn(f.db.path, true)}
+	spyDB := sql.OpenDB(spy)
+	t.Cleanup(func() { _ = spyDB.Close() })
+	tx, err := spyDB.BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if facts, err := loadShelfFacts(t.Context(), tx, f.alice); err != nil || len(facts) == 0 {
+		t.Fatalf("facts = %+v, %v", facts, err)
+	}
+	checked := 0
+	for _, q := range spy.reset() {
+		if !strings.HasPrefix(q, shelfMembers) {
+			continue
+		}
+		checked++
+		if plan := queryPlan(t, f.db, q, f.alice); strings.Contains(plan, "(user_id=?) LEFT-JOIN") {
+			t.Errorf("reads every work of the user for each card: %s", plan)
+		}
+	}
+	if checked < 4 {
+		t.Fatalf("checked %d queries, want the facts, categories, overrides and chapters", checked)
+	}
+}

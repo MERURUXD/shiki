@@ -30,14 +30,16 @@ type shelfFacts struct {
 }
 
 // Expand each library work once, even if several members are in the library.
-const shelfMembers = `WITH cards AS (
-		SELECT DISTINCT wm.work_id, CASE WHEN wm.work_id IS NULL THEN e.manga_id END AS singleton
-		FROM library_entry e LEFT JOIN work_member wm ON wm.user_id = e.user_id AND wm.manga_id = e.manga_id
-		WHERE e.user_id = ?1
-), members AS (
-		SELECT coalesce(c.work_id, 0) AS work_id, coalesce(wm.manga_id, c.singleton) AS mid,
-		coalesce(wm.is_primary, 1) AS preferred
-		FROM cards c LEFT JOIN work_member wm ON wm.user_id = ?1 AND wm.work_id = c.work_id
+// Joining the members of one work at a time made SQLite read all of the
+// user's works for each of them.
+const shelfMembers = `WITH members AS (
+		SELECT wm.work_id, wm.manga_id AS mid, wm.is_primary AS preferred
+		FROM work_member wm WHERE wm.user_id = ?1 AND wm.work_id IN (
+			SELECT o.work_id FROM library_entry e JOIN work_member o ON o.user_id = e.user_id AND o.manga_id = e.manga_id
+			WHERE e.user_id = ?1)
+		UNION ALL
+		SELECT 0, e.manga_id, 1 FROM library_entry e
+		WHERE e.user_id = ?1 AND NOT EXISTS (SELECT 1 FROM work_member wm WHERE wm.user_id = ?1 AND wm.manga_id = e.manga_id)
 ) `
 
 type shelfQuery struct {
