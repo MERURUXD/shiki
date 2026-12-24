@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -136,9 +137,15 @@ func (s SyncTx) Snapshot(ctx context.Context) (*mihon.Backup, int, error) {
 	)
 	err = s.syncRows(ctx, syncChaptersQuery, func(rows *sql.Rows) error {
 		c = mihon.Chapter{}
-		if err := rows.Scan(&cid, &mid, &c.URL, &c.Name, &c.Scanlator, &c.ChapterNumber, &c.SourceOrder, &c.DateFetch, &c.DateUpload,
+		var num float64
+		if err := rows.Scan(&cid, &mid, &c.URL, &c.Name, &c.Scanlator, &num, &c.SourceOrder, &c.DateFetch, &c.DateUpload,
 			&c.Read, &c.Bookmark, &c.LastPageRead, &updated, &last); err != nil {
 			return err
+		}
+		if math.IsNaN(num) || math.IsInf(num, 0) || math.IsInf(float64(float32(num)), 0) {
+			c.ChapterNumber = -1
+		} else {
+			c.ChapterNumber = float32(num)
 		}
 		i, ok := index[mid]
 		if !ok {
@@ -227,7 +234,7 @@ func (s SyncTx) applySync(ctx context.Context, b *mihon.Backup, skipLibrary map[
 			return err
 		}
 		if !skipLibrary[mangaKey(m)] {
-			if err := s.syncMembership(ctx, mid, m); err != nil {
+			if err := s.syncMembership(ctx, mid, m, stamp); err != nil {
 				return err
 			}
 		}
@@ -238,12 +245,16 @@ func (s SyncTx) applySync(ctx context.Context, b *mihon.Backup, skipLibrary map[
 			}
 			url := chapteralias.Canonical(rule, m.URL, c.URL)
 			fetched := c.DateFetch
-			if fetched <= 0 {
+			if fetched <= 0 || fetched > maxMillis {
 				fetched = stamp
 			}
+			var uploaded sql.NullInt64
+			if c.DateUpload > 0 && c.DateUpload <= maxMillis {
+				uploaded = sql.NullInt64{Int64: c.DateUpload, Valid: true}
+			}
 			var cid model.ChapterID
-			err := st.chapter.QueryRowContext(ctx, mid, url, c.Name, c.Scanlator, mihon.Decimal(c.ChapterNumber), c.SourceOrder,
-				sql.NullInt64{Int64: c.DateUpload, Valid: c.DateUpload > 0}, fetched).Scan(&cid)
+			err := st.chapter.QueryRowContext(ctx, mid, url, c.Name, c.Scanlator, finiteChapterNumber(c.ChapterNumber), c.SourceOrder,
+				uploaded, fetched).Scan(&cid)
 			if err != nil {
 				return err
 			}
@@ -274,13 +285,24 @@ func (s SyncTx) applySync(ctx context.Context, b *mihon.Backup, skipLibrary map[
 	return nil
 }
 
-func (s SyncTx) syncMembership(ctx context.Context, mid model.MangaID, m mihon.Manga) error {
+func finiteChapterNumber(v float32) float64 {
+	if f := mihon.Decimal(v); !math.IsNaN(f) && !math.IsInf(f, 0) {
+		return f
+	}
+	return -1
+}
+
+func (s SyncTx) syncMembership(ctx context.Context, mid model.MangaID, m mihon.Manga, stamp int64) error {
 	if !m.Favorite {
 		_, err := s.tx.ExecContext(ctx, `DELETE FROM library_entry WHERE user_id = ? AND manga_id = ?`, s.userID, mid)
 		return err
 	}
+	addedAt := m.DateAdded
+	if addedAt < 0 || addedAt > maxMillis {
+		addedAt = stamp // keep unknown joins out of the chapter updates feed
+	}
 	if _, err := s.tx.ExecContext(ctx, `INSERT INTO library_entry(user_id, manga_id, added_at) VALUES(?, ?, ?)
-		ON CONFLICT (user_id, manga_id) DO UPDATE SET added_at = excluded.added_at`, s.userID, mid, m.DateAdded); err != nil {
+		ON CONFLICT (user_id, manga_id) DO UPDATE SET added_at = excluded.added_at`, s.userID, mid, addedAt); err != nil {
 		return err
 	}
 	keep, err := json.Marshal(m.Categories)
@@ -293,7 +315,7 @@ func (s SyncTx) syncMembership(ctx context.Context, mid model.MangaID, m mihon.M
 		return err
 	}
 	for _, id := range m.Categories {
-		if _, err := s.tx.ExecContext(ctx, `INSERT INTO category_manga(user_id, category_id, manga_id, added_at) VALUES(?, ?, ?, ?) ON CONFLICT DO NOTHING`, s.userID, id, mid, m.DateAdded); err != nil {
+		if _, err := s.tx.ExecContext(ctx, `INSERT INTO category_manga(user_id, category_id, manga_id, added_at) VALUES(?, ?, ?, ?) ON CONFLICT DO NOTHING`, s.userID, id, mid, addedAt); err != nil {
 			return err
 		}
 	}

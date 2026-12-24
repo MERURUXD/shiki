@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -865,6 +866,85 @@ func TestSyncCategoryPartialReplyPreservesOrderAndVersion(t *testing.T) {
 			t.Fatalf("round 4 shifted retained category[%d] %q bumped version/order: got (v=%d, order=%d, uid=%q), want (v=%d, order=%d, uid=%q)",
 				i, c.Name, v, c.Order, uid, want.version, want.order, want.uid)
 		}
+	}
+}
+
+func TestSyncSanitizesNonFiniteChapterNumbers(t *testing.T) {
+	ctx := t.Context()
+	f, prepare := syncFixture(t)
+
+	// 1. NaN chapter number must not poison CommitSync or leave syncyomi.pending=1.
+	r := prepare()
+	nanReply := &mihon.SyncBackup{}
+	nanReply.Manga = []mihon.Manga{{
+		Source:   9,
+		URL:      "/comic/fiction",
+		Favorite: true,
+		Chapters: []mihon.Chapter{
+			{URL: "fiction/nan", Name: "NaN Ch", ChapterNumber: float32(math.NaN()), Read: true},
+			{URL: "fiction/63.2", Name: "Ch 63.2", ChapterNumber: 63.2},
+			{URL: "fiction/unknown", Name: "Extra", ChapterNumber: -1},
+			{URL: "fiction/negzero", Name: "Prologue", ChapterNumber: float32(math.Copysign(0, -1))},
+		},
+	}}
+	if err := f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 5, Backup: nanReply}); err != nil {
+		t.Fatalf("CommitSync with NaN chapter failed: %v", err)
+	}
+	cursor, pending := syncStatus(t, f.db, f.alice)
+	if cursor != 5 || pending {
+		t.Fatalf("sync status after NaN commit = (cursor=%d, pending=%v), want (5, false)", cursor, pending)
+	}
+
+	// 2. +Inf and -Inf chapter numbers must be normalized to -1 and not pollute
+	// the shared chapter catalog for other users (bob).
+	r = prepare()
+	if r.Request.Full || r.Request.Cursor != 5 {
+		t.Fatalf("next PrepareSync after NaN = (Full=%v, Cursor=%d), want (false, 5)", r.Request.Full, r.Request.Cursor)
+	}
+	infReply := &mihon.SyncBackup{}
+	infReply.Manga = []mihon.Manga{{
+		Source:   9,
+		URL:      "/comic/fiction",
+		Favorite: true,
+		Chapters: []mihon.Chapter{
+			{URL: "fiction/posinf", Name: "+Inf Ch", ChapterNumber: float32(math.Inf(1))},
+			{URL: "fiction/neginf", Name: "-Inf Ch", ChapterNumber: float32(math.Inf(-1))},
+		},
+	}}
+	if err := f.db.CommitSync(ctx, r, syncyomi.Response{Cursor: 6, Backup: infReply}); err != nil {
+		t.Fatalf("CommitSync with ±Inf chapters failed: %v", err)
+	}
+	cursor, pending = syncStatus(t, f.db, f.alice)
+	if cursor != 6 || pending {
+		t.Fatalf("sync status after ±Inf commit = (cursor=%d, pending=%v), want (6, false)", cursor, pending)
+	}
+
+	// Verify stored chapter numbers.
+	wantNumbers := map[string]float64{
+		"fiction/nan":     -1,
+		"fiction/posinf":  -1,
+		"fiction/neginf":  -1,
+		"fiction/63.2":    63.2,
+		"fiction/unknown": -1,
+		"fiction/negzero": 0,
+	}
+	for url, want := range wantNumbers {
+		var got float64
+		if err := f.db.r.QueryRowContext(ctx, `SELECT number FROM chapter WHERE manga_id = ? AND url = ?`, f.manga, url).Scan(&got); err != nil {
+			t.Fatalf("query chapter %q: %v", url, err)
+		}
+		if math.IsNaN(got) || math.IsInf(got, 0) || got != want {
+			t.Errorf("chapter %q number = %v, want %v", url, got, want)
+		}
+	}
+
+	// Another user (bob) reading the shared manga's chapters must marshal to JSON cleanly.
+	chs, _, err := f.db.ChaptersOf(ctx, f.bob, []model.MangaID{f.manga})
+	if err != nil {
+		t.Fatalf("bob ChaptersOf failed: %v", err)
+	}
+	if _, err := json.Marshal(chs); err != nil {
+		t.Fatalf("bob json.Marshal(chapters) failed: %v", err)
 	}
 }
 
