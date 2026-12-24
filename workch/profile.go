@@ -27,6 +27,8 @@ type chapter struct {
 	scan string
 	label
 	ctx scope // Season and volume scope for PerVolume; season scope only for Volumes. Opaque keeps any inferred scope for grouping within the source.
+	// replaced lists uploads of this chapter that the source no longer lists; see foldReplaced.
+	replaced []Ref
 }
 
 // scope records the season and volume that participate in numbering resets. An unused dimension is 0.
@@ -122,7 +124,7 @@ func chaptersOf(s Source) ([]chapter, Scheme) {
 	return chs, scheme
 }
 
-// parseSource folds s.Title once and runs scan once per chapter, deriving the numbering scheme and resolving final-part markers.
+// parseSource folds s.Title once and runs scan once per chapter, folds replaced uploads, then derives the numbering scheme and resolves final-part markers.
 // When withHeads is true, it also builds display headings from the same scan pass without re-scanning.
 func parseSource(s Source, withHeads bool) ([]chapter, Scheme, []Heading, string) {
 	if len(s.Chapters) == 0 {
@@ -153,16 +155,80 @@ func parseSource(s Source, withHeads bool) ([]chapter, Scheme, []Heading, string
 			}
 		}
 	}
+	chs, kept := foldReplaced(chs, s.Chapters)
 	scheme := schemeOf(chs)
 	resolveParts(chs)
 	if withHeads {
 		for i := range hs {
 			if hs[i].Kind == Part {
-				hs[i].Part = chs[i].part
+				j := i
+				if kept != nil {
+					j = kept[i]
+				}
+				hs[i].Part = chs[j].part
 			}
 		}
 	}
 	return chs, scheme, hs, foldedTitle
+}
+
+// foldReplaced moves each missing chapter into the listed chapter that replaced it, so that a source which uploads its chapters again
+// does not seem to repeat their numbers. chs parallels src. It returns the remaining chapters and, for each original chapter, the index
+// of the one that now stands for it; the indices are nil if nothing was folded.
+//
+// The replacement must have the same parsed name and be the only such chapter with the same scanlator or, failing that, the only one where
+// either label is absent. More than one candidate suggests an unmarked numbering reset or separate parts, so leave the chapter to the usual matching.
+// Fold before deriving numbering scopes: a missing chapter keeps its old position, which may now fall in another season.
+func foldReplaced(chs []chapter, src []Chapter) ([]chapter, []int) {
+	if !slices.ContainsFunc(src, func(c Chapter) bool { return c.Missing }) {
+		return chs, nil
+	}
+	listed := make(map[label][]int, len(chs))
+	for i, c := range chs {
+		// Without a number or a name, as in a bare "番外", nothing tells one chapter from the next.
+		if !src[i].Missing && (classOf(c.kind) != Unknown || c.title != "") {
+			listed[c.label] = append(listed[c.label], i)
+		}
+	}
+	only := func(is []int, ok func(scan string) bool) (at, n int) {
+		for _, i := range is {
+			if ok(chs[i].scan) {
+				at, n = i, n+1
+			}
+		}
+		return at, n
+	}
+	by := make([]int, len(chs)) // The replacement of each chapter, or itself.
+	folded := false
+	for i, c := range chs {
+		by[i] = i
+		if !src[i].Missing {
+			continue
+		}
+		at, n := only(listed[c.label], func(scan string) bool { return scan == c.scan })
+		if n == 0 {
+			at, n = only(listed[c.label], func(scan string) bool { return scan == "" || c.scan == "" })
+		}
+		if n == 1 {
+			by[i], folded = at, true
+			chs[at].replaced = append(chs[at].replaced, c.ref)
+		}
+	}
+	if !folded {
+		return chs, nil
+	}
+	out := make([]chapter, 0, len(chs))
+	kept := make([]int, len(chs))
+	for i, c := range chs {
+		if by[i] == i {
+			kept[i] = len(out)
+			out = append(out, c)
+		}
+	}
+	for i, at := range by {
+		kept[i] = kept[at] // Replacements are never folded themselves.
+	}
+	return out, kept
 }
 
 // schemeOf detects numbering and records season and volume scope in ctx.

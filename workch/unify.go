@@ -20,6 +20,9 @@ type Chapter struct {
 	ID        int
 	Name      string
 	Scanlator string
+	// Missing means the source no longer lists the chapter. If the source lists it again as a new upload, this one only becomes
+	// another version of that upload; see foldReplaced. Without such a replacement it is matched like any other chapter.
+	Missing bool
 }
 
 // Ref identifies a concrete version for page positions, bookmarks, downloads, and history. A unified row is only a projection.
@@ -55,6 +58,7 @@ type Entry struct {
 	Key   Key
 	Match MatchKind
 	// Versions follow source insertion order (preferred source first where present), then each source's own chapter order.
+	// Uploads that a source has replaced directly follow their replacement.
 	// Single and Ambiguous have one version; Same has at least two.
 	Versions []Ref
 	// Conflict is zero outside a conflict region. Region IDs start at one in order of first appearance; rows in a region need not be adjacent.
@@ -395,16 +399,20 @@ func (q *seq) newRows(l local, region int) []*row {
 	if region == 0 && l.match != Ambiguous {
 		r := base
 		r.match, r.versions, r.names = l.match, refs(l.chs), names(l.chs)
+		if len(r.versions) > 1 {
+			r.match = Same // A chapter on its own may still have replaced uploads.
+		}
 		return []*row{&r}
 	}
 	if region == 0 {
 		q.regions++
 		region = q.regions
 	}
-	rows := make([]*row, len(l.chs))
-	for i, c := range l.chs {
+	versions, titles := refs(l.chs), names(l.chs)
+	rows := make([]*row, len(versions))
+	for i, v := range versions {
 		r := base
-		r.match, r.region, r.versions, r.names = Ambiguous, region, []Ref{c.ref}, []string{c.title}
+		r.match, r.region, r.versions, r.names = Ambiguous, region, []Ref{v}, []string{titles[i]}
 		rows[i] = &r
 	}
 	return rows
@@ -430,18 +438,22 @@ func splitRegions(rows []*row) []*row {
 	return out
 }
 
+// refs lists the versions chs stand for, each followed by the uploads it replaced.
 func refs(chs []chapter) []Ref {
-	out := make([]Ref, len(chs))
-	for i, c := range chs {
-		out[i] = c.ref
+	out := make([]Ref, 0, len(chs))
+	for _, c := range chs {
+		out = append(append(out, c.ref), c.replaced...)
 	}
 	return out
 }
 
+// names parallels refs. A replaced upload has the same name as its replacement.
 func names(chs []chapter) []string {
-	out := make([]string, len(chs))
-	for i, c := range chs {
-		out[i] = c.title
+	out := make([]string, 0, len(chs))
+	for _, c := range chs {
+		for range 1 + len(c.replaced) {
+			out = append(out, c.title)
+		}
 	}
 	return out
 }

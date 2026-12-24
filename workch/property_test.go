@@ -12,7 +12,7 @@ import (
 
 var subtitlePool = []string{"出航", "雾中信号", "旧灯塔", "潮汐表", "守夜人", "归来", "雨夜", "白饭", "猫的早晨", "远方来信", "风暴", "海图"}
 
-// randomSource generates fictional chapters with varied number spellings, gaps, extras, prologues, fractions, splits, duplicates and unrecognized names.
+// randomSource generates fictional chapters with varied number spellings, gaps, extras, prologues, fractions, splits, duplicates, unrecognized names, and replaced uploads.
 // Numbers are mostly ascending. Generating subtitles from chapter numbers gives different sources matching subtitles.
 func randomSource(r *rand.Rand, manga int) Source {
 	styles := []func(n int) string{
@@ -86,6 +86,16 @@ func randomSource(r *rand.Rand, manga int) Source {
 			}
 		}
 		names = append(early, names...)
+	}
+	// Some sources upload chapters again; the old ones stay near their former positions.
+	if r.IntN(4) == 0 {
+		var all []string
+		for _, n := range names {
+			if all = append(all, n); r.IntN(3) == 0 {
+				all = slices.Insert(all, max(0, len(all)-r.IntN(4)), "-"+n)
+			}
+		}
+		names = all
 	}
 	return source(manga, "灯塔之歌", names...)
 }
