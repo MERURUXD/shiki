@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
@@ -14,6 +15,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -1825,6 +1827,253 @@ func BenchmarkLocalComicPageRead(b *testing.B) {
 			im.Close()
 		}
 	})
+}
+
+func walCommitCount(t testing.TB, dbPath string) int {
+	t.Helper()
+	data, err := os.ReadFile(dbPath + "-wal")
+	if errors.Is(err, os.ErrNotExist) {
+		return 0
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) < 32 {
+		return 0
+	}
+	pageSize := int(binary.BigEndian.Uint32(data[8:12]))
+	if pageSize <= 0 {
+		t.Fatalf("unexpected wal page size: %d", pageSize)
+	}
+	salt := data[16:24]
+	frameSize := 24 + pageSize
+	commits := 0
+	for off := 32; off+frameSize <= len(data); off += frameSize {
+		if !bytes.Equal(data[off+8:off+16], salt) {
+			break
+		}
+		if binary.BigEndian.Uint32(data[off+4:off+8]) > 0 {
+			commits++
+		}
+	}
+	return commits
+}
+
+func syntheticBook(chapterCount int, pagesFor func(i int) int) Book {
+	cover := Page{Path: "cover.png"}
+	b := Book{
+		Path:     "SyntheticBook",
+		Title:    "Synthetic Book",
+		Cover:    &cover,
+		Chapters: make([]Chapter, chapterCount),
+	}
+	for i := range chapterCount {
+		n := pagesFor(i)
+		pages := make([]Page, n)
+		for p := range n {
+			pages[p] = Page{Path: fmt.Sprintf("ch-%04d/%03d.png", i+1, p+1)}
+		}
+		b.Chapters[i] = Chapter{
+			Path:   fmt.Sprintf("ch-%04d", i+1),
+			Name:   fmt.Sprintf("Chapter %d", i+1),
+			Number: float64(i + 1),
+			Pages:  pages,
+		}
+	}
+	return b
+}
+
+func TestSyncBookBatchesPageCountWrites(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "fiction.db")
+	db, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	m := mustOpen(t, db, dir, true)
+	rootDir := t.TempDir()
+	root, err := m.Add(rootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.mu.RLock()
+	g := m.roots[root.ID]
+	m.mu.RUnlock()
+
+	bookURL := key(root.ID, "SyntheticBook")
+	book := syntheticBook(20, func(i int) int { return i + 2 })
+
+	// 1. Initial sync: AddBrowsedManga + UpdateMangaDetails + SyncChaptersByURL + 1 batched page-count tx = 4.
+	before := walCommitCount(t, dbPath)
+	indexed, _, err := m.syncBook(ctx, root.ID, g, bookURL, "stamp-1", book)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := walCommitCount(t, dbPath) - before; got != 4 {
+		t.Fatalf("initial syncBook committed %d write transactions, want 4 (batched page counts)", got)
+	}
+
+	stored, err := db.Chapters(ctx, indexed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != 20 {
+		t.Fatalf("stored chapters = %d, want 20", len(stored))
+	}
+	for _, c := range stored {
+		want := len(indexed.Chapters[c.URL])
+		if c.PageCount != want {
+			t.Fatalf("chapter %s page_count = %d, want %d", c.Name, c.PageCount, want)
+		}
+	}
+
+	// 2. Repeat sync with unchanged page counts: only UpdateMangaDetails modifies a page (new stamp), 0 page-count tx.
+	before = walCommitCount(t, dbPath)
+	if _, _, err := m.syncBook(ctx, root.ID, g, bookURL, "stamp-2", book); err != nil {
+		t.Fatal(err)
+	}
+	if got := walCommitCount(t, dbPath) - before; got != 1 {
+		t.Fatalf("unchanged syncBook committed %d write transactions, want 1 (no page-count tx)", got)
+	}
+
+	// 3. Partial page-count change across 3 chapters: UpdateMangaDetails + 1 batched page-count tx = 2.
+	for _, idx := range []int{0, 7, 19} {
+		book.Chapters[idx].Pages = append(book.Chapters[idx].Pages, Page{Path: fmt.Sprintf("ch-%04d/extra.png", idx+1)})
+	}
+	before = walCommitCount(t, dbPath)
+	indexed, _, err = m.syncBook(ctx, root.ID, g, bookURL, "stamp-3", book)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := walCommitCount(t, dbPath) - before; got != 2 {
+		t.Fatalf("partial-update syncBook committed %d write transactions, want 2", got)
+	}
+	stored, err = db.Chapters(ctx, indexed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range stored {
+		want := len(indexed.Chapters[c.URL])
+		if c.PageCount != want {
+			t.Fatalf("after partial update, chapter %s page_count = %d, want %d", c.Name, c.PageCount, want)
+		}
+	}
+
+	// 4. Equivalence with legacy per-chapter SetChapterPageCount across 0, 5, and 100 chapters.
+	for _, n := range []int{0, 5, 100} {
+		t.Run(fmt.Sprintf("equiv_%d_chapters", n), func(t *testing.T) {
+			dbBatch, dirBatch := managerDB(t)
+			mBatch := mustOpen(t, dbBatch, dirBatch, true)
+			rBatch, err := mBatch.Add(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			mBatch.mu.RLock()
+			gBatch := mBatch.roots[rBatch.ID]
+			mBatch.mu.RUnlock()
+
+			u := key(rBatch.ID, fmt.Sprintf("EquivBook-%d", n))
+			bk := syntheticBook(n, func(i int) int { return (i % 15) + 1 })
+			idx, _, err := mBatch.syncBook(ctx, rBatch.ID, gBatch, u, "stamp-eq", bk)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotChapters, err := dbBatch.Chapters(ctx, idx.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			dbLegacy, dirLegacy := managerDB(t)
+			mLegacy := mustOpen(t, dbLegacy, dirLegacy, true)
+			if _, err := mLegacy.Add(t.TempDir()); err != nil {
+				t.Fatal(err)
+			}
+			info := model.MangaInfo{URL: u, Title: bk.Title, Author: bk.Author, Description: bk.Description, ThumbnailURL: key(u, "stamp-eq")}
+			rows, err := dbLegacy.AddBrowsedManga(ctx, mLegacy.SourceID(), []model.MangaInfo{info})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := dbLegacy.UpdateMangaDetails(ctx, rows[0].ID, info); err != nil {
+				t.Fatal(err)
+			}
+			chInfos := make([]model.ChapterInfo, len(bk.Chapters))
+			chPages := make(map[string]int, len(bk.Chapters))
+			for i, c := range bk.Chapters {
+				cu := key(u, c.Path)
+				order := len(chInfos) - 1 - i
+				chInfos[order] = model.ChapterInfo{URL: cu, Name: c.Name, Number: c.Number, SourceOrder: order}
+				chPages[cu] = len(c.Pages)
+			}
+			if _, err := dbLegacy.SyncChaptersByURL(ctx, rows[0].ID, chInfos); err != nil {
+				t.Fatal(err)
+			}
+			legacyStored, err := dbLegacy.Chapters(ctx, rows[0].ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, c := range legacyStored {
+				if pc := chPages[c.URL]; pc > 0 && pc != c.PageCount {
+					if err := dbLegacy.SetChapterPageCount(ctx, c.ID, pc); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			wantChapters, err := dbLegacy.Chapters(ctx, rows[0].ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range gotChapters {
+				gotChapters[i].FetchedAt = time.Time{}
+			}
+			for i := range wantChapters {
+				wantChapters[i].FetchedAt = time.Time{}
+			}
+			if !reflect.DeepEqual(gotChapters, wantChapters) {
+				t.Fatalf("batched chapters differ from legacy per-chapter updates for n=%d", n)
+			}
+		})
+	}
+}
+
+func BenchmarkSyncBookPageCounts(b *testing.B) {
+	for _, n := range []int{0, 5, 100, 500} {
+		b.Run(fmt.Sprintf("%d_chapters", n), func(b *testing.B) {
+			ctx := b.Context()
+			dir := b.TempDir()
+			db, err := store.Open(ctx, filepath.Join(dir, "bench.db"))
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { db.Close() })
+			m, err := Open(db, dir, true, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { m.Close() })
+			root, err := m.Add(b.TempDir())
+			if err != nil {
+				b.Fatal(err)
+			}
+			m.mu.RLock()
+			g := m.roots[root.ID]
+			m.mu.RUnlock()
+
+			bk := syntheticBook(n, func(i int) int { return (i % 20) + 5 })
+			b.ReportAllocs()
+			b.ResetTimer()
+			iter := 0
+			for b.Loop() {
+				iter++
+				u := key(root.ID, fmt.Sprintf("BenchBook-%d", iter))
+				if _, _, err := m.syncBook(ctx, root.ID, g, u, "stamp", bk); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 func TestManagerRescanChangedTracking(t *testing.T) {

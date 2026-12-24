@@ -2,10 +2,16 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"fmt"
+	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
 )
@@ -264,5 +270,229 @@ func TestHasChaptersAndMangaInSource(t *testing.T) {
 				t.Fatalf("HasMangaInSource(%v, %d) = %v, want %v", tc.ids, tc.source, got, tc.want)
 			}
 		})
+	}
+}
+
+type txCountConnector struct {
+	drv   driver.Driver
+	dsn   string
+	txCnt atomic.Int64
+}
+
+func (c *txCountConnector) Connect(context.Context) (driver.Conn, error) {
+	conn, err := c.drv.Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	return &txCountConn{Conn: conn, cnt: &c.txCnt}, nil
+}
+
+func (c *txCountConnector) Driver() driver.Driver { return c.drv }
+
+type txCountConn struct {
+	driver.Conn
+	cnt *atomic.Int64
+}
+
+func (c *txCountConn) Begin() (driver.Tx, error) {
+	c.cnt.Add(1)
+	return c.Conn.Begin()
+}
+
+func (c *txCountConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	c.cnt.Add(1)
+	if bt, ok := c.Conn.(driver.ConnBeginTx); ok {
+		return bt.BeginTx(ctx, opts)
+	}
+	return c.Conn.Begin()
+}
+
+func TestSetChapterPageCounts(t *testing.T) {
+	ctx := t.Context()
+	db := openTest(t)
+
+	spy := &txCountConnector{drv: db.w.Driver(), dsn: dsn(db.path, false)}
+	spyW := sql.OpenDB(spy)
+	spyW.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = spyW.Close() })
+	origW := db.w
+	db.w = spyW
+	t.Cleanup(func() { db.w = origW })
+
+	src, err := db.UpsertSource(ctx, model.Source{Key: "synthetic:batch", Kind: model.SourceForeign, Name: "Synthetic"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manga, err := db.AddBrowsedManga(ctx, src, []model.MangaInfo{{URL: "synthetic:book", Title: "Synthetic Book"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncRes, err := db.SyncChaptersByURL(ctx, manga[0].ID, []model.ChapterInfo{
+		{URL: "ch:1", Name: "Ch 1", Number: 1, SourceOrder: 0},
+		{URL: "ch:2", Name: "Ch 2", Number: 2, SourceOrder: 1},
+		{URL: "ch:3", Name: "Ch 3", Number: 3, SourceOrder: 2},
+		{URL: "ch:4", Name: "Ch 4", Number: 4, SourceOrder: 3},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := syncRes.IDs
+
+	// 1. Nil and empty map skip opening a transaction.
+	spy.txCnt.Store(0)
+	if err := db.SetChapterPageCounts(ctx, nil); err != nil {
+		t.Fatalf("nil map: %v", err)
+	}
+	if err := db.SetChapterPageCounts(ctx, map[model.ChapterID]int{}); err != nil {
+		t.Fatalf("empty map: %v", err)
+	}
+	if got := spy.txCnt.Load(); got != 0 {
+		t.Fatalf("empty SetChapterPageCounts opened %d transactions, want 0", got)
+	}
+
+	// 2. Partial update opens a single write transaction.
+	spy.txCnt.Store(0)
+	if err := db.SetChapterPageCounts(ctx, map[model.ChapterID]int{
+		ids[0]: 12,
+		ids[2]: 34,
+	}); err != nil {
+		t.Fatalf("partial update: %v", err)
+	}
+	if got := spy.txCnt.Load(); got != 1 {
+		t.Fatalf("partial update opened %d transactions, want 1", got)
+	}
+	gotChapters, err := db.Chapters(ctx, manga[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCounts := []int{12, 0, 34, 0}
+	for i, want := range wantCounts {
+		if gotChapters[i].PageCount != want {
+			t.Fatalf("chapter %d page_count = %d, want %d", i, gotChapters[i].PageCount, want)
+		}
+	}
+
+	// 3. Full update opens a single write transaction and is idempotent on repeat.
+	full := map[model.ChapterID]int{
+		ids[0]: 15,
+		ids[1]: 20,
+		ids[2]: 25,
+		ids[3]: 30,
+	}
+	spy.txCnt.Store(0)
+	if err := db.SetChapterPageCounts(ctx, full); err != nil {
+		t.Fatalf("full update: %v", err)
+	}
+	if got := spy.txCnt.Load(); got != 1 {
+		t.Fatalf("full update opened %d transactions, want 1", got)
+	}
+	if err := db.SetChapterPageCounts(ctx, full); err != nil {
+		t.Fatalf("idempotent repeat update: %v", err)
+	}
+	gotChapters, err = db.Chapters(ctx, manga[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []int{15, 20, 25, 30} {
+		if gotChapters[i].PageCount != want {
+			t.Fatalf("after full update, chapter %d page_count = %d, want %d", i, gotChapters[i].PageCount, want)
+		}
+	}
+
+	// 4. Canceled context returns error and leaves all rows unchanged.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := db.SetChapterPageCounts(canceledCtx, map[model.ChapterID]int{
+		ids[0]: 99,
+		ids[1]: 99,
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled context error = %v, want context.Canceled", err)
+	}
+	gotChapters, err = db.Chapters(ctx, manga[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []int{15, 20, 25, 30} {
+		if gotChapters[i].PageCount != want {
+			t.Fatalf("after canceled ctx, chapter %d page_count = %d, want %d", i, gotChapters[i].PageCount, want)
+		}
+	}
+
+	// 5. Mid-batch database error rolls back the entire transaction atomically.
+	failTrigger := fmt.Sprintf(`CREATE TEMP TRIGGER fail_page_count BEFORE UPDATE ON chapter
+		WHEN NEW.id = %d BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END`, ids[2])
+	if _, err := db.w.ExecContext(ctx, failTrigger); err != nil {
+		t.Fatal(err)
+	}
+	err = db.SetChapterPageCounts(ctx, map[model.ChapterID]int{
+		ids[0]: 111,
+		ids[1]: 222,
+		ids[2]: 333,
+		ids[3]: 444,
+	})
+	if err == nil {
+		t.Fatal("expected error from trigger, got nil")
+	}
+	gotChapters, err = db.Chapters(ctx, manga[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []int{15, 20, 25, 30} {
+		if gotChapters[i].PageCount != want {
+			t.Fatalf("after mid-batch rollback, chapter %d page_count = %d, want %d", i, gotChapters[i].PageCount, want)
+		}
+	}
+
+	// 6. Equivalence with per-chapter SetChapterPageCount on a clean DB.
+	dbLegacy := openTest(t)
+	dbBatch := openTest(t)
+	setupEquiv := func(d *DB) (model.MangaID, []model.ChapterID) {
+		s, err := d.UpsertSource(ctx, model.Source{Key: "synthetic:equiv", Kind: model.SourceForeign, Name: "Equiv"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := d.AddBrowsedManga(ctx, s, []model.MangaInfo{{URL: "synthetic:eq", Title: "Equiv"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chs := make([]model.ChapterInfo, 10)
+		for i := range chs {
+			chs[i] = model.ChapterInfo{URL: fmt.Sprintf("eq:%d", i), Name: fmt.Sprintf("Ch %d", i+1), Number: float64(i + 1), SourceOrder: i}
+		}
+		res, err := d.SyncChaptersByURL(ctx, m[0].ID, chs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m[0].ID, res.IDs
+	}
+	mLegacy, idsLegacy := setupEquiv(dbLegacy)
+	mBatch, idsBatch := setupEquiv(dbBatch)
+	batchMap := make(map[model.ChapterID]int, len(idsBatch))
+	for i := range idsLegacy {
+		n := (i + 1) * 7
+		if err := dbLegacy.SetChapterPageCount(ctx, idsLegacy[i], n); err != nil {
+			t.Fatal(err)
+		}
+		batchMap[idsBatch[i]] = n
+	}
+	if err := dbBatch.SetChapterPageCounts(ctx, batchMap); err != nil {
+		t.Fatal(err)
+	}
+	wantCh, err := dbLegacy.Chapters(ctx, mLegacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotCh, err := dbBatch.Chapters(ctx, mBatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range wantCh {
+		wantCh[i].FetchedAt = time.Time{}
+	}
+	for i := range gotCh {
+		gotCh[i].FetchedAt = time.Time{}
+	}
+	if !reflect.DeepEqual(gotCh, wantCh) {
+		t.Fatalf("SetChapterPageCounts result differs from per-chapter SetChapterPageCount:\ngot:  %+v\nwant: %+v", gotCh, wantCh)
 	}
 }

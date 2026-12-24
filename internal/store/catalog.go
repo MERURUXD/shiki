@@ -549,6 +549,27 @@ func (db *DB) SetChapterPageCount(ctx context.Context, id model.ChapterID, n int
 	})
 }
 
+// SetChapterPageCounts records page counts for multiple chapters in a single
+// write transaction.
+func (db *DB) SetChapterPageCounts(ctx context.Context, counts map[model.ChapterID]int) error {
+	if len(counts) == 0 {
+		return nil
+	}
+	return db.tx(ctx, func(tx *sql.Tx) error {
+		stmt, err := tx.PrepareContext(ctx, `UPDATE chapter SET page_count = ? WHERE id = ? AND page_count IS NOT ?`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for id, n := range counts {
+			if _, err := stmt.ExecContext(ctx, n, id, n); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // ChapterManga groups the chapters that exist by the manga they belong to.
 func (db *DB) ChapterManga(ctx context.Context, chapters []model.ChapterID) (map[model.MangaID][]model.ChapterID, error) {
 	return chapterManga(ctx, db.r, chapters)
