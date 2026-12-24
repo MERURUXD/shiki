@@ -95,15 +95,21 @@ type Cache struct {
 }
 
 // Open opens or creates the cache in dir, holding at most max bytes.
-// Leftover temporary files from an interrupted write are removed.
+// Leftover temporary files from an interrupted write are removed. Anything
+// below dir that cannot be read, such as a lost+found or a damaged
+// directory, is skipped as eviction does: images can be fetched again, so
+// it must not keep the server from starting.
 func Open(dir string, max int64) (*Cache, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
+	if _, err := os.ReadDir(dir); err != nil {
+		return nil, err
+	}
 	c := &Cache{dir: dir, max: max}
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+	filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
-			return err
+			return nil
 		}
 		if strings.HasPrefix(d.Name(), ".tmp-") {
 			os.Remove(path)
@@ -114,7 +120,7 @@ func Open(dir string, max int64) (*Cache, error) {
 		}
 		return nil
 	})
-	return c, err
+	return c, nil
 }
 
 func (c *Cache) path(key string) string {
