@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -137,4 +139,44 @@ func TestCloseCancelsARun(t *testing.T) {
 	})
 	<-started
 	l.Close() // returns only once the run saw the cancellation
+}
+
+// TestClockChangesWhileWaiting: a machine that slept has its clock ahead of
+// its timers, and the wait counts that time; a clock set back does not put
+// the task off.
+func TestClockChangesWhileWaiting(t *testing.T) {
+	for name, c := range map[string]struct{ jump, within time.Duration }{
+		"slept":    {24 * time.Hour, 2 * recheck},
+		"set_back": {-48 * time.Hour, 23*time.Hour + time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var jump atomic.Int64
+				now := func() time.Time { return time.Now().Round(0).Add(time.Duration(jump.Load())) }
+				var last atomic.Pointer[time.Time]
+				var runs atomic.Int32
+				begun := now()
+				last.Store(&begun)
+				l := start(24*time.Hour, func() (time.Time, bool) { return *last.Load(), true },
+					func(context.Context) error {
+						at := now()
+						last.Store(&at)
+						runs.Add(1)
+						return nil
+					}, now)
+				defer l.Close()
+				time.Sleep(time.Hour)
+				synctest.Wait()
+				if runs.Load() != 0 {
+					t.Fatal("task ran early")
+				}
+				jump.Store(int64(c.jump))
+				time.Sleep(c.within)
+				synctest.Wait()
+				if n := runs.Load(); n != 1 {
+					t.Fatalf("task ran %d times within %v of the clock changing by %v, want once", n, c.within, c.jump)
+				}
+			})
+		})
+	}
 }
