@@ -11,6 +11,7 @@ import (
 )
 
 func TestReadingStatsOverAPI(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, _ := newServer(t, true)
 	c := client.NewInProcess(s.Handler())
@@ -42,6 +43,7 @@ func TestReadingStatsOverAPI(t *testing.T) {
 }
 
 func TestReadingSessionDetailsOverAPI(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, _ := newServer(t, true)
 	c := client.NewInProcess(s.Handler())
@@ -167,6 +169,7 @@ func TestReadingSessionDetailsOverAPI(t *testing.T) {
 }
 
 func TestReadingSessionValidationOverAPI(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, _ := newServer(t, true)
 	c := client.NewInProcess(s.Handler())

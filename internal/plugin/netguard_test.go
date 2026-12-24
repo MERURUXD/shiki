@@ -192,7 +192,8 @@ func TestFakeIP(t *testing.T) {
 // its turn gives the turn back, so the next request is spaced from the
 // last one that went out, not from the one that never did.
 func TestLimiterCancelReturnsSlot(t *testing.T) {
-	l := newLimiter(1) // one per second
+	t.Parallel()
+	l := newLimiter(5) // 200ms spacing
 	if err := l.wait(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +206,7 @@ func TestLimiterCancelReturnsSlot(t *testing.T) {
 	if err := l.wait(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if d := time.Since(start); d > 1500*time.Millisecond {
-		t.Fatalf("next request waited %v after a cancelled one; want about 1s", d)
+	if d := time.Since(start); d > 350*time.Millisecond {
+		t.Fatalf("next request waited %v after a cancelled one; want about 200ms", d)
 	}
 }

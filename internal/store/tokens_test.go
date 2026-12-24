@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -14,12 +13,9 @@ import (
 // password, and stores its session only after a password change has ended
 // the user's sessions, gets none.
 func TestSessionNeedsTheCheckedPassword(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	db, err := Open(ctx, filepath.Join(t.TempDir(), "shiki.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := openTest(t)
 	u, err := db.CreateUser(ctx, "alice", model.RoleUser, "old-hash")
 	if err != nil {
 		t.Fatal(err)
@@ -49,12 +45,9 @@ func TestSessionNeedsTheCheckedPassword(t *testing.T) {
 // TestRefreshSurvivesALostReply: the refresh token presented stays valid
 // until the one issued for it is used, and using it again voids that one.
 func TestRefreshSurvivesALostReply(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	db, err := Open(ctx, filepath.Join(t.TempDir(), "shiki.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := openTest(t)
 	u, err := db.CreateUser(ctx, "alice", model.RoleUser, "hash")
 	if err != nil {
 		t.Fatal(err)

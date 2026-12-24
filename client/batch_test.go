@@ -13,6 +13,7 @@ import (
 // of several manga come in one call, and many manga leave the library at
 // once.
 func TestLibraryBatches(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, _ := newServer(t, true)
 	c := client.NewInProcess(s.Handler())
@@ -99,6 +100,7 @@ func TestLibraryBatches(t *testing.T) {
 // TestEmptySelectionsDoNothing: every batch takes an empty selection as a
 // no-op, without the change event that would make clients reload all.
 func TestEmptySelectionsDoNothing(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, _ := newServer(t, true)
 	c := client.NewInProcess(s.Handler())

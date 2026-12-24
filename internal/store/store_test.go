@@ -3,7 +3,9 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -15,6 +17,67 @@ import (
 	"github.com/MERURUXD/shiki/internal/model"
 )
 
+var (
+	testDBTmplOnce  sync.Once
+	testDBTmplBytes []byte
+	testDBTmplIDOff int
+	testDBTmplErr   error
+)
+
+func seedTestDB(t testing.TB, path string) {
+	t.Helper()
+	testDBTmplOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "shiki-store-tmpl-*")
+		if err != nil {
+			testDBTmplErr = err
+			return
+		}
+		defer os.RemoveAll(dir)
+		p := filepath.Join(dir, "shiki.db")
+		ctx := context.Background()
+		db, err := Open(ctx, p)
+		if err != nil {
+			testDBTmplErr = err
+			return
+		}
+		id, err := db.InstanceID(ctx)
+		if err != nil {
+			_ = db.Close()
+			testDBTmplErr = err
+			return
+		}
+		if err := db.Close(); err != nil {
+			testDBTmplErr = err
+			return
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			testDBTmplErr = err
+			return
+		}
+		idBytes := []byte(id)
+		off := bytes.Index(b, idBytes)
+		if off < 0 || bytes.LastIndex(b, idBytes) != off {
+			testDBTmplErr = fmt.Errorf("expected unique instance id %q in template database", id)
+			return
+		}
+		testDBTmplBytes = b
+		testDBTmplIDOff = off
+	})
+	if testDBTmplErr != nil {
+		t.Fatalf("store test template: %v", testDBTmplErr)
+	}
+	buf := bytes.Clone(testDBTmplBytes)
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		t.Fatal(err)
+	}
+	hex.Encode(buf[testDBTmplIDOff:testDBTmplIDOff+32], raw[:])
+	if err := os.WriteFile(path, buf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func openAt(t *testing.T, path string) *DB {
 	t.Helper()
 	db, err := Open(context.Background(), path)
@@ -25,11 +88,20 @@ func openAt(t *testing.T, path string) *DB {
 	return db
 }
 
-func openTest(t *testing.T) *DB {
-	return openAt(t, filepath.Join(t.TempDir(), "shiki.db"))
+func openTest(t testing.TB) *DB {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "shiki.db")
+	seedTestDB(t, path)
+	db, err := Open(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
 }
 
 func TestReopenKeepsDataAndAppliesNoMigrationTwice(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "shiki.db")
 	db, err := Open(ctx, path)
@@ -65,39 +137,44 @@ func TestReopenKeepsDataAndAppliesNoMigrationTwice(t *testing.T) {
 // handles at once, as two processes sharing a data directory would; every
 // Open must succeed and each migration must be applied exactly once.
 func TestConcurrentOpenFreshDatabase(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ms, err := loadMigrations()
 	if err != nil {
 		t.Fatal(err)
 	}
 	for round := range 5 {
-		path := filepath.Join(t.TempDir(), "shiki.db")
-		const n = 6
-		dbs := make([]*DB, n)
-		errs := make([]error, n)
-		var wg sync.WaitGroup
-		for i := range n {
-			wg.Go(func() { dbs[i], errs[i] = Open(ctx, path) })
-		}
-		wg.Wait()
-		for i, db := range dbs {
-			if errs[i] != nil {
-				t.Errorf("round %d, opener %d: %v", round, i, errs[i])
+		t.Run(fmt.Sprintf("round_%d", round), func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "shiki.db")
+			const n = 6
+			dbs := make([]*DB, n)
+			errs := make([]error, n)
+			var wg sync.WaitGroup
+			for i := range n {
+				wg.Go(func() { dbs[i], errs[i] = Open(ctx, path) })
 			}
-			if db != nil {
-				var applied int
-				if err := db.r.QueryRowContext(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&applied); err != nil {
-					t.Error(err)
-				} else if applied != len(ms) {
-					t.Errorf("round %d: schema_migrations has %d rows, want %d", round, applied, len(ms))
+			wg.Wait()
+			for i, db := range dbs {
+				if errs[i] != nil {
+					t.Errorf("round %d, opener %d: %v", round, i, errs[i])
 				}
-				_ = db.Close()
+				if db != nil {
+					var applied int
+					if err := db.r.QueryRowContext(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&applied); err != nil {
+						t.Error(err)
+					} else if applied != len(ms) {
+						t.Errorf("round %d: schema_migrations has %d rows, want %d", round, applied, len(ms))
+					}
+					_ = db.Close()
+				}
 			}
-		}
+		})
 	}
 }
 
 func TestOpenRefusesNewerSchema(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "shiki.db")
 	db, err := Open(ctx, path)
@@ -117,6 +194,7 @@ func TestOpenRefusesNewerSchema(t *testing.T) {
 }
 
 func TestOpenLeavesInvalidFileUntouched(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "shiki.db")
 	junk := bytes.Repeat([]byte("this is not an sqlite database\n"), 200)
 	if err := os.WriteFile(path, junk, 0o600); err != nil {
@@ -139,6 +217,7 @@ func TestOpenLeavesInvalidFileUntouched(t *testing.T) {
 // TestOpenLeavesOtherDatabasesUntouched: a valid SQLite database of some
 // other program is refused and not migrated into.
 func TestOpenLeavesOtherDatabasesUntouched(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "other.db")
 	other, err := sql.Open(driverName, "file:"+filepath.ToSlash(path))
@@ -169,12 +248,14 @@ func TestOpenLeavesOtherDatabasesUntouched(t *testing.T) {
 }
 
 func TestMigrationFilesAreSequential(t *testing.T) {
+	t.Parallel()
 	if _, err := loadMigrations(); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestConnectionPragmas(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openTest(t)
 	for _, c := range []struct {
@@ -203,6 +284,7 @@ func TestConnectionPragmas(t *testing.T) {
 }
 
 func TestOpenPathWithSpecialCharacters(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "漫画 data #1 %41")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Skipf("file system rejects the name: %v", err)
@@ -220,6 +302,7 @@ func TestOpenPathWithSpecialCharacters(t *testing.T) {
 // TestUpgradeKeepsData builds a database at schema version 1 with data in
 // it, then opens it with the current build.
 func TestUpgradeKeepsData(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "shiki.db")
 	ms, err := loadMigrations()
@@ -269,6 +352,7 @@ func TestUpgradeKeepsData(t *testing.T) {
 // TestUpgradeKeepsTracks opens a database from before track records kept
 // their backup entry.
 func TestUpgradeKeepsTracks(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := upgradeFrom(t, 9,
 		`INSERT INTO users (id, name, role, created_at) VALUES (1, 'alice', 'user', 0)`,
@@ -295,6 +379,7 @@ func TestUpgradeKeepsTracks(t *testing.T) {
 }
 
 func TestUpgradeKeepsCategories(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := upgradeFrom(t, 10,
 		`INSERT INTO users (id, name, role, created_at) VALUES (1, 'alice', 'user', 0)`,
@@ -310,6 +395,7 @@ func TestUpgradeKeepsCategories(t *testing.T) {
 }
 
 func TestUpgradeKeepsChapterAndBackupHistoryData(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := upgradeFrom(t, 17,
 		`INSERT INTO users (id, name, role, created_at) VALUES (1, 'alice', 'user', 0)`,
@@ -336,6 +422,7 @@ func TestUpgradeKeepsChapterAndBackupHistoryData(t *testing.T) {
 }
 
 func TestUpgradeCombinesMihonReadingSnapshots(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db := upgradeFrom(t, 18,
 		`INSERT INTO users (id, name, role, created_at) VALUES (1, 'alice', 'user', 0)`,
@@ -406,6 +493,7 @@ func upgradeFrom(t *testing.T, version int, rows ...string) *DB {
 // taking the write lock, so an open write neither blocks it nor ends up
 // in it.
 func TestSnapshotLetsWritesGoOn(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openTest(t)
 	if _, err := db.CreateUser(ctx, "alice", model.RoleUser, ""); err != nil {
@@ -439,6 +527,7 @@ func TestSnapshotLetsWritesGoOn(t *testing.T) {
 // TestUpgradeKeepsUserIDFloor: rebuilding user_id_floor as STRICT keeps
 // the highest deleted id and the trigger that raises it.
 func TestUpgradeKeepsUserIDFloor(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := upgradeFrom(t, 22,
 		`INSERT INTO users (id, name, role, created_at) VALUES (1, 'alice', 'user', 0), (7, 'bob', 'user', 0), (3, 'carol', 'user', 0)`,

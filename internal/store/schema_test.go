@@ -17,6 +17,7 @@ const migrationSums = "testdata/migrations.sum"
 // Databases in the field have already run them, so a schema change is a new
 // migration, never an edit to an old one.
 func TestMigrationsAreImmutable(t *testing.T) {
+	t.Parallel()
 	ms, err := loadMigrations()
 	if err != nil {
 		t.Fatal(err)
@@ -59,6 +60,7 @@ func TestMigrationsAreImmutable(t *testing.T) {
 // tables added later: STRICT typing, and catalog data kept apart from user
 // data so that no query can tie one user's rows to another's.
 func TestSchemaConventions(t *testing.T) {
+	t.Parallel()
 	db := openTest(t)
 	// Tables without an owner. Everything else belongs to a user.
 	shared := []string{

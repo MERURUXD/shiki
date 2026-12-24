@@ -9,17 +9,14 @@ import (
 
 	"github.com/MERURUXD/shiki/internal/backup/mihon"
 	"github.com/MERURUXD/shiki/internal/model"
-	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/store/storetest"
 )
 
 func TestImportCountsOnlyCommittedManga(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "shiki.db")
-	db, err := store.Open(ctx, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
+	db := storetest.OpenAt(t, path)
 	user, err := db.CreateUser(ctx, "reader", model.RoleUser, "")
 	if err != nil {
 		t.Fatal(err)

@@ -15,7 +15,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/plugin"
 	"github.com/MERURUXD/shiki/internal/plugin/plugintest"
 	"github.com/MERURUXD/shiki/internal/sources"
-	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/store/storetest"
 )
 
 func dirFileStats(t *testing.T, root string) (files int, totalBytes int64) {
@@ -57,11 +57,7 @@ func sha256File(t *testing.T, path string) string {
 func TestProbeWasmMemoryAndDiskCacheUnbounded(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
-	db, err := store.Open(ctx, filepath.Join(dataDir, "shiki.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := storetest.OpenAt(t, filepath.Join(dataDir, "shiki.db"))
 
 	wazeroCacheDir := filepath.Join(dataDir, "cache", "wazero")
 	pluginDir := filepath.Join(dataDir, "plugins")
@@ -101,11 +97,7 @@ func TestProbeWasmMemoryAndDiskCacheUnbounded(t *testing.T) {
 	// while keeping downloads/fiction.cbz intact.
 	for i := 1; i <= 4; i++ {
 		id := fmt.Sprintf("probe-disk-%d", i)
-		wasm := plugintest.Fiction(t, map[string]string{
-			"pluginID":  id,
-			"sourceKey": id,
-			"version":   fmt.Sprintf("1.%d.0", i),
-		})
+		wasm := plugintest.ManifestStub(fmt.Sprintf(`{"abi":1,"id":%q,"version":"1.%d.0","sources":[{"key":%q,"name":"Probe","lang":"zh"}]}`, id, i, id))
 		if _, err := m.InstallFile(ctx, wasm); err != nil {
 			t.Fatalf("round %d install: %v", i, err)
 		}
@@ -130,13 +122,19 @@ func TestProbeWasmMemoryAndDiskCacheUnbounded(t *testing.T) {
 	// raw wasm bytecode is released from heap and calling any plugin reloads it from disk.
 	var totalRawBytes int64
 	wasms := make([][]byte, 5)
-	for i := range wasms {
+	// First plugin handles both manifest and popular browse; all 5 carry 4 MiB
+	// custom sections so totalRawBytes stays ~20 MiB while compiling in
+	// milliseconds instead of compiling 5 full Go WASI runtimes.
+	browseStub := plugintest.StaticReply([]byte(`{"result":{"abi":1,"id":"fiction","version":"1.0.0","sources":[{"key":"fiction","name":"Fiction","lang":"zh"}],"manga":[{"url":"/m/1","title":"甲"}]}}`))
+	pad0 := make([]byte, 4<<20)
+	wasms[0] = plugintest.WithCustomSection(browseStub, "shiki-test-pad", pad0)
+	totalRawBytes += int64(len(wasms[0]))
+	for i := 1; i < len(wasms); i++ {
 		id := fmt.Sprintf("probe-mem-%d", i+1)
-		wasms[i] = plugintest.Fiction(t, map[string]string{
-			"pluginID":  id,
-			"sourceKey": id,
-			"version":   fmt.Sprintf("2.%d.0", i+1),
-		})
+		stub := plugintest.ManifestStub(fmt.Sprintf(`{"abi":1,"id":%q,"version":"2.%d.0","sources":[{"key":%q,"name":"Probe","lang":"zh"}]}`, id, i+1, id))
+		pad := make([]byte, 4<<20)
+		pad[0] = byte(i)
+		wasms[i] = plugintest.WithCustomSection(stub, "shiki-test-pad", pad)
 		totalRawBytes += int64(len(wasms[i]))
 	}
 
@@ -149,9 +147,7 @@ func TestProbeWasmMemoryAndDiskCacheUnbounded(t *testing.T) {
 		if _, err := m.InstallFile(ctx, wasm); err != nil {
 			t.Fatalf("install probe-mem-%d: %v", i+1, err)
 		}
-		wasms[i] = nil
 	}
-	wasms = nil
 
 	// Wait > 6x IdleTimeout so the reaper drops all idle instances and compiled modules.
 	time.Sleep(8 * idleTimeout)
@@ -159,6 +155,9 @@ func TestProbeWasmMemoryAndDiskCacheUnbounded(t *testing.T) {
 	goruntime.GC()
 	var after goruntime.MemStats
 	goruntime.ReadMemStats(&after)
+	// Keep the input buffers alive across both heap samples so collecting them
+	// cannot offset raw WASM retained by the runtime.
+	goruntime.KeepAlive(wasms)
 
 	var netHeapDelta int64
 	if after.HeapAlloc > before.HeapAlloc {
@@ -178,7 +177,7 @@ func TestProbeWasmMemoryAndDiskCacheUnbounded(t *testing.T) {
 	}
 	var targetID int64
 	for _, s := range srcs {
-		if s.Key == "probe-mem-1" {
+		if s.Key == "fiction" {
 			targetID = int64(s.ID)
 			items, _, err := m.Browse(ctx, s.ID, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
 			if err != nil || len(items) == 0 {
@@ -188,7 +187,7 @@ func TestProbeWasmMemoryAndDiskCacheUnbounded(t *testing.T) {
 		}
 	}
 	if targetID == 0 {
-		t.Fatal("probe-mem-1 source not found")
+		t.Fatal("fiction source not found")
 	}
 	if gotSum := sha256File(t, cbzPath); gotSum != wantCBZSum {
 		t.Fatalf("downloads/fiction.cbz checksum changed after reload: got %s, want %s", gotSum, wantCBZSum)
@@ -196,13 +195,10 @@ func TestProbeWasmMemoryAndDiskCacheUnbounded(t *testing.T) {
 }
 
 func TestWazeroCachePruneOnUpgradeAndStartup(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dataDir := t.TempDir()
-	db, err := store.Open(ctx, filepath.Join(dataDir, "shiki.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := storetest.OpenAt(t, filepath.Join(dataDir, "shiki.db"))
 
 	wazeroCacheDir := filepath.Join(dataDir, "cache", "wazero")
 	pluginDir := filepath.Join(dataDir, "plugins")
@@ -232,9 +228,9 @@ func TestWazeroCachePruneOnUpgradeAndStartup(t *testing.T) {
 	}
 	wantCBZSum := sha256File(t, cbzPath)
 
-	wasmA1 := plugintest.Fiction(t, map[string]string{"pluginID": "plug-a", "sourceKey": "plug-a", "version": "1.0.0"})
-	wasmA2 := plugintest.Fiction(t, map[string]string{"pluginID": "plug-a", "sourceKey": "plug-a", "version": "1.1.0"})
-	wasmB := plugintest.Fiction(t, map[string]string{"pluginID": "plug-b", "sourceKey": "plug-b", "version": "1.0.0"})
+	wasmA1 := plugintest.ManifestStub(`{"abi":1,"id":"plug-a","version":"1.0.0","sources":[{"key":"plug-a","name":"A","lang":"zh"}]}`)
+	wasmA2 := plugintest.ManifestStub(`{"abi":1,"id":"plug-a","version":"1.1.0","sources":[{"key":"plug-a","name":"A","lang":"zh"}]}`)
+	wasmB := plugintest.ManifestStub(`{"abi":1,"id":"plug-b","version":"1.0.0","sources":[{"key":"plug-b","name":"B","lang":"zh"}]}`)
 
 	if _, err := m.InstallFile(ctx, wasmA1); err != nil {
 		t.Fatal(err)

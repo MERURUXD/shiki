@@ -17,6 +17,7 @@ import (
 // A newer client may send a request field an older server does not know;
 // the server refuses it instead of silently dropping what was asked.
 func TestVersionSkew(t *testing.T) {
+	t.Parallel()
 	newer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"name":"shiki","version":"9.0.0","instanceId":"i-1","addedLater":{"x":1}}`))
@@ -48,6 +49,7 @@ func TestVersionSkew(t *testing.T) {
 // Pausing sends only what a client may set, so a server from before a
 // read-only Downloader field was added still takes it.
 func TestPauseSendsOnlyPaused(t *testing.T) {
+	t.Parallel()
 	var got string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)

@@ -23,6 +23,7 @@ func readTime(t *testing.T, db *DB, uid model.UserID) int64 {
 }
 
 func TestMigrateManga(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	c1, c2 := f.chapters[0], f.chapters[1] // numbers 1 and 2
@@ -156,6 +157,7 @@ func TestMigrateManga(t *testing.T) {
 // TestMigrateKeepsSkippedChaptersUnread: an old chapter the user left
 // unread keeps its counterpart unread, even below the last chapter read.
 func TestMigrateKeepsSkippedChaptersUnread(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	f.db.SyncChapters(ctx, f.manga, []model.ChapterInfo{
@@ -180,6 +182,7 @@ func TestMigrateKeepsSkippedChaptersUnread(t *testing.T) {
 }
 
 func TestMigrateIgnoresMissingTargetChapters(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	fromChapter := f.chapters[0]
@@ -253,6 +256,7 @@ func TestMigrateIgnoresMissingTargetChapters(t *testing.T) {
 // TestMigrateKeepingOldKeepsHistory: without removeOld the old manga stays
 // in the library and in history.
 func TestMigrateKeepingOldKeepsHistory(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	at := time.UnixMilli(1_700_000_000_000)
@@ -275,6 +279,7 @@ func TestMigrateKeepingOldKeepsHistory(t *testing.T) {
 // several target versions of its number leaves history once, and a repeated
 // migration changes none of the targets.
 func TestMigrateRepeatsWithScanlatorVersions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	at := time.UnixMilli(1_700_000_000_000)
@@ -315,6 +320,7 @@ func TestMigrateRepeatsWithScanlatorVersions(t *testing.T) {
 // TestMigrateFailingLateChangesNothing: a migration that fails after
 // copying states and the library entry leaves both manga as they were.
 func TestMigrateFailingLateChangesNothing(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	f.db.SyncChapters(ctx, f.manga, []model.ChapterInfo{{URL: "fiction/1", Name: "1", Number: 1}})
@@ -395,6 +401,7 @@ func newMigrationTarget(t *testing.T, f fixture, srcKey, url string) model.Manga
 }
 
 func TestMigrateMangaStandaloneWorkMarks(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	to := newMigrationTarget(t, f, "other", "/target-marks")
@@ -509,6 +516,7 @@ func TestMigrateMangaStandaloneWorkMarks(t *testing.T) {
 }
 
 func TestMigrateMangaOutsideLibraryPresetMarks(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	to := newMigrationTarget(t, f, "other-ext", "/target-ext")
@@ -556,6 +564,7 @@ func TestMigrateMangaOutsideLibraryPresetMarks(t *testing.T) {
 }
 
 func TestMigrateMangaWorkMarksConflictKeepAndAliases(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	to := newMigrationTarget(t, f, "other-merge", "/target-merge")
@@ -651,6 +660,7 @@ func TestMigrateMangaWorkMarksConflictKeepAndAliases(t *testing.T) {
 }
 
 func TestMigrateMangaWorkMarksRollback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	to := newMigrationTarget(t, f, "other-rollback", "/target-rollback")
@@ -695,6 +705,7 @@ func TestMigrateMangaWorkMarksRollback(t *testing.T) {
 }
 
 func TestMigrateMangaRemoveOldPreservesSourceNSFW(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	to := newMigrationTarget(t, f, "other-keep-nsfw", "/target-keep-nsfw")
@@ -756,6 +767,7 @@ func listShelfOverrideRows(t *testing.T, db *DB, uid model.UserID) []shelfOverri
 }
 
 func TestMigrateMangaSmartShelfOverrides(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	to := newMigrationTarget(t, f, "other-shelf", "/target-shelf")
@@ -869,6 +881,7 @@ func TestMigrateMangaSmartShelfOverrides(t *testing.T) {
 }
 
 func TestMigrateMangaSmartShelfOverridesConflictKeepAndRollback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	to := newMigrationTarget(t, f, "other-shelf-conflict", "/target-shelf-conflict")
@@ -1072,6 +1085,7 @@ func putOutsideCategories(t *testing.T, db *DB, uid model.UserID, manga model.Ma
 }
 
 func TestMigrateMangaExternalCategoriesPathAAndPathB(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 
@@ -1255,6 +1269,7 @@ func TestMigrateMangaExternalCategoriesPathAAndPathB(t *testing.T) {
 }
 
 func TestMigrateMangaExternalCategoriesKeepAndRollback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 

@@ -39,6 +39,7 @@ func queryPlan(t *testing.T, db *DB, q string, args ...any) string {
 // chapter searches each table instead of scanning it, which took tens of
 // milliseconds per moved chapter in a library of a few thousand manga.
 func TestChapterReferencesUseIndexes(t *testing.T) {
+	t.Parallel()
 	plan := queryPlan(t, openTest(t), chapterReferencedQuery, 1)
 	for _, table := range []string{"chapter_state", "read_event", "user_meta", "download"} {
 		if !strings.Contains(plan, "SEARCH "+table+" ") {
@@ -52,6 +53,7 @@ func TestChapterReferencesUseIndexes(t *testing.T) {
 // visits every finished download of the server for each manga, which took
 // seconds once a few thousand chapters were downloaded.
 func TestDownloadedCountWalksChapters(t *testing.T) {
+	t.Parallel()
 	db := openTest(t)
 	for name, q := range map[string]string{
 		"summary":   summaryQuery(``, `SELECT m.id AS manga_id FROM manga m WHERE m.id = 1`, ``, ``),
@@ -68,6 +70,7 @@ func TestDownloadedCountWalksChapters(t *testing.T) {
 // index whether or not the lookup filters on imported. Without one, an
 // export scans the user's whole history for every chapter it writes.
 func TestChapterReadEventsUseIndex(t *testing.T) {
+	t.Parallel()
 	db := openTest(t)
 	rows, err := db.r.QueryContext(context.Background(),
 		`EXPLAIN QUERY PLAN SELECT max(read_at) FROM read_event WHERE user_id = 1 AND chapter_id = 2`)
@@ -98,6 +101,7 @@ func TestChapterReadEventsUseIndex(t *testing.T) {
 // chapter's events through read_event_chapter rather than walking all of
 // the user's events in read_event_span for every chapter.
 func TestReadingTimeUsesIndexes(t *testing.T) {
+	t.Parallel()
 	db := openTest(t)
 	plan := queryPlan(t, db, `SELECT sum(duration_ms) FROM counted_read_event
 		WHERE user_id = ?1 AND read_at >= ?2 AND read_at < ?3`, 1, 0, 1<<62)
@@ -152,6 +156,7 @@ func topLevelQueryPlan(t *testing.T, db *DB, q string, args ...any) string {
 // TestWALSizeLimit: the writer cuts a WAL that a long read let grow back to
 // walSizeLimit when it starts over, instead of keeping the peak on disk.
 func TestWALSizeLimit(t *testing.T) {
+	t.Parallel()
 	db := openTest(t)
 	var limit int64
 	if err := db.w.QueryRowContext(context.Background(), `PRAGMA journal_size_limit`).Scan(&limit); err != nil || limit != walSizeLimit {
@@ -164,6 +169,7 @@ func TestWALSizeLimit(t *testing.T) {
 // it. Picking each manga's last read chapter before sorting took half a
 // second per page in a library of a few thousand manga.
 func TestHistoryWalksIndex(t *testing.T) {
+	t.Parallel()
 	db := openTest(t)
 	after := HistoryCursor{ReadAt: time.UnixMilli(1700000000000), Chapter: 3}
 	for _, hq := range []HistoryQuery{
@@ -185,6 +191,7 @@ func TestHistoryWalksIndex(t *testing.T) {
 // lookup by user and manga, through the primary key or library_entry_manga,
 // which hold both.
 func TestReadDownloadsFindWorkFollowersByIndex(t *testing.T) {
+	t.Parallel()
 	plan := queryPlan(t, openTest(t), readDownloadsQuery, "[1]", "deleteAfterRead", 1)
 	for _, step := range []string{
 		"SEARCH wm USING INDEX work_member_manga (manga_id=?)",
@@ -207,6 +214,7 @@ func TestReadDownloadsFindWorkFollowersByIndex(t *testing.T) {
 // every use of its duration. Both walks of the library took half of a
 // report over a few thousand manga.
 func TestStatsQueryPlans(t *testing.T) {
+	t.Parallel()
 	db := openTest(t)
 	plan := queryPlan(t, db, libraryStatsQuery, 1)
 	if strings.Count(plan, "library_entry") != 0 || strings.Count(plan, "SEARCH e USING PRIMARY KEY (user_id=?)") != 1 ||
@@ -306,6 +314,7 @@ func (c *querySpyConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driv
 // counted_read_event in a single query with one MATERIALIZE ev even when
 // StatsQuery.Top > 0, and skips ranking/hydration when StatsQuery.Top <= 0.
 func TestReadingStatsMaterializesCountedEventsOnce(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newFixture(t)
 	at := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
@@ -364,6 +373,7 @@ func TestReadingStatsMaterializesCountedEventsOnce(t *testing.T) {
 // library, which took milliseconds per refreshed manga on a server of a
 // few users with a few thousand manga each.
 func TestMangaAudienceUsesIndex(t *testing.T) {
+	t.Parallel()
 	db := openTest(t)
 	for name, q := range map[string]string{
 		"Followers":            followersQuery,
@@ -383,6 +393,7 @@ func TestMangaAudienceUsesIndex(t *testing.T) {
 // looked up in the table, imported ones included; a report on a chapter,
 // manga or work still searches by chapter.
 func TestReadingPagesQueryPlans(t *testing.T) {
+	t.Parallel()
 	db := openTest(t)
 	for scope, index := range map[string]string{
 		"":                     "read_event_pages (user_id=? AND read_at>? AND read_at<?)",
@@ -404,6 +415,7 @@ func TestReadingPagesQueryPlans(t *testing.T) {
 // by INTEGER PRIMARY KEY (never scanning download_queue), and avoid per-manga
 // TEMP B-TREE sorts for lc or fu.
 func TestSummaryQueryPlans(t *testing.T) {
+	t.Parallel()
 	db := openTest(t)
 	cases := []struct {
 		name string

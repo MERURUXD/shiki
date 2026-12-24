@@ -6,6 +6,7 @@ import (
 )
 
 func TestCheckTextPage(t *testing.T) {
+	t.Parallel()
 	p := &Plugin{man: Manifest{ID: "test"}}
 
 	if err := p.checkTextPage(&TextPage{Title: "章末吐槽：", Lines: []string{"好看"}}); err != nil {

@@ -3,6 +3,7 @@ package sources
 import "testing"
 
 func TestWebURL(t *testing.T) {
+	t.Parallel()
 	for in, want := range map[string]string{
 		"https://fiction.test/comic/1": "https://fiction.test/comic/1",
 		"http://fiction.test/a?b=1":    "http://fiction.test/a?b=1",

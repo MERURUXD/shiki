@@ -12,6 +12,7 @@ import (
 )
 
 func TestBrowseNeverOverwritesDetails(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	src := mustManga(t, f.db, f.manga).SourceID
@@ -73,6 +74,7 @@ func chaptersByURL(t *testing.T, db *DB, manga model.MangaID) map[string]model.C
 }
 
 func TestSyncChapters(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	if err := f.db.PatchChapterStates(ctx, f.alice, f.chapters[:1], StatePatch{Read: ptr(true)}); err != nil {
@@ -127,6 +129,7 @@ func TestSyncChapters(t *testing.T) {
 // TestSyncTransfersUserData is the URL-drift case: a source that changed
 // URL form lists the same chapters under new URLs.
 func TestSyncTransfersUserData(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
@@ -181,6 +184,7 @@ func TestSyncTransfersUserData(t *testing.T) {
 }
 
 func TestSyncLeavesAmbiguousMatches(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	// Two groups' versions of chapter 5, both read, then both vanish.
@@ -227,6 +231,7 @@ func TestSyncLeavesAmbiguousMatches(t *testing.T) {
 // TestMergeCoversEveryReference fails when a table referencing chapters or
 // manga is added without teaching the merge functions about it.
 func TestMergeCoversEveryReference(t *testing.T) {
+	t.Parallel()
 	db := openTest(t)
 	handled := map[string][]string{
 		"syncyomi":          {"syncyomi_removal"},
@@ -302,6 +307,7 @@ func TestMergeCoversEveryReference(t *testing.T) {
 // TestSyncReportsNews: New holds the added chapters that are news, oldest
 // first, and LatestBefore the highest number listed before the sync.
 func TestSyncReportsNews(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	if err := f.db.PatchChapterStates(ctx, f.alice, f.chapters[:1], StatePatch{Read: ptr(true)}); err != nil {
@@ -352,6 +358,7 @@ func TestSyncReportsNews(t *testing.T) {
 // chapter after a newer one keeps the newer time, so history still
 // resumes the chapter read last; a later reread still moves it.
 func TestLateReadDoesNotRewindHistory(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	at := func(h int) time.Time { return time.Date(2026, 3, 1, h, 0, 0, 0, time.UTC) }
@@ -390,6 +397,7 @@ func TestLateReadDoesNotRewindHistory(t *testing.T) {
 // both chapters of a merge or migration counts once, with the longer
 // duration, whichever side had it.
 func TestMovedReadingKeepsLongerSession(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	start := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
 	moves := map[string]func(db *DB, tx *sql.Tx, uid model.UserID, from, to model.ChapterID) error{
@@ -439,6 +447,7 @@ func TestMovedReadingKeepsLongerSession(t *testing.T) {
 // TestSyncWritesOnlyChangedChapters: a refresh that finds the list as it
 // was writes nothing, and one that changes a chapter writes that one.
 func TestSyncWritesOnlyChangedChapters(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	list := []model.ChapterInfo{

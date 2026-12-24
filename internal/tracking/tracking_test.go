@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/store/storetest"
 	"github.com/MERURUXD/shiki/internal/tracking"
 	"github.com/MERURUXD/shiki/internal/tracking/trackingtest"
 )
@@ -35,11 +35,7 @@ type env struct {
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	ctx := context.Background()
-	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "shiki.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := storetest.Open(t)
 	e := &env{ctx: ctx, db: db, al: trackingtest.NewAniList(t), bgm: trackingtest.NewBangumi(t), logs: &bytes.Buffer{}}
 	log := slog.New(slog.NewTextHandler(e.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	e.svc = tracking.New(db, log, tracking.NewAniList(e.al.Config()), tracking.NewBangumi(e.bgm.Config()))
@@ -92,6 +88,7 @@ func (e *env) state(t *testing.T, id model.TrackerID) tracking.State {
 }
 
 func TestAniListLoginBindAndUpdate(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	st := e.state(t, model.TrackerAniList)
 	if st.LoggedIn || !strings.Contains(st.AuthURL, "client_id=test-client") || !strings.Contains(st.AuthURL, "response_type=token") {
@@ -197,6 +194,7 @@ func TestAniListLoginBindAndUpdate(t *testing.T) {
 }
 
 func TestBindTakesOverAnExistingEntry(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.al.PutEntry(trackingtest.AniListEntry{MediaID: 1001, Status: "PLANNING", Progress: 1, Score: 90, Private: true})
 	if _, err := e.svc.Login(e.ctx, e.user, model.TrackerAniList, "", "al-token"); err != nil {
@@ -225,6 +223,7 @@ func TestBindTakesOverAnExistingEntry(t *testing.T) {
 }
 
 func TestRefusedTokenMarksTheLoginExpired(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	if _, err := e.svc.Login(e.ctx, e.user, model.TrackerAniList, "", "wrong"); !errors.Is(err, model.ErrInvalid) {
 		t.Fatalf("login with a bad token: %v", err)
@@ -264,6 +263,7 @@ func TestRefusedTokenMarksTheLoginExpired(t *testing.T) {
 // TestAniListErrorsInA200Fail: GraphQL reports a refused change in a 200;
 // it must fail the call and leave the record as it was.
 func TestAniListErrorsInA200Fail(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	if _, err := e.svc.Login(e.ctx, e.user, model.TrackerAniList, "", "al-token"); err != nil {
 		t.Fatal(err)
@@ -301,6 +301,7 @@ func TestAniListErrorsInA200Fail(t *testing.T) {
 }
 
 func TestAniListRejectsIncompleteOperationReplies(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		name, reply string
 		operation   func(tracking.Tracker) error
@@ -331,6 +332,7 @@ func TestAniListRejectsIncompleteOperationReplies(t *testing.T) {
 }
 
 func TestBangumiCodeLoginAndRenewal(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	st := e.state(t, model.TrackerBangumi)
 	if !strings.Contains(st.AuthURL, "redirect_uri=http%3A%2F%2F127.0.0.1%3A4581%2Ftracker%2Fbangumi") {
@@ -405,6 +407,7 @@ func TestBangumiCodeLoginAndRenewal(t *testing.T) {
 }
 
 func TestBangumiWithoutAnAppTakesAPastedToken(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	cfg := e.bgm.Config()
 	cfg.ClientID, cfg.Secret = "", ""
@@ -437,6 +440,7 @@ func TestBangumiWithoutAnAppTakesAPastedToken(t *testing.T) {
 }
 
 func TestRecordsOfOtherUsersAreOutOfReach(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	if _, err := e.svc.Login(e.ctx, e.user, model.TrackerAniList, "", "al-token"); err != nil {
 		t.Fatal(err)
@@ -485,6 +489,7 @@ func bangumiDue(t *testing.T, e *env) model.TrackID {
 // TestBusyServerDoesNotExpireTheLogin: only a refused refresh token ends
 // a login; a 429 is tried again on the next call.
 func TestBusyServerDoesNotExpireTheLogin(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	id := bangumiDue(t, e)
 	e.bgm.FailNextRefresh(http.StatusTooManyRequests)
@@ -503,6 +508,7 @@ func TestBusyServerDoesNotExpireTheLogin(t *testing.T) {
 // TestRevokedAccessTokenIsRenewed: a refused access token ends the login
 // only once the refresh token is refused too.
 func TestRevokedAccessTokenIsRenewed(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	id := bangumiDue(t, e)
 	if _, err := e.svc.Refresh(e.ctx, e.user, id); err != nil { // renews ahead of expiry
@@ -529,6 +535,7 @@ func TestRevokedAccessTokenIsRenewed(t *testing.T) {
 // TestLoginChangedDuringRenewalWins: logging out or in again while a
 // renewal is under way is not undone by it.
 func TestLoginChangedDuringRenewalWins(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	id := bangumiDue(t, e)
 	e.bgm.DuringRefresh(func() {

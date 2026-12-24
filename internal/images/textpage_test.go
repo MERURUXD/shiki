@@ -8,6 +8,7 @@ import (
 )
 
 func TestRenderTextPage(t *testing.T) {
+	t.Parallel()
 	data, err := RenderTextPage("章末吐槽：", []string{
 		"第一条吐槽",
 		strings.Repeat("这是一条很长的吐槽用于测试自动换行逻辑，", 6),
@@ -30,6 +31,7 @@ func TestRenderTextPage(t *testing.T) {
 }
 
 func TestRenderTextPageCapsHeight(t *testing.T) {
+	t.Parallel()
 	many := make([]string, 200)
 	for i := range many {
 		many[i] = "这是一条测试溢出的短吐槽"
@@ -48,6 +50,7 @@ func TestRenderTextPageCapsHeight(t *testing.T) {
 }
 
 func TestRenderTextPageFallbackFont(t *testing.T) {
+	t.Parallel()
 	data, err := renderTextPageWithFont(nil, "Comments", []string{"hello world"})
 	if err != nil {
 		t.Fatalf("renderTextPageWithFont(nil): %v", err)
@@ -62,6 +65,7 @@ func TestRenderTextPageFallbackFont(t *testing.T) {
 }
 
 func TestRenderTextPageOversizedSingleEntryNotBlank(t *testing.T) {
+	t.Parallel()
 	// A single body entry taller than the page must still render its visible
 	// portion rather than producing an all-white PNG.
 	huge := strings.Repeat("这是一条非常长的吐槽内容用来测试单条超长文本的可见部分渲染。", 120)

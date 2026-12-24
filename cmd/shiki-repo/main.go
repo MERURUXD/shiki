@@ -136,6 +136,10 @@ func lockRepository(out string) (*datadir.Lock, string, error) {
 	return lock, lock.Path(), nil
 }
 
+// pluginRuntimeConfig constructs the plugin runtime config for build; tests
+// override it to share a compilation cache.
+var pluginRuntimeConfig = func() plugin.Config { return plugin.Config{} }
+
 func build(ctx context.Context, keyPath, name, out string, modules []string, stdout io.Writer) error {
 	key, err := readKey(keyPath)
 	if err != nil {
@@ -152,7 +156,7 @@ func build(ctx context.Context, keyPath, name, out string, modules []string, std
 		return err
 	}
 	defer os.RemoveAll(stage)
-	rt, err := plugin.NewRuntime(ctx, plugin.Config{})
+	rt, err := plugin.NewRuntime(ctx, pluginRuntimeConfig())
 	if err != nil {
 		return err
 	}

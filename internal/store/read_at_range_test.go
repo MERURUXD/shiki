@@ -10,6 +10,7 @@ import (
 // times were refused becomes unknown, so it no longer stays the last read.
 // Everything else about the chapter's state, and the reading events, stay.
 func TestMigrationClearsOutOfRangeReadAt(t *testing.T) {
+	t.Parallel()
 	before := time.Now().UnixMilli()
 	db := upgradeFrom(t, 29,
 		`INSERT INTO users (id, name, role, created_at) VALUES (1, 'alice', 'user', 0)`,

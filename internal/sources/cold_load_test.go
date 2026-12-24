@@ -115,6 +115,7 @@ func assertBrowse(t *testing.T, result browseResult, url string) {
 }
 
 func TestCachedBrowseWhileAnotherPluginLoads(t *testing.T) {
+	t.Parallel()
 	f := newColdBrowseFixture(t, nil)
 	if _, err := f.manager.InstallFile(t.Context(), plugintest.Fiction(t, nil)); err != nil {
 		t.Fatal(err)
@@ -139,6 +140,7 @@ func TestCachedBrowseWhileAnotherPluginLoads(t *testing.T) {
 }
 
 func TestPluginLifecycleDuringColdLoad(t *testing.T) {
+	t.Parallel()
 	t.Run("update", func(t *testing.T) {
 		update := plugintest.Fiction(t, map[string]string{
 			"pluginID": "cold", "sourceKey": "cold", "version": "1.1.0", "mangaPrefix": "/updated/",

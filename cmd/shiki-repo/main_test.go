@@ -9,11 +9,27 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MERURUXD/shiki/internal/plugin"
 	"github.com/MERURUXD/shiki/internal/plugin/plugintest"
 	"github.com/MERURUXD/shiki/internal/sources"
 )
 
+func init() {
+	// Wait until tests run so CacheDir is created lazily.
+}
+
+func useSharedPluginCache(t *testing.T) {
+	t.Helper()
+	cacheDir := plugintest.CacheDir(t)
+	prev := pluginRuntimeConfig
+	pluginRuntimeConfig = func() plugin.Config {
+		return plugin.Config{CacheDir: cacheDir, SharedCache: true}
+	}
+	t.Cleanup(func() { pluginRuntimeConfig = prev })
+}
+
 func TestKeygenAndBuild(t *testing.T) {
+	useSharedPluginCache(t)
 	ctx := context.Background()
 	dir := t.TempDir()
 	key := filepath.Join(dir, "repo.key")
@@ -108,7 +124,7 @@ func TestBuildUpdatesRepositoryUnderReadOnlyParent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(mod, plugintest.Fiction(t, nil), 0o600); err != nil {
+	if err := os.WriteFile(mod, plugintest.ManifestStub(`{"abi":1,"id":"fiction","version":"1.0.0","sources":[{"key":"fiction","name":"Fiction","lang":"zh"}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var last int64
@@ -177,7 +193,7 @@ func TestBuildRejectsInvalidLang(t *testing.T) {
 		t.Fatal(err)
 	}
 	mod := filepath.Join(dir, "bad-lang.wasm")
-	if err := os.WriteFile(mod, plugintest.Fiction(t, map[string]string{"lang": "zh_CN"}), 0o600); err != nil {
+	if err := os.WriteFile(mod, plugintest.ManifestStub(`{"abi":1,"id":"fiction","version":"1.0.0","sources":[{"key":"fiction","name":"Fiction","lang":"zh_CN"}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	dist := filepath.Join(dir, "dist")

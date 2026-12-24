@@ -24,16 +24,13 @@ import (
 
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/store/storetest"
 )
 
 func managerDB(t *testing.T) (*store.DB, string) {
 	t.Helper()
 	dir := t.TempDir()
-	db, err := store.Open(t.Context(), filepath.Join(dir, "fiction.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := storetest.OpenAt(t, filepath.Join(dir, "fiction.db"))
 	return db, dir
 }
 
@@ -48,6 +45,7 @@ func mustOpen(t *testing.T, db *store.DB, dir string, embedded bool, allowed ...
 }
 
 func TestManagerCatalog(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db, dir := managerDB(t)
 	path := t.TempDir()
@@ -154,6 +152,7 @@ func TestManagerCatalog(t *testing.T) {
 }
 
 func TestManagerAuthorization(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db, dir := managerDB(t)
 	base := t.TempDir()
@@ -240,6 +239,7 @@ func TestManagerAuthorization(t *testing.T) {
 }
 
 func TestManagerOverlap(t *testing.T) {
+	t.Parallel()
 	db, dir := managerDB(t)
 	m := mustOpen(t, db, dir, true)
 	sub := filepath.Join(dir, "sub")
@@ -254,6 +254,7 @@ func TestManagerOverlap(t *testing.T) {
 }
 
 func TestManagerOfflineRestartAndRevocation(t *testing.T) {
+	t.Parallel()
 	db, dir := managerDB(t)
 	ctx := t.Context()
 	base := t.TempDir()
@@ -312,6 +313,7 @@ func TestManagerOfflineRestartAndRevocation(t *testing.T) {
 }
 
 func TestManagerPaginationAndDeletion(t *testing.T) {
+	t.Parallel()
 	db, dir := managerDB(t)
 	ctx := t.Context()
 	path := t.TempDir()
@@ -350,6 +352,7 @@ func TestManagerPaginationAndDeletion(t *testing.T) {
 }
 
 func TestManagerIncrementalAcrossRoots(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db, dir := managerDB(t)
 	m := mustOpen(t, db, dir, true)
@@ -397,6 +400,7 @@ func TestManagerIncrementalAcrossRoots(t *testing.T) {
 }
 
 func TestManagerConfirmedRemoval(t *testing.T) {
+	t.Parallel()
 	for _, removed := range []string{"Story", "Story/1"} {
 		t.Run(removed, func(t *testing.T) {
 			ctx := t.Context()
@@ -498,6 +502,7 @@ func TestManagerConfirmedRemoval(t *testing.T) {
 }
 
 func TestManagerReadErrorClassification(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db, dir := managerDB(t)
 	base := t.TempDir()
@@ -579,6 +584,7 @@ func TestManagerReadErrorClassification(t *testing.T) {
 }
 
 func TestManagerRescanCancelCheckpoint(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db, dir := managerDB(t)
 	path := t.TempDir()
@@ -619,6 +625,7 @@ func TestManagerRescanCancelCheckpoint(t *testing.T) {
 }
 
 func TestManagerRescanReconcilesSQLiteOrphans(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db, dir := managerDB(t)
 	path := t.TempDir()
@@ -717,6 +724,7 @@ func TestManagerRescanReconcilesSQLiteOrphans(t *testing.T) {
 }
 
 func TestManagerRemoveMarksMissingAndRestores(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db, dir := managerDB(t)
 	user, err := db.EnsureLocalUser(ctx)
@@ -806,6 +814,7 @@ func TestManagerRemoveMarksMissingAndRestores(t *testing.T) {
 }
 
 func TestManagerRemoveSerializedWithRescan(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db, dir := managerDB(t)
 	pathA, pathB := t.TempDir(), t.TempDir()
@@ -874,6 +883,7 @@ func TestManagerRemoveSerializedWithRescan(t *testing.T) {
 }
 
 func TestManagerRescanFastPathHealsMissingChapters(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db, dir := managerDB(t)
 	path := t.TempDir()
@@ -1069,6 +1079,7 @@ func syntheticWebP() []byte {
 }
 
 func TestManagerReadCacheEquivalenceAndSecurity(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db, dir := managerDB(t)
 	rootDir := t.TempDir()
@@ -1250,6 +1261,7 @@ func TestManagerReadCacheEquivalenceAndSecurity(t *testing.T) {
 }
 
 func TestManagerArchiveCacheEvictionAndClose(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db, dir := managerDB(t)
 	rootDir := t.TempDir()
@@ -1312,6 +1324,7 @@ func TestManagerArchiveCacheEvictionAndClose(t *testing.T) {
 }
 
 func TestManagerConcurrentReadRescanRemoveClose(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db, dir := managerDB(t)
 	rootDir := t.TempDir()
@@ -1395,6 +1408,7 @@ func countOpenFDsForPath(target string) (int, bool) {
 }
 
 func TestManagerArchiveIdleCloseReleasesHandle(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db, dir := managerDB(t)
 	rootDir := t.TempDir()
@@ -1485,6 +1499,7 @@ func TestManagerArchiveIdleCloseReleasesHandle(t *testing.T) {
 }
 
 func TestManagerConcurrentPageImageAndRemoveLeavesNoRootCache(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 
 	// Part 1: Deterministic reproduction of the exact window between m.mu.RUnlock()
@@ -1631,6 +1646,7 @@ func TestManagerConcurrentPageImageAndRemoveLeavesNoRootCache(t *testing.T) {
 }
 
 func TestManagerColdCacheSingleFlightAndReplacedPathEviction(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db, dir := managerDB(t)
 	rootDir := t.TempDir()
@@ -2077,6 +2093,7 @@ func BenchmarkSyncBookPageCounts(b *testing.B) {
 }
 
 func TestManagerRescanChangedTracking(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	png := fixturePNG(t)
 

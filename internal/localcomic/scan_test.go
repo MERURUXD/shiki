@@ -53,6 +53,7 @@ func packFixture(t *testing.T, files map[string][]byte) []byte {
 }
 
 func TestScanBooks(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	pic := fixturePNG(t)
 	for _, name := range []string{"A2/cover.PNG", "A2/2/10.png", "A2/2/2.png", "A10/1.png"} {
@@ -100,6 +101,7 @@ func TestScanBooks(t *testing.T) {
 }
 
 func TestScanInvalid(t *testing.T) {
+	t.Parallel()
 	pic := fixturePNG(t)
 	for _, name := range []string{"../out", "/out", "C:/out", "a//b", "a/./b", "a\\b", "bomb", "fake.png", "broken"} {
 		t.Run(name, func(t *testing.T) {
@@ -129,6 +131,7 @@ func TestScanInvalid(t *testing.T) {
 }
 
 func TestReadReplacement(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	pic := fixturePNG(t)
 	putFixture(t, root, "Book/1.png", pic)
@@ -148,6 +151,7 @@ func TestReadReplacement(t *testing.T) {
 }
 
 func TestScanUnavailable(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	if _, _, err := Scan(t.Context(), filepath.Join(root, "secret"), nil); err == nil || strings.Contains(err.Error(), "secret") {
 		t.Fatal(err)
@@ -164,6 +168,7 @@ func TestScanUnavailable(t *testing.T) {
 }
 
 func TestArchiveUnsafeHeaders(t *testing.T) {
+	t.Parallel()
 	pic := fixturePNG(t)
 	for _, tc := range []struct {
 		name string
@@ -203,6 +208,7 @@ func TestArchiveUnsafeHeaders(t *testing.T) {
 }
 
 func TestScanLimits(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	pic := fixturePNG(t)
 	putFixture(t, root, "Book/1.png", pic)
@@ -227,6 +233,7 @@ func TestScanLimits(t *testing.T) {
 }
 
 func TestArchiveReplacedAfterScan(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	pic := fixturePNG(t)
 	putFixture(t, root, "Book.cbz", packFixture(t, map[string][]byte{"1.png": pic}))

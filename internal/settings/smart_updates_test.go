@@ -11,6 +11,7 @@ import (
 )
 
 func TestSmartChecksFallback(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 5, 20, 12, 0, 0, 0, time.UTC)
 	day := 24 * time.Hour
 	early := store.Prediction{Start: now.Add(6 * day), End: now.Add(7 * day)}
@@ -36,6 +37,7 @@ func TestSmartChecksFallback(t *testing.T) {
 }
 
 func TestSmartChecksSharedLibrary(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db := openDB(t)
 	service, err := Open(ctx, db, nil)
@@ -114,6 +116,7 @@ func TestSmartChecksSharedLibrary(t *testing.T) {
 }
 
 func TestForecastChecksScopedToForecasts(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db := openDB(t)
 	service, err := Open(ctx, db, nil)

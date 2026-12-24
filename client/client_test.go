@@ -19,27 +19,18 @@ import (
 	"github.com/MERURUXD/shiki/client"
 	"github.com/MERURUXD/shiki/internal/auth"
 	"github.com/MERURUXD/shiki/internal/backup/mihon"
+	"github.com/MERURUXD/shiki/internal/store/storetest"
 )
-
-// pluginCache is shared by the package's plugin runtimes so each test
-// plugin compiles once.
-var pluginCache string
 
 func TestMain(m *testing.M) {
 	auth.Iterations = 1000
-	dir, err := os.MkdirTemp("", "shiki-client-test")
-	if err != nil {
-		panic(err)
-	}
-	pluginCache = dir
-	code := m.Run()
-	os.RemoveAll(dir)
-	os.Exit(code)
+	os.Exit(m.Run())
 }
 
 func newServer(t *testing.T, embedded bool) (*shiki.Server, string) {
 	t.Helper()
 	dir := t.TempDir()
+	storetest.SeedFile(t, filepath.Join(dir, "shiki.db"))
 	s, err := shiki.New(context.Background(), shiki.Options{DataDir: dir, Embedded: embedded})
 	if err != nil {
 		t.Fatal(err)
@@ -65,16 +56,19 @@ func transports(t *testing.T, fn func(t *testing.T, connect func() *client.Clien
 		}
 	}
 	t.Run("tcp", func(t *testing.T) {
+		t.Parallel()
 		s, dir := newServer(t, false)
 		ts := httptest.NewServer(s.Handler())
 		t.Cleanup(ts.Close)
 		fn(t, func() *client.Client { return client.New(ts.URL, ts.Client()) }, setup(dir))
 	})
 	t.Run("in-process", func(t *testing.T) {
+		t.Parallel()
 		s, dir := newServer(t, false)
 		fn(t, func() *client.Client { return client.NewInProcess(s.Handler()) }, setup(dir))
 	})
 	t.Run("embedded", func(t *testing.T) {
+		t.Parallel()
 		s, _ := newServer(t, true)
 		fn(t, func() *client.Client { return client.NewInProcess(s.Handler()) }, nil)
 	})
@@ -120,6 +114,7 @@ func fictionalBackup(t *testing.T) []byte {
 
 // TestContract runs one user's whole workflow over every transport.
 func TestContract(t *testing.T) {
+	t.Parallel()
 	transports(t, func(t *testing.T, connect func() *client.Client, login func(*client.Client)) {
 		ctx := context.Background()
 		c := connect()
@@ -268,6 +263,7 @@ func TestContract(t *testing.T) {
 func ptr[T any](v T) *T { return &v }
 
 func TestAccounts(t *testing.T) {
+	t.Parallel()
 	transports(t, func(t *testing.T, connect func() *client.Client, login func(*client.Client)) {
 		if login == nil {
 			t.Skip("embedded mode has no accounts")
@@ -315,6 +311,7 @@ func TestAccounts(t *testing.T) {
 }
 
 func TestSettings(t *testing.T) {
+	t.Parallel()
 	transports(t, func(t *testing.T, connect func() *client.Client, login func(*client.Client)) {
 		ctx := context.Background()
 		c := connect()
@@ -444,6 +441,7 @@ func noCrossOriginRedirect(req *http.Request, via []*http.Request) error {
 }
 
 func TestClientRejects3xxRedirects(t *testing.T) {
+	t.Parallel()
 	const redirectHTML = "<html><body>Redirecting to SSO...</body></html>"
 	const rawLocation = "https://alice:topsecret@sso.example/login?next=/api&token=secret-tok#frag"
 

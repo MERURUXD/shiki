@@ -21,6 +21,7 @@ import (
 // with io.ErrUnexpectedEOF in process, as it does over TCP, instead of
 // ending as if it were whole.
 func TestInProcessShortBody(t *testing.T) {
+	t.Parallel()
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "10")
 		w.Write([]byte("12345"))
@@ -58,6 +59,7 @@ func TestInProcessShortBody(t *testing.T) {
 }
 
 func TestInProcessCancelAfterHeaders(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	written := make(chan error, 1)
@@ -93,6 +95,7 @@ func TestInProcessCancelAfterHeaders(t *testing.T) {
 }
 
 func TestInProcessCloseBodyCancelsIdleHandler(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan struct{})
@@ -122,6 +125,7 @@ func TestInProcessCloseBodyCancelsIdleHandler(t *testing.T) {
 // TestInProcessBodilessResponses: a HEAD request and a 204 or 304 reply
 // carry no body in process, as over TCP, whatever the handler writes.
 func TestInProcessBodilessResponses(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		method string
 		status int
@@ -183,6 +187,7 @@ func (b *trackingBody) waitClosed(t *testing.T, label string) {
 // always closing non-nil request bodies (on early return, pre-canceled
 // context, in-flight cancellation, and panic) and never mutating req.Body.
 func TestInProcessRequestBodyContract(t *testing.T) {
+	t.Parallel()
 	t.Run("early return without reading body", func(t *testing.T) {
 		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusRequestEntityTooLarge)
@@ -390,6 +395,7 @@ func TestInProcessRequestBodyContract(t *testing.T) {
 // TestExportBackupNeedsSkippedCount: an export without the count of manga
 // left out is an error, not a complete backup.
 func TestExportBackupNeedsSkippedCount(t *testing.T) {
+	t.Parallel()
 	c := client.NewInProcess(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("backup"))
 	}))
@@ -405,6 +411,7 @@ func TestExportBackupNeedsSkippedCount(t *testing.T) {
 // TestEventsCloseOnMalformedFrame: an event the client cannot read ends the
 // stream, so the host reloads instead of missing it.
 func TestEventsCloseOnMalformedFrame(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	c := client.NewInProcess(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -432,6 +439,7 @@ func TestEventsCloseOnMalformedFrame(t *testing.T) {
 // was declared and fewer bytes were written, while a response without
 // Content-Length still ends with io.EOF.
 func TestInProcessCloseOnContextDoneShortBody(t *testing.T) {
+	t.Parallel()
 	stop := make(chan struct{})
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithCancel(r.Context())

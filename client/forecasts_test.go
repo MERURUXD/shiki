@@ -13,6 +13,7 @@ import (
 )
 
 func TestUpdateForecastCalendar(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, _ := newServer(t, true)
 	c := client.NewInProcess(s.Handler())

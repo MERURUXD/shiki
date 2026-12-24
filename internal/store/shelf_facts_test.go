@@ -23,6 +23,7 @@ func readShelfFacts(t *testing.T, db *DB, uid model.UserID) []shelfFacts {
 }
 
 func TestShelfFactsVersions(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	src, err := f.db.UpsertSource(ctx, model.Source{Key: "second", Kind: model.SourcePlugin, Name: "Second", Lang: "zh"})
@@ -105,6 +106,7 @@ func TestShelfFactsVersions(t *testing.T) {
 }
 
 func TestShelfFactsUnknown(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	b := addWorkManga(t, f.db, f.source, "/missing")
@@ -128,6 +130,7 @@ func TestShelfFactsUnknown(t *testing.T) {
 }
 
 func TestShelfFactsLegacyAndEmpty(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	empty := addWorkManga(t, f.db, f.source, "/empty")
@@ -170,6 +173,7 @@ func markPresetIDs(t *testing.T, db *DB, uid model.UserID) []model.CategoryID {
 }
 
 func TestShelfUnreadMergedVersions(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	src, err := f.db.UpsertSource(ctx, model.Source{Key: "second", Kind: model.SourcePlugin, Name: "Second", Lang: "zh"})

@@ -18,6 +18,7 @@ import (
 )
 
 func TestEventsPerUserLimitAndCleanup(t *testing.T) {
+	t.Parallel()
 	s := &server{bus: events.NewBus(), stopping: make(chan struct{})}
 	h := s.handle(s.events)
 	wait := func(done <-chan struct{}) {
@@ -97,6 +98,7 @@ func TestEventsPerUserLimitAndCleanup(t *testing.T) {
 }
 
 func TestEventsEndOnSessionRevocation(t *testing.T) {
+	t.Parallel()
 	type stream struct {
 		io.ReadCloser
 		handlerDone <-chan struct{}
@@ -237,6 +239,7 @@ func (w *sseDeadlineWriter) FlushError() error {
 }
 
 func TestEventsWriteDeadline(t *testing.T) {
+	t.Parallel()
 	s := &server{bus: events.NewBus(), stopping: make(chan struct{})}
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(withUser(t.Context(), model.User{ID: 1}), 5*time.Second)
@@ -264,6 +267,7 @@ func TestEventsWriteDeadline(t *testing.T) {
 }
 
 func TestEventsInProcessSlowSubscriberReclaimsSlots(t *testing.T) {
+	t.Parallel()
 	s := &server{bus: events.NewBus(), stopping: make(chan struct{})}
 	h := s.handle(s.events)
 
@@ -354,6 +358,7 @@ func TestEventsInProcessSlowSubscriberReclaimsSlots(t *testing.T) {
 }
 
 func TestEventsInProcessSlowConsumerReceivesQueuedEvents(t *testing.T) {
+	t.Parallel()
 	s := &server{bus: events.NewBus(), stopping: make(chan struct{})}
 	h := s.handle(s.events)
 	done := make(chan struct{})
@@ -411,6 +416,7 @@ func TestEventsInProcessSlowConsumerReceivesQueuedEvents(t *testing.T) {
 }
 
 func TestEventsInProcessEvictionCancellationConcurrency(t *testing.T) {
+	t.Parallel()
 	s := &server{bus: events.NewBus(), stopping: make(chan struct{})}
 	h := s.handle(s.events)
 

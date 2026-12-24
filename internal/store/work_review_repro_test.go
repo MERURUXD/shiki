@@ -11,6 +11,7 @@ import (
 )
 
 func TestUndoWorkLinkRestoresIndependentMarks(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	b := addWorkManga(t, f.db, mustManga(t, f.db, f.manga).SourceID, "/undo/b")
@@ -29,6 +30,7 @@ func TestUndoWorkLinkRestoresIndependentMarks(t *testing.T) {
 }
 
 func TestMergeWorkMarkValuesCombinesTimestampPrivacyAndTags(t *testing.T) {
+	t.Parallel()
 	target := workMarkValues{"favorite": "12", "nsfw": "0", "tags": `{"add":["青"],"hide":[]}`}
 	mergeWorkMarkValues(target, workMarkValues{"favorite": "14", "nsfw": "1", "tags": `{"add":["蓝"],"hide":[]}`})
 	if want := (workMarkValues{"favorite": "14", "nsfw": "1", "tags": `{"add":["青","蓝"],"hide":[]}`}); !maps.Equal(target, want) {
@@ -37,6 +39,7 @@ func TestMergeWorkMarkValuesCombinesTimestampPrivacyAndTags(t *testing.T) {
 }
 
 func TestUndoWorkLinkRestoresExistingWorkMarks(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	src := mustManga(t, f.db, f.manga).SourceID
@@ -89,6 +92,7 @@ func TestUndoWorkLinkRestoresExistingWorkMarks(t *testing.T) {
 }
 
 func TestUndoWorkLinkRacesWithMarkEdit(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	b := addWorkManga(t, f.db, mustManga(t, f.db, f.manga).SourceID, "/undo/race")
@@ -125,6 +129,7 @@ func TestUndoWorkLinkRacesWithMarkEdit(t *testing.T) {
 }
 
 func TestWorkMarkBackupPreviewCountsLegacyAndExplicitClears(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	src := mustManga(t, f.db, f.manga).SourceID

@@ -8,17 +8,14 @@ import (
 	"testing"
 
 	"github.com/MERURUXD/shiki/internal/model"
-	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/store/storetest"
 )
 
 func TestMergedDownloadCapAndStartupSweep(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dir := t.TempDir()
-	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "shiki.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db := storetest.Open(t)
 	src, err := db.UpsertSource(ctx, model.Source{Key: "sweep", Kind: model.SourcePlugin, Name: "Sweep"})
 	if err != nil {
 		t.Fatal(err)

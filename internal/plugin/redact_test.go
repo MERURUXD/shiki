@@ -6,6 +6,7 @@ import (
 )
 
 func TestRedactURLs(t *testing.T) {
+	t.Parallel()
 	for in, want := range map[string]string{
 		"HTTP 403 from https://api.site.test/chapter/1?token=abc&sign=x":                       "HTTP 403 from https://api.site.test/chapter/1",
 		`Get "https://user:pass@img.site.test/a.jpg?e=1#frag": dial tcp: refused`:              `Get "https://img.site.test/a.jpg": dial tcp: refused`,
@@ -48,6 +49,7 @@ func TestRedactURLs(t *testing.T) {
 }
 
 func TestRedactURL(t *testing.T) {
+	t.Parallel()
 	for in, want := range map[string]string{
 		"/image?token=secret#x":          "/image",
 		"img/1.webp":                     "img/1.webp",
@@ -63,6 +65,7 @@ func TestRedactURL(t *testing.T) {
 }
 
 func TestRedactSecrets(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		msg     string
 		secrets []string
@@ -85,6 +88,7 @@ func TestRedactSecrets(t *testing.T) {
 // a line cut after masking would take in the start of a secret that the
 // read cut off; cutting at the original offset never does.
 func TestRedactLineCutsAtOriginalOffset(t *testing.T) {
+	t.Parallel()
 	a, b := strings.Repeat("a", 100), strings.Repeat("b", 200)
 	limit := 2048
 	line := strings.Repeat(a, 60) + b[:144]
@@ -104,6 +108,7 @@ func TestRedactLineCutsAtOriginalOffset(t *testing.T) {
 }
 
 func TestRedactLineURLsAndTruncationBoundaries(t *testing.T) {
+	t.Parallel()
 	const (
 		markerToken = "FICTIONAL_QUERY_TOKEN_98765"
 		markerPass  = "FICTIONAL_USERINFO_PASS_43210"

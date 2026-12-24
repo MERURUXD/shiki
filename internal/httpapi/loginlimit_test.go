@@ -16,6 +16,7 @@ import (
 )
 
 func TestLoginThrottlesFailuresPerClient(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	e.setupAdmin()
 	wrong := map[string]string{"name": "admin", "password": "wrong-password"}
@@ -46,6 +47,7 @@ func TestLoginThrottlesFailuresPerClient(t *testing.T) {
 }
 
 func TestLoginSuccessCostsNothing(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	e.setupAdmin()
 	for range 2 * loginBurst {
@@ -54,6 +56,7 @@ func TestLoginSuccessCostsNothing(t *testing.T) {
 }
 
 func TestLoginLimiterRefills(t *testing.T) {
+	t.Parallel()
 	l := newLoginLimiter()
 	now := time.Unix(1000, 0)
 	l.now = func() time.Time { return now }
@@ -91,6 +94,7 @@ func TestLoginLimiterRefills(t *testing.T) {
 // used in embedded mode: its local user has no password and must not be
 // reachable through the dummy hash that stands in for one.
 func TestLoginRefusesAccountsWithoutPassword(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	e.setupAdmin()
 	if _, err := e.db.EnsureLocalUser(context.Background()); err != nil {
@@ -133,6 +137,7 @@ func TestJSONBodyReadUnderDeadline(t *testing.T) {
 }
 
 func TestClientKeyGroupsIPv6Prefix(t *testing.T) {
+	t.Parallel()
 	key := func(addr string) string {
 		r := httptest.NewRequest("GET", "/", nil)
 		r.RemoteAddr = addr
@@ -150,6 +155,7 @@ func TestClientKeyGroupsIPv6Prefix(t *testing.T) {
 }
 
 func TestVerifyRefusesWhenSlotsAreFull(t *testing.T) {
+	t.Parallel()
 	l := newLoginLimiter()
 	for range cap(l.slots) {
 		l.slots <- struct{}{}

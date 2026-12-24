@@ -28,6 +28,7 @@ func mangaJSON(i int) string   { return fmt.Sprintf(`{"url":"/m/%d","title":"甲
 func pageJSON(i int) string    { return fmt.Sprintf(`{"url":"https://img.test/%d.jpg"}`, i) }
 
 func TestReplyLimits(t *testing.T) {
+	t.Parallel()
 	p := &Plugin{man: Manifest{ID: "test"}}
 	long := strings.Repeat("x", maxReplyString)
 	// Escapes count as the bytes they decode to: é is two.
@@ -105,6 +106,7 @@ func TestReplyLimits(t *testing.T) {
 }
 
 func TestReplyLimitMessage(t *testing.T) {
+	t.Parallel()
 	p := &Plugin{man: Manifest{ID: "test"}}
 	err := p.decodeReply("chapters", replyOf(jsonList(maxReplyChapters+1, chapterJSON)), nil, new([]Chapter))
 	if want := fmt.Sprintf("more than %d chapters", maxReplyChapters); err == nil || !strings.Contains(err.Error(), want) {
@@ -113,6 +115,7 @@ func TestReplyLimitMessage(t *testing.T) {
 }
 
 func TestDecodeReplyBadReply(t *testing.T) {
+	t.Parallel()
 	p := &Plugin{man: Manifest{ID: "badjson"}}
 
 	t.Run("malformed envelope", func(t *testing.T) {

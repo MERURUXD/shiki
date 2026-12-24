@@ -25,6 +25,7 @@ func updateURLs(t *testing.T, db *DB, uid model.UserID) []string {
 }
 
 func TestUpdates(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	if u := updateURLs(t, f.db, f.alice); len(u) != 0 {
@@ -85,6 +86,7 @@ func TestUpdates(t *testing.T) {
 }
 
 func TestUpdatesUnreadURLChange(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("single-source manga", func(t *testing.T) {

@@ -22,7 +22,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/plugin"
 	"github.com/MERURUXD/shiki/internal/plugin/plugintest"
 	"github.com/MERURUXD/shiki/internal/sources"
-	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/store/storetest"
 )
 
 func png(name string) []byte { return []byte("\x89PNG\r\n\x1a\n" + name) }
@@ -179,16 +179,12 @@ func newImageEnv(t testing.TB, pages int, withCache bool) *imageEnv {
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
-	db, err := store.Open(ctx, filepath.Join(dir, "shiki.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := storetest.OpenAt(t, filepath.Join(dir, "shiki.db"))
 	site := &imageSite{hits: map[string]int{}, headers: map[string]http.Header{}, gate: make(chan struct{})}
 	site.pages.Store(int32(pages))
 	site.gen.Store(1)
 	site.chapters.Store(1)
-	rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: cacheDir, Transport: plugintest.Site(t, site.handler())})
+	rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: plugintest.CacheDir(t), SharedCache: true, Transport: plugintest.Site(t, site.handler())})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,6 +252,7 @@ func waitFor(t *testing.T, what string, ok func() bool) {
 }
 
 func TestPageImagesAreCachedAndPrefetched(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 5, true)
 	body, ct := readImage(t)(e.m.PageImage(e.ctx, e.chapter, 0))
 	if body != string(png("p0.png")) || ct != "image/png" {
@@ -298,6 +295,7 @@ func TestPageImagesAreCachedAndPrefetched(t *testing.T) {
 // cache while another call for the page is finishing takes the page that
 // call stored instead of fetching it a second time.
 func TestPageCachedMeanwhileIsNotFetchedAgain(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 2, true)
 	last := 1 // nothing to prefetch after it
 	var other atomic.Bool
@@ -320,6 +318,7 @@ func TestPageCachedMeanwhileIsNotFetchedAgain(t *testing.T) {
 }
 
 func TestEmptyPageListIsRetried(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 2, false)
 	e.site.emptyPages.Store(true)
 	if _, err := e.m.PageCount(e.ctx, e.chapter); !errors.Is(err, model.ErrUnavailable) {
@@ -332,6 +331,7 @@ func TestEmptyPageListIsRetried(t *testing.T) {
 }
 
 func TestExpiredPageURLsRefreshTheList(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 2, false)
 	readImage(t)(e.m.PageImage(e.ctx, e.chapter, 0))
 	e.site.gen.Store(2) // the URLs handed out so far expire
@@ -355,6 +355,7 @@ func TestExpiredPageURLsRefreshTheList(t *testing.T) {
 }
 
 func TestCovers(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 1, true)
 	body, ct := readImage(t)(e.m.Cover(e.ctx, e.manga))
 	if body != string(png("cover.png")) || ct != "image/png" || e.site.header("cover.png").Get("X-Fiction") != "1" {
@@ -395,20 +396,17 @@ func TestCovers(t *testing.T) {
 // TestImageDialGuard uses the production transport: image URLs come from
 // plugins and imported backups, so they must not reach local addresses.
 func TestImageDialGuard(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
-	db, err := store.Open(ctx, filepath.Join(dir, "shiki.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := storetest.OpenAt(t, filepath.Join(dir, "shiki.db"))
 	var reached atomic.Bool
 	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reached.Store(true)
 		w.Write(png("secret"))
 	}))
 	defer local.Close()
-	rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: cacheDir})
+	rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: plugintest.CacheDir(t), SharedCache: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -432,6 +430,7 @@ func TestImageDialGuard(t *testing.T) {
 }
 
 func TestTextPageRenderedAndSettingsInvalidatePageList(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 1, true)
 	e.site.comments.Store(true)
 
@@ -477,6 +476,7 @@ func TestTextPageRenderedAndSettingsInvalidatePageList(t *testing.T) {
 }
 
 func TestInFlightPageListFencedBySetSettings(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 1, true)
 	e.site.comments.Store(true)
 	e.site.chapEntered = make(chan struct{})
@@ -596,6 +596,7 @@ func TestFlightDetachedLimitsOnCancel(t *testing.T) {
 }
 
 func TestFlightDetachedCachePopulateAndUncachedCoverCancel(t *testing.T) {
+	t.Parallel()
 	t.Run("with_cache_detached_fetch_populates_cache", func(t *testing.T) {
 		e := newImageEnv(t, 1, true)
 		if n, err := e.m.PageCount(e.ctx, e.chapter); err != nil || n != 1 {

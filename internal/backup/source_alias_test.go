@@ -21,6 +21,7 @@ func zeroSourceWireRoundTrip(t *testing.T, b *mihon.Backup) *mihon.Backup {
 }
 
 func TestMihonZeroSourceRoundTrip(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	b := &mihon.Backup{
 		Sources: []mihon.Source{{SourceID: 0, Name: "Offline library"}},

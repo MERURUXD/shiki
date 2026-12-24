@@ -4,8 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,11 +29,7 @@ type syntheticShelfEnv struct {
 func seedSyntheticShelfLibrary(tb testing.TB, works, chaptersPerWork int, mixed bool) syntheticShelfEnv {
 	tb.Helper()
 	ctx := context.Background()
-	db, err := Open(ctx, filepath.Join(tb.TempDir(), "bench.db"))
-	if err != nil {
-		tb.Fatal(err)
-	}
-	tb.Cleanup(func() { _ = db.Close() })
+	db := openTest(tb)
 
 	user, err := db.CreateUser(ctx, "synth-reader", model.RoleUser, "pw-hash")
 	if err != nil {
@@ -105,13 +101,19 @@ func seedSyntheticShelfLibrary(tb testing.TB, works, chaptersPerWork int, mixed 
 			}
 			defer insertMeta.Close()
 
-			insertChapter, err := tx.PrepareContext(ctx, `
+			insertChapters, err := tx.PrepareContext(ctx, `
+				WITH RECURSIVE seq(c) AS (
+					SELECT 0
+					UNION ALL
+					SELECT c + 1 FROM seq WHERE c + 1 < ?
+				)
 				INSERT INTO chapter (manga_id, url, name, scanlator, number, source_order, fetched_at)
-				VALUES (?, ?, ?, 'SynthScan', ?, ?, ?)`)
+				SELECT ?, '/synth/work-' || ? || '/ch-' || (c + 1), 'Ch. ' || (c + 1), 'SynthScan', CAST(c + 1 AS REAL), ? - c, ?
+				FROM seq`)
 			if err != nil {
 				return err
 			}
-			defer insertChapter.Close()
+			defer insertChapters.Close()
 
 			insertState, err := tx.PrepareContext(ctx, `
 				INSERT INTO chapter_state (user_id, chapter_id, read, last_page, last_read_at, updated_at)
@@ -185,35 +187,30 @@ func seedSyntheticShelfLibrary(tb testing.TB, works, chaptersPerWork int, mixed 
 						return err
 					}
 				}
-				for c := range chaptersPerWork {
-					chRes, err := insertChapter.ExecContext(ctx,
-						mid,
-						fmt.Sprintf("/synth/work-%d/ch-%d", i, c+1),
-						fmt.Sprintf("Ch. %d", c+1),
-						float64(c+1),
-						chaptersPerWork-c,
-						recentFetchMs,
-					)
+				if chaptersPerWork > 0 {
+					chRes, err := insertChapters.ExecContext(ctx, chaptersPerWork, mid, i, chaptersPerWork, recentFetchMs)
 					if err != nil {
 						return err
 					}
-					cidInt, err := chRes.LastInsertId()
+					lastCID, err := chRes.LastInsertId()
 					if err != nil {
 						return err
 					}
-					cid := model.ChapterID(cidInt)
+					c0 := model.ChapterID(lastCID - int64(chaptersPerWork) + 1)
 					if firstChapter == 0 {
-						firstChapter = cid
+						firstChapter = c0
 					}
 					// Mark the first chapter read on every other work, and download the first two chapters on every third work.
-					if c == 0 && i%2 == 0 {
-						if _, err := insertState.ExecContext(ctx, user.ID, cid, 1, 10, oldReadMs, oldReadMs); err != nil {
+					if i%2 == 0 {
+						if _, err := insertState.ExecContext(ctx, user.ID, c0, 1, 10, oldReadMs, oldReadMs); err != nil {
 							return err
 						}
 					}
-					if c < 2 && i%3 == 0 {
-						if _, err := insertDownload.ExecContext(ctx, cid, i*chaptersPerWork+c, fmt.Sprintf("synth-%d-%d.cbz", i, c), nowMs, nowMs); err != nil {
-							return err
+					if i%3 == 0 {
+						for c := range min(2, chaptersPerWork) {
+							if _, err := insertDownload.ExecContext(ctx, c0+model.ChapterID(c), i*chaptersPerWork+c, fmt.Sprintf("synth-%d-%d.cbz", i, c), nowMs, nowMs); err != nil {
+								return err
+							}
 						}
 					}
 				}
@@ -279,38 +276,7 @@ func seedSyntheticShelfLibrary(tb testing.TB, works, chaptersPerWork int, mixed 
 
 	var mixedShelfID int64
 	if mixed {
-		if _, err := db.SaveShelf(ctx, user.ID, Shelf{
-			Name:     "Synth Catch Up",
-			Position: 4,
-			Match:    "all",
-			Rules: []ShelfRule{
-				{Field: "started", Op: "is"},
-				{Field: "unread", Op: "gte", Number: 1},
-				{Field: "lastReadDays", Op: "lte", Number: 30},
-				{Field: "updatedDays", Op: "lte", Number: 30},
-				{Field: "downloaded", Op: "gte", Number: 0},
-				{Field: "downloadedUnread", Op: "gte", Number: 0},
-			},
-		}); err != nil {
-			tb.Fatal(err)
-		}
-		// Background-eligible chapter-dependent shelf (no downloaded/clientOnly rules)
-		// so DB.DownloadWork evaluates chapter facts for ShelfMatch.
-		bgShelf, err := db.SaveShelf(ctx, user.ID, Shelf{
-			Name:     "Synth Background Catch Up",
-			Position: 5,
-			Match:    "all",
-			Rules: []ShelfRule{
-				{Field: "started", Op: "is"},
-				{Field: "unread", Op: "gte", Number: 1},
-				{Field: "lastReadDays", Op: "lte", Number: 30},
-				{Field: "updatedDays", Op: "lte", Number: 30},
-			},
-		})
-		if err != nil {
-			tb.Fatal(err)
-		}
-		mixedShelfID = bgShelf.ID
+		mixedShelfID = addSyntheticMixedShelves(tb, db, user.ID)
 	}
 
 	return syntheticShelfEnv{
@@ -323,6 +289,7 @@ func seedSyntheticShelfLibrary(tb testing.TB, works, chaptersPerWork int, mixed 
 }
 
 func TestShelvesNeedChapters(t *testing.T) {
+	t.Parallel()
 	metadataRules := []ShelfRule{
 		{Field: "category", Op: "is", Number: 1},
 		{Field: "source", Op: "is", Number: 2},
@@ -433,82 +400,161 @@ func TestShelvesMetadataOnlySkipsChapterScan(t *testing.T) {
 	}
 }
 
+func addSyntheticMixedShelves(tb testing.TB, db *DB, uid model.UserID) int64 {
+	tb.Helper()
+	ctx := context.Background()
+	if _, err := db.SaveShelf(ctx, uid, Shelf{
+		Name:     "Synth Catch Up",
+		Position: 4,
+		Match:    "all",
+		Rules: []ShelfRule{
+			{Field: "started", Op: "is"},
+			{Field: "unread", Op: "gte", Number: 1},
+			{Field: "lastReadDays", Op: "lte", Number: 30},
+			{Field: "updatedDays", Op: "lte", Number: 30},
+			{Field: "downloaded", Op: "gte", Number: 0},
+			{Field: "downloadedUnread", Op: "gte", Number: 0},
+		},
+	}); err != nil {
+		tb.Fatal(err)
+	}
+	// Background-eligible chapter-dependent shelf (no downloaded/clientOnly rules)
+	// so DB.DownloadWork evaluates chapter facts for ShelfMatch.
+	bgShelf, err := db.SaveShelf(ctx, uid, Shelf{
+		Name:     "Synth Background Catch Up",
+		Position: 5,
+		Match:    "all",
+		Rules: []ShelfRule{
+			{Field: "started", Op: "is"},
+			{Field: "unread", Op: "gte", Number: 1},
+			{Field: "lastReadDays", Op: "lte", Number: 30},
+			{Field: "updatedDays", Op: "lte", Number: 30},
+		},
+	})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return bgShelf.ID
+}
+
 func TestShelvesOptimizationEquivalence(t *testing.T) {
+	t.Parallel()
+	// Run the largest scale first so it overlaps with the rest of the package.
 	scales := []struct {
 		name     string
 		works    int
 		chapters int
 	}{
-		{name: "0x0", works: 0, chapters: 0},
-		{name: "10x20", works: 10, chapters: 20},
-		{name: "200x100", works: 200, chapters: 100},
 		{name: "1000x100", works: 1000, chapters: 100},
+		{name: "200x100", works: 200, chapters: 100},
+		{name: "10x20", works: 10, chapters: 20},
+		{name: "0x0", works: 0, chapters: 0},
 	}
 
-	for _, mixed := range []bool{false, true} {
-		mode := "MetadataOnly"
-		if mixed {
-			mode = "Mixed"
+	evalReference := func(t *testing.T, env syntheticShelfEnv, facts []shelfFacts) []ShelfResult {
+		t.Helper()
+		ctx := context.Background()
+		var want []ShelfResult
+		err := env.db.readTx(ctx, func(tx *sql.Tx) error {
+			shelves, err := listShelves(ctx, tx, env.uid)
+			if err != nil || len(shelves) == 0 {
+				return err
+			}
+			at := time.Now()
+			for _, s := range shelves {
+				want = append(want, s.evaluate(facts, at, validateShelf(s) == nil))
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("reference full-load Shelves: %v", err)
 		}
-		for _, sc := range scales {
-			t.Run(mode+"/"+sc.name, func(t *testing.T) {
-				env := seedSyntheticShelfLibrary(t, sc.works, sc.chapters, mixed)
-				ctx := context.Background()
+		return want
+	}
 
-				got, err := env.db.Shelves(ctx, env.uid)
-				if err != nil {
-					t.Fatalf("DB.Shelves: %v", err)
-				}
+	checkDownloadWork := func(t *testing.T, env syntheticShelfEnv, chapters int, mixed bool) {
+		t.Helper()
+		if env.firstMangaID == 0 || chapters == 0 {
+			return
+		}
+		w, err := env.db.DownloadWork(context.Background(), env.uid, env.firstMangaID, env.mixedShelfID)
+		if err != nil {
+			t.Fatalf("DB.DownloadWork: %v", err)
+		}
+		if len(w.Unified.Sequences) != 1 || len(w.Unified.Sequences[0].Entries) != chapters {
+			t.Fatalf("DownloadWork.Unified entries = %+v, want %d", w.Unified, chapters)
+		}
+		if len(w.Numbers) != chapters || len(w.Read) != chapters {
+			t.Fatalf("DownloadWork maps len = (%d, %d), want (%d, %d)", len(w.Numbers), len(w.Read), chapters, chapters)
+		}
+		if w.Reading != env.firstMangaID {
+			t.Fatalf("DownloadWork.Reading = %d, want %d", w.Reading, env.firstMangaID)
+		}
+		if !w.Read[env.firstChapterID] {
+			t.Fatalf("DownloadWork.Read[%d] = false, want true", env.firstChapterID)
+		}
+		if mixed && !w.ShelfMatch {
+			t.Fatalf("DownloadWork.ShelfMatch = false, want true for mixed shelf %d", env.mixedShelfID)
+		}
+	}
 
-				// Full-load reference using loadShelfFacts directly.
-				var want []ShelfResult
-				err = env.db.readTx(ctx, func(tx *sql.Tx) error {
-					shelves, err := listShelves(ctx, tx, env.uid)
-					if err != nil || len(shelves) == 0 {
-						return err
-					}
-					facts, err := loadShelfFacts(ctx, tx, env.uid)
-					if err != nil {
-						return err
-					}
-					at := time.Now()
-					for _, s := range shelves {
-						want = append(want, s.evaluate(facts, at, validateShelf(s) == nil))
-					}
-					return nil
+	for _, sc := range scales {
+		t.Run(sc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			env := seedSyntheticShelfLibrary(t, sc.works, sc.chapters, false)
+
+			// Load full shelf facts once: adding mixed shelves does not alter
+			// manga/chapter/state/download facts, so both MetadataOnly and Mixed
+			// can verify against the same full-load baseline.
+			metaGot, err := env.db.Shelves(ctx, env.uid)
+			if err != nil {
+				t.Fatalf("DB.Shelves (MetadataOnly): %v", err)
+			}
+			checkDownloadWork(t, env, sc.chapters, false)
+
+			// Add mixed shelves and run Mixed DB.Shelves concurrently with
+			// loading the full-load reference facts (both read-only on db.r).
+			env.mixedShelfID = addSyntheticMixedShelves(t, env.db, env.uid)
+			var (
+				facts    []shelfFacts
+				factsErr error
+				mixedGot []ShelfResult
+				mixedErr error
+				wg       sync.WaitGroup
+			)
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				factsErr = env.db.readTx(ctx, func(tx *sql.Tx) error {
+					var err error
+					facts, err = loadShelfFacts(ctx, tx, env.uid)
+					return err
 				})
-				if err != nil {
-					t.Fatalf("reference full-load Shelves: %v", err)
-				}
+			}()
+			go func() {
+				defer wg.Done()
+				mixedGot, mixedErr = env.db.Shelves(ctx, env.uid)
+			}()
+			wg.Wait()
+			if factsErr != nil {
+				t.Fatalf("reference loadShelfFacts: %v", factsErr)
+			}
+			if mixedErr != nil {
+				t.Fatalf("DB.Shelves (Mixed): %v", mixedErr)
+			}
 
-				if !reflect.DeepEqual(got, want) {
-					t.Fatalf("DB.Shelves mismatch against full-load baseline:\ngot:  %+v\nwant: %+v", got, want)
-				}
-
-				// Verify DB.DownloadWork still populates full chapter data.
-				if env.firstMangaID != 0 && sc.chapters > 0 {
-					w, err := env.db.DownloadWork(ctx, env.uid, env.firstMangaID, env.mixedShelfID)
-					if err != nil {
-						t.Fatalf("DB.DownloadWork: %v", err)
-					}
-					if len(w.Unified.Sequences) != 1 || len(w.Unified.Sequences[0].Entries) != sc.chapters {
-						t.Fatalf("DownloadWork.Unified entries = %+v, want %d", w.Unified, sc.chapters)
-					}
-					if len(w.Numbers) != sc.chapters || len(w.Read) != sc.chapters {
-						t.Fatalf("DownloadWork maps len = (%d, %d), want (%d, %d)", len(w.Numbers), len(w.Read), sc.chapters, sc.chapters)
-					}
-					if w.Reading != env.firstMangaID {
-						t.Fatalf("DownloadWork.Reading = %d, want %d", w.Reading, env.firstMangaID)
-					}
-					if !w.Read[env.firstChapterID] {
-						t.Fatalf("DownloadWork.Read[%d] = false, want true", env.firstChapterID)
-					}
-					if mixed && !w.ShelfMatch {
-						t.Fatalf("DownloadWork.ShelfMatch = false, want true for mixed shelf %d", env.mixedShelfID)
-					}
-				}
-			})
-		}
+			mixedWant := evalReference(t, env, facts)
+			if !reflect.DeepEqual(mixedGot, mixedWant) {
+				t.Fatalf("DB.Shelves (Mixed) mismatch against full-load baseline:\ngot:  %+v\nwant: %+v", mixedGot, mixedWant)
+			}
+			// MetadataOnly had the exact same shelves minus the 2 mixed shelves appended at the end.
+			metaWant := mixedWant[:len(metaGot)]
+			if !reflect.DeepEqual(metaGot, metaWant) {
+				t.Fatalf("DB.Shelves (MetadataOnly) mismatch against full-load baseline:\ngot:  %+v\nwant: %+v", metaGot, metaWant)
+			}
+			checkDownloadWork(t, env, sc.chapters, true)
+		})
 	}
 }
 

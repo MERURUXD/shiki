@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -17,18 +16,14 @@ import (
 	"github.com/MERURUXD/shiki/client"
 	"github.com/MERURUXD/shiki/internal/httpapi"
 	"github.com/MERURUXD/shiki/internal/settings"
-	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/store/storetest"
 )
 
 // apiServer serves the API with the given access token lifetime and
 // returns a logged-in admin client of it.
 func apiServer(t *testing.T, accessTTL time.Duration) (http.Handler, *client.Client) {
 	t.Helper()
-	db, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "shiki.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := storetest.Open(t)
 	set, err := settings.Open(context.Background(), db, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -43,6 +38,7 @@ func apiServer(t *testing.T, accessTTL time.Duration) (http.Handler, *client.Cli
 }
 
 func TestRefreshOnExpiredToken(t *testing.T) {
+	t.Parallel()
 	h, c := apiServer(t, time.Hour)
 	ctx := context.Background()
 	s, err := c.Login(ctx, "admin", "admin-pass-1")
@@ -68,6 +64,7 @@ func TestRefreshOnExpiredToken(t *testing.T) {
 // never arrived leaves the user signed in; the next call refreshes again
 // with the token the client still holds.
 func TestRefreshReplyLost(t *testing.T) {
+	t.Parallel()
 	h, c := apiServer(t, time.Hour)
 	ctx := context.Background()
 	s, err := c.Login(ctx, "admin", "admin-pass-1")
@@ -110,6 +107,7 @@ func TestRefreshReplyLost(t *testing.T) {
 }
 
 func TestResumeFromRefreshTokenOnly(t *testing.T) {
+	t.Parallel()
 	h, c := apiServer(t, time.Hour)
 	s, err := c.Login(context.Background(), "admin", "admin-pass-1")
 	if err != nil {
@@ -125,6 +123,7 @@ func TestResumeFromRefreshTokenOnly(t *testing.T) {
 // TestConcurrentRefresh checks that callers racing on a rejected token
 // rotate the session once and all succeed.
 func TestConcurrentRefresh(t *testing.T) {
+	t.Parallel()
 	h, c := apiServer(t, time.Hour)
 	s, err := c.Login(context.Background(), "admin", "admin-pass-1")
 	if err != nil {
@@ -157,6 +156,7 @@ func TestConcurrentRefresh(t *testing.T) {
 // when its own context ends, whether it started the refresh or joined
 // one, and the refresh still lands once for the caller that stayed.
 func TestRefreshWaitIsCancellable(t *testing.T) {
+	t.Parallel()
 	for _, initiatorLeaves := range []bool{false, true} {
 		h, c := apiServer(t, time.Hour)
 		s, err := c.Login(context.Background(), "admin", "admin-pass-1")
@@ -222,6 +222,7 @@ func TestRefreshWaitIsCancellable(t *testing.T) {
 // before it is used. The token is still good on the server, so only a
 // refresh ahead of expiry can replace it.
 func TestProactiveRefresh(t *testing.T) {
+	t.Parallel()
 	_, c := apiServer(t, time.Hour)
 	var sessions atomic.Int32
 	c.OnSession = func(api.Session) { sessions.Add(1) }
@@ -236,6 +237,7 @@ func TestProactiveRefresh(t *testing.T) {
 }
 
 func TestHealthNeedsNoSession(t *testing.T) {
+	t.Parallel()
 	h, _ := apiServer(t, time.Hour)
 	if err := client.NewInProcess(h).Health(context.Background()); err != nil {
 		t.Fatal(err)
@@ -243,6 +245,7 @@ func TestHealthNeedsNoSession(t *testing.T) {
 }
 
 func TestFailedRefreshReportsUnauthorized(t *testing.T) {
+	t.Parallel()
 	h, _ := apiServer(t, time.Hour)
 	r := client.NewInProcess(h)
 	r.SetSession(api.Session{RefreshToken: "shk_r_unknown"})
@@ -279,6 +282,7 @@ func TestEventsEndWithContext(t *testing.T) {
 }
 
 func TestInProcessCancelledRequest(t *testing.T) {
+	t.Parallel()
 	_, c := apiServer(t, time.Hour)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -311,6 +315,7 @@ func callAuthPath(ctx context.Context, c *client.Client, stream bool) error {
 // call and streamWith paths, while the background refresh still finishes and
 // persists the rotated session once.
 func TestRefreshOn401WaitIsCancellable(t *testing.T) {
+	t.Parallel()
 	for _, stream := range []bool{false, true} {
 		name := "call"
 		if stream {
@@ -406,6 +411,7 @@ func TestRefreshOn401WaitIsCancellable(t *testing.T) {
 // failures during a 401-triggered refresh are returned verbatim instead of
 // falling back to the initial 401 unauthorized error.
 func TestRefreshOn401TransientErrors(t *testing.T) {
+	t.Parallel()
 	for _, stream := range []bool{false, true} {
 		pathName := "call"
 		if stream {
@@ -475,6 +481,7 @@ func TestRefreshOn401TransientErrors(t *testing.T) {
 // returned when there is no refresh token or when /api/v1/auth/refresh itself
 // rejects the refresh token with 401.
 func TestRefreshOn401UnauthorizedPreserved(t *testing.T) {
+	t.Parallel()
 	for _, stream := range []bool{false, true} {
 		pathName := "call"
 		if stream {
@@ -519,6 +526,7 @@ func TestRefreshOn401UnauthorizedPreserved(t *testing.T) {
 // and a caller whose 401 arrives after rotation reuses the new token directly
 // without triggering another refresh.
 func TestConcurrent401RefreshWithCancellationAndReuse(t *testing.T) {
+	t.Parallel()
 	h, c := apiServer(t, time.Hour)
 	s, err := c.Login(context.Background(), "admin", "admin-pass-1")
 	if err != nil {

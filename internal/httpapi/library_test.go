@@ -49,6 +49,7 @@ func (e *env) twoUsers() (admin, reader string) {
 func ptr[T any](v T) *T { return &v }
 
 func TestWithdrawnChaptersStayInHistoryAndOutOfBulkListing(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	tok := e.setupAdmin().AccessToken
 	manga, chapters := e.seedManga("withdrawn", 2)
@@ -88,6 +89,7 @@ func TestWithdrawnChaptersStayInHistoryAndOutOfBulkListing(t *testing.T) {
 }
 
 func TestLibraryAndProgress(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	admin, reader := e.twoUsers()
 	a, ach := e.seedManga("alpha", 3)
@@ -184,6 +186,7 @@ func TestLibraryAndProgress(t *testing.T) {
 }
 
 func TestChapterPatchErrors(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	tok := e.setupAdmin().AccessToken
 	mid, ch := e.seedManga("gamma", 1)
@@ -209,6 +212,7 @@ func TestChapterPatchErrors(t *testing.T) {
 }
 
 func TestCategories(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	_, tok := e.twoUsers()
 	var presets []api.Category
@@ -257,6 +261,7 @@ func TestCategories(t *testing.T) {
 }
 
 func TestHistory(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	admin, reader := e.twoUsers()
 	base := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
@@ -368,6 +373,7 @@ func TestHistory(t *testing.T) {
 }
 
 func TestMeta(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	admin, reader := e.twoUsers()
 	e.want(204, "PUT", "/api/v1/meta", reader, api.MetaList{Entries: []api.MetaEntry{
@@ -436,6 +442,7 @@ func TestMeta(t *testing.T) {
 }
 
 func TestWorkCategoryPolicies(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	e := newEnv(t, nil)
 	session := e.setupAdmin()
@@ -485,6 +492,7 @@ func TestWorkCategoryPolicies(t *testing.T) {
 }
 
 func TestWorkLibraryBatch(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	token := e.setupAdmin().AccessToken
 	const path = "/api/v1/library/works"
@@ -517,6 +525,7 @@ func TestWorkLibraryBatch(t *testing.T) {
 // which JSON cannot write and an RFC 3339 offset can reach, come back
 // clamped to that range instead of failing the answers that carry them.
 func TestTimesPastJSONRange(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	session := e.setupAdmin()
 	tok, uid := session.AccessToken, model.UserID(session.User.ID)
@@ -559,6 +568,7 @@ func TestTimesPastJSONRange(t *testing.T) {
 }
 
 func TestDeleteAndRestorePreset(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	admin, reader := e.twoUsers()
 	const path = "/api/v1/categories"
@@ -588,6 +598,7 @@ func TestDeleteAndRestorePreset(t *testing.T) {
 }
 
 func TestCategoryIcon(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	_, tok := e.twoUsers()
 	const path = "/api/v1/categories"
@@ -607,6 +618,7 @@ func TestCategoryIcon(t *testing.T) {
 }
 
 func TestCategoryPatchConflictAndEmptyPolicy(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	e := newEnv(t, nil)
 	session := e.setupAdmin()

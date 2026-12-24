@@ -78,6 +78,7 @@ func (e env) tracks(t *testing.T, uid model.UserID) map[model.TrackerID]model.Tr
 }
 
 func TestTrackingEntriesRoundTrip(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.mustImport(t, e.alice, trackedBackup(malEntry, viewer, alEntry, bgmEntry))
 
@@ -123,6 +124,7 @@ func TestTrackingEntriesRoundTrip(t *testing.T) {
 // Backups hold chapter numbers in single precision. What they name must be
 // stored, not the nearest float32, or it never equals the source's number.
 func TestImportRestoresDecimalNumbers(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	raw := mihon.AppendTracking(nil, mihon.Tracking{SyncID: 5, MediaID: 2001, Title: "虚构之月",
 		LastChapterRead: 63.2, Score: 7.3, Status: 3, StartedAt: startedMs})
@@ -155,6 +157,7 @@ func TestImportRestoresDecimalNumbers(t *testing.T) {
 }
 
 func TestChangedTrackKeepsUnknownFields(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.mustImport(t, e.alice, trackedBackup(alEntry, bgmEntry))
 	al := e.tracks(t, e.alice)[model.TrackerAniList]
@@ -186,6 +189,7 @@ func TestChangedTrackKeepsUnknownFields(t *testing.T) {
 }
 
 func TestDeprecatedMediaID(t *testing.T) {
+	t.Parallel()
 	var old []byte
 	old = protowire.AppendVarint(protowire.AppendTag(old, 1, protowire.VarintType), 2)
 	old = protowire.AppendVarint(protowire.AppendTag(old, 2, protowire.VarintType), 0)
@@ -220,6 +224,7 @@ func TestDeprecatedMediaID(t *testing.T) {
 // TestImportMergesTracksLikeMihon: a record the user has wins; the backup
 // only raises its last chapter read.
 func TestImportMergesTracksLikeMihon(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name         string
 		remote       int64
@@ -260,6 +265,7 @@ func TestImportMergesTracksLikeMihon(t *testing.T) {
 // left every entry in the residue. They go back out as they were, and a
 // record of the same tracker replaces them.
 func TestResidueEntriesFromEarlierImports(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.mustImport(t, e.alice, trackedBackup(bgmEntry))
 	manga := e.tracks(t, e.alice)[model.TrackerBangumi].MangaID
@@ -289,6 +295,7 @@ func TestResidueEntriesFromEarlierImports(t *testing.T) {
 // TestTrackedMangaIsExported: a manga the user only tracks, out of the
 // library and unread, still goes into the backup with its entry.
 func TestTrackedMangaIsExported(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	b := trackedBackup(alEntry)
 	b.Manga[0].Favorite = false
@@ -305,6 +312,7 @@ func TestTrackedMangaIsExported(t *testing.T) {
 // TestUndecodableEntryStaysAsIs: an entry Shiki cannot read stays in the
 // residue byte for byte.
 func TestUndecodableEntryStaysAsIs(t *testing.T) {
+	t.Parallel()
 	var bad []byte
 	bad = protowire.AppendVarint(protowire.AppendTag(bad, 1, protowire.VarintType), 2)
 	bad = protowire.AppendVarint(protowire.AppendTag(bad, 6, protowire.VarintType), 12) // a float as a varint

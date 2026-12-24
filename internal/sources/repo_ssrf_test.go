@@ -29,6 +29,7 @@ var minimalPNG = []byte{
 }
 
 func TestVerifyIndexRejectsInvalidAndOffOriginURLs(t *testing.T) {
+	t.Parallel()
 	pub, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -119,6 +120,7 @@ func TestVerifyIndexRejectsInvalidAndOffOriginURLs(t *testing.T) {
 }
 
 func TestRepoRejectsOffOriginIndexAndLegacyRows(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	var hits atomic.Int32
 	otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -200,6 +202,7 @@ func TestRepoRejectsOffOriginIndexAndLegacyRows(t *testing.T) {
 }
 
 func TestRepoRedirectPolicy(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	v1 := plugintest.Fiction(t, nil)
 	v2 := plugintest.Fiction(t, map[string]string{"version": "1.1.0"})
@@ -446,6 +449,7 @@ func TestRepoRedirectPolicy(t *testing.T) {
 }
 
 func TestFetchErrorSanitization(t *testing.T) {
+	t.Parallel()
 	// Redacts userinfo/query/fragment and hides raw net.OpError dial details.
 	fe := &sources.FetchError{
 		URL: "https://user:secret@repo.example/repo/index.json?token=abc#frag",

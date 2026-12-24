@@ -16,6 +16,7 @@ import (
 )
 
 func TestServerBackupsOverAPI(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, dir := newServer(t, false)
 	ts := httptest.NewServer(s.Handler())

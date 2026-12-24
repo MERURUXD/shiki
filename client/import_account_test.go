@@ -15,6 +15,7 @@ import (
 // makes that account's page bookmarks the user's own, even when the backup
 // holds several accounts.
 func TestImportBackupAs(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, _ := newServer(t, true)
 	c := client.NewInProcess(s.Handler())

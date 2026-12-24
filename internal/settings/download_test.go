@@ -11,6 +11,7 @@ import (
 )
 
 func TestNewChapterDownloads(t *testing.T) {
+	t.Parallel()
 	const (
 		fav   model.CategoryID = 1
 		later model.CategoryID = 2
@@ -85,6 +86,7 @@ func TestNewChapterDownloads(t *testing.T) {
 }
 
 func TestNewChapterDownloadsJoinFollowers(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openDB(t)
 	s, _ := Open(ctx, db, nil)
@@ -134,6 +136,7 @@ func TestNewChapterDownloadsJoinFollowers(t *testing.T) {
 }
 
 func TestAutoDownloadLimitBounds(t *testing.T) {
+	t.Parallel()
 	for limit, ok := range map[int]bool{-1: false, 0: true, MaxAutoDownloadLimit: true, MaxAutoDownloadLimit + 1: false} {
 		u := DefaultUser()
 		u.AutoDownloadLimit = limit

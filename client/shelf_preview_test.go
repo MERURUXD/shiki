@@ -17,6 +17,7 @@ import (
 )
 
 func TestPreviewShelfOverAPI(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	srv, _ := newServer(t, true)
 	c := client.NewInProcess(srv.Handler())
@@ -82,6 +83,7 @@ func TestPreviewShelfOverAPI(t *testing.T) {
 }
 
 func TestPreviewShelfErrorsOverAPI(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	srv, dir := newServer(t, false)
 	admin := client.NewInProcess(srv.Handler())

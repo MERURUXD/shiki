@@ -23,6 +23,7 @@ func customShelves(t *testing.T, c *client.Client) []api.ShelfResult {
 }
 
 func TestShelvesOverAPI(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	srv, _ := newServer(t, true)
 	c := client.NewInProcess(srv.Handler())
@@ -87,6 +88,7 @@ func TestShelvesOverAPI(t *testing.T) {
 }
 
 func TestShelfOverridesOverAPI(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	srv, _ := newServer(t, true)
 	c := client.NewInProcess(srv.Handler())
@@ -118,6 +120,7 @@ func TestShelfOverridesOverAPI(t *testing.T) {
 }
 
 func TestNSFWShelfOverAPI(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	srv, _ := newServer(t, true)
 	c := client.NewInProcess(srv.Handler())
@@ -162,6 +165,7 @@ func TestNSFWShelfOverAPI(t *testing.T) {
 }
 
 func TestSmartShelfPolicyOverAPI(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	srv, _ := newServer(t, true)
 	c := client.NewInProcess(srv.Handler())
@@ -211,6 +215,7 @@ func categoryIDs(cats []api.Category) []int64 {
 }
 
 func TestRestorePresetsOverAPI(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	srv, _ := newServer(t, true)
 	c := client.NewInProcess(srv.Handler())
@@ -240,6 +245,7 @@ func TestRestorePresetsOverAPI(t *testing.T) {
 }
 
 func TestCategoryPatchContractOverAPI(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	srv, _ := newServer(t, true)
 	c := client.NewInProcess(srv.Handler())

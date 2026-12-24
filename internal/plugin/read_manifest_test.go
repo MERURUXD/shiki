@@ -15,6 +15,7 @@ import (
 )
 
 func TestErrorFormatting(t *testing.T) {
+	t.Parallel()
 	noPlugin := &Error{Code: "failed", Message: "sdk: no plugin registered"}
 	if got, want := noPlugin.Error(), "plugin: sdk: no plugin registered"; got != want {
 		t.Errorf("Error() with empty Plugin = %q, want %q", got, want)
@@ -48,7 +49,7 @@ func buildSDKManifestErrorModule(t *testing.T, dir, mode string) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	goMod := fmt.Sprintf("module shiki.test/manifesterrpool\n\ngo 1.27.3\n\nrequire github.com/MERURUXD/shiki/sdk v0.0.0\n\nreplace github.com/MERURUXD/shiki/sdk => %s\n", filepath.ToSlash(sdkDir))
+	goMod := fmt.Sprintf("module shiki.test/manifesterr\n\ngo 1.27.3\n\nrequire github.com/MERURUXD/shiki/sdk v0.0.0\n\nreplace github.com/MERURUXD/shiki/sdk => %s\n", filepath.ToSlash(sdkDir))
 	mainGo := `package main
 
 import (
@@ -94,7 +95,9 @@ func (badLoginSource) Info() sdk.SourceInfo {
 
 type panicInfoSource struct{ stubSource }
 
-func (panicInfoSource) Info() sdk.SourceInfo { panic("boom") }
+func (panicInfoSource) Info() sdk.SourceInfo {
+	panic("info failed at https://user:secret@api.fiction.test/info?token=topsecret#frag")
+}
 `
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o600); err != nil {
 		t.Fatal(err)
@@ -105,58 +108,17 @@ func (panicInfoSource) Info() sdk.SourceInfo { panic("boom") }
 	return plugintest.Build(t, dir, map[string]string{"mode": mode})
 }
 
-func buildRawManifestModule(t *testing.T, dir, mode string) []byte {
+func buildRawManifestModule(t *testing.T, _ string, mode string) []byte {
 	t.Helper()
-	goMod := "module shiki.test/rawmanifestpool\n\ngo 1.27.3\n"
-	mainGo := `package main
-
-import "unsafe"
-
-var mode = "empty"
-
-var pinned = map[uint32][]byte{}
-
-//go:wasmexport shiki_abi
-func shikiABI() uint32 { return 1 }
-
-//go:wasmexport shiki_alloc
-func shikiAlloc(size uint32) uint32 {
-	if size == 0 {
-		size = 1
-	}
-	return pin(make([]byte, size))
-}
-
-//go:wasmexport shiki_free
-func shikiFree(p uint32) { delete(pinned, p) }
-
-//go:wasmexport shiki_call
-func shikiCall(p, n uint32) uint64 {
-	var out []byte
 	switch mode {
 	case "empty":
-		out = []byte(` + "`" + `{"result":null,"error":null}` + "`" + `)
+		return plugintest.StaticReply([]byte(`{"result":null,"error":null}`))
 	case "malformed":
-		out = []byte("{not-json")
+		return plugintest.StaticReply([]byte("{not-json"))
+	default:
+		t.Fatalf("unknown raw manifest mode %q", mode)
+		return nil
 	}
-	return uint64(pin(out))<<32 | uint64(len(out))
-}
-
-func pin(b []byte) uint32 {
-	p := uint32(uintptr(unsafe.Pointer(unsafe.SliceData(b))))
-	pinned[p] = b
-	return p
-}
-
-func main() {}
-`
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainGo), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return plugintest.Build(t, dir, map[string]string{"mode": mode})
 }
 
 // TestReadManifestIsolatesUnhealthyInstances verifies that readManifest does
@@ -164,7 +126,8 @@ func main() {}
 // an SDK error (including panic), empty, or fails manifest validation, while
 // returning healthy instances to p.idle on success.
 func TestReadManifestIsolatesUnhealthyInstances(t *testing.T) {
-	rt, err := NewRuntime(context.Background(), Config{CacheDir: t.TempDir()})
+	t.Parallel()
+	rt, err := NewRuntime(context.Background(), Config{CacheDir: plugintest.CacheDir(t), SharedCache: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +145,7 @@ func TestReadManifestIsolatesUnhealthyInstances(t *testing.T) {
 		{name: "no_register", wasm: buildSDKManifestErrorModule(t, sdkDir, "no_register")},
 		{name: "empty_reply", wasm: buildRawManifestModule(t, rawDir, "empty")},
 		{name: "malformed_json", wasm: buildRawManifestModule(t, rawDir, "malformed")},
-		{name: "invalid_manifest", wasm: plugintest.Fiction(t, map[string]string{"pluginID": "BadID"})},
+		{name: "invalid_manifest", wasm: plugintest.ManifestStub(`{"abi":1,"id":"BadID","version":"1.0.0","sources":[{"key":"fiction","name":"S","lang":"zh"}]}`)},
 	}
 
 	for _, tc := range unhealthyCases {

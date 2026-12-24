@@ -8,6 +8,7 @@ import (
 )
 
 func TestBookmarkGalleryIsolation(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	cid := f.chapters[0]

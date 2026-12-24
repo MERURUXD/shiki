@@ -18,6 +18,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/plugin/plugintest"
 	"github.com/MERURUXD/shiki/internal/sources"
 	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/store/storetest"
 )
 
 type lifecycleSite struct {
@@ -81,13 +82,9 @@ func newLifecycleEnv(t *testing.T, withCache bool) (context.Context, *store.DB, 
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
-	db, err := store.Open(ctx, filepath.Join(dir, "shiki.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := storetest.OpenAt(t, filepath.Join(dir, "shiki.db"))
 	site := &lifecycleSite{}
-	rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: cacheDir, Transport: plugintest.Site(t, site.handler())})
+	rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: plugintest.CacheDir(t), SharedCache: true, Transport: plugintest.Site(t, site.handler())})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,6 +130,7 @@ func findSourceID(t *testing.T, ctx context.Context, db *store.DB, key string) m
 }
 
 func TestLifecycleCacheInvalidation(t *testing.T) {
+	t.Parallel()
 	ctx, db, m, site := newLifecycleEnv(t, true)
 	v1 := plugintest.Fiction(t, nil)
 	v2 := plugintest.Fiction(t, map[string]string{
@@ -226,6 +224,7 @@ func TestLifecycleCacheInvalidation(t *testing.T) {
 }
 
 func TestLifecycleCacheInvalidationOnSourceRenameAndRelease(t *testing.T) {
+	t.Parallel()
 	ctx, db, m, site := newLifecycleEnv(t, false)
 	v1 := plugintest.Fiction(t, map[string]string{
 		"version":   "1.0.0",

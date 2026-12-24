@@ -16,6 +16,7 @@ func wantSourceRating(t *testing.T, db *DB, id model.SourceID, rating string, ns
 }
 
 func TestSourceRatingUpgrade(t *testing.T) {
+	t.Parallel()
 	db := upgradeFrom(t, 27, `INSERT INTO source (id,key,kind,name,nsfw) VALUES
  (1,'old','plugin','Old',1), (2,'plain','plugin','Plain',0), (3,'mihon:3','foreign','Imported',0)`)
 	wantSourceRating(t, db, 1, "mixed", true)
@@ -24,6 +25,7 @@ func TestSourceRatingUpgrade(t *testing.T) {
 }
 
 func TestSourceRatingUpsert(t *testing.T) {
+	t.Parallel()
 	db := openTest(t)
 	for _, tc := range []struct {
 		rating string
@@ -46,6 +48,7 @@ func TestSourceRatingUpsert(t *testing.T) {
 }
 
 func TestSourceRatingPluginAndBackup(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db := openTest(t)
 	resolve := func() model.SourceID {

@@ -13,6 +13,7 @@ import (
 )
 
 func TestReadingSessionsUpgrade(t *testing.T) {
+	t.Parallel()
 	db := upgradeFrom(t, 25,
 		`INSERT INTO users (id, name, role, created_at) VALUES (1, 'fictional', 'user', 0)`,
 		`INSERT INTO source (id, key, kind, name) VALUES (1, 'fake', 'plugin', 'Fake')`,
@@ -53,6 +54,7 @@ func TestReadingSessionsUpgrade(t *testing.T) {
 }
 
 func TestReadingSessionReplay(t *testing.T) {
+	t.Parallel()
 	start := fromMillis(100_000)
 	for _, reverse := range []bool{false, true} {
 		name := "old-first"
@@ -98,6 +100,7 @@ func TestReadingSessionReplay(t *testing.T) {
 }
 
 func TestReadingSessionLateEndBoundsLegacyDuration(t *testing.T) {
+	t.Parallel()
 	for _, order := range []struct {
 		name string
 		seq  [3]int
@@ -129,6 +132,7 @@ func TestReadingSessionLateEndBoundsLegacyDuration(t *testing.T) {
 }
 
 func TestReadingSessionConflictsRollback(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	start := fromMillis(100_000)
 	existing := ReadSession{Chapter: f.chapters[0], StartedAt: start, SessionID: "existing",
@@ -169,6 +173,7 @@ func TestReadingSessionConflictsRollback(t *testing.T) {
 }
 
 func TestReadingSessionsKeysetAndFilters(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	start := fromMillis(100_000)
 	chapter := f.chapters[0]
@@ -203,6 +208,7 @@ func TestReadingSessionsKeysetAndFilters(t *testing.T) {
 }
 
 func TestReadingSessionsCatalogMerge(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	from, to := f.chapters[0], f.chapters[1]
 	start := fromMillis(100_000)
@@ -244,6 +250,7 @@ func TestReadingSessionsCatalogMerge(t *testing.T) {
 }
 
 func TestReadingSessionsMigrateManga(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	old, err := f.db.SyncChapters(ctx, f.manga, []model.ChapterInfo{

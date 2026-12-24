@@ -21,6 +21,7 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func TestOutboundPolicy_WASIPluginHostAllowlist(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	var mu sync.Mutex
@@ -39,8 +40,10 @@ func TestOutboundPolicy_WASIPluginHostAllowlist(t *testing.T) {
 
 	var logBuf bytes.Buffer
 	rt, err := NewRuntime(ctx, Config{
-		Transport: stub,
-		Log:       slog.New(slog.NewJSONHandler(&logBuf, nil)),
+		CacheDir:    plugintest.CacheDir(t),
+		SharedCache: true,
+		Transport:   stub,
+		Log:         slog.New(slog.NewJSONHandler(&logBuf, nil)),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -125,6 +128,7 @@ func TestOutboundPolicy_WASIPluginHostAllowlist(t *testing.T) {
 }
 
 func TestOutboundPolicy_RedirectAndHeaders(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	var mu sync.Mutex
@@ -177,7 +181,7 @@ func TestOutboundPolicy_RedirectAndHeaders(t *testing.T) {
 		}
 	})
 
-	rt, err := NewRuntime(ctx, Config{Transport: stub})
+	rt, err := NewRuntime(ctx, Config{CacheDir: plugintest.CacheDir(t), SharedCache: true, Transport: stub})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,6 +302,7 @@ func TestOutboundPolicy_RedirectAndHeaders(t *testing.T) {
 }
 
 func TestOutboundPolicy_ManifestHostsValidation(t *testing.T) {
+	t.Parallel()
 	badHosts := []struct {
 		name string
 		host string
@@ -399,6 +404,7 @@ func TestOutboundPolicy_ManifestHostsValidation(t *testing.T) {
 }
 
 func TestOutboundPolicy_EdgeCasesAndConcurrency(t *testing.T) {
+	t.Parallel()
 	var hits sync.Map
 	stub := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		hits.Store(req.URL.Hostname(), true)

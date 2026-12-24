@@ -108,6 +108,7 @@ func (e *env) sse(token string) <-chan api.Event {
 }
 
 func TestBackupImportAndExport(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	admin, reader := e.twoUsers()
 	file := fictionalBackup()
@@ -200,6 +201,7 @@ func TestBackupImportAndExport(t *testing.T) {
 }
 
 func TestBackupValidateReportsMetaAccounts(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	tok := e.setupAdmin().AccessToken
 	backupWith := func(metas ...map[string]string) []byte {
@@ -345,6 +347,7 @@ func TestBackupRejectsBadUploads(t *testing.T) {
 }
 
 func TestEmptyLibraryBackupRoundTrip(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	tok := e.setupAdmin().AccessToken
 	req, err := http.NewRequest("GET", e.url+"/api/v1/backup/export", nil)
@@ -384,6 +387,7 @@ func TestBackupExportRejectsOversizedLibrary(t *testing.T) {
 // concurrent uploads cannot each take maxBackupMemory, and an import holds
 // its backup only until its job ends.
 func TestBackupsDecodeOneAtATime(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	tok := e.setupAdmin().AccessToken
 	send := func(method, path string, wait time.Duration) (*http.Response, error) {
@@ -440,6 +444,7 @@ func TestBackupsDecodeOneAtATime(t *testing.T) {
 // TestOneExportPerUser: a user's second export while the first is under
 // way is refused, so exports held up in sending cannot pile up.
 func TestOneExportPerUser(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	admin := e.setupAdmin()
 	e.s.exporting[model.UserID(admin.User.ID)] = true
@@ -451,6 +456,7 @@ func TestOneExportPerUser(t *testing.T) {
 }
 
 func TestEventsNeedAuth(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	e.want(401, "GET", "/api/v1/events", "", nil, nil)
 }
@@ -608,6 +614,7 @@ func TestBackupExportGlobalConcurrencyLimit(t *testing.T) {
 }
 
 func TestBackupExportGlobalTempBytesLimit(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	admin, reader := e.twoUsers()
 
@@ -667,6 +674,7 @@ func TestBackupExportGlobalTempBytesLimit(t *testing.T) {
 }
 
 func TestBackupExportShutdownInterruptsStreaming(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	tok := e.setupAdmin().AccessToken
 

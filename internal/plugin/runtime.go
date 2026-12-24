@@ -39,7 +39,11 @@ type Config struct {
 	// CacheDir holds compiled modules across restarts; empty keeps them in
 	// memory only.
 	CacheDir string
-	Log      *slog.Logger
+	// SharedCache disables cache index tracking and PruneCache so multiple
+	// runtimes (such as tests) may share CacheDir without evicting each
+	// other's compiled modules.
+	SharedCache bool
+	Log         *slog.Logger
 	// CallTimeout bounds one plugin call including its HTTP requests.
 	CallTimeout time.Duration
 	// CompileTimeout bounds how long callers wait for a module to compile.
@@ -77,6 +81,65 @@ const (
 	// instantiateTimeout bounds a module's start functions.
 	instantiateTimeout = 30 * time.Second
 )
+
+type sharedCacheKey struct {
+	dir string
+	sha string
+}
+
+type sharedCacheEntry struct {
+	warmed atomic.Bool
+	mu     sync.Mutex
+}
+
+// sharedCacheEntries ensures only the first (cold) compile for a given
+// (CacheDir, wasmSHA) writes to wazero's file cache at a time—avoiding
+// duplicate cold compiles and concurrent os.Rename collisions on Windows—
+// while subsequent cache hits run lock-free in parallel.
+var sharedCacheEntries sync.Map // sharedCacheKey -> *sharedCacheEntry
+
+func compileWithSharedCache(dir, sha string, compile func() (wazero.CompiledModule, error)) (wazero.CompiledModule, error) {
+	if dir == "" || sha == "" {
+		return compile()
+	}
+	v, _ := sharedCacheEntries.LoadOrStore(sharedCacheKey{dir: dir, sha: sha}, &sharedCacheEntry{})
+	e := v.(*sharedCacheEntry)
+	if e.warmed.Load() {
+		return compile()
+	}
+	e.mu.Lock()
+	if !e.warmed.Load() {
+		c, err := compile()
+		if err == nil {
+			e.warmed.Store(true)
+		}
+		e.mu.Unlock()
+		return c, err
+	}
+	e.mu.Unlock()
+	return compile()
+}
+
+// wazeroVersionOnce serializes the first wazero.NewCompilationCacheWithDir
+// call because wazero's internal GetWazeroVersion caches its result in an
+// unsynchronized package variable on first call.
+var (
+	wazeroCacheInitMu sync.Mutex
+	wazeroCacheInited atomic.Bool
+)
+
+func openCompilationCache(absDir string) (wazero.CompilationCache, error) {
+	if wazeroCacheInited.Load() {
+		return wazero.NewCompilationCacheWithDir(absDir)
+	}
+	wazeroCacheInitMu.Lock()
+	defer wazeroCacheInitMu.Unlock()
+	cache, err := wazero.NewCompilationCacheWithDir(absDir)
+	if err == nil {
+		wazeroCacheInited.Store(true)
+	}
+	return cache, err
+}
 
 // compileModule is a seam for tests that hold a compile in progress.
 var compileModule = func(ctx context.Context, rt wazero.Runtime, wasm []byte) (wazero.CompiledModule, error) {
@@ -129,6 +192,7 @@ type Runtime struct {
 	cache          wazero.CompilationCache
 	cacheDir       string
 	cacheSubdir    string
+	sharedCacheDir string
 	cacheMu        sync.Mutex
 	cacheKeys      map[string][]string
 	cacheCompiling int
@@ -189,15 +253,19 @@ func NewRuntime(ctx context.Context, cfg Config) (*Runtime, error) {
 		if err != nil {
 			return nil, err
 		}
-		cache, err := wazero.NewCompilationCacheWithDir(absDir)
+		cache, err := openCompilationCache(absDir)
 		if err != nil {
 			return nil, err
 		}
 		r.cache = cache
-		r.cacheDir = absDir
-		if sub := filepath.Join(absDir, wazeroCacheSubdirName()); isDir(sub) {
-			r.cacheSubdir = sub
-			r.cacheKeys = loadCacheIndex(filepath.Join(absDir, cacheIndexFile))
+		if cfg.SharedCache {
+			r.sharedCacheDir = absDir
+		} else {
+			r.cacheDir = absDir
+			if sub := filepath.Join(absDir, wazeroCacheSubdirName()); isDir(sub) {
+				r.cacheSubdir = sub
+				r.cacheKeys = loadCacheIndex(filepath.Join(absDir, cacheIndexFile))
+			}
 		}
 		rc = rc.WithCompilationCache(cache)
 	}
@@ -856,21 +924,7 @@ func (p *Plugin) take(ctx context.Context) (*instance, error) {
 			p.live++
 			p.starting.Add(1)
 			p.mu.Unlock()
-			in, err := p.instantiate(ctx, c)
-			p.mu.Lock()
-			if err == nil && p.closed {
-				in.close()
-				in, err = nil, ErrClosed
-			}
-			if err != nil {
-				p.live--
-				if p.closed {
-					p.dropCompiledLocked()
-				}
-			}
-			p.mu.Unlock()
-			p.starting.Done()
-			return in, err
+			return p.finishTake(ctx, c)
 		}
 		call := p.compiling
 		if call == nil {
@@ -916,6 +970,32 @@ func (p *Plugin) take(ctx context.Context) (*instance, error) {
 	}
 }
 
+func (p *Plugin) finishTake(ctx context.Context, c wazero.CompiledModule) (in *instance, err error) {
+	ok := false
+	defer func() {
+		if !ok {
+			p.mu.Lock()
+			p.live--
+			if p.closed {
+				p.dropCompiledLocked()
+			}
+			p.mu.Unlock()
+		}
+		p.starting.Done()
+	}()
+	in, err = p.instantiate(ctx, c)
+	p.mu.Lock()
+	if err == nil && p.closed {
+		in.close()
+		in, err = nil, ErrClosed
+	}
+	if err == nil {
+		ok = true
+	}
+	p.mu.Unlock()
+	return in, err
+}
+
 // compile starts compiling the module off the lock. The compile is not
 // tied to any one caller, so a caller giving up does not fail it for the
 // others; a result that arrives after the plugin closed is freed. The
@@ -950,7 +1030,14 @@ func (p *Plugin) compile(deadline time.Time) *compileCall {
 				defer func() {
 					p.rt.finishCacheCompile(wasmSHA, before, tracked, compiledOK)
 				}()
-				c, err = compileModule(experimental.WithCompilationWorkers(cctx, compileWorkers), p.rt.rt, wasm)
+				run := func() (wazero.CompiledModule, error) {
+					return compileModule(experimental.WithCompilationWorkers(cctx, compileWorkers), p.rt.rt, wasm)
+				}
+				if p.rt.sharedCacheDir != "" {
+					c, err = compileWithSharedCache(p.rt.sharedCacheDir, wasmSHA, run)
+				} else {
+					c, err = run()
+				}
 				compiledOK = err == nil
 			}()
 			if err == nil {

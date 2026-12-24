@@ -13,6 +13,7 @@ import (
 )
 
 func TestMangaTrackEndpointsNotifyAllWorkMembers(t *testing.T) {
+	t.Parallel()
 	al := trackingtest.NewAniList(t)
 	e := newEnv(t, func(cfg *Config) {
 		cfg.Tracking = tracking.New(cfg.DB, nil, tracking.NewAniList(al.Config()))

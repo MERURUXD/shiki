@@ -10,6 +10,7 @@ import (
 )
 
 func TestReadingSamples(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	ms, err := f.db.AddBrowsedManga(ctx, f.source, []model.MangaInfo{{URL: "/second", Title: "Second"}})

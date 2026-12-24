@@ -9,6 +9,7 @@ import (
 // TestReadImage checks that the expected size only sizes the buffer: the
 // bytes read and the limit are the reader's, whatever size claims.
 func TestReadImage(t *testing.T) {
+	t.Parallel()
 	body := strings.Repeat("x", 3000)
 	for _, size := range []int64{-1, 0, 10, 3000, 5000, maxImage + 1, 1 << 40} {
 		got, err := readImage(strings.NewReader(body), size)

@@ -15,6 +15,7 @@ import (
 )
 
 func TestWorkLibraryAcrossTransports(t *testing.T) {
+	t.Parallel()
 	transports(t, func(t *testing.T, connect func() *client.Client, login func(*client.Client)) {
 		ctx := context.Background()
 		c := connect()
@@ -103,6 +104,7 @@ func TestWorkLibraryAcrossTransports(t *testing.T) {
 }
 
 func TestWorkMarksAcrossTransports(t *testing.T) {
+	t.Parallel()
 	transports(t, func(t *testing.T, connect func() *client.Client, login func(*client.Client)) {
 		ctx := t.Context()
 		c := connect()
@@ -136,6 +138,7 @@ func TestWorkMarksAcrossTransports(t *testing.T) {
 }
 
 func TestWorkChangesArePrivate(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s, dir := newServer(t, false)
@@ -183,6 +186,7 @@ func TestWorkChangesArePrivate(t *testing.T) {
 }
 
 func TestEditWorkLibraryAcrossTransports(t *testing.T) {
+	t.Parallel()
 	transports(t, func(t *testing.T, connect func() *client.Client, login func(*client.Client)) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
