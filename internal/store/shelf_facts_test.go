@@ -168,3 +168,58 @@ func markPresetIDs(t *testing.T, db *DB, uid model.UserID) []model.CategoryID {
 	}
 	return ids
 }
+
+func TestShelfUnreadMergedVersions(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	src, err := f.db.UpsertSource(ctx, model.Source{Key: "second", Kind: model.SourcePlugin, Name: "Second", Lang: "zh"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := addWorkManga(t, f.db, src, "/second")
+	createTestWork(t, f.db, f.alice, b, f.manga, b)
+	load := func(mid model.MangaID, names ...string) []model.ChapterID {
+		t.Helper()
+		var chapters []model.ChapterInfo
+		for i, name := range names {
+			chapters = append(chapters, model.ChapterInfo{URL: "/" + name, Name: name, SourceOrder: len(names) - 1 - i})
+		}
+		got, err := f.db.SyncChapters(ctx, mid, chapters)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got.IDs
+	}
+	ids := load(f.manga, "第1话", "第1.5话", "第2话")
+	load(b, "Ch.1", "Ch.1.5", "Ch.2")
+	if err := f.db.PatchChapterStates(ctx, f.alice, ids, StatePatch{Read: ptr(true), ReadAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	rules := []ShelfRule{{Field: "unread", Op: "gte", Number: 1}}
+	saved, err := f.db.SaveShelf(ctx, f.alice, Shelf{Name: "Unread", Match: "all", Rules: rules})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int) {
+		t.Helper()
+		got, err := f.db.PreviewShelf(ctx, f.alice, 0, "all", rules)
+		if err != nil {
+			t.Fatal(err)
+		}
+		results, err := f.db.Shelves(ctx, f.alice)
+		if err != nil {
+			t.Fatal(err)
+		}
+		i := slices.IndexFunc(results, func(r ShelfResult) bool { return r.Shelf.ID == saved.ID })
+		if i < 0 || !slices.Equal(results[i].Matched, got.Matched) || len(results[i].Unknown) != 0 {
+			t.Fatalf("saved shelves %+v disagree with preview %+v", results, got)
+		}
+		card := readShelfFacts(t, f.db, f.alice)[0]
+		if len(got.Unknown) != 0 || len(got.Matched) != want || card.Unread != want || card.Total != 3+want {
+			t.Fatalf("want %d unread, got %+v, preview %+v", want, card, got)
+		}
+	}
+	check(0)
+	load(b, "Ch.1", "Ch.1.5", "Ch.2", "Ch.3")
+	check(1)
+}
