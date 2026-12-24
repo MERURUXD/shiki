@@ -38,6 +38,18 @@ type Prediction struct {
 // Forecasts selects library cards by default. Detail selectors resolve even
 // uncollected members, but only through the caller's own work membership.
 func (db *DB) Forecasts(ctx context.Context, uid model.UserID, work model.WorkID, manga model.MangaID, at time.Time) ([]Forecast, error) {
+	return db.forecasts(ctx, uid, work, manga, at, nil)
+}
+
+// CalendarForecasts selects library cards and leaves out those that have
+// neither a release from since until before until nor a predicted window.
+// Most of a large library ended or went quiet long ago, and matching the
+// chapters of those cards took most of the time a calendar page needed.
+func (db *DB) CalendarForecasts(ctx context.Context, uid model.UserID, since, until, at time.Time) ([]Forecast, error) {
+	return db.forecasts(ctx, uid, 0, 0, at, func(c *forecastCard) bool { return c.mayShow(since, until, at) })
+}
+
+func (db *DB) forecasts(ctx context.Context, uid model.UserID, work model.WorkID, manga model.MangaID, at time.Time, keep func(*forecastCard) bool) ([]Forecast, error) {
 	if work < 0 || manga < 0 || work != 0 && manga != 0 {
 		return nil, model.ErrInvalid
 	}
@@ -72,6 +84,11 @@ func (db *DB) Forecasts(ctx context.Context, uid model.UserID, work model.WorkID
 	var out []Forecast
 	var card forecastCard
 	var last model.MangaID
+	finish := func() {
+		if keep == nil || keep(&card) {
+			out = append(out, card.finish(at))
+		}
+	}
 	for rows.Next() {
 		var w model.WorkID
 		var mid model.MangaID
@@ -87,7 +104,7 @@ func (db *DB) Forecasts(ctx context.Context, uid model.UserID, work model.WorkID
 		}
 		if mid != last {
 			if last != 0 && (w == 0 || w != card.Work) {
-				out = append(out, card.finish(at))
+				finish()
 				card = forecastCard{}
 			}
 			last = mid
@@ -124,7 +141,7 @@ func (db *DB) Forecasts(ctx context.Context, uid model.UserID, work model.WorkID
 		return nil, err
 	}
 	if last != 0 {
-		out = append(out, card.finish(at))
+		finish()
 	} else if work != 0 || manga != 0 {
 		return nil, model.ErrNotFound
 	}
@@ -148,6 +165,25 @@ type forecastCard struct {
 	Forecast
 	sources  []workch.Source
 	releases map[int]Release
+}
+
+// mayShow reports whether finish could give the card a release within the
+// period or a predicted window. It errs towards true, as it does not know
+// which releases finish will use.
+func (c *forecastCard) mayShow(since, until, at time.Time) bool {
+	predicted := make(map[model.MangaID]bool, len(c.Predictions))
+	for _, p := range c.Predictions {
+		predicted[p.Manga] = p.Reason == ""
+	}
+	for _, r := range c.releases {
+		if r.At.IsZero() {
+			continue
+		}
+		if !r.At.Before(since) && r.At.Before(until) || predicted[r.Manga] && at.Sub(r.At) <= maxForecastReach {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *forecastCard) finish(at time.Time) Forecast {
@@ -278,6 +314,13 @@ func medianInterval(values []time.Duration) time.Duration {
 	return lo + (hi-lo)/2
 }
 
+const (
+	maxForecastPeriod = 90 * 24 * time.Hour
+	// maxForecastReach is how long after its last release a manga can still
+	// have a window: one period, and half of one for the window's width.
+	maxForecastReach = maxForecastPeriod * 3 / 2
+)
+
 // Dates run newest first. Median absolute deviation tolerates an isolated
 // delay followed by a short catch-up interval without shifting the cadence.
 func (p *Prediction) estimate(ts []time.Time, at time.Time) {
@@ -295,7 +338,7 @@ func (p *Prediction) estimate(ts []time.Time, at time.Time) {
 		gaps[i] = max(d-period, period-d)
 	}
 	mad := medianInterval(gaps)
-	if period > 90*24*time.Hour || mad > period/3 {
+	if period > maxForecastPeriod || mad > period/3 {
 		p.Reason = "irregular"
 		return
 	}

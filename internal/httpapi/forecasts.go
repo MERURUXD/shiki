@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/store"
 )
 
 func (s *server) updateForecasts(w http.ResponseWriter, r *http.Request) error {
@@ -26,7 +27,12 @@ func (s *server) updateForecasts(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	uid, at := currentUser(r).ID, time.Now().UTC()
-	forecasts, err := s.DB.Forecasts(r.Context(), uid, q.Work, q.Manga, at)
+	var forecasts []store.Forecast
+	if detail {
+		forecasts, err = s.DB.Forecasts(r.Context(), uid, q.Work, q.Manga, at)
+	} else {
+		forecasts, err = s.DB.CalendarForecasts(r.Context(), uid, q.Since, q.Until, at)
+	}
 	if err != nil {
 		return err
 	}
