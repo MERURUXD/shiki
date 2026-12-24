@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -22,6 +23,41 @@ type UpdateCursor struct {
 	Chapter   model.ChapterID
 }
 
+// updatesQuery selects one row more than a page. The page cannot reach past
+// the limit+1 newest manga by their latest update, since each of those has an
+// update at least as new as the last of them; only chapters from then on are
+// read and sorted. Sorting every update of the library made each page of a
+// few thousand manga followed for months take hundreds of milliseconds.
+func updatesQuery(uid model.UserID, after UpdateCursor, limit int) (string, []any) {
+	args := []any{uid}
+	var before string
+	if !after.FetchedAt.IsZero() {
+		// The bound on fetched_at alone lets the index skip to the cursor.
+		before = ` AND c.fetched_at <= ?2 AND (c.fetched_at, c.id) < (?2, ?3)`
+		args = append(args, after.FetchedAt.UnixMilli(), after.Chapter)
+	}
+	return `WITH followed AS MATERIALIZED (
+			SELECT e.manga_id, max(e.added_at, (SELECT min(f.fetched_at) FROM chapter f WHERE f.manga_id = e.manga_id)) AS since
+			FROM library_entry e WHERE e.user_id = ?1
+		), latest AS MATERIALIZED (
+			SELECT w.manga_id, w.since, (SELECT c.fetched_at FROM chapter c
+				WHERE c.manga_id = w.manga_id AND c.fetched_at > w.since AND c.missing_since IS NULL` + before + `
+				ORDER BY c.fetched_at DESC LIMIT 1) AS at
+			FROM followed w
+		), oldest AS MATERIALIZED (
+			SELECT coalesce((SELECT at FROM latest WHERE at IS NOT NULL ORDER BY at DESC LIMIT 1 OFFSET ` + strconv.Itoa(limit) + `),
+				-9223372036854775808) AS at
+		)
+		SELECT ` + mangaColumns + `, ` + chapterColumns + `,
+			coalesce(s.read, 0), coalesce(s.bookmarked, 0), coalesce(s.last_page, 0), s.last_read_at, s.updated_at
+		FROM latest l
+		CROSS JOIN chapter c ON c.manga_id = l.manga_id AND c.fetched_at >= max(l.since + 1, (SELECT at FROM oldest))
+		CROSS JOIN manga m ON m.id = l.manga_id
+		LEFT JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
+		WHERE l.at IS NOT NULL AND l.at >= (SELECT at FROM oldest) AND c.missing_since IS NULL` + before + `
+		ORDER BY c.fetched_at DESC, c.id DESC LIMIT ` + strconv.Itoa(limit+1), args
+}
+
 // Updates lists, newest first, available chapters first seen after their manga
 // joined the user's library. The first chapter batch of a manga is never an
 // update, even when the manga was added before its chapters were fetched.
@@ -29,20 +65,7 @@ func (db *DB) Updates(ctx context.Context, uid model.UserID, after UpdateCursor,
 	if limit <= 0 {
 		return nil, next, fmt.Errorf("%w: limit must be positive", model.ErrInvalid)
 	}
-	q := `SELECT ` + mangaColumns + `, ` + chapterColumns + `,
-			coalesce(s.read, 0), coalesce(s.bookmarked, 0), coalesce(s.last_page, 0), s.last_read_at, s.updated_at
-		FROM chapter c
-		JOIN library_entry e ON e.user_id = ?1 AND e.manga_id = c.manga_id
-		JOIN manga m ON m.id = c.manga_id
-		LEFT JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
-		WHERE c.missing_since IS NULL AND c.fetched_at > e.added_at
-			AND c.fetched_at > (SELECT min(f.fetched_at) FROM chapter f WHERE f.manga_id = c.manga_id)`
-	args := []any{uid}
-	if !after.FetchedAt.IsZero() {
-		q += ` AND (c.fetched_at, c.id) < (?2, ?3)`
-		args = append(args, after.FetchedAt.UnixMilli(), after.Chapter)
-	}
-	q += fmt.Sprintf(` ORDER BY c.fetched_at DESC, c.id DESC LIMIT %d`, limit+1)
+	q, args := updatesQuery(uid, after, limit)
 	rows, err := db.r.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, next, err
