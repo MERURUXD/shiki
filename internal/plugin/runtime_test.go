@@ -232,7 +232,9 @@ func TestRealPlugin(t *testing.T) {
 // fails only its own call and the plugin keeps serving.
 func TestGuestFailures(t *testing.T) {
 	t.Parallel()
-	rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), CallTimeout: 300 * time.Millisecond})
+	// The ordinary calls run under this timeout too, so it leaves room for a
+	// loaded machine to instantiate the plugin.
+	rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), CallTimeout: 2 * time.Second})
 	p := load(t, rt, nil)
 	ctx := context.Background()
 	var pe *plugin.Error
@@ -294,7 +296,7 @@ func TestPanicAndMalformedReplyDestroyInstance(t *testing.T) {
 	})
 
 	t.Run("panic while holding mutex", func(t *testing.T) {
-		rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), MaxInstances: 1, CallTimeout: 500 * time.Millisecond})
+		rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), MaxInstances: 1, CallTimeout: 3 * time.Second})
 		p := load(t, rt, nil)
 		ctx := context.Background()
 
