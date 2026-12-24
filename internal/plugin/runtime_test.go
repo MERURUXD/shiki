@@ -393,7 +393,9 @@ func TestPanicAndMalformedReplyDestroyInstance(t *testing.T) {
 	})
 
 	t.Run("instance counts clean across crash, timeout, and cancel", func(t *testing.T) {
-		rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), MaxInstances: 1, CallTimeout: 150 * time.Millisecond})
+		// The timeout also bounds starting the instance and reading the manifest,
+		// so it must leave room for a busy machine; only the spin call uses it up.
+		rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), MaxInstances: 1, CallTimeout: 3 * time.Second})
 		p := load(t, rt, nil)
 		ctx := context.Background()
 
