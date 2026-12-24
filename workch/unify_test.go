@@ -12,12 +12,13 @@ import (
 // All sample works are fictional; chapter names follow conventions used by real sources.
 
 // source builds a source: work IDs 1, 2, 3, ... render as A, B, C, ...; chapter IDs are work ID*1000 + one-based position.
-// Text after "|" in a name is the scanlator group.
+// Text after "|" in a name is the scanlator group. A leading "-" marks a chapter the source no longer lists.
 func source(manga int, title string, names ...string) Source {
 	s := Source{Manga: manga, Title: title}
 	for i, n := range names {
 		name, scan, _ := strings.Cut(n, "|")
-		s.Chapters = append(s.Chapters, Chapter{ID: manga*1000 + i + 1, Name: name, Scanlator: scan})
+		name, missing := strings.CutPrefix(name, "-")
+		s.Chapters = append(s.Chapters, Chapter{ID: manga*1000 + i + 1, Name: name, Scanlator: scan, Missing: missing})
 	}
 	return s
 }
@@ -38,7 +39,11 @@ func render(s Sequence, srcs ...Source) []string {
 	names := map[Ref]string{}
 	for _, src := range srcs {
 		for _, c := range src.Chapters {
-			names[Ref{src.Manga, c.ID}] = string(rune('A'+src.Manga-1)) + ":" + c.Name
+			mark := ""
+			if c.Missing {
+				mark = "-"
+			}
+			names[Ref{src.Manga, c.ID}] = string(rune('A'+src.Manga-1)) + ":" + mark + c.Name
 		}
 	}
 	out := make([]string, len(s.Entries))
@@ -228,6 +233,93 @@ func TestSameScanlatorDuplicatesAreAmbiguous(t *testing.T) {
 		"?2 B:第3话",
 		"= A:第4话 B:第4话",
 	}})
+}
+
+// A source that uploads its chapters again lists the new ones and drops the old. The old ones are versions of the new, not repeated numbers.
+func TestReplacedUploadsJoinTheirReplacement(t *testing.T) {
+	b := source(2, "白饭喵喵", "第01話", "第02話", "第03話")
+	want := [][]string{{
+		"= A:第1话 A:-第1话 B:第01話",
+		"= A:第2话 A:-第2话 B:第02話",
+		"= A:第3话 A:-第3话 B:第03話",
+	}}
+	for name, a := range map[string]Source{
+		"without labels":   source(1, "白饭喵喵", "-第1话", "第1话", "-第2话", "第2话", "-第3话", "第3话"),
+		"new first":        source(1, "白饭喵喵", "第1话", "-第1话", "第2话", "-第2话", "第3话", "-第3话"),
+		"old positions":    source(1, "白饭喵喵", "第1话", "第2话", "-第1话", "第3话", "-第2话", "-第3话"),
+		"apart":            source(1, "白饭喵喵", "-第1话", "-第2话", "-第3话", "第1话", "第2话", "第3话"),
+		"same label":       source(1, "白饭喵喵", "-第1话|灯塔汉化", "第1话|灯塔汉化", "-第2话|灯塔汉化", "第2话|灯塔汉化", "-第3话|灯塔汉化", "第3话|灯塔汉化"),
+		"label added":      source(1, "白饭喵喵", "-第1话", "第1话|灯塔汉化", "-第2话", "第2话|灯塔汉化", "-第3话", "第3话|灯塔汉化"),
+		"label since gone": source(1, "白饭喵喵", "-第1话|灯塔汉化", "第1话", "-第2话|灯塔汉化", "第2话", "-第3话|灯塔汉化", "第3话"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			check(t, renderAll(Unify(1, []Source{a, b}, nil), a, b), want)
+			// Same result when the source joins an existing sequence rather than starting it.
+			u := Unify(2, []Source{a, b}, nil)
+			if _, same, _ := matches(u.Sequences[0]); len(u.Sequences) != 1 || same != 3 || len(u.Sequences[0].Entries) != 3 {
+				t.Errorf("joining an existing sequence:\n%s", show(renderAll(u, a, b)))
+			}
+		})
+	}
+}
+
+func TestReplacedUploads(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		a    []string
+		want []string
+	}{
+		{"uploaded twice", []string{"-第1话", "-第1话", "第1话"}, []string{"= A:第1话 A:-第1话 A:-第1话"}},
+		{"withdrawn", []string{"第1话", "-第2话", "第3话"}, []string{"A:第1话", "A:-第2话", "A:第3话"}},
+		{"another name", []string{"第1话", "-第2话 雨天", "第2话 晴天"}, []string{"A:第1话", "?1 A:-第2话 雨天", "?1 A:第2话 晴天"}},
+		{"version of its own label", []string{"-第1话|甲组", "第1话|甲组", "第1话|乙组"}, []string{"= A:第1话 A:-第1话 A:第1话"}},
+		{"named extra", []string{"第1话", "-番外 雨天", "番外 雨天"}, []string{"A:第1话", "= A:番外 雨天 A:-番外 雨天"}},
+		{"bare extra", []string{"第1话", "-番外", "番外"}, []string{"A:第1话", "A:-番外", "A:番外"}},
+		{"split chapter", []string{"-第1话上", "-第1话下", "第1话上", "第1话下"}, []string{"= A:第1话上 A:-第1话上", "= A:第1话下 A:-第1话下"}},
+		// Two listed chapters may belong to different seasons, so the old one could be either.
+		{"unmarked reset", []string{"第1话", "-第2话", "第2话", "第1话", "第2话"}, []string{"?1 A:第1话", "?1 A:第1话", "?2 A:-第2话", "?2 A:第2话", "?2 A:第2话"}},
+		// The old position of season 1's chapter now falls in season 2.
+		{"moved into the next season", []string{"第1话", "第2话", "第二季 第1话", "-第2话", "第二季 第2话"}, []string{"A:第1话", "= A:第2话 A:-第2话", "A:第二季 第1话", "A:第二季 第2话"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := source(1, "白饭喵喵", tc.a...)
+			check(t, renderAll(Unify(1, []Source{a}, nil), a), [][]string{tc.want})
+		})
+	}
+}
+
+// When the sources divide a chapter differently, every upload stays visible as its own row.
+func TestReplacedUploadInConflict(t *testing.T) {
+	a := source(1, "白饭喵喵", "第1话", "-第2话", "第2话", "第3话")
+	b := source(2, "白饭喵喵", "第1话", "第2话上", "第2话下", "第3话")
+	check(t, renderAll(Unify(1, []Source{a, b}, nil), a, b), [][]string{{
+		"= A:第1话 B:第1话",
+		"?1 A:第2话",
+		"?1 A:-第2话",
+		"?1 B:第2话上",
+		"?1 B:第2话下",
+		"= A:第3话 B:第3话",
+	}})
+}
+
+// Folding must not shift the headings, which parallel the source's own list.
+func TestHeadsOfReplacedUploads(t *testing.T) {
+	a := source(1, "白饭喵喵", "-第1话上", "-第1话下", "第1话上", "第1话下", "第2话 雨天")
+	hs := Heads(a)
+	for i, want := range []Heading{
+		{Kind: Part, Num: 1000, Part: 1},
+		{Kind: Part, Num: 1000, Part: 2},
+		{Kind: Part, Num: 1000, Part: 1},
+		{Kind: Part, Num: 1000, Part: 2},
+		{Kind: Regular, Num: 2000, Rest: "雨天"},
+	} {
+		if hs[i] != want {
+			t.Errorf("heading %d = %+v; want %+v", i, hs[i], want)
+		}
+	}
+	if _, heads := UnifyWithHeads(1, []Source{a}, nil); !slices.Equal(heads[0], hs) {
+		t.Errorf("UnifyWithHeads = %+v; want %+v", heads[0], hs)
+	}
 }
 
 // A source may list other entries under a chapter's number. Names tell them apart, and only the chapter itself keeps the numbering key.
