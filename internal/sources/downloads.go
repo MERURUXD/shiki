@@ -717,7 +717,7 @@ func (m *Manager) download(ctx context.Context, d store.Download) {
 		case store.DownloadRemoved:
 			m.report(DownloadProgress{})
 		}
-	case isDiskFull(err):
+	case noSpace(err):
 		// Not the chapter's fault, and every chapter would fail alike:
 		// the try is not counted, and the chapter waits for space.
 		wait := m.cfg.DiskFullRetry
@@ -757,6 +757,10 @@ func (m *Manager) download(ctx context.Context, d store.Download) {
 		}
 	}
 }
+
+// noSpace reports whether a download failed for lack of space, for its file
+// or for recording it in the database.
+func noSpace(err error) bool { return isDiskFull(err) || store.IsFull(err) }
 
 // settle stores how a running download ended, trying again until that
 // works or the manager closes: the write can fail too, on a full disk for

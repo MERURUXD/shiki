@@ -591,6 +591,31 @@ func TestDiskFullDownloadWaits(t *testing.T) {
 	}
 }
 
+// TestFullDatabaseWaitsForSpace: the database running out of space, which
+// SQLite reports in its own way, holds a download up as a full disk does.
+func TestFullDatabaseWaitsForSpace(t *testing.T) {
+	t.Parallel()
+	raw, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "full.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	raw.SetMaxOpenConns(1)
+	if _, err := raw.Exec(`CREATE TABLE t (b BLOB); PRAGMA max_page_count = 3`); err != nil {
+		t.Fatal(err)
+	}
+	_, full := raw.Exec(`INSERT INTO t VALUES (zeroblob(1000000))`)
+	if full == nil {
+		t.Fatal("the database took more than it has space for")
+	}
+	if err := fmt.Errorf("finish download: %w", full); !sources.NoSpace(err) {
+		t.Errorf("%v is not seen as a lack of space", err)
+	}
+	if _, err := raw.Exec(`INSERT INTO missing VALUES (1)`); err == nil || sources.NoSpace(err) {
+		t.Errorf("%v is seen as a lack of space", err)
+	}
+}
+
 // TestUnstoredDownloadEndIsRetried: a download whose end the database
 // refuses to store does not stay "downloading" until a restart.
 func TestUnstoredDownloadEndIsRetried(t *testing.T) {

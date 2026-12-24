@@ -116,3 +116,6 @@ func FetchWaiting(m *Manager, key string) int { return m.fetches.Waiting(key) }
 
 // ErrDiskFull is the error the system reports for a full disk.
 var ErrDiskFull = errDiskFull
+
+// NoSpace reports whether a download that failed with err waits for space.
+var NoSpace = noSpace
