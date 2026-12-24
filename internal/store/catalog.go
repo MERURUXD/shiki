@@ -302,7 +302,7 @@ func (db *DB) syncChapters(ctx context.Context, manga model.MangaID, chapters []
 				res.Updated++
 			}
 		}
-		var gone []syncChapter
+		var gone, unused []syncChapter
 		for url, e := range existing {
 			if _, listed := seen[url]; listed {
 				continue
@@ -318,6 +318,7 @@ func (db *DB) syncChapters(ctx context.Context, manga model.MangaID, chapters []
 					return err
 				}
 				if !used {
+					unused = append(unused, e)
 					continue
 				}
 			}
@@ -327,7 +328,7 @@ func (db *DB) syncChapters(ctx context.Context, manga model.MangaID, chapters []
 		}
 		var fresh []syncChapter
 		if inferSuccessors {
-			fresh, err = reconcile(ctx, tx, listed, gone, &res)
+			fresh, err = reconcile(ctx, tx, listed, gone, unused, &res)
 			if err != nil {
 				return err
 			}
@@ -369,6 +370,7 @@ type syncChapter struct {
 	scanlator string
 	order     int
 	missing   bool
+	since     int64 // when it went missing, if it was before this sync
 	name      string
 	uploaded  sql.NullInt64
 }
@@ -380,7 +382,7 @@ type syncListing struct {
 }
 
 func syncedChapters(ctx context.Context, tx *sql.Tx, manga model.MangaID) (map[string]syncChapter, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id, url, number, scanlator, missing_since IS NOT NULL, name, source_order, uploaded_at
+	rows, err := tx.QueryContext(ctx, `SELECT id, url, number, scanlator, missing_since IS NOT NULL, coalesce(missing_since, 0), name, source_order, uploaded_at
 		FROM chapter WHERE manga_id = ?`, manga)
 	if err != nil {
 		return nil, err
@@ -390,7 +392,7 @@ func syncedChapters(ctx context.Context, tx *sql.Tx, manga model.MangaID) (map[s
 	for rows.Next() {
 		var c syncChapter
 		var url string
-		if err := rows.Scan(&c.id, &url, &c.number, &c.scanlator, &c.missing, &c.name, &c.order, &c.uploaded); err != nil {
+		if err := rows.Scan(&c.id, &url, &c.number, &c.scanlator, &c.missing, &c.since, &c.name, &c.order, &c.uploaded); err != nil {
 			return nil, err
 		}
 		out[url] = c
@@ -409,7 +411,8 @@ func conflictingUploadDates(a, b sql.NullInt64) bool {
 
 // reconcile transfers user data or inherits metadata for uniquely matched
 // replacements and returns the added chapters that took over no missing chapter.
-func reconcile(ctx context.Context, tx *sql.Tx, listed []syncListing, gone []syncChapter, res *SyncResult) ([]syncChapter, error) {
+// unused holds the chapters missing before this sync that carry no data.
+func reconcile(ctx context.Context, tx *sql.Tx, listed []syncListing, gone, unused []syncChapter, res *SyncResult) ([]syncChapter, error) {
 	goneByNumber := map[float64][]syncChapter{}
 	for _, c := range gone {
 		if c.number >= 0 {
@@ -442,9 +445,12 @@ func reconcile(ctx context.Context, tx *sql.Tx, listed []syncListing, gone []syn
 			eligible = eligible || c.added || (!g.missing && agrees)
 			late = late || (g.missing && agrees)
 		}
-		if !eligible && late && matches == 1 {
-			// A reader that opened the chapter under its previous URL keeps
-			// writing to that ID after the list has moved on.
+		// A reader that opened the chapter under its previous URL keeps
+		// writing to that ID after the list has moved on. A chapter that was
+		// still listed until then made the pair ambiguous, and still does.
+		if !eligible && late && matches == 1 && !slices.ContainsFunc(unused, func(other syncChapter) bool {
+			return other.since >= predecessor.since && successor(other, c.syncChapter)
+		}) {
 			var err error
 			if eligible, err = writtenSinceMissing(ctx, tx, predecessor.id); err != nil {
 				return nil, err
