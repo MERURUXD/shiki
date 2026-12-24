@@ -398,6 +398,16 @@ func TestShelvesMetadataOnlySkipsChapterScan(t *testing.T) {
 	if allocs > maxMetadataOnlyAllocs {
 		t.Fatalf("metadata-only DB.Shelves allocated %.0f objects/op (want <= %d): chapter scan was not skipped", allocs, maxMetadataOnlyAllocs)
 	}
+
+	rules := []ShelfRule{{Field: "tag", Op: "is", Text: "Fantasy"}, {Field: "favorite", Op: "isNot"}}
+	allocs = testing.AllocsPerRun(5, func() {
+		if _, err := env.db.PreviewShelf(ctx, env.uid, 0, "any", rules); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs > maxMetadataOnlyAllocs {
+		t.Fatalf("metadata-only DB.PreviewShelf allocated %.0f objects/op (want <= %d): chapter scan was not skipped", allocs, maxMetadataOnlyAllocs)
+	}
 }
 
 func addSyntheticMixedShelves(tb testing.TB, db *DB, uid model.UserID) int64 {
