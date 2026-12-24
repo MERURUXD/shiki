@@ -1161,7 +1161,7 @@ func (p *Plugin) do(ctx context.Context, c call, out any) error {
 		if ctx.Err() != nil {
 			return &Error{Plugin: p.man.ID, Code: "timeout", Message: c.Method + " did not finish in time", Err: ctx.Err()}
 		}
-		p.rt.log.Warn("plugin crashed", "plugin", p.man.ID, "method", c.Method, "err", err, "stderr", redactSecrets(in.stderr.String(), secrets))
+		p.rt.log.Warn("plugin crashed", "plugin", p.man.ID, "method", c.Method, "err", err, "stderr", redactURLs(redactSecrets(in.stderr.String(), secrets)))
 		return &Error{Plugin: p.man.ID, Code: "crashed", Message: c.Method + " crashed", Err: err}
 	}
 	err = p.decodeReply(c.Method, raw, secrets, out)

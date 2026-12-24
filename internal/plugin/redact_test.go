@@ -102,3 +102,96 @@ func TestRedactLineCutsAtOriginalOffset(t *testing.T) {
 		t.Fatalf("secret starting before the cut = %q, want it masked whole", got)
 	}
 }
+
+func TestRedactLineURLsAndTruncationBoundaries(t *testing.T) {
+	const (
+		markerToken = "FICTIONAL_QUERY_TOKEN_98765"
+		markerPass  = "FICTIONAL_USERINFO_PASS_43210"
+	)
+
+	t.Run("query fragment and userinfo redacted", func(t *testing.T) {
+		line := "fetch failed: https://demo:" + markerPass + "@cdn.fiction.test/ch/1?token=" + markerToken + "#frag"
+		got := redactLine(line, nil, maxLogLine)
+		want := "fetch failed: https://cdn.fiction.test/ch/1"
+		if got != want {
+			t.Fatalf("redactLine = %q, want %q", got, want)
+		}
+		if strings.Contains(got, markerToken) || strings.Contains(got, markerPass) {
+			t.Fatalf("redactLine leaked fictional marker: %q", got)
+		}
+	})
+
+	t.Run("secret with URL delimiter still drops query and userinfo", func(t *testing.T) {
+		line := "GET https://demo:" + markerPass + "@cdn.fiction.test/img?token=" + markerToken + " failed"
+		got := redactLine(line, []string{"?token=", "demo:" + markerPass}, maxLogLine)
+		want := "GET https://cdn.fiction.test/img failed"
+		if got != want {
+			t.Fatalf("redactLine = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("cut inside query string drops truncated query", func(t *testing.T) {
+		line := "GET https://cdn.fiction.test/ch/1?token=" + markerToken + "&sig=fictional"
+		limit := strings.Index(line, markerToken) + 10
+		got := redactLine(line, nil, limit)
+		want := "GET https://cdn.fiction.test/ch/1"
+		if got != want {
+			t.Fatalf("redactLine = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("cut before @ inside userinfo drops truncated userinfo", func(t *testing.T) {
+		line := "fetch https://demo:" + markerPass + "@cdn.fiction.test/ch/1?token=" + markerToken
+		limit := strings.Index(line, markerPass) + 12
+		got := redactLine(line, nil, limit)
+		want := "fetch https://"
+		if got != want {
+			t.Fatalf("redactLine = %q, want %q", got, want)
+		}
+		if strings.Contains(got, "demo") || strings.Contains(got, "FICTIONAL_") {
+			t.Fatalf("redactLine leaked truncated userinfo: %q", got)
+		}
+	})
+
+	t.Run("cut between two @ in userinfo drops all userinfo", func(t *testing.T) {
+		line := "fetch https://demo:part1@part2@cdn.fiction.test/ch/1"
+		limit := strings.Index(line, "part2") + 3
+		got := redactLine(line, nil, limit)
+		want := "fetch https://"
+		if got != want {
+			t.Fatalf("redactLine = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("cut after @ inside host keeps host and drops userinfo", func(t *testing.T) {
+		line := "fetch https://demo:" + markerPass + "@cdn.fiction.test/ch/1"
+		limit := strings.Index(line, "@cdn.fiction") + len("@cdn.fiction")
+		got := redactLine(line, nil, limit)
+		want := "fetch https://cdn.fiction"
+		if got != want {
+			t.Fatalf("redactLine = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("cut in path does not falsely strip host when query has @", func(t *testing.T) {
+		line := "fetch https://cdn.fiction.test/chapter/1?mail=a@b.test"
+		limit := strings.Index(line, "/chapter/") + len("/chap")
+		got := redactLine(line, nil, limit)
+		want := "fetch https://cdn.fiction.test/chap"
+		if got != want {
+			t.Fatalf("redactLine = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("long URL query does not pull truncated secret into kept prefix", func(t *testing.T) {
+		secret := strings.Repeat("s", 200)
+		line := "https://cdn.fiction.test/a?q=" + strings.Repeat("x", maxLogLine+500) + " " + secret[:100]
+		got := redactLine(line, []string{secret}, maxLogLine)
+		if strings.Contains(got, "sss") {
+			t.Fatalf("redactLine pulled truncated secret past limit: %.80q...", got)
+		}
+		if got != "https://cdn.fiction.test/a" {
+			t.Fatalf("redactLine = %q, want %q", got, "https://cdn.fiction.test/a")
+		}
+	})
+}
