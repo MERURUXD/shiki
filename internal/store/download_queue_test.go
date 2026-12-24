@@ -17,6 +17,7 @@ func setAhead(t *testing.T, db *DB, uid model.UserID, want int, choices ...Downl
 }
 
 func TestDownloadAheadSharedWindow(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newFixture(t)
 	a, b := f.chapters[0], f.chapters[1]
@@ -68,6 +69,7 @@ func TestDownloadAheadSharedWindow(t *testing.T) {
 }
 
 func TestDownloadAheadPromotion(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newFixture(t)
 	a, b := f.chapters[0], f.chapters[1]
@@ -85,6 +87,7 @@ func TestDownloadAheadPromotion(t *testing.T) {
 }
 
 func TestDownloadAheadReleaseRunning(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newFixture(t)
 	a, b := f.chapters[0], f.chapters[1]
@@ -156,6 +159,7 @@ func TestDownloadAheadReleaseRunning(t *testing.T) {
 }
 
 func TestDownloadAutomaticConcurrent(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newFixture(t)
 	a, b := f.chapters[0], f.chapters[1]
@@ -177,6 +181,7 @@ func TestDownloadAutomaticConcurrent(t *testing.T) {
 }
 
 func TestDownloadAheadMergeProtection(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	for _, scenario := range []string{"transfer window", "keep completed", "keep dropped"} {
 		f := newFixture(t)
@@ -239,6 +244,7 @@ func TestDownloadAheadMergeProtection(t *testing.T) {
 }
 
 func TestDownloadAheadPrefersFile(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newFixture(t)
 	a, b := f.chapters[0], f.chapters[1]
@@ -263,6 +269,7 @@ func TestDownloadAheadPrefersFile(t *testing.T) {
 }
 
 func TestDownloadAheadFailedAndRemoved(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newFixture(t)
 	a, b := f.chapters[0], f.chapters[1]

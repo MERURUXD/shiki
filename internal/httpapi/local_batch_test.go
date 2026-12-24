@@ -216,6 +216,7 @@ func reqWithUser(ctx context.Context, u model.User) *http.Request {
 }
 
 func TestLocalBatchCheckEquivalence(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	fix := newLocalBatchFixture(t, false, 3, 2)
 
@@ -314,6 +315,7 @@ func TestLocalBatchCheckEquivalence(t *testing.T) {
 }
 
 func TestLocalBatchHTTPEndpoints(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	fix := newLocalBatchFixture(t, true, 1, 4)
 

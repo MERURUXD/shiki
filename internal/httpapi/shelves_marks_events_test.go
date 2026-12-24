@@ -134,6 +134,7 @@ func ev(typ string, mangaIDs ...int64) api.Event {
 }
 
 func TestSymmetricSSEWorkMarks(t *testing.T) {
+	t.Parallel()
 	h := newSSEHarness(t)
 	m1, _ := h.e.seedManga("fictional-marks-1", 1)
 
@@ -179,6 +180,7 @@ func TestSymmetricSSEWorkMarks(t *testing.T) {
 }
 
 func TestSymmetricSSEMetaWrites(t *testing.T) {
+	t.Parallel()
 	h := newSSEHarness(t)
 	m1, _ := h.e.seedManga("fictional-meta-1", 1)
 
@@ -229,6 +231,7 @@ func TestSymmetricSSEMetaWrites(t *testing.T) {
 }
 
 func TestSymmetricSSECategoryAndWorkLibraryWrites(t *testing.T) {
+	t.Parallel()
 	h := newSSEHarness(t)
 	m1, _ := h.e.seedManga("fictional-cat-1", 1)
 	m2, _ := h.e.seedManga("fictional-cat-2", 1)
@@ -330,6 +333,7 @@ func TestSymmetricSSECategoryAndWorkLibraryWrites(t *testing.T) {
 }
 
 func TestSymmetricSSEWorkGroupings(t *testing.T) {
+	t.Parallel()
 	h := newSSEHarness(t)
 	m1, _ := h.e.seedManga("fictional-work-1", 1)
 	m2, _ := h.e.seedManga("fictional-work-2", 1)
@@ -384,6 +388,7 @@ func TestSymmetricSSEWorkGroupings(t *testing.T) {
 }
 
 func TestSymmetricSSESlowSubscriberBackpressure(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	_, reader := e.twoUsers()
 	m1, _ := e.seedManga("fictional-bp-1", 1)

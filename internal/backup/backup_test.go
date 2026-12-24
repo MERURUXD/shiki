@@ -16,6 +16,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/backup/mihon"
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/store/storetest"
 	"github.com/MERURUXD/shiki/internal/syncyomi"
 )
 
@@ -83,11 +84,7 @@ func newEnv(t *testing.T) env {
 	t.Helper()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "shiki.db")
-	db, err := store.Open(ctx, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
+	db := storetest.OpenAt(t, path)
 	a, err := db.CreateUser(ctx, "alice", model.RoleUser, "")
 	if err != nil {
 		t.Fatal(err)
@@ -124,6 +121,7 @@ func (e env) mustExport(t *testing.T, uid model.UserID) *mihon.Backup {
 }
 
 func TestMihonSnapshotsAndLocalReadingRoundTrip(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	b := &mihon.Backup{Manga: []mihon.Manga{{
 		Source: copyID, URL: "/comic", Title: "Fiction", Favorite: true,
@@ -156,6 +154,7 @@ func TestMihonSnapshotsAndLocalReadingRoundTrip(t *testing.T) {
 }
 
 func TestImportContinuesAfterSourceResolutionFails(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	conn, err := sql.Open("sqlite", e.path)
 	if err != nil {
@@ -254,6 +253,7 @@ func chapter(m mihon.Manga, url string) mihon.Chapter {
 }
 
 func TestRoundTripKeepsEverything(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	rep := e.mustImport(t, e.alice, fictionalBackup())
 	if rep.Manga != 3 || rep.Chapters != 5 || rep.OrphanHistory != 1 || rep.UnknownCategory != 0 {
@@ -289,6 +289,7 @@ func TestRoundTripKeepsEverything(t *testing.T) {
 // TestImportCapsSourceNames: a backup names the foreign sources every user
 // sees, so the name is cut short and stripped of control characters.
 func TestImportCapsSourceNames(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	b := fictionalBackup()
 	b.Sources[1].Name = " 再\x00漫画" + strings.Repeat("长", 1<<20)
@@ -304,6 +305,7 @@ func TestImportCapsSourceNames(t *testing.T) {
 }
 
 func TestImportDropsUnknownStatuses(t *testing.T) {
+	t.Parallel()
 	for _, status := range []int32{-1, 7, 1 << 30} {
 		e := newEnv(t)
 		b := fictionalBackup()
@@ -316,6 +318,7 @@ func TestImportDropsUnknownStatuses(t *testing.T) {
 }
 
 func TestImportTwiceChangesNothing(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.mustImport(t, e.alice, fictionalBackup())
 	once := e.mustExport(t, e.alice)
@@ -327,6 +330,7 @@ func TestImportTwiceChangesNothing(t *testing.T) {
 }
 
 func TestImportNeverLosesProgress(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.mustImport(t, e.alice, fictionalBackup())
 
@@ -352,6 +356,7 @@ func TestImportNeverLosesProgress(t *testing.T) {
 }
 
 func TestUsersImportIndependently(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.mustImport(t, e.alice, fictionalBackup())
 
@@ -379,6 +384,7 @@ func TestUsersImportIndependently(t *testing.T) {
 }
 
 func TestValidateListsSourcesWithoutPlugin(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	missing, err := Validate(e.ctx, e.db, fictionalBackup())
 	if err != nil {
@@ -442,6 +448,7 @@ func BenchmarkImport(b *testing.B) {
 // TestExportKeepsMetaOnlyManga: a manga the user keeps nothing on but meta,
 // on itself or on one of its chapters, is still in their backup.
 func TestExportKeepsMetaOnlyManga(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.mustImport(t, e.alice, &mihon.Backup{Manga: []mihon.Manga{
 		{Source: copyID, URL: "/comic/meta", Title: "Meta", Meta: map[string]string{"sukimi.reader.mode": "webtoon"}},
@@ -463,6 +470,7 @@ func TestExportKeepsMetaOnlyManga(t *testing.T) {
 // categories share goes into the first of them, as in Mihon, leaving out
 // a nameless one, which is not imported.
 func TestImportSharedCategoryOrder(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.mustImport(t, e.alice, &mihon.Backup{
 		Categories: []mihon.Category{{Name: "", Order: 1}, {Name: "First", Order: 1}, {Name: "Second", Order: 1}},
@@ -485,6 +493,7 @@ func TestImportSharedCategoryOrder(t *testing.T) {
 // manga by the exporting server's ID. Imported, it is kept only when that ID
 // is, here, the manga of one of the backup's entries.
 func TestImportKeepsOnlyLegacyMarksOfItsManga(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.mustImport(t, e.alice, &mihon.Backup{Manga: []mihon.Manga{
 		{Source: copyID, URL: "/x", Title: "X", Favorite: true},
@@ -524,6 +533,7 @@ func TestImportKeepsOnlyLegacyMarksOfItsManga(t *testing.T) {
 }
 
 func TestMarkedOrdinaryShelfSurvivesPresetRestoreAndBackup(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	cats, err := e.db.Categories(e.ctx, e.alice)
 	if err != nil {
@@ -586,6 +596,7 @@ func assertMangaCategories(t *testing.T, b *mihon.Backup, want map[[2]any][]stri
 }
 
 func TestSyncExportImportCategoryRoundTrip(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	scope := []byte("fiction-sync")
 	if _, err := e.db.SyncDevice(e.ctx, e.alice, scope, true); err != nil {
@@ -625,6 +636,7 @@ func TestSyncExportImportCategoryRoundTrip(t *testing.T) {
 }
 
 func TestExportImportDuplicateLegacySortRoundTrip(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	action, err := e.db.CreateCategory(e.ctx, e.alice, "Action")
 	if err != nil {

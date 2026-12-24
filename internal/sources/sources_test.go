@@ -30,20 +30,12 @@ import (
 	"github.com/MERURUXD/shiki/internal/plugin/plugintest"
 	"github.com/MERURUXD/shiki/internal/sources"
 	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/store/storetest"
 )
-
-var cacheDir string
 
 func TestMain(m *testing.M) {
 	auth.Iterations = 1000
-	dir, err := os.MkdirTemp("", "shiki-sources-test")
-	if err != nil {
-		panic(err)
-	}
-	cacheDir = dir
-	code := m.Run()
-	os.RemoveAll(dir)
-	os.Exit(code)
+	os.Exit(m.Run())
 }
 
 // fictionSite fakes the site the test plugin reads. Chapter lists use
@@ -150,12 +142,8 @@ func newEnv(t *testing.T) *env {
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
-	db, err := store.Open(ctx, filepath.Join(dir, "shiki.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: cacheDir, Transport: fictionSite(t)})
+	db := storetest.OpenAt(t, filepath.Join(dir, "shiki.db"))
+	rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: plugintest.CacheDir(t), SharedCache: true, Transport: fictionSite(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,6 +186,7 @@ func (e *env) sourceID(t testing.TB, key string) model.SourceID {
 }
 
 func TestFailedInstallKeepsRegisteredPluginModule(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	wasm := plugintest.Fiction(t, nil)
 	sum := sha(wasm)
@@ -225,6 +214,7 @@ func TestFailedInstallKeepsRegisteredPluginModule(t *testing.T) {
 }
 
 func TestPinnedPluginFilesSurviveUninstall(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	wasm := plugintest.Fiction(t, nil)
 	id := "fiction"
@@ -276,6 +266,7 @@ func TestPinnedPluginFilesSurviveUninstall(t *testing.T) {
 }
 
 func TestLegacySignedRatings(t *testing.T) {
+	t.Parallel()
 	pub, key, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -305,6 +296,7 @@ func TestLegacySignedRatings(t *testing.T) {
 }
 
 func TestRepoInstallUpdateUninstall(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	r := newRepo(t)
 	v1 := plugintest.Fiction(t, nil)
@@ -405,6 +397,7 @@ func TestRepoInstallUpdateUninstall(t *testing.T) {
 }
 
 func TestModuleTamperingIsRefused(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	if _, err := e.m.InstallFile(e.ctx, plugintest.Fiction(t, nil)); err != nil {
 		t.Fatal(err)
@@ -427,6 +420,7 @@ func TestModuleTamperingIsRefused(t *testing.T) {
 // TestMissingModuleKeepsPathOut: the API passes unavailable errors to
 // clients, so a module file that cannot be read must not name its path.
 func TestMissingModuleKeepsPathOut(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	if _, err := e.m.InstallFile(e.ctx, plugintest.Fiction(t, nil)); err != nil {
 		t.Fatal(err)
@@ -446,6 +440,7 @@ func TestMissingModuleKeepsPathOut(t *testing.T) {
 }
 
 func TestSettings(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	if _, err := e.m.InstallFile(e.ctx, plugintest.Fiction(t, nil)); err != nil {
 		t.Fatal(err)
@@ -481,6 +476,7 @@ func TestSettings(t *testing.T) {
 }
 
 func TestSettingsPatchLeavesUnmentionedRowsUntouched(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	if _, err := e.m.InstallFile(e.ctx, plugintest.Fiction(t, nil)); err != nil {
 		t.Fatal(err)
@@ -509,6 +505,7 @@ func TestSettingsPatchLeavesUnmentionedRowsUntouched(t *testing.T) {
 }
 
 func TestRefreshPreservesOmittedMangaDetails(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 1, false)
 	if err := e.db.UpdateMangaDetails(e.ctx, e.manga, model.MangaInfo{Artist: "artist"}); err != nil {
 		t.Fatal(err)
@@ -538,6 +535,7 @@ func TestRefreshPreservesOmittedMangaDetails(t *testing.T) {
 }
 
 func TestSettingsPatchAfterSourceRename(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	if _, err := e.m.InstallFile(e.ctx, plugintest.Fiction(t, map[string]string{"mihonIDs": "42"})); err != nil {
 		t.Fatal(err)
@@ -571,6 +569,7 @@ func TestSettingsPatchAfterSourceRename(t *testing.T) {
 }
 
 func TestInstallUpgradePrunesOrphanedSettings(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	if _, err := e.m.InstallFile(e.ctx, plugintest.Fiction(t, map[string]string{"mihonIDs": "42", "version": "1.0.0"})); err != nil {
 		t.Fatal(err)
@@ -644,6 +643,7 @@ func sha(b []byte) string {
 // first refresh moves every chapter's reading data onto the new URLs.
 // Uninstalling and reinstalling then loses nothing.
 func TestImportThenInstallKeepsReadingData(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	b := &mihon.Backup{Sources: []mihon.Source{{Name: "虚构漫画", SourceID: 42}}}
 	m := mihon.Manga{Source: 42, URL: "/m/1", Title: "甲", Favorite: true, DateAdded: 1_700_000_000_000}
@@ -744,6 +744,7 @@ func snapshot(t *testing.T, e *env) map[float64]string {
 // TestIconBackfill: a plugin installed before Shiki kept icons gets its
 // icon recorded once the manager starts.
 func TestIconBackfill(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	if _, err := e.m.InstallFile(e.ctx, plugintest.Fiction(t, nil)); err != nil {
 		t.Fatal(err)
@@ -779,20 +780,18 @@ func TestIconBackfill(t *testing.T) {
 // serves requests via Manager.loadPlugin, while newly installing the same
 // module is rejected with model.ErrInvalid.
 func TestInstalledPluginInvalidLangStillLoads(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
-	db, err := store.Open(ctx, filepath.Join(dir, "shiki.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := storetest.OpenAt(t, filepath.Join(dir, "shiki.db"))
 
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
 	rt, err := plugin.NewRuntime(ctx, plugin.Config{
-		CacheDir:  cacheDir,
-		Transport: fictionSite(t),
-		Log:       logger,
+		CacheDir:    plugintest.CacheDir(t),
+		SharedCache: true,
+		Transport:   fictionSite(t),
+		Log:         logger,
 	})
 	if err != nil {
 		t.Fatal(err)

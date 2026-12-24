@@ -8,6 +8,7 @@ import (
 )
 
 func TestPluginMergeRetiresCatalogIDs(t *testing.T) {
+	t.Parallel()
 	for _, viaBackup := range []bool{false, true} {
 		name := "browse"
 		if viaBackup {

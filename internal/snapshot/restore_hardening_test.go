@@ -11,6 +11,7 @@ import (
 )
 
 func TestUnpackStopsWhenCanceled(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	db := openValidationDB(t, ctx, filepath.Join(dir, dbName))
@@ -28,6 +29,7 @@ func TestUnpackStopsWhenCanceled(t *testing.T) {
 }
 
 func TestStaleStagingIsRemoved(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	db := openValidationDB(t, ctx, filepath.Join(root, "source.db"))
@@ -111,6 +113,7 @@ func TestRenamesSyncTheParentDirectory(t *testing.T) {
 }
 
 func TestSafeName(t *testing.T) {
+	t.Parallel()
 	for _, n := range []string{"fiction-0123456789abcdef.wasm", "a.wasm"} {
 		if !safeName(n) {
 			t.Errorf("safeName(%q) = false", n)

@@ -14,6 +14,7 @@ import (
 )
 
 func TestBackupExportPreviewMatchesExport(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	admin, reader := e.twoUsers()
 	ctx := context.Background()
@@ -62,6 +63,7 @@ func TestBackupExportPreviewMatchesExport(t *testing.T) {
 }
 
 func TestBackupExportPreviewBoundsTitles(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	admin := e.setupAdmin()
 	ctx := context.Background()

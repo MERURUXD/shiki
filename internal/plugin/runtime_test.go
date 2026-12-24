@@ -62,24 +62,12 @@ func fictionSite(t *testing.T, hits *atomic.Int32) http.RoundTripper {
 	return plugintest.Site(t, mux)
 }
 
-// cacheDir is shared by the package's runtimes so the test plugin compiles
-// once.
-var cacheDir string
-
-func TestMain(m *testing.M) {
-	dir, err := os.MkdirTemp("", "shiki-plugin-test")
-	if err != nil {
-		panic(err)
-	}
-	cacheDir = dir
-	code := m.Run()
-	os.RemoveAll(dir)
-	os.Exit(code)
-}
-
 func newRuntime(t *testing.T, cfg plugin.Config) *plugin.Runtime {
 	t.Helper()
-	cfg.CacheDir = cacheDir
+	if cfg.CacheDir == "" {
+		cfg.CacheDir = plugintest.CacheDir(t)
+		cfg.SharedCache = true
+	}
 	rt, err := plugin.NewRuntime(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -100,6 +88,7 @@ func load(t *testing.T, rt *plugin.Runtime, vars map[string]string) *plugin.Plug
 // TestErrorURLsRedacted checks that a site's refusal reaches Shiki without
 // the query of the URL it refused, where sites put tokens and signatures.
 func TestErrorURLsRedacted(t *testing.T) {
+	t.Parallel()
 	site := http.NewServeMux()
 	site.HandleFunc("GET /search", func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no", http.StatusForbidden)
@@ -122,6 +111,7 @@ func TestErrorURLsRedacted(t *testing.T) {
 // TestErrorSecretsRedacted checks that a refusal echoing the password of the
 // login form or a stored token reaches Shiki without them.
 func TestErrorSecretsRedacted(t *testing.T) {
+	t.Parallel()
 	site := http.NewServeMux()
 	site.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"error":"password fictional-pass and token fictional-token refused for alice"}`)
@@ -136,6 +126,7 @@ func TestErrorSecretsRedacted(t *testing.T) {
 
 // TestPluginLogin checks that a login keeps only secret preferences.
 func TestPluginLogin(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	form := map[string]string{"user": "alice", "password": "fictional"}
 	p := load(t, newRuntime(t, plugin.Config{Transport: fictionSite(t, nil)}), nil)
@@ -165,6 +156,7 @@ func TestPluginLogin(t *testing.T) {
 
 // TestRealPlugin checks the ABI contract against a plugin built from the sdk.
 func TestRealPlugin(t *testing.T) {
+	t.Parallel()
 	rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil)})
 	p := load(t, rt, map[string]string{"version": "1.2.3", "mihonIDs": "42,7238667504044899585"})
 	ctx := context.Background()
@@ -239,6 +231,7 @@ func TestRealPlugin(t *testing.T) {
 // TestGuestFailures checks that a panicking, exiting or runaway guest
 // fails only its own call and the plugin keeps serving.
 func TestGuestFailures(t *testing.T) {
+	t.Parallel()
 	rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), CallTimeout: 300 * time.Millisecond})
 	p := load(t, rt, nil)
 	ctx := context.Background()
@@ -275,6 +268,7 @@ func TestGuestFailures(t *testing.T) {
 // the idle pool, while ordinary business errors keep reusing the healthy
 // instance and all error/timeout/cancel paths keep live/idle counts clean.
 func TestPanicAndMalformedReplyDestroyInstance(t *testing.T) {
+	t.Parallel()
 	t.Run("panic after mutating package state", func(t *testing.T) {
 		rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), MaxInstances: 1})
 		p := load(t, rt, nil)
@@ -545,15 +539,16 @@ func TestCompileTimeout(t *testing.T) {
 	gone, cancel := context.WithCancel(context.Background())
 	cancel()
 	restore, _ := plugin.HoldCompiles(release, done)
+	cancelWasm := plugintest.ManifestStub(`{"abi":1,"id":"cancel-test","version":"1.9.0","sources":[{"key":"s","name":"S","lang":"zh"}]}`)
 	for range 20 {
-		if _, err := rt.Load(gone, plugintest.Fiction(t, map[string]string{"version": "1.9.0"})); !errors.Is(err, context.Canceled) {
+		if _, err := rt.Load(gone, cancelWasm); !errors.Is(err, context.Canceled) {
 			restore()
 			t.Fatalf("load after giving up = %v", err)
 		}
 	}
 	restore()
 	plugin.SetCompileTimeout(rt, 30*time.Second)
-	other, err := rt.Load(context.Background(), plugintest.Fiction(t, nil))
+	other, err := rt.Load(context.Background(), plugintest.ManifestStub(`{"abi":1,"id":"other","version":"1.0.0","sources":[{"key":"fiction","name":"S","lang":"zh"}]}`))
 	if err != nil {
 		t.Fatalf("load after cancelled loads: %v", err)
 	}
@@ -565,8 +560,9 @@ func TestCompileTimeout(t *testing.T) {
 	// Two compiles overrun and hold both compile slots; a third never
 	// starts.
 	for _, v := range []string{"2.0.0", "2.0.1", "2.0.2"} {
+		wasm := plugintest.ManifestStub(fmt.Sprintf(`{"abi":1,"id":"timeout-%s","version":"%s","sources":[{"key":"s","name":"S","lang":"zh"}]}`, v, v))
 		start := time.Now()
-		if _, err := rt.Load(context.Background(), plugintest.Fiction(t, map[string]string{"version": v})); !errors.Is(err, context.DeadlineExceeded) {
+		if _, err := rt.Load(context.Background(), wasm); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("load %s = %v, want the compile deadline", v, err)
 		}
 		if d := time.Since(start); d > 5*time.Second {
@@ -576,7 +572,7 @@ func TestCompileTimeout(t *testing.T) {
 	// A caller that gives up while waiting for a slot leaves nothing queued:
 	// its compile never runs once the slots free up.
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	_, err = rt.Load(ctx, plugintest.Fiction(t, map[string]string{"version": "2.0.3"}))
+	_, err = rt.Load(ctx, plugintest.ManifestStub(`{"abi":1,"id":"timeout-2.0.3","version":"2.0.3","sources":[{"key":"s","name":"S","lang":"zh"}]}`))
 	cancel()
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("load giving up = %v", err)
@@ -612,6 +608,7 @@ func TestCompileTimeout(t *testing.T) {
 // manifest, the dial guard must refuse non-public addresses and the request
 // must never arrive.
 func TestDialGuard(t *testing.T) {
+	t.Parallel()
 	var hit atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hit.Store(true) }))
 	defer srv.Close()
@@ -632,6 +629,7 @@ func TestDialGuard(t *testing.T) {
 // outside its memory, or past the size limit, gets an error back, and the
 // host reads nothing.
 func TestHostRefusesBadRequestBuffers(t *testing.T) {
+	t.Parallel()
 	rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil)})
 	p := load(t, rt, nil)
 	for _, q := range []string{"rawhttp:4294967280:64", "rawhttp:16:" + strconv.Itoa(4<<20+1)} {
@@ -643,6 +641,7 @@ func TestHostRefusesBadRequestBuffers(t *testing.T) {
 }
 
 func TestPoolConcurrencyAndIdle(t *testing.T) {
+	t.Parallel()
 	var hits atomic.Int32
 	rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, &hits), IdleTimeout: 50 * time.Millisecond, MaxInstances: 2})
 	p := load(t, rt, nil)
@@ -688,7 +687,8 @@ func TestPoolConcurrencyAndIdle(t *testing.T) {
 // functions take a while does not hold up calls on the plugin's other
 // instances, which must be able to finish and give theirs back meanwhile.
 func TestSlowStartBlocksNoRelease(t *testing.T) {
-	const start = time.Second
+	t.Parallel()
+	const start = 200 * time.Millisecond
 	rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), MaxInstances: 2})
 	p := load(t, rt, map[string]string{"initSleep": start.String()})
 	// The first call keeps the instance Load left idle, until cancelled.
@@ -737,6 +737,7 @@ func TestSlowStartBlocksNoRelease(t *testing.T) {
 }
 
 func TestLogs(t *testing.T) {
+	t.Parallel()
 	var buf syncBuffer
 	rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), Log: slog.New(slog.NewJSONHandler(&buf, nil))})
 	p := load(t, rt, nil)
@@ -756,6 +757,7 @@ func TestLogs(t *testing.T) {
 }
 
 func TestCrashStderr(t *testing.T) {
+	t.Parallel()
 	var buf syncBuffer
 	rt := newRuntime(t, plugin.Config{Log: slog.New(slog.NewJSONHandler(&buf, nil))})
 	p := load(t, rt, nil)
@@ -775,6 +777,7 @@ func TestCrashStderr(t *testing.T) {
 }
 
 func TestCrashStderrRedactsURLsAndSecrets(t *testing.T) {
+	t.Parallel()
 	const (
 		markerToken = "FICTIONAL_QUERY_TOKEN_98765"
 		markerPass  = "FICTIONAL_USERINFO_PASS_43210"
@@ -805,6 +808,7 @@ func TestCrashStderrRedactsURLsAndSecrets(t *testing.T) {
 }
 
 func TestHostLogRedactsURLs(t *testing.T) {
+	t.Parallel()
 	const (
 		markerToken = "FICTIONAL_QUERY_TOKEN_98765"
 		markerPass  = "FICTIONAL_USERINFO_PASS_43210"
@@ -843,14 +847,19 @@ func TestHostLogRedactsURLs(t *testing.T) {
 }
 
 func TestLoadRejects(t *testing.T) {
+	t.Parallel()
 	rt := newRuntime(t, plugin.Config{})
 	ctx := context.Background()
 	if _, err := rt.Load(ctx, []byte("not wasm")); err == nil {
 		t.Fatal("garbage loaded")
 	}
-	for _, vars := range []map[string]string{{"version": "1.0"}, {"pluginID": "BadID"}, {"sourceKey": "mihon:1"}} {
-		if _, err := rt.Load(ctx, plugintest.Fiction(t, vars)); err == nil || !strings.Contains(err.Error(), "manifest") {
-			t.Errorf("%v: %v", vars, err)
+	for name, manifest := range map[string]string{
+		"bad version": `{"abi":1,"id":"fiction","version":"1.0","sources":[{"key":"fiction","name":"S","lang":"zh"}]}`,
+		"bad id":      `{"abi":1,"id":"BadID","version":"1.0.0","sources":[{"key":"fiction","name":"S","lang":"zh"}]}`,
+		"bad key":     `{"abi":1,"id":"fiction","version":"1.0.0","sources":[{"key":"mihon:1","name":"S","lang":"zh"}]}`,
+	} {
+		if _, err := rt.Load(ctx, plugintest.ManifestStub(manifest)); err == nil || !strings.Contains(err.Error(), "manifest") {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
 }
@@ -932,58 +941,17 @@ func (panicInfoSource) Info() sdk.SourceInfo {
 	return plugintest.Build(t, dir, map[string]string{"mode": mode})
 }
 
-func buildRawManifestReplyPlugin(t *testing.T, dir, mode string) []byte {
+func buildRawManifestReplyPlugin(t *testing.T, _ string, mode string) []byte {
 	t.Helper()
-	goMod := "module shiki.test/rawmanifest\n\ngo 1.27.3\n"
-	mainGo := `package main
-
-import "unsafe"
-
-var mode = "empty"
-
-var pinned = map[uint32][]byte{}
-
-//go:wasmexport shiki_abi
-func shikiABI() uint32 { return 1 }
-
-//go:wasmexport shiki_alloc
-func shikiAlloc(size uint32) uint32 {
-	if size == 0 {
-		size = 1
-	}
-	return pin(make([]byte, size))
-}
-
-//go:wasmexport shiki_free
-func shikiFree(p uint32) { delete(pinned, p) }
-
-//go:wasmexport shiki_call
-func shikiCall(p, n uint32) uint64 {
-	var out []byte
 	switch mode {
 	case "empty":
-		out = []byte(` + "`" + `{"result":null,"error":null}` + "`" + `)
+		return plugintest.StaticReply([]byte(`{"result":null,"error":null}`))
 	case "malformed":
-		out = []byte("{not-json")
+		return plugintest.StaticReply([]byte("{not-json"))
+	default:
+		t.Fatalf("unknown raw manifest mode %q", mode)
+		return nil
 	}
-	return uint64(pin(out))<<32 | uint64(len(out))
-}
-
-func pin(b []byte) uint32 {
-	p := uint32(uintptr(unsafe.Pointer(unsafe.SliceData(b))))
-	pinned[p] = b
-	return p
-}
-
-func main() {}
-`
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainGo), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return plugintest.Build(t, dir, map[string]string{"mode": mode})
 }
 
 // TestLoadManifestSDKErrors verifies that structured SDK errors during manifest
@@ -991,6 +959,7 @@ func main() {}
 // "bad manifest reply: <nil>", and that empty/malformed manifest replies return
 // clear diagnostics.
 func TestLoadManifestSDKErrors(t *testing.T) {
+	t.Parallel()
 	rt := newRuntime(t, plugin.Config{})
 	ctx := context.Background()
 	sdkDir := t.TempDir()
@@ -1087,6 +1056,7 @@ func TestLoadManifestSDKErrors(t *testing.T) {
 // name but not in a shape the host can drive; Load must refuse them
 // instead of panicking on the results.
 func TestLoadRejectsMalformedABI(t *testing.T) {
+	t.Parallel()
 	rt := newRuntime(t, plugin.Config{})
 	for name, wasm := range map[string][]byte{
 		"abi returns nothing": stubModule(false, true),
@@ -1171,6 +1141,7 @@ func (s *syncBuffer) String() string {
 // handed, as it may when it logs a request or a site's reply, does not put
 // the secret in the server's log, as its crash output does not either.
 func TestLogRedactsSecrets(t *testing.T) {
+	t.Parallel()
 	var buf syncBuffer
 	rt := newRuntime(t, plugin.Config{Transport: fictionSite(t, nil), Log: slog.New(slog.NewJSONHandler(&buf, nil))})
 	p := load(t, rt, nil)
@@ -1190,7 +1161,7 @@ func TestLogRedactsSecrets(t *testing.T) {
 // the compilation cache once Close returns and its owner lets go of the
 // directory.
 func TestCloseStopsCompiles(t *testing.T) {
-	wasm := plugintest.Fiction(t, map[string]string{"version": "3.0.0"})
+	wasm := plugintest.Fiction(t, nil)
 	rt, err := plugin.NewRuntime(context.Background(), plugin.Config{CacheDir: t.TempDir(), Transport: fictionSite(t, nil)})
 	if err != nil {
 		t.Fatal(err)
@@ -1228,6 +1199,7 @@ func TestCloseStopsCompiles(t *testing.T) {
 // after compilation/reap, reloads on demand concurrently without races, and
 // that in-memory Load remains backward compatible.
 func TestSetLoaderIdleReapAndReload(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	wasm := plugintest.Fiction(t, map[string]string{"pluginID": "file-reap", "sourceKey": "file-reap"})
 	sum := sha256.Sum256(wasm)
@@ -1336,9 +1308,9 @@ func TestConcurrentCompileCacheRecordingAndPrune(t *testing.T) {
 	}
 	t.Cleanup(func() { rt.Close(context.Background()) })
 
-	wasmA := plugintest.Fiction(t, map[string]string{"pluginID": "conc-a", "sourceKey": "conc-a", "version": "1.0.0"})
-	wasmB := plugintest.Fiction(t, map[string]string{"pluginID": "conc-b", "sourceKey": "conc-b", "version": "1.0.0"})
-	wasmC := plugintest.Fiction(t, map[string]string{"pluginID": "conc-c", "sourceKey": "conc-c", "version": "1.0.0"})
+	wasmA := plugintest.ManifestStub(`{"abi":1,"id":"conc-a","version":"1.0.0","sources":[{"key":"conc-a","name":"A","lang":"zh"}]}`)
+	wasmB := plugintest.ManifestStub(`{"abi":1,"id":"conc-b","version":"1.0.0","sources":[{"key":"conc-b","name":"B","lang":"zh"}]}`)
+	wasmC := plugintest.ManifestStub(`{"abi":1,"id":"conc-c","version":"1.0.0","sources":[{"key":"conc-c","name":"C","lang":"zh"}]}`)
 	sumHex := func(b []byte) string {
 		s := sha256.Sum256(b)
 		return hex.EncodeToString(s[:])
@@ -1476,6 +1448,7 @@ func TestConcurrentCompileCacheRecordingAndPrune(t *testing.T) {
 // canceled or expired context fail fast without popping and destroying healthy
 // idle WASI instances from the pool.
 func TestCanceledContextPreservesIdleInstance(t *testing.T) {
+	t.Parallel()
 	p := load(t, newRuntime(t, plugin.Config{Transport: fictionSite(t, nil)}), nil)
 
 	if _, err := p.Popular(context.Background(), "fiction", nil, 1); err != nil {

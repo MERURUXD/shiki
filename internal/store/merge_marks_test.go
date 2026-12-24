@@ -11,6 +11,7 @@ import (
 // URL. Personal marks the clients keep under the folded manga's ID must
 // follow it, as its manga meta does.
 func TestPluginTakeoverKeepsLegacyWorkMarks(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	install := func(version string, aliases []int64) {
@@ -122,6 +123,7 @@ func TestPluginTakeoverKeepsLegacyWorkMarks(t *testing.T) {
 }
 
 func TestPluginTakeoverWorkNSFWThreeState(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name         string
 		workNSFW     string // "unset", "", "0", "1"

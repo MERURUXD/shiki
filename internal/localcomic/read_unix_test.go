@@ -10,6 +10,7 @@ import (
 )
 
 func TestLocalSpecialFiles(t *testing.T) {
+	t.Parallel()
 	root, out := t.TempDir(), t.TempDir()
 	putFixture(t, out, "1.png", fixturePNG(t))
 	putFixture(t, root, "Book/1.png", fixturePNG(t))
@@ -33,6 +34,7 @@ func TestLocalSpecialFiles(t *testing.T) {
 }
 
 func TestVerifiedDirectorySurvivesPathReplacement(t *testing.T) {
+	t.Parallel()
 	parent := t.TempDir()
 	dir := filepath.Join(parent, "root")
 	putFixture(t, dir, "Book/1.png", fixturePNG(t))

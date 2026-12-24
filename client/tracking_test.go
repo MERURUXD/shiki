@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http/httptest"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -16,12 +15,13 @@ import (
 	"github.com/MERURUXD/shiki/internal/httpapi"
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/settings"
-	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/store/storetest"
 	"github.com/MERURUXD/shiki/internal/tracking"
 	"github.com/MERURUXD/shiki/internal/tracking/trackingtest"
 )
 
 func TestTracking(t *testing.T) {
+	t.Parallel()
 	for _, tcp := range []bool{false, true} {
 		t.Run(map[bool]string{false: "in-process", true: "tcp"}[tcp], func(t *testing.T) { testTracking(t, tcp) })
 	}
@@ -29,11 +29,7 @@ func TestTracking(t *testing.T) {
 
 func testTracking(t *testing.T, tcp bool) {
 	ctx := context.Background()
-	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "shiki.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := storetest.Open(t)
 	set, err := settings.Open(ctx, db, nil)
 	if err != nil {
 		t.Fatal(err)

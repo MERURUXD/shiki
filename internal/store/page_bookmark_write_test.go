@@ -28,6 +28,7 @@ func bookmarkStamp(t *testing.T, db *DB, uid model.UserID, cid int64, page int) 
 }
 
 func TestPageBookmarkUpgradeAndRewrite(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	const raw = " 02,0, 2,-1,+4,3.5,１２,9223372036854775808, ,bad"
 	db := upgradeFrom(t, 34, `INSERT INTO users (id,name,role,created_at) VALUES (1,'fiction','user',0)`,
@@ -70,6 +71,7 @@ func TestPageBookmarkUpgradeAndRewrite(t *testing.T) {
 }
 
 func TestPageBookmarkRestoreCopyAndMerge(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newFixture(t)
 	a, b := int64(f.chapters[0]), int64(f.chapters[1])

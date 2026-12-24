@@ -9,6 +9,7 @@ import (
 )
 
 func TestLegacyWorkMarkKeys(t *testing.T) {
+	t.Parallel()
 	features := []string{"favorite", "later", "nsfw", "tags"}
 	if !slices.Equal(workMarkFeatures, features) {
 		t.Fatalf("workMarkFeatures = %v, want %v", workMarkFeatures, features)
@@ -49,6 +50,7 @@ func TestLegacyWorkMarkKeys(t *testing.T) {
 }
 
 func TestFuseLegacyWorkMarksDeterministic(t *testing.T) {
+	t.Parallel()
 	meta := map[string]string{
 		"sukimi.favorite.2":   "9",
 		"sukimi.favorite.002": " 1e2 ",
@@ -89,6 +91,7 @@ func TestFuseLegacyWorkMarksDeterministic(t *testing.T) {
 }
 
 func TestFuseLegacyWorkMarksNSFW(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, first, second, want string
 	}{
@@ -116,6 +119,7 @@ func TestFuseLegacyWorkMarksNSFW(t *testing.T) {
 }
 
 func TestFuseLegacyWorkMarksEmptyAndZero(t *testing.T) {
+	t.Parallel()
 	meta := map[string]string{
 		"sukimi.favorite.1": "",
 		"sukimi.later.1":    "0",
@@ -131,6 +135,7 @@ func TestFuseLegacyWorkMarksEmptyAndZero(t *testing.T) {
 }
 
 func TestMergeWorkMarkValues(t *testing.T) {
+	t.Parallel()
 	for _, feature := range []string{"favorite", "later", "tags"} {
 		target := workMarkValues{feature: ""}
 		source := workMarkValues{"favorite": "100", "later": "200", "tags": `{"add":["Alias"],"hide":[]}`}
@@ -166,6 +171,7 @@ func TestMergeWorkMarkValues(t *testing.T) {
 }
 
 func TestValidWorkMarkValue(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		feature, value string
 		want           bool

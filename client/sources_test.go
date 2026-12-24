@@ -33,7 +33,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/plugin/plugintest"
 	"github.com/MERURUXD/shiki/internal/settings"
 	"github.com/MERURUXD/shiki/internal/sources"
-	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/store/storetest"
 )
 
 // pluginServer serves the API with plugin support whose plugins reach a
@@ -66,11 +66,7 @@ const fictionUser, fictionPassword, fictionToken = "alice", "fictional-pass-1", 
 func pluginHandlerLogging(t *testing.T, tcp bool, dir string, log *slog.Logger) (admin, reader *client.Client, rt *plugin.Runtime, h *httpapi.Handler) {
 	t.Helper()
 	ctx := context.Background()
-	db, err := store.Open(ctx, filepath.Join(dir, "shiki.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := storetest.OpenAt(t, filepath.Join(dir, "shiki.db"))
 	site := http.NewServeMux()
 	site.HandleFunc("GET /list", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"items":[{"id":"1","title":"甲","cover":"https://img.fiction.test/img/cover.png"}],"more":false}`)
@@ -99,7 +95,8 @@ func pluginHandlerLogging(t *testing.T, tcp bool, dir string, log *slog.Logger) 
 		w.Header().Set("Content-Type", "text/plain") // the bytes decide
 		fmt.Fprint(w, "\x89PNG\r\n\x1a\n"+r.PathValue("f"))
 	})
-	rt, err = plugin.NewRuntime(ctx, plugin.Config{CacheDir: pluginCache, Transport: plugintest.Site(t, site), Log: log})
+	var err error
+	rt, err = plugin.NewRuntime(ctx, plugin.Config{CacheDir: plugintest.CacheDir(t), SharedCache: true, Transport: plugintest.Site(t, site), Log: log})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,6 +142,7 @@ func pluginHandlerLogging(t *testing.T, tcp bool, dir string, log *slog.Logger) 
 }
 
 func TestPluginsAndBrowsing(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	admin, reader, _ := pluginServer(t)
 
@@ -262,6 +260,7 @@ func TestPluginsAndBrowsing(t *testing.T) {
 }
 
 func TestRepositories(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	admin, reader, rt := pluginServer(t)
 	pub, priv, _ := ed25519.GenerateKey(nil)
@@ -375,6 +374,7 @@ func TestRepositories(t *testing.T) {
 }
 
 func TestSourcesWithoutPlugins(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, admin := apiServer(t, 0)
 	if _, err := admin.UploadPlugin(ctx, []byte("junk")); !client.IsCode(err, api.CodeUnavailable) {
@@ -408,6 +408,7 @@ func readResponse(t *testing.T, resp *http.Response, err error) (*http.Response,
 }
 
 func TestImagesOverTransports(t *testing.T) {
+	t.Parallel()
 	for _, tcp := range []bool{false, true} {
 		t.Run(map[bool]string{false: "in-process", true: "tcp"}[tcp], func(t *testing.T) {
 			ctx := context.Background()
@@ -451,6 +452,7 @@ func TestImagesOverTransports(t *testing.T) {
 }
 
 func TestDownloadsOverAPI(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	admin, reader, _ := pluginServerOver(t, false)
 	if _, err := admin.UploadPlugin(ctx, plugintest.Fiction(t, nil)); err != nil {
@@ -512,6 +514,7 @@ func TestDownloadsOverAPI(t *testing.T) {
 // download once every follower of the manga wants read downloads deleted
 // and has read it; marking chapters read by hand deletes nothing.
 func TestDeleteAfterReadOverAPI(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	admin, reader, _ := pluginServerOver(t, false)
 	if _, err := admin.UploadPlugin(ctx, plugintest.Fiction(t, nil)); err != nil {
@@ -583,6 +586,7 @@ func TestDeleteAfterReadOverAPI(t *testing.T) {
 }
 
 func TestLibraryUpdateOverAPI(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	admin, reader, _ := pluginServerOver(t, false)
 	if _, err := admin.UploadPlugin(ctx, plugintest.Fiction(t, nil)); err != nil {
@@ -679,6 +683,7 @@ func waitJob(t *testing.T, c *client.Client, j api.Job) api.Job {
 // TestMigrateOverAPI moves an imported manga whose source has no plugin
 // onto the same series of an installed source.
 func TestMigrateOverAPI(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	admin, reader, _ := pluginServerOver(t, false)
 	if _, err := admin.UploadPlugin(ctx, plugintest.Fiction(t, nil)); err != nil {
@@ -745,6 +750,7 @@ func TestMigrateOverAPI(t *testing.T) {
 // TestScheduledUpdateIsShared: the scheduled update is a job every user
 // sees, and counts as an update of every user's library.
 func TestScheduledUpdateIsShared(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	admin, reader, _, h := pluginHandler(t, false)
 	if _, err := admin.UploadPlugin(ctx, plugintest.Fiction(t, nil)); err != nil {
@@ -807,6 +813,7 @@ func TestScheduledUpdateIsShared(t *testing.T) {
 // TestDownloaderOverAPI: any user pauses the shared queue, every user
 // hears of it, and the queue can be reordered.
 func TestDownloaderOverAPI(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	admin, reader, _ := pluginServerOver(t, false)
 	if _, err := admin.UploadPlugin(ctx, plugintest.Fiction(t, nil)); err != nil {
@@ -866,6 +873,7 @@ func TestDownloaderOverAPI(t *testing.T) {
 // takes in its place, appear nowhere on disk, in the log or in replies,
 // whether the login works or not.
 func TestSourceLogin(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	var logged bytes.Buffer
@@ -957,6 +965,7 @@ type writerFunc func([]byte) (int, error)
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
 func TestSourceContentRatings(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	admin, reader, _ := pluginServer(t)
 	if info := must[api.ServerInfo](t)(reader.Info(ctx)); info.APILevel < 9 {
@@ -968,7 +977,8 @@ func TestSourceContentRatings(t *testing.T) {
 		{api.RatingMixed, "", api.RatingMixed}, {api.RatingAdult, "", api.RatingAdult},
 	} {
 		key := fmt.Sprintf("fiction%d", i)
-		mod := plugintest.Fiction(t, map[string]string{"pluginID": key, "sourceKey": key, "contentRating": tc.rating, "warning": tc.warning})
+		mod := plugintest.ManifestStub(fmt.Sprintf(`{"abi":1,"id":%q,"version":"1.0.0","sources":[{"key":%q,"name":"Fiction","lang":"zh","contentRating":%q,"nsfw":%v}]}`,
+			key, key, tc.rating, tc.warning == "true"))
 		inst := must[api.InstallResult](t)(admin.UploadPlugin(ctx, mod))
 		ps := inst.Plugin.Sources[0]
 		if ps.ContentRating != tc.want || ps.NSFW != (tc.want != api.RatingSafe) {
@@ -996,6 +1006,7 @@ func TestSourceContentRatings(t *testing.T) {
 // A repository added by URL alone, and its key change as a client sees it
 // and accepts it.
 func TestRepositoryKeys(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	admin, reader, _ := pluginServer(t)
 	var mu sync.Mutex

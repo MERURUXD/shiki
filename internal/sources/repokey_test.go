@@ -43,6 +43,7 @@ func pinned(t *testing.T, e *env, id int64) string {
 }
 
 func TestAddRepoByURL(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	other, _, _ := ed25519.GenerateKey(nil)
 	wrong := sources.FormatPublicKey(other)
@@ -128,6 +129,7 @@ func TestAddRepoByURL(t *testing.T) {
 }
 
 func TestRepoKeyRotation(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	v1 := plugintest.Fiction(t, nil)
 	v2 := plugintest.Fiction(t, map[string]string{"version": "1.1.0"})
@@ -215,6 +217,7 @@ func TestRepoKeyRotation(t *testing.T) {
 // Over plain HTTP the published key proves nothing, so a change is only a
 // bad signature; the admin can still replace the key by hand.
 func TestRepoKeyRotationOverHTTP(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	r := newRepo(t)
 	v1 := plugintest.Fiction(t, nil)
@@ -240,6 +243,7 @@ func TestRepoKeyRotationOverHTTP(t *testing.T) {
 // sequence, an older one, though validly signed, is refused, and so is one
 // without a sequence; the stored index stays, and nothing older installs.
 func TestRepoIndexSequence(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	v1 := plugintest.Fiction(t, nil)
 	v2 := plugintest.Fiction(t, map[string]string{"version": "1.1.0"})

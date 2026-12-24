@@ -30,6 +30,7 @@ func testLocalPNG(t *testing.T) []byte {
 }
 
 func TestLocalMediaErrorMappingAndNilSources(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dataDir := t.TempDir()
 	base := t.TempDir()
@@ -170,6 +171,7 @@ func TestLocalMediaErrorMappingAndNilSources(t *testing.T) {
 }
 
 func TestLocalScanSSEBroadcast(t *testing.T) {
+	t.Parallel()
 	setup := func(t *testing.T, bookCount int) (*env, *localcomic.Manager, string, string, string) {
 		t.Helper()
 		dataDir := t.TempDir()

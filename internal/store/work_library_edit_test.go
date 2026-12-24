@@ -11,6 +11,7 @@ import (
 )
 
 func TestWorkKeepsLibraryOnDetach(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	db, ctx, u := f.db, t.Context(), f.alice
 	a, b := f.manga, addWorkManga(t, db, f.source, "/b")
@@ -52,6 +53,7 @@ func TestWorkKeepsLibraryOnDetach(t *testing.T) {
 }
 
 func TestConcurrentWorkLibraryEdits(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx, u := t.Context(), f.alice
 	b := addWorkManga(t, f.db, f.source, "/b")
@@ -88,6 +90,7 @@ func TestConcurrentWorkLibraryEdits(t *testing.T) {
 }
 
 func TestWorkLibraryMergeUndoAndSourceEdits(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	db, ctx, u := f.db, t.Context(), f.alice
 	a, b, c, d := f.manga, addWorkManga(t, db, f.source, "/b"), addWorkManga(t, db, f.source, "/c"), addWorkManga(t, db, f.source, "/d")
@@ -163,6 +166,7 @@ func TestWorkLibraryMergeUndoAndSourceEdits(t *testing.T) {
 }
 
 func TestWorkDetachKeeperAddedAt(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	db, ctx, u := f.db, t.Context(), f.alice
 	exec := func(q string, args ...any) {
@@ -220,6 +224,7 @@ func TestWorkDetachKeeperAddedAt(t *testing.T) {
 }
 
 func TestSaveWorkPreservesExternalCategories(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	db, ctx, alice, bob := f.db, t.Context(), f.alice, f.bob
 

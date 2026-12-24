@@ -24,6 +24,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/datadir"
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/snapshot"
+	"github.com/MERURUXD/shiki/internal/store/storetest"
 )
 
 func TestMain(m *testing.M) {
@@ -33,6 +34,14 @@ func TestMain(m *testing.M) {
 
 func open(t *testing.T, opts Options) *Server {
 	t.Helper()
+	if opts.DataDir != "" {
+		dbPath := filepath.Join(opts.DataDir, "shiki.db")
+		if _, err := os.Stat(dbPath); os.IsNotExist(err) {
+			if entries, err := os.ReadDir(opts.DataDir); err == nil && len(entries) == 0 {
+				storetest.SeedFile(t, dbPath)
+			}
+		}
+	}
 	s, err := New(context.Background(), opts)
 	if err != nil {
 		t.Fatal(err)
@@ -48,6 +57,7 @@ func serve(t *testing.T, s *Server, method, path, body string) *httptest.Respons
 }
 
 func TestSetupTokenLifecycle(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	tokenPath := filepath.Join(dir, SetupTokenFile)
 
@@ -80,6 +90,7 @@ func TestSetupTokenLifecycle(t *testing.T) {
 }
 
 func TestSetupTokenChangesPerStart(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	read := func() string {
 		b, err := os.ReadFile(filepath.Join(dir, SetupTokenFile))
@@ -97,6 +108,7 @@ func TestSetupTokenChangesPerStart(t *testing.T) {
 }
 
 func TestEmbedded(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s := open(t, Options{DataDir: dir, Embedded: true})
 	defer s.Close()
@@ -111,6 +123,7 @@ func TestEmbedded(t *testing.T) {
 }
 
 func TestServerDoesNotShareDataDirectory(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := filepath.Join(t.TempDir(), "data")
 	first := open(t, Options{DataDir: dir, Embedded: true})
@@ -143,6 +156,7 @@ func TestServerDoesNotShareDataDirectory(t *testing.T) {
 }
 
 func TestServerAndRestoreShareDataDirectoryLock(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := filepath.Join(t.TempDir(), "data")
 	s := open(t, Options{DataDir: dir})
@@ -167,6 +181,7 @@ func TestServerAndRestoreShareDataDirectoryLock(t *testing.T) {
 }
 
 func TestFailedStartupReleasesDataDirectory(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "shiki.db")
 	if err := os.WriteFile(dbPath, []byte("not a database"), 0o600); err != nil {
@@ -184,12 +199,14 @@ func TestFailedStartupReleasesDataDirectory(t *testing.T) {
 }
 
 func TestNewRequiresDataDir(t *testing.T) {
+	t.Parallel()
 	if _, err := New(context.Background(), Options{}); err == nil {
 		t.Fatal("New with empty DataDir succeeded")
 	}
 }
 
 func TestHealth(t *testing.T) {
+	t.Parallel()
 	s := open(t, Options{DataDir: filepath.Join(t.TempDir(), "data")})
 	defer s.Close()
 	rec := serve(t, s, http.MethodGet, "/api/v1/health", "")
@@ -204,6 +221,7 @@ func TestHealth(t *testing.T) {
 // TestShutdownEndsEventStreams checks that an open event stream does not
 // keep http.Server.Shutdown waiting.
 func TestShutdownEndsEventStreams(t *testing.T) {
+	t.Parallel()
 	s := open(t, Options{DataDir: t.TempDir(), Embedded: true})
 	defer s.Close()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -234,6 +252,7 @@ func TestShutdownEndsEventStreams(t *testing.T) {
 // stream open; the stream ends, later requests are turned away and the data
 // directory is free to open again.
 func TestShutdownInProcess(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s := open(t, Options{DataDir: dir, Embedded: true})
 	hc := &http.Client{Transport: client.InProcess(s.Handler())}
@@ -267,6 +286,7 @@ func TestShutdownInProcess(t *testing.T) {
 }
 
 func TestShutdownInProcessWithUnreadEvents(t *testing.T) {
+	t.Parallel()
 	s := open(t, Options{DataDir: t.TempDir(), Embedded: true})
 	closed := false
 	t.Cleanup(func() {
@@ -315,6 +335,7 @@ func (b *blockingBody) Read([]byte) (int, error) {
 // TestShutdownWaitsForRequests: Shutdown does not close while a request is
 // still being served, and gives up once its ctx ends.
 func TestShutdownWaitsForRequests(t *testing.T) {
+	t.Parallel()
 	s := open(t, Options{DataDir: t.TempDir(), Embedded: true})
 	body := &blockingBody{reading: make(chan struct{}), release: make(chan struct{})}
 	hc := &http.Client{Transport: client.InProcess(s.Handler())}
@@ -339,6 +360,7 @@ func TestShutdownWaitsForRequests(t *testing.T) {
 // TestSettingsApplyAtOnceAndPersist: an admin's change takes effect without
 // a restart and is still in force after one.
 func TestSettingsApplyAtOnceAndPersist(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s := open(t, Options{DataDir: dir, Embedded: true})
 	closed := false
@@ -395,6 +417,7 @@ func waitFor(t *testing.T, what string, ok func() bool) {
 // time of the previous one, so the schedule retries within the hour
 // instead of a full period later.
 func TestFailedScheduledUpdateIsRetriedSoon(t *testing.T) {
+	t.Parallel()
 	s := open(t, Options{DataDir: t.TempDir(), Embedded: true})
 	defer s.Close()
 	ctx := context.Background()
@@ -413,6 +436,7 @@ func TestFailedScheduledUpdateIsRetriedSoon(t *testing.T) {
 // TestRealTrackersHaveApps: both trackers log in through Shiki's apps,
 // with the redirects registered there. Nothing is sent anywhere.
 func TestRealTrackersHaveApps(t *testing.T) {
+	t.Parallel()
 	for _, tr := range trackers(nil) {
 		u, err := url.Parse(tr.AuthURL())
 		if err != nil || u.Scheme != "https" || u.Query().Get("client_id") == "" {
@@ -422,6 +446,7 @@ func TestRealTrackersHaveApps(t *testing.T) {
 }
 
 func TestInstanceIDNamesTheDataDir(t *testing.T) {
+	t.Parallel()
 	read := func(dir string) string {
 		s := open(t, Options{DataDir: dir})
 		defer s.Close()
@@ -448,6 +473,7 @@ func TestInstanceIDNamesTheDataDir(t *testing.T) {
 // requests from then on. The fake proxy answers everything itself, and the
 // repository is on a name that cannot resolve.
 func TestProxySetting(t *testing.T) {
+	t.Parallel()
 	asked := make(chan string, 10)
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		asked <- r.Method + " " + r.Host
@@ -479,6 +505,7 @@ func TestProxySetting(t *testing.T) {
 // moving the old data directory aside leaves no data directory. The
 // server must point at the old data instead of creating an empty one.
 func TestInterruptedRestoreIsNotAFirstStart(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, staged := range []bool{false, true} {
 		root := t.TempDir()
@@ -553,6 +580,7 @@ func sameFile(t *testing.T, a, b string) bool {
 // TestEmptyDataDirectoryBesideOldRestoreStarts: an existing data
 // directory, even empty, is the admin's choice and starts as usual.
 func TestEmptyDataDirectoryBesideOldRestoreStarts(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	dir := filepath.Join(root, "data")
 	for _, d := range []string{dir, dir + ".before-restore-20260101-000000"} {
@@ -631,6 +659,7 @@ func TestExportTempFilesStayInDataDirAndCleanOnShutdown(t *testing.T) {
 // shiki-export-*.tachibk files in DataDir/cache/exports, leaving unrelated
 // files, subdirectories, symlinks, DataDir/backups, and DataDir/downloads intact.
 func TestStartupCleansStaleExportsOnly(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dataDir := filepath.Join(t.TempDir(), "data")
 

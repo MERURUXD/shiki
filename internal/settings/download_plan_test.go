@@ -75,6 +75,7 @@ func (f downloadFixture) configure(t *testing.T, edit func(*User)) {
 }
 
 func TestPlanAheadPath(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := downloadPair(t, "第1话", "第2话", "第3话")
 	x, y := f.x, f.y
@@ -102,6 +103,7 @@ func TestPlanAheadPath(t *testing.T) {
 }
 
 func TestPlanDownloadConflict(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := downloadPair(t, "第1话", "第2话上", "第2话下", "第3话")
 	f.link(t)
@@ -115,6 +117,7 @@ func TestPlanDownloadConflict(t *testing.T) {
 }
 
 func TestPlanNewDownloadsWork(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := downloadPair(t, "第1话", "第2话", "第3话")
 	f.link(t)
@@ -154,6 +157,7 @@ func TestPlanNewDownloadsWork(t *testing.T) {
 }
 
 func TestDownloadScope(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := downloadPair(t, "第1话", "第2话", "第3话")
 	w := f.link(t)
@@ -207,6 +211,7 @@ func TestDownloadScope(t *testing.T) {
 }
 
 func TestDownloadAlternativesAcrossFollowers(t *testing.T) {
+	t.Parallel()
 	f := downloadPair(t, "第1话", "第2话", "第3话")
 	ctx := context.Background()
 	other, err := f.db.CreateUser(ctx, "grouped", model.RoleUser, "")

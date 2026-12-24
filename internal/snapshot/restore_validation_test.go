@@ -14,9 +14,11 @@ import (
 	"testing"
 
 	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/store/storetest"
 )
 
 func TestRestoreDirectoryRollsBackFailedPromotion(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	target, stage := filepath.Join(dir, "data"), filepath.Join(dir, "stage")
 	for _, path := range []string{target, stage} {
@@ -43,14 +45,9 @@ func TestRestoreDirectoryRollsBackFailedPromotion(t *testing.T) {
 	}
 }
 
-func openValidationDB(t *testing.T, ctx context.Context, dbPath string) *store.DB {
+func openValidationDB(t *testing.T, _ context.Context, dbPath string) *store.DB {
 	t.Helper()
-	db, err := store.Open(ctx, dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	return db
+	return storetest.OpenAt(t, dbPath)
 }
 
 func insertOrphanedLibraryEntry(t *testing.T, ctx context.Context, db *store.DB, dbPath string) {
@@ -77,6 +74,7 @@ func insertOrphanedLibraryEntry(t *testing.T, ctx context.Context, db *store.DB,
 }
 
 func TestWriteRejectsOrphanedLibraryEntry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "fiction#library.db")
@@ -99,6 +97,7 @@ func TestWriteRejectsOrphanedLibraryEntry(t *testing.T) {
 }
 
 func TestRestoreRejectsOrphanedLibraryEntry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "fiction#library.db")
@@ -124,6 +123,7 @@ func TestRestoreRejectsOrphanedLibraryEntry(t *testing.T) {
 }
 
 func TestRestoreRejectsDuplicateManifest(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	db := openValidationDB(t, ctx, filepath.Join(dir, dbName))
@@ -136,6 +136,7 @@ func TestRestoreRejectsDuplicateManifest(t *testing.T) {
 }
 
 func TestUnpackRejectsOversizeManifest(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	db := openValidationDB(t, ctx, filepath.Join(dir, dbName))
@@ -202,6 +203,7 @@ func writeValidationArchive(t *testing.T, ctx context.Context, db *store.DB, arc
 }
 
 func TestArchiveBudgetEnforcesMemberAndTotalLimits(t *testing.T) {
+	t.Parallel()
 	const module = pluginsDir + "/fiction.wasm"
 	budget := archiveBudget{remaining: maxArchiveBytes}
 	if err := budget.reserve(dbName, maxDatabaseBytes+1); err == nil {

@@ -10,6 +10,7 @@ import (
 )
 
 func TestLegacyWorkMarksLifecycle(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	a := f.manga
@@ -103,6 +104,7 @@ func TestLegacyWorkMarksLifecycle(t *testing.T) {
 // A cleared work merged with a marked one is marked: the mark is
 // membership, and the other work's members keep theirs.
 func TestMergeWorksUnitesPresetMarks(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	source := mustManga(t, f.db, f.manga).SourceID
@@ -145,6 +147,7 @@ func TestMergeWorksUnitesPresetMarks(t *testing.T) {
 }
 
 func TestSaveWorkInheritsAddedMemberHide(t *testing.T) {
+	t.Parallel()
 	for _, explicit := range []string{"0", ""} {
 		t.Run("nsfw="+explicit, func(t *testing.T) {
 			f := newFixture(t)
@@ -172,6 +175,7 @@ func TestSaveWorkInheritsAddedMemberHide(t *testing.T) {
 }
 
 func TestSaveWorkNSFWThreeState(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		workNSFW string   // "", "0", "1", or "unset"

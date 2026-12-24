@@ -43,6 +43,7 @@ func (e *env) aniListRecords(t *testing.T, manga model.MangaID) []int64 {
 }
 
 func TestWorkBinding(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	if _, err := e.svc.Login(e.ctx, e.user, model.TrackerAniList, "", "al-token"); err != nil {
 		t.Fatal(err)
@@ -158,6 +159,7 @@ func TestWorkBinding(t *testing.T) {
 // score edit on the second, whose records still say chapter 5, must not
 // send that back after the first pushed chapter 10.
 func TestPatchKeepsProgressMadeElsewhere(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	if _, err := e.svc.Login(e.ctx, e.user, model.TrackerAniList, "", "al-token"); err != nil {
 		t.Fatal(err)
@@ -192,6 +194,7 @@ func TestPatchKeepsProgressMadeElsewhere(t *testing.T) {
 // land after a higher push, and of two binds to different entries only the
 // first reaches the tracker.
 func TestConcurrentAdvancesNeverGoBack(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	if _, err := e.svc.Login(e.ctx, e.user, model.TrackerAniList, "", "al-token"); err != nil {
 		t.Fatal(err)
@@ -247,6 +250,7 @@ func TestConcurrentAdvancesNeverGoBack(t *testing.T) {
 }
 
 func TestWorkTrackMangaWriteConvergence(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	if _, err := e.svc.Login(e.ctx, e.user, model.TrackerAniList, "", "al-token"); err != nil {
 		t.Fatal(err)
@@ -352,6 +356,7 @@ func TestWorkTrackMangaWriteConvergence(t *testing.T) {
 }
 
 func TestWorkBindingClampsInitialProgress(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	if _, err := e.svc.Login(e.ctx, e.user, model.TrackerAniList, "", "al-token"); err != nil {
 		t.Fatal(err)
@@ -407,6 +412,7 @@ func TestWorkBindingClampsInitialProgress(t *testing.T) {
 }
 
 func TestPatchChapterExceedingTotalPreservesValue(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	if _, err := e.svc.Login(e.ctx, e.user, model.TrackerAniList, "", "al-token"); err != nil {
 		t.Fatal(err)
@@ -469,6 +475,7 @@ func TestPatchChapterExceedingTotalPreservesValue(t *testing.T) {
 }
 
 func TestWorkTrackConcurrentWrites(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	if _, err := e.svc.Login(e.ctx, e.user, model.TrackerAniList, "", "al-token"); err != nil {
 		t.Fatal(err)
@@ -598,6 +605,7 @@ func runWithBarrier(t *testing.T, arm func(entered, release chan struct{}), op f
 }
 
 func TestMangaTrackConcurrentWorkEdits(t *testing.T) {
+	t.Parallel()
 	t.Run("Bind standalone joins conflicting work during remote IO", func(t *testing.T) {
 		e, bt := newBarrierEnv(t)
 		a, b, c := e.manga, e.addManga(t, "/b"), e.addManga(t, "/c")

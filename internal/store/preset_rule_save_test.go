@@ -10,6 +10,7 @@ import (
 // A shelf whose rules use a deleted preset must stay invalid: saving it, or
 // creating a new one, would otherwise clear the block on background downloads.
 func TestSaveShelfRejectsDismissedPresetRule(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	var fav model.Category

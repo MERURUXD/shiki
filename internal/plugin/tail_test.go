@@ -6,6 +6,7 @@ import (
 )
 
 func TestTailBounds(t *testing.T) {
+	t.Parallel()
 	const limit = 4 << 10
 	tail := &tail{max: limit}
 	diagnostic := append(bytes.Repeat([]byte("old\n"), limit), bytes.Repeat([]byte("new\n"), limit/4)...)
@@ -22,6 +23,7 @@ func TestTailBounds(t *testing.T) {
 }
 
 func TestTailDiagnostics(t *testing.T) {
+	t.Parallel()
 	tail := &tail{max: 8}
 	for _, step := range []struct{ write, want string }{
 		{"", ""},

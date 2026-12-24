@@ -20,6 +20,7 @@ import (
 // http.ServeContent refuses come back as api.Error like any other failure,
 // while successes and 304 pass untouched.
 func TestServeContentErrorsAreAPIErrors(t *testing.T) {
+	t.Parallel()
 	mod := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	serve := func(h http.Header) *httptest.ResponseRecorder {
 		r := httptest.NewRequest("GET", "/x", nil)
@@ -67,6 +68,7 @@ func (brokenContent) Seek(int64, int) (int64, error) { return 0, errors.New("bro
 // the year 9999, is a logged 500 rather than a 200 with an empty body,
 // even when the handler does not pass writeJSON's error on.
 func TestWriteJSONEncodeFailure(t *testing.T) {
+	t.Parallel()
 	far := struct{ At time.Time }{time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}
 	var logs bytes.Buffer
 	s := &server{log: slog.New(slog.NewTextHandler(&logs, nil))}
@@ -96,6 +98,7 @@ func TestWriteJSONEncodeFailure(t *testing.T) {
 }
 
 func TestPluginBadReplyMapsToBadGateway(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		err        error

@@ -17,6 +17,7 @@ func syncReconcileChapters(t *testing.T, f fixture, chapters ...model.ChapterInf
 }
 
 func TestSyncChaptersReconcilesStagedURLChange(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	old := model.ChapterInfo{URL: "fiction/1", Number: 1, Name: "Chapter 1", Scanlator: "Team A"}
 	replacement := old
@@ -82,6 +83,7 @@ func TestSyncChaptersReconcilesStagedURLChange(t *testing.T) {
 }
 
 func TestSyncChaptersDoesNotGuessURLReplacement(t *testing.T) {
+	t.Parallel()
 	old := model.ChapterInfo{URL: "fiction/1", Number: 1, Name: "Chapter 1", Scanlator: "Team A"}
 	replacement := old
 	replacement.URL = "mirror/fiction/1"
@@ -203,6 +205,7 @@ func TestSyncChaptersDoesNotGuessURLReplacement(t *testing.T) {
 }
 
 func TestSyncChaptersDoesNotMoveProgressBackToOlderURL(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	old := model.ChapterInfo{URL: "fiction/1", Number: 1, Name: "Chapter 1", Scanlator: "Team A"}
 	keep := model.ChapterInfo{URL: "fiction/2", Number: 2, Name: "Chapter 2"}
@@ -221,6 +224,7 @@ func TestSyncChaptersDoesNotMoveProgressBackToOlderURL(t *testing.T) {
 }
 
 func TestSyncChaptersKeepsStateAfterURLReplay(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		staged  bool
@@ -283,6 +287,7 @@ func TestSyncChaptersKeepsStateAfterURLReplay(t *testing.T) {
 }
 
 func TestSyncChaptersKeepsUploadDateAcrossOmissions(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	old := model.ChapterInfo{URL: "fiction/1", Number: 1, Name: "Chapter 1", Scanlator: "Team A",
 		UploadedAt: time.Date(2026, 11, 6, 0, 0, 0, 0, time.UTC)}
@@ -319,6 +324,7 @@ func TestSyncChaptersKeepsUploadDateAcrossOmissions(t *testing.T) {
 }
 
 func TestSyncChaptersIgnoresUnreferencedHistoricalURL(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	keep := model.ChapterInfo{URL: "fiction/2", Number: 2, Name: "Chapter 2"}
 	moved := model.ChapterInfo{URL: "mirror/fiction/1", Number: 1, Name: "Chapter 1", Scanlator: "Team A"}
@@ -336,6 +342,7 @@ func TestSyncChaptersIgnoresUnreferencedHistoricalURL(t *testing.T) {
 }
 
 func TestSyncChaptersReconcilesUnreadURLChange(t *testing.T) {
+	t.Parallel()
 	t.Run("direct and consecutive unread URL changes inherit fetched_at and page_count", func(t *testing.T) {
 		f := newFixture(t)
 		keep := model.ChapterInfo{URL: "fiction/2", Number: 2, Name: "第2话", SourceOrder: 0}

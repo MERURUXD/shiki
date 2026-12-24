@@ -12,6 +12,7 @@ import (
 )
 
 func TestListSourcesExcludesMihonImportAliases(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	admin := e.setupAdmin()
 

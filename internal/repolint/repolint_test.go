@@ -125,6 +125,7 @@ func isStd(path string) bool {
 // client, which therefore stay free of server code and third-party modules;
 // plugins build against sdk alone.
 func TestImportBoundaries(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	allowed := map[string][]string{
 		"cmd/shiki": {module, module + "/internal/snapshot"},
@@ -164,6 +165,7 @@ func TestImportBoundaries(t *testing.T) {
 // a rename (fsutil.WriteFileAtomic, or CreateTemp plus Rename), so a crash
 // never leaves a half-written file where a complete one was.
 func TestFileWritesAreAtomic(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	fset, files := goFiles(t, root)
 	for rel, f := range files {
@@ -214,8 +216,9 @@ func mentions(e ast.Expr, name string) bool {
 // not part of the repository, so tracked files must stand on their own
 // without pointing at them.
 func TestNoLocalOnlyNames(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
-	local := regexp.MustCompile(`\b(PLAN|CLAUDE|AGENTS)\.md\b|(^|[^\w./-])(docs|\.claude|\.agents)/`)
+	local := regexp.MustCompile(`(?m)\b(PLAN|CLAUDE|AGENTS)\.md\b|(^|[^\w./-])(docs|\.claude|\.agents)/`)
 	self := "internal/repolint/repolint_test.go"
 	walk(t, root, func(rel, path string) {
 		if rel == ".gitignore" || rel == self {
@@ -227,6 +230,9 @@ func TestNoLocalOnlyNames(t *testing.T) {
 		}
 		if bytes.IndexByte(data[:min(len(data), 8000)], 0) >= 0 {
 			return // binary
+		}
+		if !local.Match(data) {
+			return
 		}
 		for i, line := range strings.Split(string(data), "\n") {
 			if m := local.FindString(line); m != "" {

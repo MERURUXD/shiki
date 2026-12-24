@@ -78,6 +78,7 @@ func setupTwoAdminsAndReader(t *testing.T, e *env) (admin1Tok, admin2Tok, reader
 }
 
 func TestSharedAdminMaintenanceJobsDownloadsVerify(t *testing.T) {
+	t.Parallel()
 	e, dlDir := newDownloadsEnv(t)
 	admin1, admin2, reader, readerUID := setupTwoAdminsAndReader(t, e)
 
@@ -89,6 +90,7 @@ func TestSharedAdminMaintenanceJobsDownloadsVerify(t *testing.T) {
 }
 
 func TestSharedAdminMaintenanceJobsLocalScan(t *testing.T) {
+	t.Parallel()
 	dataDir := t.TempDir()
 	rootPath := filepath.Join(t.TempDir(), "SyntheticLocalShelf")
 	chapterDir := filepath.Join(rootPath, "SyntheticBook", "Ch01")

@@ -20,7 +20,7 @@ func BenchmarkPoolGrowth(b *testing.B) {
 	var fastest, slowest time.Duration
 	for b.Loop() {
 		b.StopTimer()
-		rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: cacheDir, MaxInstances: 4})
+		rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: plugintest.CacheDir(b), SharedCache: true, MaxInstances: 4})
 		if err != nil {
 			b.Fatal(err)
 		}

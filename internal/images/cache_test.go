@@ -30,6 +30,7 @@ func read(t *testing.T, c *Cache, key string) (*Image, []byte) {
 }
 
 func TestPutGet(t *testing.T) {
+	t.Parallel()
 	c, err := Open(t.TempDir(), 1<<20)
 	if err != nil {
 		t.Fatal(err)
@@ -61,6 +62,7 @@ func TestPutGet(t *testing.T) {
 }
 
 func TestLongContentTypeSurvivesCache(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, declared, want string
 	}{
@@ -99,6 +101,7 @@ func TestLongContentTypeSurvivesCache(t *testing.T) {
 }
 
 func TestLegacyContentTypeHeaders(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	c, err := Open(dir, 1<<20)
 	if err != nil {
@@ -141,6 +144,7 @@ func TestLegacyContentTypeHeaders(t *testing.T) {
 }
 
 func TestDamagedEntriesAreMisses(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	c, _ := Open(dir, 1<<20)
 	if err := c.Put("a", "image/jpeg", []byte("0123456789")); err != nil {
@@ -164,6 +168,7 @@ func TestDamagedEntriesAreMisses(t *testing.T) {
 }
 
 func TestDamagedEntryCleanupKeepsReplacement(t *testing.T) {
+	t.Parallel()
 	// Keep the previous file at a different path so the same replacement
 	// state can be tested on filesystems that refuse to rename open files.
 	previous := filepath.Join(t.TempDir(), "previous")
@@ -193,6 +198,7 @@ func TestDamagedEntryCleanupKeepsReplacement(t *testing.T) {
 }
 
 func TestEvictionDropsLeastRecentlyUsed(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	img := bytes.Repeat([]byte{1}, 1000)
 	c, _ := Open(dir, 3500)
@@ -250,6 +256,7 @@ func TestEvictionDropsLeastRecentlyUsed(t *testing.T) {
 }
 
 func TestEvictionAccountsForConcurrentWrites(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	const max = 64 << 10
 	c, err := Open(dir, max)
@@ -297,6 +304,7 @@ func TestEvictionAccountsForConcurrentWrites(t *testing.T) {
 }
 
 func TestOpenEntrySurvivesReplacement(t *testing.T) {
+	t.Parallel()
 	c, _ := Open(t.TempDir(), 1<<20)
 	c.Put("a", "image/png", []byte("first"))
 	im, err := c.Get("a")
@@ -320,6 +328,7 @@ func TestOpenEntrySurvivesReplacement(t *testing.T) {
 }
 
 func TestFlight(t *testing.T) {
+	t.Parallel()
 	var g Flight[int]
 	var calls atomic.Int32
 	release := make(chan struct{})
@@ -357,6 +366,7 @@ func TestFlight(t *testing.T) {
 // TestFlightLeaderMayLeave: the caller that started a call can give up
 // without failing the others waiting for it.
 func TestFlightLeaderMayLeave(t *testing.T) {
+	t.Parallel()
 	var g Flight[int]
 	release := make(chan struct{})
 	started := make(chan struct{})
@@ -391,6 +401,7 @@ func TestFlightLeaderMayLeave(t *testing.T) {
 // its last caller leaves, and the next caller starts a new one; a call any
 // caller kept runs on.
 func TestFlightCancelsAbandonedCalls(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name       string
 		keep       [2]bool
@@ -476,6 +487,7 @@ func waitWaiting(t *testing.T, g *Flight[int], n int) {
 // TestFlightLeaderKeepsFromTheStart: fn sees the first caller's keep even
 // when it looks before Do has returned from starting it.
 func TestFlightLeaderKeepsFromTheStart(t *testing.T) {
+	t.Parallel()
 	for _, keep := range []bool{true, false} {
 		looked := make(chan bool, 1)
 		var seen bool
@@ -496,6 +508,7 @@ func TestFlightLeaderKeepsFromTheStart(t *testing.T) {
 }
 
 func TestFlightStopped(t *testing.T) {
+	t.Parallel()
 	g := Flight[int]{Go: func(func()) bool { return false }}
 	if _, err := g.Do(context.Background(), "k", true, func(context.Context) (int, error) { return 1, nil }); !errors.Is(err, ErrStopped) {
 		t.Fatalf("err = %v", err)
@@ -503,6 +516,7 @@ func TestFlightStopped(t *testing.T) {
 }
 
 func TestFlightMaxDetached(t *testing.T) {
+	t.Parallel()
 	g := Flight[int]{MaxDetached: 2}
 	release := make(chan struct{})
 	canceled := make(chan string, 4)
@@ -572,6 +586,7 @@ func TestFlightMaxDetached(t *testing.T) {
 }
 
 func TestFlightReentryReleasesDetachedSlotAndTimer(t *testing.T) {
+	t.Parallel()
 	g := Flight[int]{MaxDetached: 1, DetachedTimeout: 60 * time.Millisecond}
 	release1 := make(chan struct{})
 	started1 := make(chan struct{})
@@ -668,6 +683,7 @@ func TestFlightReentryReleasesDetachedSlotAndTimer(t *testing.T) {
 }
 
 func TestFlightDetachedTimeout(t *testing.T) {
+	t.Parallel()
 	g := Flight[int]{MaxDetached: 2, DetachedTimeout: 40 * time.Millisecond}
 	started := make(chan struct{})
 	ended := make(chan error, 1)

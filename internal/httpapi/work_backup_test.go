@@ -21,6 +21,7 @@ import (
 )
 
 func TestWorkBackupsRoundTrip(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	e := newEnv(t, nil)
 	admin, reader := e.twoUsers()

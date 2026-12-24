@@ -28,6 +28,7 @@ func initialNSFWShelf(t *testing.T, db *DB, uid model.UserID) Shelf {
 }
 
 func TestNSFWShelfMigration(t *testing.T) {
+	t.Parallel()
 	db := upgradeFrom(t, 40, `INSERT INTO users(id,name,role,created_at) VALUES (1,'alice','user',0),(2,'bob','user',0)`)
 	u, err := db.CreateUser(t.Context(), "carol", model.RoleUser, "")
 	if err != nil {
@@ -39,6 +40,7 @@ func TestNSFWShelfMigration(t *testing.T) {
 }
 
 func TestNSFWShelfPolicyMigration(t *testing.T) {
+	t.Parallel()
 	db := upgradeFrom(t, 41, `INSERT INTO users(id,name,role,created_at) VALUES (1,'alice','user',0)`)
 	u, err := db.CreateUser(t.Context(), "bob", model.RoleUser, "")
 	if err != nil {
@@ -59,6 +61,7 @@ func TestNSFWShelfPolicyMigration(t *testing.T) {
 }
 
 func TestNSFWShelfDefinition(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	s := initialNSFWShelf(t, f.db, f.alice)
@@ -87,6 +90,7 @@ func TestNSFWShelfDefinition(t *testing.T) {
 }
 
 func TestNSFWRule(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, rating, manual, category, source string
 		work, want                             bool
@@ -160,6 +164,7 @@ func TestNSFWRule(t *testing.T) {
 }
 
 func TestNSFWShelfOverrides(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	s := initialNSFWShelf(t, f.db, f.alice)
@@ -214,6 +219,7 @@ func TestNSFWShelfOverrides(t *testing.T) {
 }
 
 func TestNSFWShelfAfterWorkLinkAndCatalogMerge(t *testing.T) {
+	t.Parallel()
 	t.Run("SaveWork preserves work allow when appending unmarked safe source member", func(t *testing.T) {
 		f := newFixture(t)
 		ctx := t.Context()

@@ -35,6 +35,7 @@ func syncFixture(t *testing.T) (fixture, func() *SyncRound) {
 }
 
 func TestSyncAliasRaceAndTombstones(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f, prepare := syncFixture(t)
 	r := prepare()
@@ -83,6 +84,7 @@ func TestSyncAliasRaceAndTombstones(t *testing.T) {
 }
 
 func TestSyncQueueAndAtomicCursor(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f, prepare := syncFixture(t)
 	clearSyncPresets(t, f)
@@ -150,6 +152,7 @@ func TestSyncQueueAndAtomicCursor(t *testing.T) {
 }
 
 func TestSyncRenameCycle(t *testing.T) {
+	t.Parallel()
 	f, prepare := syncFixture(t)
 	clearSyncPresets(t, f)
 	ctx := t.Context()
@@ -188,6 +191,7 @@ func TestSyncRenameCycle(t *testing.T) {
 }
 
 func TestSyncRefreshWhileMerging(t *testing.T) {
+	t.Parallel()
 	f, prepare := syncFixture(t)
 	ctx := t.Context()
 	r := prepare()
@@ -210,6 +214,7 @@ func TestSyncRefreshWhileMerging(t *testing.T) {
 }
 
 func TestSyncAliasCollision(t *testing.T) {
+	t.Parallel()
 	const url = "fiction/chapter/0f8e9a6c-1b2d-4c3e-8f4a-5b6c7d8e9f00"
 	for _, kind := range []string{"chapter", "history"} {
 		t.Run(kind, func(t *testing.T) {
@@ -244,6 +249,7 @@ func syncStatus(t *testing.T, db *DB, user model.UserID) (cursor int64, pending 
 }
 
 func TestSyncCategoryDuplicateNamesConvergence(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f, prepare := syncFixture(t)
 	clearSyncPresets(t, f)
@@ -341,6 +347,7 @@ func TestSyncCategoryDuplicateNamesConvergence(t *testing.T) {
 }
 
 func TestSyncCategoryReplayIdempotency(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f, prepare := syncFixture(t)
 	clearSyncPresets(t, f)
@@ -402,6 +409,7 @@ func TestSyncCategoryReplayIdempotency(t *testing.T) {
 }
 
 func TestSyncCategoryRenameCollisionAndSwap(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f, prepare := syncFixture(t)
 	clearSyncPresets(t, f)
@@ -482,6 +490,7 @@ func TestSyncCategoryRenameCollisionAndSwap(t *testing.T) {
 }
 
 func TestSyncCategoryTombstonesAndLegacy(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f, prepare := syncFixture(t)
 	clearSyncPresets(t, f)
@@ -541,6 +550,7 @@ func TestSyncCategoryTombstonesAndLegacy(t *testing.T) {
 }
 
 func TestSyncCategoryPendingRecoveryAndAccountIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f, prepare := syncFixture(t)
 	clearSyncPresets(t, f)
@@ -624,6 +634,7 @@ func clearSyncPresets(t *testing.T, f fixture) {
 }
 
 func TestSyncFavoritePresetDeletion(t *testing.T) {
+	t.Parallel()
 	for _, direction := range []string{"remote", "local"} {
 		t.Run(direction, func(t *testing.T) {
 			ctx := t.Context()
@@ -690,6 +701,7 @@ func TestSyncFavoritePresetDeletion(t *testing.T) {
 }
 
 func TestSyncCategoryRetainedLocalSortUnique(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f, prepare := syncFixture(t)
 
@@ -758,6 +770,7 @@ func TestSyncCategoryRetainedLocalSortUnique(t *testing.T) {
 }
 
 func TestSyncCategoryPartialReplyPreservesOrderAndVersion(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f, prepare := syncFixture(t)
 
@@ -893,6 +906,7 @@ func syncRemovalCount(t *testing.T, db *DB, user model.UserID) int {
 }
 
 func TestSyncLocalDeletionEvictsStateAndAllowsSameTimestampRestore(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f, prepare := syncFixture(t)
 	clearSyncPresets(t, f)
@@ -962,6 +976,7 @@ func TestSyncLocalDeletionEvictsStateAndAllowsSameTimestampRestore(t *testing.T)
 }
 
 func TestSyncLocalDeletionRollbackPreservesRemovalsAndRetries(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f, prepare := syncFixture(t)
 	clearSyncPresets(t, f)
@@ -1035,6 +1050,7 @@ func TestSyncLocalDeletionRollbackPreservesRemovalsAndRetries(t *testing.T) {
 }
 
 func TestSyncLocalDeletionWithRemoteUpdateSameRound(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f, prepare := syncFixture(t)
 	clearSyncPresets(t, f)
@@ -1129,6 +1145,7 @@ func TestSyncLocalDeletionWithRemoteUpdateSameRound(t *testing.T) {
 }
 
 func TestSyncLocalDeletionConcurrentSameTimestampRecreate(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f, prepare := syncFixture(t)
 	clearSyncPresets(t, f)

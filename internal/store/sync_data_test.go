@@ -29,6 +29,7 @@ func syncDataSnapshot(t *testing.T, s SyncTx, unmapped int) *mihon.Backup {
 }
 
 func TestSyncDataPersonalProjection(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newFixture(t)
 	if _, err := f.db.AddBrowsedManga(ctx, f.source, []model.MangaInfo{{URL: "/shared", Title: "Shared"}}); err != nil {
@@ -73,6 +74,7 @@ func TestSyncDataPersonalProjection(t *testing.T) {
 }
 
 func TestSyncDataAuthoritativeEdits(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newFixture(t)
 	clearSyncPresets(t, f)
@@ -119,6 +121,7 @@ func TestSyncDataAuthoritativeEdits(t *testing.T) {
 }
 
 func TestSyncDataRestoresDecimalNumbers(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newFixture(t)
 	s := syncDataTx(t, f.db, f.alice)
@@ -137,6 +140,7 @@ func TestSyncDataRestoresDecimalNumbers(t *testing.T) {
 }
 
 func TestSyncDataAliasAndRollback(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newFixture(t)
 	s := syncDataTx(t, f.db, f.alice)
@@ -160,6 +164,7 @@ func TestSyncDataAliasAndRollback(t *testing.T) {
 }
 
 func TestSyncDataForeignSourceAndCategoryOwnership(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newFixture(t)
 	other, err := f.db.CreateCategory(ctx, f.bob, "Other")
@@ -186,6 +191,7 @@ func TestSyncDataForeignSourceAndCategoryOwnership(t *testing.T) {
 }
 
 func TestSyncDataSnapshotReadDurationAndOrder(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newFixture(t)
 	s := syncDataTx(t, f.db, f.alice)

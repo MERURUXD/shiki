@@ -15,6 +15,7 @@ import (
 )
 
 func TestReadingStats(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	c1, c2 := f.chapters[0], f.chapters[1]
@@ -74,6 +75,7 @@ func TestReadingStats(t *testing.T) {
 }
 
 func TestStatsNullableDateBuckets(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 
 	t.Run("historical out-of-range read_event", func(t *testing.T) {
@@ -227,6 +229,7 @@ func TestStatsNullableDateBuckets(t *testing.T) {
 }
 
 func TestReadingDurationsSaturate(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newFixture(t)
 	manga, err := f.db.Manga(ctx, f.manga)
@@ -282,6 +285,7 @@ func TestReadingDurationsSaturate(t *testing.T) {
 // that scanned the library twice and summed each imported event's local
 // sessions at every use of its duration gave, for every user and scope.
 func TestStatsQueriesMatchReference(t *testing.T) {
+	t.Parallel()
 	const refLibrary = `WITH lib AS (
 			SELECT c.manga_id, c.id, coalesce(st.read, 0) AS read,
 				EXISTS (SELECT 1 FROM download d WHERE d.chapter_id = c.id AND d.state = 'done') AS downloaded
@@ -347,125 +351,129 @@ func TestStatsQueriesMatchReference(t *testing.T) {
 		return strings.Join(out, "\n")
 	}
 	for seed := range uint64(4) {
-		db := openTest(t)
-		users := exportFixture(t, db, seed)
-		// Local sessions before an imported total are taken off it; some
-		// add up to more than the total, which leaves it no time.
-		if _, err := db.w.ExecContext(ctx, `INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms)
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			db := openTest(t)
+			users := exportFixture(t, db, seed)
+			// Local sessions before an imported total are taken off it; some
+			// add up to more than the total, which leaves it no time.
+			if _, err := db.w.ExecContext(ctx, `INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms)
 			SELECT user_id, chapter_id, read_at - 1000 * (chapter_id % 4), duration_ms * (chapter_id % 3) / 2
 			FROM read_event WHERE imported = 1 AND chapter_id % 4 > 0`); err != nil {
-			t.Fatal(err)
-		}
-		var work model.WorkID
-		var chapter model.ChapterID
-		if err := db.r.QueryRowContext(ctx, `SELECT (SELECT id FROM work WHERE user_id = ?1),
+				t.Fatal(err)
+			}
+			var work model.WorkID
+			var chapter model.ChapterID
+			if err := db.r.QueryRowContext(ctx, `SELECT (SELECT id FROM work WHERE user_id = ?1),
 			(SELECT max(chapter_id) FROM read_event WHERE user_id = ?1 AND imported = 1)`, users[0]).Scan(&work, &chapter); err != nil {
-			t.Fatal(err)
-		}
-		for _, uid := range users {
-			if got, want := all(db, libraryStatsQuery, uid), all(db, refLibrary, uid); got != want {
-				t.Errorf("seed %d user %d library = %s, want %s", seed, uid, got, want)
+				t.Fatal(err)
 			}
-			for _, q := range []StatsQuery{
-				{},
-				{Since: time.UnixMilli(1_700_500_000_000), Until: time.UnixMilli(1_703_000_000_000)},
-				{Manga: 3}, {Chapter: chapter}, {Work: work},
-			} {
-				scope, args := workChapterScope(q.Work, []any{uid, readingBound(q.Since), int64(1 << 62), int64(8 * time.Hour / time.Millisecond)})
-				if !q.Until.IsZero() {
-					args[2] = readingBound(q.Until)
+			for _, uid := range users {
+				if got, want := all(db, libraryStatsQuery, uid), all(db, refLibrary, uid); got != want {
+					t.Errorf("seed %d user %d library = %s, want %s", seed, uid, got, want)
 				}
-				if q.Manga != 0 {
-					args = append(args, q.Manga)
-					scope += fmt.Sprintf(" AND chapter_id IN (SELECT id FROM chapter WHERE manga_id = ?%d)", len(args))
-				}
-				if q.Chapter != 0 {
-					args = append(args, q.Chapter)
-					scope += fmt.Sprintf(" AND chapter_id = ?%d", len(args))
-				}
-				if got, want := all(db, readingDaysQuery(scope), args...), all(db, refDays(scope), args...); got != want {
-					t.Errorf("seed %d user %d %+v days = %s, want %s", seed, uid, q, got, want)
-				}
-				rankArgs := append(append([]any{}, args[:3]...), 5)
-				rankArgs = append(rankArgs, args[4:]...)
-				combinedArgs := append(append([]any{}, args...), 5)
-				for _, byWork := range []bool{false, true} {
-					wantDays := all(db, refDays(scope), args...)
-					wantRank := all(db, refRank(scope, byWork), rankArgs...)
-					rows, err := db.r.QueryContext(ctx, readingDaysAndRankQuery(scope, byWork, len(combinedArgs)), combinedArgs...)
-					if err != nil {
-						t.Fatal(err)
+				for _, q := range []StatsQuery{
+					{},
+					{Since: time.UnixMilli(1_700_500_000_000), Until: time.UnixMilli(1_703_000_000_000)},
+					{Manga: 3}, {Chapter: chapter}, {Work: work},
+				} {
+					scope, args := workChapterScope(q.Work, []any{uid, readingBound(q.Since), int64(1 << 62), int64(8 * time.Hour / time.Millisecond)})
+					if !q.Until.IsZero() {
+						args[2] = readingBound(q.Until)
 					}
-					var gotDayRows []string
-					var ranked []rankedEntry
-					for rows.Next() {
-						var kind int
-						var d string
-						var ms float64
-						var a, b int64
-						if err := rows.Scan(&kind, &d, &ms, &a, &b); err != nil {
-							rows.Close()
+					if q.Manga != 0 {
+						args = append(args, q.Manga)
+						scope += fmt.Sprintf(" AND chapter_id IN (SELECT id FROM chapter WHERE manga_id = ?%d)", len(args))
+					}
+					if q.Chapter != 0 {
+						args = append(args, q.Chapter)
+						scope += fmt.Sprintf(" AND chapter_id = ?%d", len(args))
+					}
+					if got, want := all(db, readingDaysQuery(scope), args...), all(db, refDays(scope), args...); got != want {
+						t.Errorf("seed %d user %d %+v days = %s, want %s", seed, uid, q, got, want)
+					}
+					rankArgs := append(append([]any{}, args[:3]...), 5)
+					rankArgs = append(rankArgs, args[4:]...)
+					combinedArgs := append(append([]any{}, args...), 5)
+					for _, byWork := range []bool{false, true} {
+						wantDays := all(db, refDays(scope), args...)
+						wantRank := all(db, refRank(scope, byWork), rankArgs...)
+						rows, err := db.r.QueryContext(ctx, readingDaysAndRankQuery(scope, byWork, len(combinedArgs)), combinedArgs...)
+						if err != nil {
 							t.Fatal(err)
 						}
-						if kind == 0 {
-							gotDayRows = append(gotDayRows, fmt.Sprint(d, ms, a, b))
+						var gotDayRows []string
+						var ranked []rankedEntry
+						for rows.Next() {
+							var kind int
+							var d string
+							var ms float64
+							var a, b int64
+							if err := rows.Scan(&kind, &d, &ms, &a, &b); err != nil {
+								rows.Close()
+								t.Fatal(err)
+							}
+							if kind == 0 {
+								gotDayRows = append(gotDayRows, fmt.Sprint(d, ms, a, b))
+							} else {
+								ranked = append(ranked, rankedEntry{mangaID: model.MangaID(a), workID: model.WorkID(b), ms: ms})
+							}
+						}
+						rows.Close()
+						if err := rows.Err(); err != nil {
+							t.Fatal(err)
+						}
+						if gotDays := strings.Join(gotDayRows, "\n"); gotDays != wantDays {
+							t.Errorf("seed %d user %d %+v by work %v: combined days = %s, want %s", seed, uid, q, byWork, gotDays, wantDays)
+						}
+						var gotStats Stats
+						if err := db.readTx(ctx, func(tx *sql.Tx) error {
+							return gotStats.hydrateRanked(ctx, tx, ranked, byWork)
+						}); err != nil {
+							t.Fatal(err)
+						}
+						var wantTop []WorkTime
+						refRows, err := db.r.QueryContext(ctx, refRank(scope, byWork), rankArgs...)
+						if err != nil {
+							t.Fatal(err)
+						}
+						for refRows.Next() {
+							var wt WorkTime
+							var ms float64
+							sc := mangaScan{m: &wt.Manga}
+							if err := refRows.Scan(append(sc.dest(), &ms, &wt.Work)...); err != nil {
+								refRows.Close()
+								t.Fatal(err)
+							}
+							if err := sc.finish(); err != nil {
+								refRows.Close()
+								t.Fatal(err)
+							}
+							wt.Duration = millisDuration(ms)
+							wantTop = append(wantTop, wt)
+						}
+						refRows.Close()
+						if err := refRows.Err(); err != nil {
+							t.Fatal(err)
+						}
+						if byWork {
+							if fmt.Sprint(gotStats.TopWorks) != fmt.Sprint(wantTop) {
+								t.Errorf("seed %d user %d %+v by work true: top = %+v, want %+v (raw ref: %s)", seed, uid, q, gotStats.TopWorks, wantTop, wantRank)
+							}
 						} else {
-							ranked = append(ranked, rankedEntry{mangaID: model.MangaID(a), workID: model.WorkID(b), ms: ms})
-						}
-					}
-					rows.Close()
-					if err := rows.Err(); err != nil {
-						t.Fatal(err)
-					}
-					if gotDays := strings.Join(gotDayRows, "\n"); gotDays != wantDays {
-						t.Errorf("seed %d user %d %+v by work %v: combined days = %s, want %s", seed, uid, q, byWork, gotDays, wantDays)
-					}
-					var gotStats Stats
-					if err := db.readTx(ctx, func(tx *sql.Tx) error {
-						return gotStats.hydrateRanked(ctx, tx, ranked, byWork)
-					}); err != nil {
-						t.Fatal(err)
-					}
-					var wantTop []WorkTime
-					refRows, err := db.r.QueryContext(ctx, refRank(scope, byWork), rankArgs...)
-					if err != nil {
-						t.Fatal(err)
-					}
-					for refRows.Next() {
-						var wt WorkTime
-						var ms float64
-						sc := mangaScan{m: &wt.Manga}
-						if err := refRows.Scan(append(sc.dest(), &ms, &wt.Work)...); err != nil {
-							refRows.Close()
-							t.Fatal(err)
-						}
-						if err := sc.finish(); err != nil {
-							refRows.Close()
-							t.Fatal(err)
-						}
-						wt.Duration = millisDuration(ms)
-						wantTop = append(wantTop, wt)
-					}
-					refRows.Close()
-					if err := refRows.Err(); err != nil {
-						t.Fatal(err)
-					}
-					if byWork {
-						if fmt.Sprint(gotStats.TopWorks) != fmt.Sprint(wantTop) {
-							t.Errorf("seed %d user %d %+v by work true: top = %+v, want %+v (raw ref: %s)", seed, uid, q, gotStats.TopWorks, wantTop, wantRank)
-						}
-					} else {
-						var wantManga []MangaTime
-						for _, wt := range wantTop {
-							wantManga = append(wantManga, wt.MangaTime)
-						}
-						if fmt.Sprint(gotStats.TopManga) != fmt.Sprint(wantManga) {
-							t.Errorf("seed %d user %d %+v by work false: top = %+v, want %+v (raw ref: %s)", seed, uid, q, gotStats.TopManga, wantManga, wantRank)
+							var wantManga []MangaTime
+							for _, wt := range wantTop {
+								wantManga = append(wantManga, wt.MangaTime)
+							}
+							if fmt.Sprint(gotStats.TopManga) != fmt.Sprint(wantManga) {
+								t.Errorf("seed %d user %d %+v by work false: top = %+v, want %+v (raw ref: %s)", seed, uid, q, gotStats.TopManga, wantManga, wantRank)
+							}
 						}
 					}
 				}
 			}
-		}
+		})
 	}
 }
 

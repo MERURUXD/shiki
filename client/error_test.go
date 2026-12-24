@@ -18,6 +18,7 @@ import (
 )
 
 func TestClientErrorFallback(t *testing.T) {
+	t.Parallel()
 	t.Run("non-JSON responses fall back by HTTP status code", func(t *testing.T) {
 		cases := []struct {
 			status   int
@@ -118,6 +119,7 @@ func TestClientErrorFallback(t *testing.T) {
 }
 
 func TestClientErrorRetryAfter(t *testing.T) {
+	t.Parallel()
 	fixedNow := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
 
 	cases := []struct {
@@ -279,6 +281,7 @@ func TestClientErrorRetryAfter(t *testing.T) {
 }
 
 func TestClientLoginRateLimitRetryAfter(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, dir := newServer(t, false)
 	ts := httptest.NewServer(s.Handler())

@@ -14,6 +14,7 @@ import (
 // TestUpdateMangaGoesOnPastFailures: one manga failing or lacking a plugin
 // does not stop the others.
 func TestUpdateMangaGoesOnPastFailures(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 1, false)
 	mg, _ := e.db.Manga(e.ctx, e.manga)
 	gone, err := e.db.AddBrowsedManga(e.ctx, mg.SourceID, []model.MangaInfo{{URL: strings.TrimSuffix(mg.URL, "1") + "404", Title: "不存在"}})
@@ -53,6 +54,7 @@ func TestUpdateMangaGoesOnPastFailures(t *testing.T) {
 // a user's and the scheduled one) and lone refreshes never refresh one
 // source's manga at the same time.
 func TestOverlappingUpdatesTakeTurnsPerSource(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 1, false)
 	e.site.slowDetail.Store(true)
 	var wg sync.WaitGroup
@@ -77,6 +79,7 @@ func TestOverlappingUpdatesTakeTurnsPerSource(t *testing.T) {
 // TestLoneRefreshTakesTheNextTurn: a reader refreshing one manga waits for
 // the refresh in progress on its source, not for the whole update.
 func TestLoneRefreshTakesTheNextTurn(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 1, false)
 	e.site.slowDetail.Store(true)
 	updated := make(chan struct{})

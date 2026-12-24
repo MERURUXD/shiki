@@ -10,6 +10,7 @@ import (
 )
 
 func TestCopy20ImportAlias(t *testing.T) {
+	t.Parallel()
 	const (
 		primary = int64(7238667504044899585)
 		manga   = "/comic/fiction"
@@ -76,6 +77,7 @@ func TestCopy20ImportAlias(t *testing.T) {
 }
 
 func TestCopy20AliasExactMatchOnly(t *testing.T) {
+	t.Parallel()
 	const id = "11111111-1111-4111-8111-111111111111"
 	for _, in := range []string{
 		"/comic/other/chapter/" + id,

@@ -11,6 +11,7 @@ import (
 )
 
 func TestMarkPresetsMigrationMovesMarks(t *testing.T) {
+	t.Parallel()
 	rows := []string{
 		`INSERT INTO users(id,name,role,created_at) VALUES (1,'alice','user',0),(2,'bob','user',0)`,
 		`INSERT INTO source(id,key,kind,name) VALUES (1,'fiction','plugin','Fiction')`,
@@ -95,6 +96,7 @@ func TestMarkPresetsMigrationMovesMarks(t *testing.T) {
 // The preset membership is the only copy: a category edit is a mark edit
 // and the other way round.
 func TestPresetMarksAndCategoriesAreOneState(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	if err := f.db.AddToLibrary(ctx, f.alice, f.manga); err != nil {
@@ -154,6 +156,7 @@ func TestPresetMarksAndCategoriesAreOneState(t *testing.T) {
 }
 
 func TestPresetMarkSurvivesLeavingTheLibrary(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	if err := f.db.AddToLibrary(ctx, f.alice, f.manga); err != nil {
@@ -198,6 +201,7 @@ func TestPresetMarkSurvivesLeavingTheLibrary(t *testing.T) {
 
 // Older clients still read and write the legacy keys through meta.
 func TestLegacyMetaWritesPresetMarks(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	key := model.MetaKey{Scope: model.MetaGlobal, Key: legacyWorkMarkKey("favorite", f.manga)}
@@ -248,6 +252,7 @@ func presetTimes(t *testing.T, db *DB, uid model.UserID, feature string, manga .
 // Editing a work leaves its members' own memberships alone unless the
 // members holding a mark leave.
 func TestSaveWorkKeepsMemberMarksApart(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	source := mustManga(t, f.db, f.manga).SourceID
@@ -277,6 +282,7 @@ func TestSaveWorkKeepsMemberMarksApart(t *testing.T) {
 // A plugin takeover that moves a work's only marked member into another
 // work leaves the mark on the members that stay.
 func TestPluginTakeoverKeepsSurvivingWorkMarks(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	install := func(version string, aliases []int64) {
@@ -317,6 +323,7 @@ func TestPluginTakeoverKeepsSurvivingWorkMarks(t *testing.T) {
 // a renamed preset receives its shelf with the shelf's meta, and an ordinary
 // category under the default name stays ordinary.
 func TestImportCategoriesMatchesPresetsByKey(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	if _, err := f.db.SetWorkMarks(ctx, f.alice, []WorkMarkEdit{{MangaID: f.manga, Feature: "favorite", Value: "5"}}); err != nil {
@@ -357,6 +364,7 @@ func TestImportCategoriesMatchesPresetsByKey(t *testing.T) {
 }
 
 func TestSetPresetMarkReplacesStrayRow(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	if err := f.db.AddToLibrary(ctx, f.alice, f.manga); err != nil {
@@ -389,6 +397,7 @@ func TestSetPresetMarkReplacesStrayRow(t *testing.T) {
 
 // A rewrite limited to some manga leaves records whose members it lacks.
 func TestOverlayPresetMarksSkipsPartlyLoadedWorks(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	b := addWorkManga(t, f.db, mustManga(t, f.db, f.manga).SourceID, "/overlay/b")
@@ -415,6 +424,7 @@ func TestOverlayPresetMarksSkipsPartlyLoadedWorks(t *testing.T) {
 
 // A broken work record does not take its members' legacy marks with it.
 func TestMarkPresetsMigrationKeepsMarksOfBrokenRecords(t *testing.T) {
+	t.Parallel()
 	db := upgradeFrom(t, 38,
 		`INSERT INTO users(id,name,role,created_at) VALUES (1,'alice','user',0)`,
 		`INSERT INTO source(id,key,kind,name) VALUES (1,'fiction','plugin','Fiction')`,
@@ -430,6 +440,7 @@ func TestMarkPresetsMigrationKeepsMarksOfBrokenRecords(t *testing.T) {
 }
 
 func TestMetaFilterMayMatchPresetMarks(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		f    MetaFilter
 		want bool

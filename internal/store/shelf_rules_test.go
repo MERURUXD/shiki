@@ -8,6 +8,7 @@ import (
 )
 
 func TestShelfEvaluation(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
 	f := shelfFacts{Started: true, Complete: true, Unread: 5, DownloadedUnread: 1, Downloaded: 2, LastRead: now.Add(-48 * time.Hour), Categories: []model.CategoryID{3}, Sources: []model.SourceID{4}, Genres: []string{"Drama"}, Tags: []string{"Blue"}, Authors: []string{"Writer"}}
 	rules := []ShelfRule{

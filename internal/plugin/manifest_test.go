@@ -11,6 +11,7 @@ import (
 )
 
 func TestVersion(t *testing.T) {
+	t.Parallel()
 	for _, bad := range []string{"", "1", "1.0", "1.0.0.0", "1.a.0", "01.0.0", "-1.0.0", "v1.0.0"} {
 		if _, err := ParseVersion(bad); err == nil {
 			t.Errorf("%q accepted", bad)
@@ -24,6 +25,7 @@ func TestVersion(t *testing.T) {
 }
 
 func TestManifestValidate(t *testing.T) {
+	t.Parallel()
 	good := func() Manifest {
 		return Manifest{ABI: 1, ID: "p", Version: "1.0.0", Sources: []SourceInfo{{Key: "s", Name: "S", Lang: "zh"}}}
 	}
@@ -138,6 +140,7 @@ func TestManifestValidate(t *testing.T) {
 }
 
 func TestFieldValues(t *testing.T) {
+	t.Parallel()
 	opts := []Option{{Value: "a:b"}, {Value: "c"}}
 	for _, c := range []struct {
 		f     Field
@@ -163,6 +166,7 @@ func TestFieldValues(t *testing.T) {
 }
 
 func TestPublicAddr(t *testing.T) {
+	t.Parallel()
 	for _, s := range []string{
 		"127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0",
 		"224.0.0.1", "255.255.255.255", "::1", "::", "fe80::1", "fc00::1", "fd12::1", "::ffff:127.0.0.1",
@@ -181,6 +185,7 @@ func TestPublicAddr(t *testing.T) {
 }
 
 func TestManifestContentRating(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		rating string
 		legacy bool
@@ -201,6 +206,7 @@ func TestManifestContentRating(t *testing.T) {
 }
 
 func TestManifestLangNormalization(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		in   string
 		want string
@@ -250,6 +256,7 @@ func TestManifestLangNormalization(t *testing.T) {
 }
 
 func TestManifestLangValidationAndLegacyCompat(t *testing.T) {
+	t.Parallel()
 	badLangs := []struct {
 		name string
 		lang string

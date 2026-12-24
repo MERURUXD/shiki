@@ -16,6 +16,7 @@ import (
 // neither infinities nor years past 9999, so every response carrying one
 // would fail: the library listing with it.
 func TestImportOutOfRangeValues(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	nan, inf := float32(math.NaN()), float32(math.Inf(1))
 	entry := mihon.AppendTracking(nil, mihon.Tracking{SyncID: 2, MediaID: 1001, Title: "Fictional Moon",

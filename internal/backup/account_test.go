@@ -13,6 +13,7 @@ import (
 // single-account Suwayomi backup become the user's own key and keep the
 // numbered one; with several accounts nothing is guessed.
 func TestImportMakesSukimiAccountMetaOwn(t *testing.T) {
+	t.Parallel()
 	backupWith := func(metas ...map[string]string) *mihon.Backup {
 		m := mihon.Manga{Source: copyID, URL: "/comic", Title: "Fiction", Favorite: true}
 		for i, meta := range metas {
@@ -114,6 +115,7 @@ func TestImportMakesSukimiAccountMetaOwn(t *testing.T) {
 // TestMetaAccountsListsNumberedIDs: validate can offer the IDs up front,
 // and a backup with none lists none.
 func TestMetaAccountsListsNumberedIDs(t *testing.T) {
+	t.Parallel()
 	if got := MetaAccounts(fictionalBackup()); !slices.Equal(got, []int64{1}) {
 		t.Fatalf("accounts = %v", got)
 	}

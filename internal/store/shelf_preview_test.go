@@ -10,6 +10,7 @@ import (
 )
 
 func TestPreviewShelf(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newFixture(t)
 	a := f.manga
@@ -91,6 +92,7 @@ func TestPreviewShelf(t *testing.T) {
 }
 
 func TestPreviewShelfIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newFixture(t)
 	rules := []ShelfRule{{Field: "later", Op: "isNot"}}

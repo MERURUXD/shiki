@@ -9,6 +9,7 @@ import (
 )
 
 func TestSmartShelfIconAndDisplayOptions(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	s := Shelf{Name: "Started", Match: "all", Rules: []ShelfRule{{Field: "started", Op: "is"}}}
@@ -46,6 +47,7 @@ func TestSmartShelfIconAndDisplayOptions(t *testing.T) {
 }
 
 func TestNSFWShelfIcon(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db := upgradeFrom(t, 42, `INSERT INTO users(id,name,role,created_at) VALUES (1,'alice','user',0)`)
 	bob, err := db.CreateUser(ctx, "bob", model.RoleUser, "")

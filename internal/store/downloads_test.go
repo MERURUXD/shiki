@@ -26,6 +26,7 @@ func downloadStates(t *testing.T, db *DB) map[model.ChapterID]DownloadState {
 }
 
 func TestDownloadLifecycle(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	c0, c1 := f.chapters[0], f.chapters[1]
@@ -123,6 +124,7 @@ func TestDownloadLifecycle(t *testing.T) {
 // TestSyncKeepsDownloads: a download is data like a read mark. A chapter
 // that vanishes keeps it, and a matching successor takes it over.
 func TestSyncKeepsDownloads(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	c1 := f.chapters[0] // "fiction/1", number 1
@@ -164,6 +166,7 @@ func TestSyncKeepsDownloads(t *testing.T) {
 // TestMergeMovesDownloads: a finished download moves to the successor as
 // it is; a running one is queued again under its new chapter.
 func TestMergeMovesDownloads(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	c1 := f.chapters[0] // "fiction/1", number 1
@@ -191,6 +194,7 @@ func TestMergeMovesDownloads(t *testing.T) {
 // TestMergeWithDownloadsOnBoth: a finished download wins over one that is
 // not, whichever side it is on.
 func TestMergeWithDownloadsOnBoth(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, doneOnFrom := range []bool{true, false} {
 		f := newFixture(t)
@@ -218,6 +222,7 @@ func TestMergeWithDownloadsOnBoth(t *testing.T) {
 // the orphan ledger, once, until its file goes. Same file names are counted
 // once, and an unrelated download claiming a name is left alone.
 func TestMergeCountsDroppedDownloadUntilSwept(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	from, to := f.chapters[0], f.chapters[1]
@@ -329,6 +334,7 @@ func TestMergeCountsDroppedDownloadUntilSwept(t *testing.T) {
 }
 
 func TestMoveDownload(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	var infos []model.ChapterInfo
@@ -407,6 +413,7 @@ func TestMoveDownload(t *testing.T) {
 // TestDownloadRetryMigration: downloads from before retries keep their
 // state, tries and error, with nothing waiting to retry.
 func TestDownloadRetryMigration(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	const c1 model.ChapterID = 2
 	db := upgradeFrom(t, 20,
@@ -436,6 +443,7 @@ func TestDownloadRetryMigration(t *testing.T) {
 // follower of the manga want read downloads deleted and have read the
 // chapter, nobody bookmarked it, and the source still lists it.
 func TestDeleteReadDownloads(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	c0, c1 := f.chapters[0], f.chapters[1]
@@ -532,6 +540,7 @@ func TestDeleteReadDownloads(t *testing.T) {
 // TestDeleteReadDownloadsCountsWorkFollowers: a user who follows a manga
 // only as an edition of a work in their library still needs its download.
 func TestDeleteReadDownloadsCountsWorkFollowers(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	c0 := f.chapters[0]

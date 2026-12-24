@@ -24,6 +24,7 @@ import (
 	"github.com/MERURUXD/shiki/client"
 	"github.com/MERURUXD/shiki/internal/auth"
 	"github.com/MERURUXD/shiki/internal/backup/mihon"
+	"github.com/MERURUXD/shiki/internal/store/storetest"
 )
 
 // The first admin's credentials.
@@ -58,6 +59,7 @@ func init() { auth.Iterations = 1000 }
 func Start(t testing.TB) *Server {
 	t.Helper()
 	dir := t.TempDir()
+	storetest.SeedFile(t, filepath.Join(dir, "shiki.db"))
 	s, err := shiki.New(context.Background(), shiki.Options{DataDir: dir})
 	if err != nil {
 		t.Fatal(err)

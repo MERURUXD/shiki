@@ -39,6 +39,7 @@ func importForeign(t *testing.T, f fixture, mihon int64, url string) (model.Sour
 }
 
 func TestInstallPluginManifestSize(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	const manifest = `{"abi":1,"id":"fiction","version":"1.0.0","sources":[{"key":"fiction","name":"虚构漫画","lang":"zh"}]}`
@@ -61,6 +62,7 @@ func TestInstallPluginManifestSize(t *testing.T) {
 }
 
 func TestInstallTakesOverForeignSource(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	foreign, manga, chapters := importForeign(t, f, 42, "/comic/a")
@@ -114,6 +116,7 @@ func TestInstallTakesOverForeignSource(t *testing.T) {
 }
 
 func TestInstallMergesCollidingManga(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.0.0"}, []PluginSource{{Key: "site", Name: "站点"}}); err != nil {
@@ -182,6 +185,7 @@ func TestInstallMergesCollidingManga(t *testing.T) {
 // keeps its Mihon id moves the manga and the admin's settings to the new
 // key, and gives up the Mihon ids it no longer declares.
 func TestInstallRenamedSourceKeepsData(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.0.0"},
@@ -248,6 +252,7 @@ func TestInstallRenamedSourceKeepsData(t *testing.T) {
 // to a new source of the plugin. Its manga stay, since nothing tells which
 // Mihon id brought them.
 func TestInstallSplitsSource(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.0.0"},
@@ -276,6 +281,7 @@ func TestInstallSplitsSource(t *testing.T) {
 // ids go to several new sources has its manga taken by the one claiming
 // its smallest id, whatever order the manifest lists them in.
 func TestInstallSplitsDroppedSourceInAnyOrder(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	low := PluginSource{Key: "low", Name: "低", MihonIDs: []int64{42}}
 	high := PluginSource{Key: "high", Name: "高", MihonIDs: []int64{43}}
@@ -307,6 +313,7 @@ func TestInstallSplitsDroppedSourceInAnyOrder(t *testing.T) {
 // which a source added in the same update may take; that one must still be
 // served.
 func TestInstallReusedSourceIDStaysServed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.0.0"}, []PluginSource{
@@ -328,6 +335,7 @@ func TestInstallReusedSourceIDStaysServed(t *testing.T) {
 // TestUninstalledSourceIsNotServed: after an uninstall, a backup naming the
 // plugin's Mihon ids reports them missing.
 func TestUninstalledSourceIsNotServed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.0.0"},
@@ -355,6 +363,7 @@ func containsManga(items []LibraryItem, id model.MangaID) bool {
 }
 
 func TestInstallConflictsAndUninstall(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	repo, err := f.db.AddRepo(ctx, "https://repo.test/index.json", "官方", []byte("key"), nil, 0)
@@ -459,6 +468,7 @@ func TestInstallConflictsAndUninstall(t *testing.T) {
 // is refused and the stored index kept. A repository that never served a
 // sequence takes indexes without one.
 func TestRepoIndexSequence(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newFixture(t)
 	key := []byte("key")
@@ -510,6 +520,7 @@ func TestRepoIndexSequence(t *testing.T) {
 // the publisher's indexes once an admin trusts their new key. Keeping the
 // key keeps the sequence.
 func TestRepoKeySequence(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newFixture(t)
 	repo, err := f.db.AddRepo(ctx, "https://repo.test/index.json", "r", []byte("old"), []byte("forged"), math.MaxInt64)
@@ -534,6 +545,7 @@ func TestRepoKeySequence(t *testing.T) {
 // TestRepoIndexSequenceMigration: repositories added before sequences start
 // at 0, so their indexes, which have none, keep being accepted.
 func TestRepoIndexSequenceMigration(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	ms, err := loadMigrations()
 	if err != nil {
@@ -562,6 +574,7 @@ func TestRepoIndexSequenceMigration(t *testing.T) {
 }
 
 func TestInstallPluginPrunesOrphanedSourceSettings(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 
 	t.Run("upgrade prunes removed regular and secret keys and prevents resurrection", func(t *testing.T) {
@@ -695,6 +708,7 @@ func TestInstallPluginPrunesOrphanedSourceSettings(t *testing.T) {
 }
 
 func TestMihonIDsExcludesImportAliases(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newFixture(t)
 	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "fiction-alias", Version: "1.0.0"}, []PluginSource{{
@@ -752,6 +766,7 @@ func TestMihonIDsExcludesImportAliases(t *testing.T) {
 }
 
 func TestInstallPluginAffectedSources(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newFixture(t)
 

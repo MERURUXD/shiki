@@ -34,6 +34,7 @@ func checkStoredShelves(t *testing.T, db *DB, uid model.UserID, want ...Shelf) {
 }
 
 func TestShelfStorageCRUD(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	save := func(s Shelf) Shelf {
@@ -101,6 +102,7 @@ func TestShelfStorageCRUD(t *testing.T) {
 }
 
 func TestShelfStorageCategoryReuse(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	cat, err := f.db.CreateCategory(ctx, f.alice, "Original")
@@ -148,6 +150,7 @@ func TestShelfStorageCategoryReuse(t *testing.T) {
 }
 
 func TestSmartShelfPolicy(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	empty := map[string]bool{

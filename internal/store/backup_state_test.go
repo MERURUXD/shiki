@@ -8,6 +8,7 @@ import (
 )
 
 func TestImportUnchangedChapterKeepsStateTimestamp(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	manga, err := f.db.Manga(ctx, f.manga)

@@ -28,6 +28,7 @@ func throughMihonWire(t *testing.T, b *mihon.Backup) *mihon.Backup {
 }
 
 func TestMihonHistoryAndSourceResidueRoundTrip(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	field := func(value uint64) []byte {
 		return protowire.AppendVarint(protowire.AppendTag(nil, 601, protowire.VarintType), value)
@@ -94,6 +95,7 @@ func TestMihonHistoryAndSourceResidueRoundTrip(t *testing.T) {
 }
 
 func TestMihonHistoryResidueFollowsChapterAndDoesNotAddTime(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	orphan := []byte{0x50, 0x01}
 	matched := []byte{0x58, 0x02}
@@ -144,6 +146,7 @@ func TestMihonHistoryResidueFollowsChapterAndDoesNotAddTime(t *testing.T) {
 }
 
 func TestMihonSourceResidueKeepsOriginalAlias(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	field := []byte{0x50, 0x01}
 	e.mustImport(t, e.alice, &mihon.Backup{
@@ -166,6 +169,7 @@ func TestMihonSourceResidueKeepsOriginalAlias(t *testing.T) {
 }
 
 func TestMihonDuplicateCategoryNamesRoundTrip(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	first := protowire.AppendVarint(protowire.AppendTag(nil, 601, protowire.VarintType), 23)
 	second := protowire.AppendVarint(protowire.AppendTag(nil, 602, protowire.VarintType), 42)
@@ -209,6 +213,7 @@ func TestMihonDuplicateCategoryNamesRoundTrip(t *testing.T) {
 }
 
 func TestMihonExistingCategoryImportRoundTrip(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	if _, err := e.db.CreateCategory(e.ctx, e.alice, "Reading"); err != nil {
 		t.Fatal(err)
@@ -259,6 +264,7 @@ func TestMihonExistingCategoryImportRoundTrip(t *testing.T) {
 }
 
 func TestMihonMalformedCategoryResidueRollsBack(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	// Seed a legacy blob directly since the wire decoder rejects truncated fields.
 	truncated := protowire.AppendTag(nil, 601, protowire.VarintType)
@@ -281,6 +287,7 @@ func TestMihonMalformedCategoryResidueRollsBack(t *testing.T) {
 }
 
 func TestMihonCategoryResidueBudget(t *testing.T) {
+	t.Parallel()
 	const limit = 8 << 20
 	e := newEnv(t)
 	field := func(number protowire.Number) []byte {
@@ -327,6 +334,7 @@ func TestMihonCategoryResidueBudget(t *testing.T) {
 }
 
 func TestMihonDecodeCategoryResidueBudget(t *testing.T) {
+	t.Parallel()
 	const limit = 8 << 20
 	field := protowire.AppendBytes(protowire.AppendTag(nil, 601, protowire.BytesType), make([]byte, limit/2))
 	b := &mihon.Backup{Categories: []mihon.Category{
@@ -339,6 +347,7 @@ func TestMihonDecodeCategoryResidueBudget(t *testing.T) {
 }
 
 func TestMihonCategoryResidueMergeScratchBudget(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	var dense []byte
 	for i := range 300_000 {

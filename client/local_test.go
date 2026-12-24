@@ -20,6 +20,7 @@ import (
 )
 
 func TestLocalComicsOverAPI(t *testing.T) {
+	t.Parallel()
 	for _, embedded := range []bool{true, false} {
 		name := "server"
 		if embedded {
@@ -204,6 +205,7 @@ func TestLocalComicsOverAPI(t *testing.T) {
 }
 
 func TestLocalComicMediaErrorContract(t *testing.T) {
+	t.Parallel()
 	for _, embedded := range []bool{true, false} {
 		name := "server"
 		if embedded {

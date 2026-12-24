@@ -11,6 +11,7 @@ import (
 )
 
 func TestUnifiedShelfMigrationPromotesDiscardShelf(t *testing.T) {
+	t.Parallel()
 	rows := []string{
 		`INSERT INTO users(id,name,role,created_at) VALUES (1,'alice','user',0),(2,'bob','user',0)`,
 		`INSERT INTO source(id,key,kind,name) VALUES (1,'fiction','plugin','Fiction')`,
@@ -73,6 +74,7 @@ func mustCategories(t *testing.T, db *DB, uid model.UserID) []model.Category {
 }
 
 func TestUnifiedShelfMarkerPromotesOnlyTheFirstShelf(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	removeDiscardedFixture(t, f.db, f.alice)
@@ -118,6 +120,7 @@ func TestUnifiedShelfMarkerPromotesOnlyTheFirstShelf(t *testing.T) {
 }
 
 func TestUnifiedShelfKeepsOutsideLibraryMembers(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	second := addWorkManga(t, f.db, f.source, "/outside")
@@ -203,6 +206,7 @@ func TestUnifiedShelfKeepsOutsideLibraryMembers(t *testing.T) {
 }
 
 func TestUnifiedShelfRevisionAndTypedPolicy(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	c, err := f.db.CreateCategory(ctx, f.alice, "Reading")
@@ -247,6 +251,7 @@ func TestUnifiedShelfRevisionAndTypedPolicy(t *testing.T) {
 }
 
 func TestUnifiedShelfWorkEditsCoverOutsideMembers(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	second := addWorkManga(t, f.db, f.source, "/outside")
@@ -312,6 +317,7 @@ func TestUnifiedShelfWorkEditsCoverOutsideMembers(t *testing.T) {
 }
 
 func TestUnifiedShelfMangaMergeKeepsJoinTime(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	other := addWorkManga(t, f.db, f.source, "/other")
@@ -335,6 +341,7 @@ func TestUnifiedShelfMangaMergeKeepsJoinTime(t *testing.T) {
 }
 
 func TestUnifiedShelfMergeIntoLibraryTargetKeepsOneTable(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	from := addWorkManga(t, f.db, f.source, "/from")
@@ -367,6 +374,7 @@ func TestUnifiedShelfMergeIntoLibraryTargetKeepsOneTable(t *testing.T) {
 }
 
 func TestUnifiedShelfLeavingLibraryToleratesStrayOutsideRow(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	cat, err := f.db.CreateCategory(ctx, f.alice, "Later")
@@ -389,6 +397,7 @@ func TestUnifiedShelfLeavingLibraryToleratesStrayOutsideRow(t *testing.T) {
 }
 
 func TestUnifiedShelfImportRoutesDiscardShelfToPreset(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	shelf := mustCategories(t, f.db, f.alice)[2]
@@ -406,6 +415,7 @@ func TestUnifiedShelfImportRoutesDiscardShelfToPreset(t *testing.T) {
 }
 
 func TestUnifiedShelfMarkerBatchPromotesLowestID(t *testing.T) {
+	t.Parallel()
 	for range 20 {
 		f := newFixture(t)
 		ctx := t.Context()
@@ -441,6 +451,7 @@ func removeDiscardedFixture(t *testing.T, db *DB, uid model.UserID) {
 }
 
 func TestUpdateCategoryRejectsAllowOutsideLibraryConflict(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	cat, err := f.db.CreateCategory(ctx, f.alice, "OutsideConflict")

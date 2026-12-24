@@ -12,6 +12,7 @@ import (
 )
 
 func TestMangaSummaries(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	c1, c2 := f.chapters[0], f.chapters[1]
@@ -96,6 +97,7 @@ func TestMangaSummaries(t *testing.T) {
 // Reading goes on from the earliest unread chapter the source still lists,
 // with what the user did in it so far.
 func TestFirstUnreadChapter(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	day := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
@@ -150,6 +152,7 @@ func TestFirstUnreadChapter(t *testing.T) {
 // dropped chapters setting LastReadAt without LastReadChapter, and zero-chapter
 // manga across MangaSummaries, LibraryItems, and LibraryWorks.
 func TestSummaryQueryEdgeCases(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	day := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
@@ -332,6 +335,7 @@ func TestSummaryQueryEdgeCases(t *testing.T) {
 // chapters of several manga share a read time, a manga was read in one long
 // run, or the history is scoped to a work.
 func TestHistoryPagesOneEntryPerManga(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	var manga []model.MangaID
@@ -412,6 +416,7 @@ func TestHistoryPagesOneEntryPerManga(t *testing.T) {
 }
 
 func TestLibraryItemsByIDs(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newFixture(t)
 

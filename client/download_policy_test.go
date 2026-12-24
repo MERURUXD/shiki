@@ -9,6 +9,7 @@ import (
 )
 
 func TestDownloadWindowOverAPI(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	admin, reader, _ := pluginServerOver(t, false)
 	if info := must[api.ServerInfo](t)(reader.Info(ctx)); info.APILevel < 16 {

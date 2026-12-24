@@ -3,7 +3,6 @@ package settings
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -12,19 +11,16 @@ import (
 
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/store/storetest"
 )
 
 func openDB(t *testing.T) *store.DB {
 	t.Helper()
-	db, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "shiki.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	return db
+	return storetest.Open(t)
 }
 
 func TestServerSettingsStoreOnlyWhatDiffers(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openDB(t)
 	s, err := Open(ctx, db, nil)
@@ -66,6 +62,7 @@ func TestServerSettingsStoreOnlyWhatDiffers(t *testing.T) {
 }
 
 func TestServerSettingsCallbackCanReplaceItself(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, err := Open(ctx, openDB(t), nil)
 	if err != nil {
@@ -109,6 +106,7 @@ func TestServerSettingsCallbackCanReplaceItself(t *testing.T) {
 }
 
 func TestServerSettingsUpdatesWaitForCallback(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		ctx := context.Background()
 		s, err := Open(ctx, openDB(t), nil)
@@ -164,6 +162,7 @@ func TestServerSettingsUpdatesWaitForCallback(t *testing.T) {
 }
 
 func TestStoredSettingsThatNoLongerFitAreIgnored(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openDB(t)
 	err := db.ReplaceServerSettings(ctx, map[string]string{
@@ -187,6 +186,7 @@ func TestStoredSettingsThatNoLongerFitAreIgnored(t *testing.T) {
 }
 
 func TestUserSettingsArePerUser(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openDB(t)
 	s, _ := Open(ctx, db, nil)
@@ -224,6 +224,7 @@ func TestUserSettingsArePerUser(t *testing.T) {
 }
 
 func TestUpdateTargets(t *testing.T) {
+	t.Parallel()
 	const (
 		reading model.CategoryID = 1
 		done    model.CategoryID = 2
@@ -281,6 +282,7 @@ func TestUpdateTargets(t *testing.T) {
 }
 
 func TestScheduledUpdateTargetsJoinEveryLibrary(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openDB(t)
 	s, _ := Open(ctx, db, nil)
@@ -321,6 +323,7 @@ func TestScheduledUpdateTargetsJoinEveryLibrary(t *testing.T) {
 }
 
 func TestLibraryUpdateIntervalHasAFloor(t *testing.T) {
+	t.Parallel()
 	for hours, ok := range map[int]bool{0: true, 1: false, MinLibraryUpdateInterval - 1: false, MinLibraryUpdateInterval: true, 24 * 365: true, 24*365 + 1: false} {
 		c := DefaultServer()
 		c.LibraryUpdateIntervalHours = hours
@@ -334,6 +337,7 @@ func TestLibraryUpdateIntervalHasAFloor(t *testing.T) {
 // reported once, in the order the changes applied, even when two devices
 // write at the same time; a write that changes nothing is not reported.
 func TestUserChangesAreReportedInOrder(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openDB(t)
 	s, _ := Open(ctx, db, nil)
@@ -373,6 +377,7 @@ func TestUserChangesAreReportedInOrder(t *testing.T) {
 // TestDeleteAfterReadIsStoredAsTheStoreReadsIt: the store checks followers'
 // DeleteAfterRead in SQL, as DeleteAfterReadKey stored as true.
 func TestDeleteAfterReadIsStoredAsTheStoreReadsIt(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openDB(t)
 	s, _ := Open(ctx, db, nil)

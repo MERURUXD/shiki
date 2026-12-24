@@ -11,6 +11,7 @@ import (
 )
 
 func TestPageBookmarkGallery(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	srv, _ := newServer(t, true)
 	c := client.NewInProcess(srv.Handler())

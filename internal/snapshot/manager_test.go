@@ -19,6 +19,7 @@ import (
 // closes it. Windows refuses to remove a file another handle has open
 // unless that handle shares delete access.
 func TestDeleteWhileDownloading(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	const (
 		manual  = "shiki-20260101-000000.000.zip"

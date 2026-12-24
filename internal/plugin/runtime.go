@@ -39,7 +39,11 @@ type Config struct {
 	// CacheDir holds compiled modules across restarts; empty keeps them in
 	// memory only.
 	CacheDir string
-	Log      *slog.Logger
+	// SharedCache disables cache index tracking and PruneCache so multiple
+	// runtimes (such as tests) may share CacheDir without evicting each
+	// other's compiled modules.
+	SharedCache bool
+	Log         *slog.Logger
 	// CallTimeout bounds one plugin call including its HTTP requests.
 	CallTimeout time.Duration
 	// CompileTimeout bounds how long callers wait for a module to compile.
@@ -194,10 +198,12 @@ func NewRuntime(ctx context.Context, cfg Config) (*Runtime, error) {
 			return nil, err
 		}
 		r.cache = cache
-		r.cacheDir = absDir
-		if sub := filepath.Join(absDir, wazeroCacheSubdirName()); isDir(sub) {
-			r.cacheSubdir = sub
-			r.cacheKeys = loadCacheIndex(filepath.Join(absDir, cacheIndexFile))
+		if !cfg.SharedCache {
+			r.cacheDir = absDir
+			if sub := filepath.Join(absDir, wazeroCacheSubdirName()); isDir(sub) {
+				r.cacheSubdir = sub
+				r.cacheKeys = loadCacheIndex(filepath.Join(absDir, cacheIndexFile))
+			}
 		}
 		rc = rc.WithCompilationCache(cache)
 	}
@@ -856,21 +862,7 @@ func (p *Plugin) take(ctx context.Context) (*instance, error) {
 			p.live++
 			p.starting.Add(1)
 			p.mu.Unlock()
-			in, err := p.instantiate(ctx, c)
-			p.mu.Lock()
-			if err == nil && p.closed {
-				in.close()
-				in, err = nil, ErrClosed
-			}
-			if err != nil {
-				p.live--
-				if p.closed {
-					p.dropCompiledLocked()
-				}
-			}
-			p.mu.Unlock()
-			p.starting.Done()
-			return in, err
+			return p.finishTake(ctx, c)
 		}
 		call := p.compiling
 		if call == nil {
@@ -914,6 +906,32 @@ func (p *Plugin) take(ctx context.Context) (*instance, error) {
 			return nil, ctx.Err()
 		}
 	}
+}
+
+func (p *Plugin) finishTake(ctx context.Context, c wazero.CompiledModule) (in *instance, err error) {
+	ok := false
+	defer func() {
+		if !ok {
+			p.mu.Lock()
+			p.live--
+			if p.closed {
+				p.dropCompiledLocked()
+			}
+			p.mu.Unlock()
+		}
+		p.starting.Done()
+	}()
+	in, err = p.instantiate(ctx, c)
+	p.mu.Lock()
+	if err == nil && p.closed {
+		in.close()
+		in, err = nil, ErrClosed
+	}
+	if err == nil {
+		ok = true
+	}
+	p.mu.Unlock()
+	return in, err
 }
 
 // compile starts compiling the module off the lock. The compile is not

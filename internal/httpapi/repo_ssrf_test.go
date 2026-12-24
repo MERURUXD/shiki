@@ -18,6 +18,7 @@ import (
 )
 
 func TestRepoSSRFBlockedEndToEnd(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: filepath.Join(t.TempDir(), "cache")})
 	if err != nil {

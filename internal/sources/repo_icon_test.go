@@ -16,8 +16,9 @@ import (
 
 	"github.com/MERURUXD/shiki/internal/images"
 	"github.com/MERURUXD/shiki/internal/plugin"
+	"github.com/MERURUXD/shiki/internal/plugin/plugintest"
 	"github.com/MERURUXD/shiki/internal/sources"
-	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/store/storetest"
 )
 
 type repoIconEnv struct {
@@ -32,13 +33,9 @@ func newRepoIconEnv(t *testing.T, withCache bool, iconSum string, handler http.H
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
-	db, err := store.Open(ctx, filepath.Join(dir, "shiki.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := storetest.OpenAt(t, filepath.Join(dir, "shiki.db"))
 
-	rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: cacheDir})
+	rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: plugintest.CacheDir(t), SharedCache: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,6 +120,7 @@ func readIconBytes(t *testing.T, im *images.Image) []byte {
 }
 
 func TestRepoIconSingleflightColdAndHotCache(t *testing.T) {
+	t.Parallel()
 	const concurrency = 20
 	iconSum := sha(minimalPNG)
 
@@ -243,6 +241,7 @@ func TestRepoIconSingleflightColdAndHotCache(t *testing.T) {
 }
 
 func TestRepoIconUncachedCancelAbortsUpstream(t *testing.T) {
+	t.Parallel()
 	const concurrency = 4
 	iconSum := sha(minimalPNG)
 

@@ -36,6 +36,7 @@ func importAndWait(t *testing.T, c *client.Client, file []byte) {
 }
 
 func TestResolveManga(t *testing.T) {
+	t.Parallel()
 	s, _ := newServer(t, true)
 	c := client.NewInProcess(s.Handler())
 	ctx := context.Background()

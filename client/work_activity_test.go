@@ -21,6 +21,7 @@ import (
 )
 
 func TestWorkReadingOverAPI(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, _ := newServer(t, true)
 	c := client.NewInProcess(s.Handler())
@@ -274,6 +275,7 @@ func TestWorkReadingOverAPI(t *testing.T) {
 }
 
 func TestWorkActivityOwnershipOverAPI(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, dir := newServer(t, false)
 	owner := client.NewInProcess(s.Handler())

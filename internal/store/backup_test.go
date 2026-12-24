@@ -11,6 +11,7 @@ import (
 )
 
 func TestImportMihonSourceResidueRollsBackAtLimit(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newFixture(t)
 	const limit = 128
@@ -36,6 +37,7 @@ func TestImportMihonSourceResidueRollsBackAtLimit(t *testing.T) {
 }
 
 func TestImportCategoriesLegacyResidue(t *testing.T) {
+	t.Parallel()
 	const limit = 8
 	ctx := context.Background()
 	db := openTest(t)

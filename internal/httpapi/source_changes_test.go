@@ -20,6 +20,7 @@ import (
 )
 
 func TestSharedMangaChangeIncludesUnfavoritedWorkMembers(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	admin, reader := e.twoUsers()
 	var adminUser, readerUser api.User
@@ -98,6 +99,7 @@ func requireGenericChange(t *testing.T, stream <-chan api.Event, typ string) {
 }
 
 func TestSharedMangaChangeLookupFailureInvalidatesWithoutIDs(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	first, dropFirst := e.s.bus.Subscribe(1)
 	second, dropSecond := e.s.bus.Subscribe(2)
@@ -112,6 +114,7 @@ func TestSharedMangaChangeLookupFailureInvalidatesWithoutIDs(t *testing.T) {
 }
 
 func TestInstalledPluginInvalidatesSourceCatalog(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	first, dropFirst := e.s.bus.Subscribe(1)
 	second, dropSecond := e.s.bus.Subscribe(2)
@@ -196,6 +199,7 @@ func collectMangaEvents(t *testing.T, s *server, uid model.UserID, stream <-chan
 }
 
 func TestDeleteReadDownloadsWorkMemberAudienceAndFallback(t *testing.T) {
+	t.Parallel()
 	e, dlDir := newDownloadsEnv(t)
 	admin, reader := e.twoUsers()
 	e.want(201, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "bystander", Password: "bystander-pass", Role: "user"}, nil)
@@ -291,6 +295,7 @@ func TestDeleteReadDownloadsWorkMemberAudienceAndFallback(t *testing.T) {
 }
 
 func TestDeleteDownloadsBroadcastsToFullAudience(t *testing.T) {
+	t.Parallel()
 	e, dlDir := newDownloadsEnv(t)
 	admin, direct := e.twoUsers()
 	e.want(201, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "workmember", Password: "workmember-pass", Role: "user"}, nil)
@@ -377,6 +382,7 @@ func TestDeleteDownloadsBroadcastsToFullAudience(t *testing.T) {
 }
 
 func TestVerifyDownloadsBroadcastsReloadAndMangaAudience(t *testing.T) {
+	t.Parallel()
 	e, dlDir := newDownloadsEnv(t)
 	admin, direct := e.twoUsers()
 	e.want(201, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "workmember", Password: "workmember-pass", Role: "user"}, nil)

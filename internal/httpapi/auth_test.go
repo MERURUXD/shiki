@@ -23,6 +23,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/settings"
 	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/store/storetest"
 )
 
 func TestMain(m *testing.M) {
@@ -60,11 +61,7 @@ func (s *syncBuffer) String() string {
 
 func newEnv(t *testing.T, mutate func(*Config)) *env {
 	t.Helper()
-	db, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "shiki.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := storetest.Open(t)
 	e := &env{t: t, db: db, log: &syncBuffer{}}
 	set, err := settings.Open(context.Background(), db, nil)
 	if err != nil {
@@ -151,6 +148,7 @@ func (e *env) login(name, password string) api.Session {
 }
 
 func TestSetup(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	var info api.ServerInfo
 	e.want(200, "GET", "/api/v1/info", "", nil, &info)
@@ -187,11 +185,13 @@ func TestSetup(t *testing.T) {
 }
 
 func TestSetupDisabledWithoutToken(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, func(c *Config) { c.SetupToken = "" })
 	e.want(403, "POST", "/api/v1/auth/setup", "", map[string]string{"name": "admin", "password": "admin-pass-1", "setupToken": ""}, nil)
 }
 
 func TestLogin(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	e.setupAdmin()
 
@@ -214,6 +214,7 @@ func TestLogin(t *testing.T) {
 }
 
 func TestRefreshRotates(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	first := e.setupAdmin()
 	other := e.login("admin", "admin-pass-1")
@@ -246,6 +247,7 @@ func TestRefreshRotates(t *testing.T) {
 }
 
 func TestLogout(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	a := e.setupAdmin()
 	b := e.login("admin", "admin-pass-1")
@@ -256,6 +258,7 @@ func TestLogout(t *testing.T) {
 }
 
 func TestExpiredTokens(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, func(c *Config) { c.AccessTTL, c.RefreshTTL = -time.Second, -time.Second })
 	s := e.setupAdmin()
 	e.want(401, "GET", "/api/v1/me", s.AccessToken, nil, nil)
@@ -263,6 +266,7 @@ func TestExpiredTokens(t *testing.T) {
 }
 
 func TestUserManagement(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	admin := e.setupAdmin().AccessToken
 
@@ -308,6 +312,7 @@ func TestUserManagement(t *testing.T) {
 }
 
 func TestChangeOwnPassword(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	s := e.setupAdmin()
 	e.want(403, "PUT", "/api/v1/me/password", s.AccessToken, api.SetPasswordRequest{CurrentPassword: "wrong-pass", Password: "new-pass-12"}, nil)
@@ -319,6 +324,7 @@ func TestChangeOwnPassword(t *testing.T) {
 }
 
 func TestEmbeddedMode(t *testing.T) {
+	t.Parallel()
 	var e *env
 	e = newEnv(t, func(c *Config) {
 		u, err := c.DB.EnsureLocalUser(context.Background())
@@ -381,6 +387,7 @@ func TestEmbeddedMode(t *testing.T) {
 }
 
 func TestEmbeddedModeGuardsPreserveStandaloneData(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "shiki.db")
 	db, err := store.Open(ctx, dbPath)
@@ -453,6 +460,7 @@ func TestEmbeddedModeGuardsPreserveStandaloneData(t *testing.T) {
 }
 
 func TestEmbeddedModeRefreshPreservesStandaloneSession(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "shiki.db")
 	db, err := store.Open(ctx, dbPath)
@@ -518,6 +526,7 @@ func TestEmbeddedModeRefreshPreservesStandaloneSession(t *testing.T) {
 }
 
 func TestRequestErrors(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	e.want(404, "GET", "/api/v1/nope", "", nil, nil)
 	e.want(405, "GET", "/api/v1/auth/login", "", nil, nil)
@@ -529,6 +538,7 @@ func TestRequestErrors(t *testing.T) {
 // TestSecretsStayOutOfLogs runs a full flow and checks that no password or
 // token reaches the log, even when requests fail.
 func TestSecretsStayOutOfLogs(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	s := e.setupAdmin()
 	e.login("admin", "admin-pass-1")
@@ -552,6 +562,7 @@ func TestSecretsStayOutOfLogs(t *testing.T) {
 }
 
 func TestDeleteUserCancelsAndClearsJobs(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	admin := e.setupAdmin().AccessToken
 

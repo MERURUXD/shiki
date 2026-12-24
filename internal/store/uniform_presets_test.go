@@ -19,6 +19,7 @@ func checkCategoryPolicy(t *testing.T, c model.Category, want model.ShelfPolicy)
 }
 
 func TestPresetDefaultsAndRestore(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	cats := mustCategories(t, f.db, f.alice)
@@ -70,6 +71,7 @@ func TestPresetDefaultsAndRestore(t *testing.T) {
 }
 
 func TestDismissedPresetWritesAndRules(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	other := addWorkManga(t, f.db, f.source, "/another")
@@ -141,6 +143,7 @@ func TestDismissedPresetWritesAndRules(t *testing.T) {
 }
 
 func TestImportRestoresOnlyKeyedPreset(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	backup, err := f.db.ExportUser(ctx, f.alice)
@@ -169,6 +172,7 @@ func TestImportRestoresOnlyKeyedPreset(t *testing.T) {
 }
 
 func TestPresetPolicyUpgrade(t *testing.T) {
+	t.Parallel()
 	db := upgradeFrom(t, 42, `INSERT INTO users(id,name,role,created_at) VALUES(1,'reader','user',0)`,
 		`INSERT INTO category(user_id,name,sort,preset_key,shelf_policy) VALUES
  (1,'Stars',0,'favorite','{"pinFirst":false,"updateNotification":false,"blurCovers":true}'),
@@ -183,6 +187,7 @@ func TestPresetPolicyUpgrade(t *testing.T) {
 }
 
 func TestCategoryIconAndDisplayOptions(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	icon := strings.Repeat("x", 38) + "-2"
@@ -210,6 +215,7 @@ func TestCategoryIconAndDisplayOptions(t *testing.T) {
 }
 
 func TestPresetBackfillKeepsNumberingPastOneHundred(t *testing.T) {
+	t.Parallel()
 	db := upgradeFrom(t, 42, `INSERT INTO users(id,name,role,created_at) VALUES (1,'reader','user',0)`,
 		`WITH RECURSIVE names(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM names WHERE i<100)
  INSERT INTO category(user_id,name,sort)

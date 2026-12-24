@@ -97,6 +97,7 @@ func (r *reports) states(id model.ChapterID) []store.DownloadState {
 // TestDownloadedChapterNeedsNoPlugin: a finished download is read from its
 // file, with the plugin gone and nothing asked of the site.
 func TestDownloadedChapterNeedsNoPlugin(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 3, true)
 	var rep reports
 	e.m.OnDownload(rep.add)
@@ -165,6 +166,7 @@ func TestDownloadedChapterNeedsNoPlugin(t *testing.T) {
 }
 
 func TestDownloadedPageKeepsTypeWithoutKnownExtension(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 1, false)
 	ct := "image/x-fictional-format"
 	e.site.imageType.Store(&ct)
@@ -186,6 +188,7 @@ func TestDownloadedPageKeepsTypeWithoutKnownExtension(t *testing.T) {
 // downloaded again with other bytes, or an archive whose entry another
 // tool rewrote, carrying the recorded sum over or not, gets a new one.
 func TestDownloadedPageETagFollowsBytes(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 1, false)
 	etag := func() string {
 		t.Helper()
@@ -272,6 +275,7 @@ func flipFirstPage(t *testing.T, data []byte) {
 // read serves its pages from the source, and the file and its download
 // are left as they are.
 func TestDamagedDownloadReadsFromSource(t *testing.T) {
+	t.Parallel()
 	damages := map[string]func([]byte) []byte{
 		"garbage":   func([]byte) []byte { return []byte("not a zip archive") },
 		"truncated": func(b []byte) []byte { return b[:len(b)/2] },
@@ -320,6 +324,7 @@ func TestDamagedDownloadReadsFromSource(t *testing.T) {
 // ones alone, downloads a damaged one again in a new file, and keeps a
 // damaged one whose chapter the source no longer lists.
 func TestVerifyRequeuesDamagedDownloads(t *testing.T) {
+	t.Parallel()
 	damageWith := func(t *testing.T, e *imageEnv, corrupt func([]byte)) store.Download {
 		t.Helper()
 		if _, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil {
@@ -416,6 +421,7 @@ func TestVerifyRequeuesDamagedDownloads(t *testing.T) {
 
 // TestFailedDownloadLeavesNoFile: a chapter is all or nothing.
 func TestFailedDownloadLeavesNoFile(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 3, true)
 	e.cfg.DownloadRetries = []time.Duration{time.Millisecond, time.Millisecond}
 	e.restart(t)
@@ -446,6 +452,7 @@ func TestFailedDownloadLeavesNoFile(t *testing.T) {
 // queue with its error and the time it tries again, and then succeeds on
 // its own.
 func TestFailedDownloadRetries(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 3, true)
 	e.cfg.DownloadRetries = []time.Duration{500 * time.Millisecond, time.Minute}
 	e.restart(t)
@@ -486,6 +493,7 @@ func TestFailedDownloadRetries(t *testing.T) {
 // a time, and the file holds them in order however they arrive, with
 // progress counting up.
 func TestDownloadFetchesPagesTwoAtOnce(t *testing.T) {
+	t.Parallel()
 	const pages = 8
 	e := newImageEnv(t, pages, true)
 	// Even pages take longer, so odd ones arrive first.
@@ -540,6 +548,7 @@ func TestDownloadFetchesPagesTwoAtOnce(t *testing.T) {
 // try and waits its own while, however often it happens, and the chapter
 // downloads once there is space.
 func TestDiskFullDownloadWaits(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 3, true)
 	e.cfg.DownloadRetries = []time.Duration{time.Millisecond, time.Millisecond}
 	e.cfg.DiskFullRetry = 50 * time.Millisecond
@@ -584,6 +593,7 @@ func TestDiskFullDownloadWaits(t *testing.T) {
 // TestCancelStopsARunningDownload: the row goes at once, and the file
 // being written never appears.
 func TestCancelStopsARunningDownload(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 3, true)
 	e.site.gated.Store(true)
 	t.Cleanup(func() { close(e.site.gate) })
@@ -605,6 +615,7 @@ func TestCancelStopsARunningDownload(t *testing.T) {
 // end, filling the cache, though the reader left and the download that
 // joined it was paused.
 func TestPauseLeavesReadersFetch(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 3, true)
 	e.site.gated.Store(true)
 	ctx, leave := context.WithCancel(e.ctx)
@@ -650,6 +661,7 @@ func TestPauseLeavesReadersFetch(t *testing.T) {
 // off by a stop starts again, a finished one whose file is gone is
 // forgotten, and files nothing claims are swept.
 func TestDownloadsSurviveRestart(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 2, false)
 	e.m.Close()
 	// As left by a stop in the middle of a download.
@@ -685,6 +697,7 @@ func TestDownloadsSurviveRestart(t *testing.T) {
 // successor while it downloads must not crash the worker; the successor
 // downloads instead, and the first attempt leaves no file.
 func TestRefreshMovesARunningDownload(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 2, false)
 	e.site.gated.Store(true)
 	old, _ := e.db.Chapter(e.ctx, e.chapter)
@@ -712,6 +725,7 @@ func TestRefreshMovesARunningDownload(t *testing.T) {
 // TestRefreshQueuesNewChapters: the chapters a refresh finds download when
 // a follower's settings pick them, and only those.
 func TestRefreshQueuesNewChapters(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 1, false)
 	set, err := settings.Open(e.ctx, e.db, nil)
 	if err != nil {
@@ -752,6 +766,7 @@ func TestRefreshQueuesNewChapters(t *testing.T) {
 // TestPauseRequeuesAndResumes: a pause puts the running download back in
 // its place, starts nothing until resumed, and leaves no file.
 func TestPauseRequeuesAndResumes(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 3, false)
 	var rep reports
 	e.m.OnDownload(rep.add)
@@ -788,6 +803,7 @@ func TestPauseRequeuesAndResumes(t *testing.T) {
 // ones wait and everyone is told; freeing space or raising the cap lets
 // them go on.
 func TestDownloadsStopAtCap(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 1, false)
 	e.cfg.DownloadsMaxBytes = 1 // any finished chapter fills it
 	e.restart(t)
@@ -878,6 +894,7 @@ func TestDownloadsStopAtCap(t *testing.T) {
 // what it fetched, queueing the new chapters for download does not hold
 // up the next refresh of the source.
 func TestQueueingNewChaptersLeavesTheSourceFree(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 1, false)
 	entered, release := make(chan struct{}), make(chan struct{})
 	e.cfg.NewChapterDownloads = func(context.Context, model.MangaID, store.SyncResult) ([]store.DownloadChoice, error) {
@@ -915,6 +932,7 @@ func TestQueueingNewChaptersLeavesTheSourceFree(t *testing.T) {
 // once the chapter's file has its name and before the row says done, so
 // a power loss cannot leave a done row whose file is gone.
 func TestDownloadSyncsItsFileBeforeDone(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 2, false)
 	var mu sync.Mutex
 	var synced []string
@@ -946,6 +964,7 @@ func TestDownloadSyncsItsFileBeforeDone(t *testing.T) {
 // are listed again, is not recorded as done with the pages of the old
 // list.
 func TestDownloadFollowsAChangedPageList(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 2, false)
 	e.cfg.DownloadRetries = []time.Duration{time.Millisecond, time.Millisecond}
 	e.restart(t)
@@ -975,6 +994,7 @@ func TestDownloadFollowsAChangedPageList(t *testing.T) {
 // must contain valid non-empty images on every page, pass VerifyDownloads,
 // and serve all pages offline after the plugin is uninstalled.
 func TestDownloadPageFlightCachedSentinelProducesValidCBZ(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 3, true)
 	release := make(chan struct{})
 	var releaseOnce sync.Once
@@ -1059,6 +1079,7 @@ func TestDownloadPageFlightCachedSentinelProducesValidCBZ(t *testing.T) {
 // downloadPage retries through the shared Flight without looping forever
 // and without polluting the reader cache.
 func TestDownloadPageFlightCachedSentinelEvictionFallback(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 2, true)
 	release := make(chan struct{})
 	_, started, flightDone, err := sources.HoldCachedSentinelFlight(e.ctx, e.m, e.chapter, 0, release)
@@ -1114,6 +1135,7 @@ func TestDownloadPageFlightCachedSentinelEvictionFallback(t *testing.T) {
 // waiting on a shared Flight or before a cache-miss fetch returns
 // context.Canceled promptly.
 func TestDownloadPageContextCancellation(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 1, true)
 	release := make(chan struct{})
 	defer close(release)
@@ -1158,6 +1180,7 @@ func TestDownloadPageContextCancellation(t *testing.T) {
 // cached-sentinel bug) or non-image entries and requeues them, while keeping
 // healthy archives (including commentless legacy entries and custom formats).
 func TestVerifyRequeuesZeroByteAndNonImageEntries(t *testing.T) {
+	t.Parallel()
 	rewriteArchive := func(t *testing.T, path string, entries []struct {
 		name    string
 		comment string
@@ -1275,6 +1298,7 @@ func TestVerifyRequeuesZeroByteAndNonImageEntries(t *testing.T) {
 // under 512 bytes and starting with a valid PNG header) is caught as damaged
 // and requeued, rather than mistaken for a normal short page.
 func TestVerifyRequeuesTruncatedShortEntry(t *testing.T) {
+	t.Parallel()
 	e := newImageEnv(t, 1, false)
 	if _, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil {
 		t.Fatal(err)
@@ -1329,6 +1353,7 @@ func TestVerifyRequeuesTruncatedShortEntry(t *testing.T) {
 }
 
 func TestDownloadAheadReturnBroadcastsReload(t *testing.T) {
+	t.Parallel()
 	hasReloadSince := func(rep *reports, from int) bool {
 		rep.mu.Lock()
 		defer rep.mu.Unlock()
@@ -1564,6 +1589,7 @@ func TestDownloadAheadReturnBroadcastsReload(t *testing.T) {
 // immediately aborts the task without fetching upstream pages, leaking busy
 // slots, or emitting ghost downloading SSE events.
 func TestDownloadCancelRaceWindow(t *testing.T) {
+	t.Parallel()
 	waitIdle := func(t *testing.T, e *imageEnv, other model.ChapterID) {
 		t.Helper()
 		// Enqueueing and completing another chapter on the same source proves
@@ -1771,6 +1797,7 @@ func (h *logCaptureHandler) contains(substr string) bool {
 // toward overCap, retried once removable, and never disturbs committed done
 // offline .cbz files in the same directory.
 func TestFinishDownloadOrphanRemoveFailure(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "windows" && os.Geteuid() == 0 {
 		t.Skip("root ignores directory permission 0500")
 	}
@@ -1929,6 +1956,7 @@ func TestFinishDownloadOrphanRemoveFailure(t *testing.T) {
 }
 
 func TestVerifyDownloadsEarlyReturnWakesAndNotifies(t *testing.T) {
+	t.Parallel()
 	waitChapterDone := func(t *testing.T, e *imageEnv, id model.ChapterID, prevFile string) store.Download {
 		t.Helper()
 		var d store.Download

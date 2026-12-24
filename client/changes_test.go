@@ -33,6 +33,7 @@ func nextChange(t *testing.T, events <-chan api.Event) api.Event {
 // once, and nobody else; a refresh of shared manga tells the users who
 // follow it, and only when something changed.
 func TestChangeEvents(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	admin, reader, _ := pluginServer(t)
 	if _, err := admin.UploadPlugin(ctx, plugintest.Fiction(t, nil)); err != nil {
@@ -140,6 +141,7 @@ func TestChangeEvents(t *testing.T) {
 // TestChangeEventsOfTakeover: a plugin taking over a foreign source may
 // move anyone's manga, so everyone is told to reload.
 func TestChangeEventsOfTakeover(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	admin, reader, _ := pluginServer(t)
 	if j := waitJob(t, reader, must[api.Job](t)(reader.ImportBackup(ctx, fictionalBackup(t)))); j.State != api.JobSucceeded {

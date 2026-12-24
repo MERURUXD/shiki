@@ -16,6 +16,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/snapshot"
 	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/store/storetest"
 )
 
 const fictionModule = "\x00asm fiction"
@@ -40,11 +41,7 @@ func newServer(t *testing.T) *server {
 	if err := os.MkdirAll(filepath.Join(dir, "plugins"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	db, err := store.Open(ctx, filepath.Join(dir, "shiki.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := storetest.OpenAt(t, filepath.Join(dir, "shiki.db"))
 	u, err := db.CreateFirstAdmin(ctx, "admin", "fictional-hash")
 	if err != nil {
 		t.Fatal(err)
@@ -68,6 +65,7 @@ func newServer(t *testing.T) *server {
 }
 
 func TestWriteAndRestore(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newServer(t)
 	archive := filepath.Join(t.TempDir(), "backup.zip")
@@ -160,6 +158,7 @@ func rewrite(t *testing.T, archive string, edit func(name string, b []byte) (str
 }
 
 func TestWriteUsesSnapshotPluginCatalog(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newServer(t)
 	orphan := filepath.Join(s.src.PluginDir, "orphan-0123456789abcdef.wasm")
@@ -189,6 +188,7 @@ func TestWriteUsesSnapshotPluginCatalog(t *testing.T) {
 }
 
 func TestRestoreRefusesWrongPluginContent(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newServer(t)
 	archive := filepath.Join(t.TempDir(), "original.zip")
@@ -215,6 +215,7 @@ func TestRestoreRefusesWrongPluginContent(t *testing.T) {
 }
 
 func TestRestoreLegacyPluginLists(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newServer(t)
 	archive := filepath.Join(t.TempDir(), "original.zip")
@@ -265,6 +266,7 @@ func TestRestoreLegacyPluginLists(t *testing.T) {
 }
 
 func TestRestoreRefusesBadArchives(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newServer(t)
 	archive := filepath.Join(t.TempDir(), "backup.zip")
@@ -308,6 +310,7 @@ func TestRestoreRefusesBadArchives(t *testing.T) {
 }
 
 func TestScheduleKeepsTheNewest(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newServer(t)
 	dir := filepath.Join(t.TempDir(), "backups")
@@ -371,6 +374,7 @@ func TestScheduleKeepsTheNewest(t *testing.T) {
 // TestRestoreFromInsideTheDataDirectory: scheduled backups live in the
 // data directory, and restoring one of them must work.
 func TestRestoreFromInsideTheDataDirectory(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newServer(t)
 	m, err := snapshot.New(snapshot.Config{Source: s.src, Dir: filepath.Join(s.dir, "backups")})
@@ -398,6 +402,7 @@ func TestRestoreFromInsideTheDataDirectory(t *testing.T) {
 // TestScheduleIgnoresFutureBackups: an automatic backup named after a
 // clock that ran ahead neither delays the schedule nor escapes pruning.
 func TestScheduleIgnoresFutureBackups(t *testing.T) {
+	t.Parallel()
 	s := newServer(t)
 	dir := filepath.Join(t.TempDir(), "backups")
 	if err := os.MkdirAll(dir, 0o700); err != nil {

@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -128,7 +129,7 @@ type migration struct {
 	sql     string
 }
 
-func loadMigrations() ([]migration, error) {
+var loadMigrations = sync.OnceValues(func() ([]migration, error) {
 	entries, err := fs.ReadDir(migrationFS, "migrations")
 	if err != nil {
 		return nil, err
@@ -153,7 +154,7 @@ func loadMigrations() ([]migration, error) {
 		}
 	}
 	return ms, nil
-}
+})
 
 // enableWAL switches the database to WAL, which then sticks to the file.
 // checkOwn refuses a database that has tables but none of Shiki's
@@ -200,6 +201,18 @@ func (db *DB) migrate(ctx context.Context) error {
 	ms, err := loadMigrations()
 	if err != nil {
 		return err
+	}
+	// Fast path for already-current databases: skip CREATE TABLE IF NOT EXISTS
+	// and an immediate write transaction when schema_migrations is already at
+	// the latest version.
+	var current int
+	if err := db.w.QueryRowContext(ctx, `SELECT coalesce(max(version), 0) FROM schema_migrations`).Scan(&current); err == nil {
+		if current == len(ms) {
+			return nil
+		}
+		if current > len(ms) {
+			return fmt.Errorf("%w: database at version %d, build knows %d", ErrSchemaTooNew, current, len(ms))
+		}
 	}
 	if _, err := db.w.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
 		version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL) STRICT`); err != nil {

@@ -27,6 +27,7 @@ func shelfResult(t *testing.T, db *DB, uid model.UserID, id int64) ShelfResult {
 // Overrides put a card on a shelf or keep it off whatever the rules say,
 // for the whole work, and clearing them returns the card to the rules.
 func TestShelfOverridesBeatRules(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	source := mustManga(t, f.db, f.manga).SourceID
@@ -95,6 +96,7 @@ func TestShelfOverridesBeatRules(t *testing.T) {
 }
 
 func TestShelfOverridesValidationAndCleanup(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	if err := f.db.AddToLibrary(ctx, f.alice, f.manga); err != nil {
@@ -139,6 +141,7 @@ func TestShelfOverridesValidationAndCleanup(t *testing.T) {
 // A plugin takeover folding a manga carries its overrides, an exclude on
 // either side winning.
 func TestPluginTakeoverMovesShelfOverrides(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	install := func(version string, aliases []int64) {
@@ -203,6 +206,7 @@ func TestPluginTakeoverMovesShelfOverrides(t *testing.T) {
 }
 
 func TestShelvesAndDownloadWorkIncludeExternalMemberCategories(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	// m1 (f.manga) is in library; m2 is an outside-library member of the same work;
@@ -321,6 +325,7 @@ func TestShelvesAndDownloadWorkIncludeExternalMemberCategories(t *testing.T) {
 }
 
 func TestSaveWorkPreservesShelfOverrides(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	db, ctx, alice, bob := f.db, t.Context(), f.alice, f.bob
 

@@ -8,6 +8,7 @@ import (
 )
 
 func TestStatsNullableDateBucketsHTTP(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t, nil)
 	tok := e.setupAdmin().AccessToken
 	_, chapters := e.seedManga("boundary-stats", 2)

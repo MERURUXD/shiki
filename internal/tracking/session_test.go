@@ -5,25 +5,21 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
-	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/store/storetest"
 )
 
 // TestLoginReplacedDuringRenewalIsKept: a call waiting on another's
 // renewal must not renew, or mark expired, a login the user replaced
 // meanwhile with a pasted token.
 func TestLoginReplacedDuringRenewalIsKept(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "shiki.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := storetest.Open(t)
 	u, _ := db.CreateUser(ctx, "alice", model.RoleUser, "")
 	// No call should reach Bangumi at all.
 	var calls atomic.Int32
@@ -80,6 +76,7 @@ func TestLoginReplacedDuringRenewalIsKept(t *testing.T) {
 // TestTurnsAreReclaimed: a key leaves the map with its last holder or
 // waiter, so turns asked for entries that came to nothing do not pile up.
 func TestTurnsAreReclaimed(t *testing.T) {
+	t.Parallel()
 	s := New(nil, nil)
 	ctx := context.Background()
 	release, err := s.turn(ctx, "a")
@@ -106,12 +103,9 @@ func TestTurnsAreReclaimed(t *testing.T) {
 // TestRenewalWaitEndsWithTheCall: a call waiting for another's renewal
 // gives up when it is cancelled rather than outlive it by a tracker call.
 func TestRenewalWaitEndsWithTheCall(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "shiki.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := storetest.Open(t)
 	u, _ := db.CreateUser(ctx, "alice", model.RoleUser, "")
 	bgm := NewBangumi(BangumiConfig{ClientID: "c", Secret: "s", RedirectURL: "http://127.0.0.1/cb",
 		APIURL: "http://127.0.0.1:1", OAuthURL: "http://127.0.0.1:1/oauth", UA: "shiki-test"})

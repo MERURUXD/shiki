@@ -41,6 +41,7 @@ func oneForecast(t *testing.T, f fixture, w model.WorkID, m model.MangaID, at ti
 }
 
 func TestForecastWork(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	src, err := f.db.UpsertSource(ctx, model.Source{Key: "second", Kind: model.SourcePlugin, Name: "Second", Lang: "zh"})
@@ -92,6 +93,7 @@ func TestForecastWork(t *testing.T) {
 }
 
 func TestForecastExpiryAndSpecial(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	chs := forecastChapters(0, 7, 14, 21, 28, -1)
 	chs[5].Name = "番外"
@@ -119,6 +121,7 @@ func TestForecastExpiryAndSpecial(t *testing.T) {
 }
 
 func TestForecastAbstains(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		reason string
 		status model.MangaStatus
@@ -151,6 +154,7 @@ func TestForecastAbstains(t *testing.T) {
 }
 
 func TestForecastLongIntervals(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	chs := forecastChapters(0, 1, 2, 3, 4)
 	for i := range chs {
@@ -164,6 +168,7 @@ func TestForecastLongIntervals(t *testing.T) {
 }
 
 func TestForecastBackfillAndDelay(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	chs := forecastChapters(0, 7, 44, 21, 30, 35, 42)
 	forecastSync(t, f, f.manga, chs)
@@ -176,6 +181,7 @@ func TestForecastBackfillAndDelay(t *testing.T) {
 }
 
 func TestForecastReupload(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	chs := forecastChapters(0, 7, 14, 21, 28, 35, 42, 49)
 	chs[1].Name = chs[0].Name
@@ -195,6 +201,7 @@ func TestForecastReupload(t *testing.T) {
 }
 
 func TestForecastSeparatesVolumesAndSpecials(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	chs := forecastChapters(0, 7, 14, 21, 28, 35, 42, 49)
 	chs = append(chs,
@@ -211,6 +218,7 @@ func TestForecastSeparatesVolumesAndSpecials(t *testing.T) {
 }
 
 func TestForecastSourcesPredictIndependently(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	volume := addWorkManga(t, f.db, f.source, "/volume")
 	regular := addWorkManga(t, f.db, f.source, "/regular")
@@ -232,6 +240,7 @@ func TestForecastSourcesPredictIndependently(t *testing.T) {
 }
 
 func TestForecastEmptyCards(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	m := addWorkManga(t, f.db, f.source, "/empty")
@@ -248,6 +257,7 @@ func TestForecastEmptyCards(t *testing.T) {
 }
 
 func TestForecastResumesAfterDelay(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	at := forecastEpoch.AddDate(0, 0, 38)
 	forecastSync(t, f, f.manga, forecastChapters(0, 7, 14, 21, 28))
@@ -263,6 +273,7 @@ func TestForecastResumesAfterDelay(t *testing.T) {
 }
 
 func TestForecastTerminalWorkMember(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newFixture(t)
 	at := forecastEpoch.AddDate(0, 0, 32)

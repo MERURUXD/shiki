@@ -61,6 +61,7 @@ func newFixture(t *testing.T) fixture {
 func ptr[T any](v T) *T { return &v }
 
 func TestCategoriesAreIsolated(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	fav, err := f.db.CreateCategory(ctx, f.alice, "Fav")
@@ -110,6 +111,7 @@ func TestCategoriesAreIsolated(t *testing.T) {
 }
 
 func TestChapterStatesAreIsolated(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	c1 := f.chapters[0]
@@ -134,6 +136,7 @@ func TestChapterStatesAreIsolated(t *testing.T) {
 }
 
 func TestMetaIsIsolated(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	key := model.MetaKey{Scope: model.MetaManga, TargetID: int64(f.manga), Key: "sukimi.reader.mode"}
@@ -155,6 +158,7 @@ func TestMetaIsIsolated(t *testing.T) {
 }
 
 func TestDeleteUserKeepsSharedDataAndOthers(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	if err := f.db.PatchChapterStates(ctx, f.bob, f.chapters, StatePatch{Read: ptr(true)}); err != nil {
@@ -215,6 +219,7 @@ func TestDeleteUserKeepsSharedDataAndOthers(t *testing.T) {
 }
 
 func TestReAddingToLibraryKeepsProgress(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	if err := f.db.PatchChapterStates(ctx, f.alice, f.chapters[:1], StatePatch{LastPage: ptr(7)}); err != nil {
@@ -235,6 +240,7 @@ func TestReAddingToLibraryKeepsProgress(t *testing.T) {
 // TestDeletedUserIDsAreNotReused: a new account never gets the id of a
 // deleted one, which jobs, imports and event streams may still hold.
 func TestDeletedUserIDsAreNotReused(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openTest(t)
 	a, err := db.CreateUser(ctx, "a", model.RoleUser, "h")

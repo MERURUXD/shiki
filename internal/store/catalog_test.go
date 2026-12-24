@@ -11,6 +11,7 @@ import (
 )
 
 func TestUsers(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openTest(t)
 	if _, err := db.CreateUser(ctx, "Alice", model.RoleAdmin, "hash"); err != nil {
@@ -37,6 +38,7 @@ func TestUsers(t *testing.T) {
 }
 
 func TestLocalUserNameIsReserved(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openTest(t)
 	for _, name := range []string{LocalUserName, "Local", "LOCAL"} {
@@ -53,6 +55,7 @@ func TestLocalUserNameIsReserved(t *testing.T) {
 }
 
 func TestEnsureLocalUserRefusesNameTakenByRegularUser(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openTest(t)
 	// Possible only in databases written before the name was reserved.
@@ -65,6 +68,7 @@ func TestEnsureLocalUserRefusesNameTakenByRegularUser(t *testing.T) {
 }
 
 func TestLocalUserCannotBeDeleted(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openTest(t)
 	local, err := db.EnsureLocalUser(ctx)
@@ -80,6 +84,7 @@ func TestLocalUserCannotBeDeleted(t *testing.T) {
 }
 
 func TestConcurrentWritesAndReads(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newFixture(t)
 	var wg sync.WaitGroup
@@ -113,6 +118,7 @@ func TestConcurrentWritesAndReads(t *testing.T) {
 }
 
 func TestActiveLocalBooks(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db := openTest(t)
 
@@ -162,6 +168,7 @@ func TestActiveLocalBooks(t *testing.T) {
 }
 
 func TestHasChaptersAndMangaInSource(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db := openTest(t)
 

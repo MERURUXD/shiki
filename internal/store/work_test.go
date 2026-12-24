@@ -37,6 +37,7 @@ func assertWork(t *testing.T, got Work, err error, want Work) {
 }
 
 func TestWorkOwnershipAndRevision(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	a := f.manga
@@ -137,6 +138,7 @@ func TestWorkOwnershipAndRevision(t *testing.T) {
 }
 
 func TestWorkMemberLimit(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	source := mustManga(t, f.db, f.manga).SourceID
@@ -164,6 +166,7 @@ func TestWorkMemberLimit(t *testing.T) {
 }
 
 func TestConcurrentWorkCreation(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	a := f.manga
 	source := mustManga(t, f.db, a).SourceID
@@ -217,6 +220,7 @@ func TestConcurrentWorkCreation(t *testing.T) {
 }
 
 func TestLibraryWorksProjectsExistingFavorites(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db := upgradeFrom(t, 26,
 		`INSERT INTO users (id, name, role, created_at) VALUES (1, 'alice', 'user', 0), (2, 'bob', 'user', 0)`,
@@ -290,6 +294,7 @@ func TestLibraryWorksProjectsExistingFavorites(t *testing.T) {
 }
 
 func TestWorkGuardsLegacyMigration(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	source := mustManga(t, f.db, f.manga).SourceID
@@ -343,6 +348,7 @@ func TestWorkGuardsLegacyMigration(t *testing.T) {
 }
 
 func TestPluginTakeoverFoldsWorkMembers(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"source only", "same work", "distinct works", "empty losing work", "losing secondary"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newFixture(t)
@@ -445,6 +451,7 @@ func TestPluginTakeoverFoldsWorkMembers(t *testing.T) {
 }
 
 func TestUndoWorkLinkInvalidatedByWorkTrack(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	a := f.manga
@@ -518,6 +525,7 @@ func TestUndoWorkLinkInvalidatedByWorkTrack(t *testing.T) {
 }
 
 func TestLibraryWorksIncludesExternalMemberCategories(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	// m1 (f.manga) is in library; m2 is an outside-library work member; m3 is a standalone outside-library manga;
@@ -620,6 +628,7 @@ func TestLibraryWorksIncludesExternalMemberCategories(t *testing.T) {
 }
 
 func TestSaveAndDeleteMangaTrack(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	a := f.manga
