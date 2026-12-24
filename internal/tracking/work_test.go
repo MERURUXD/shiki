@@ -1,7 +1,10 @@
 package tracking_test
 
 import (
+	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"slices"
 	"strconv"
 	"sync"
@@ -520,4 +523,530 @@ func TestWorkTrackConcurrentWrites(t *testing.T) {
 	if ok2 == ok3 {
 		t.Fatalf("concurrent manga-level binds reached tracker: 1002=%v 1003=%v", ok2, ok3)
 	}
+}
+
+type barrierTracker struct {
+	tracking.Tracker
+
+	mu       sync.Mutex
+	onAdd    func()
+	onUpdate func()
+	onFind   func()
+	onDelete func()
+}
+
+func (b *barrierTracker) runHook(get func() func()) {
+	b.mu.Lock()
+	fn := get()
+	b.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (b *barrierTracker) setHooks(onAdd, onUpdate, onFind, onDelete func()) {
+	b.mu.Lock()
+	b.onAdd, b.onUpdate, b.onFind, b.onDelete = onAdd, onUpdate, onFind, onDelete
+	b.mu.Unlock()
+}
+
+func (b *barrierTracker) Add(ctx context.Context, s tracking.Session, t model.Track) (model.Track, error) {
+	b.runHook(func() func() { return b.onAdd })
+	return b.Tracker.Add(ctx, s, t)
+}
+
+func (b *barrierTracker) Update(ctx context.Context, s tracking.Session, t model.Track) (model.Track, error) {
+	b.runHook(func() func() { return b.onUpdate })
+	return b.Tracker.Update(ctx, s, t)
+}
+
+func (b *barrierTracker) Find(ctx context.Context, s tracking.Session, remoteID int64) (model.Track, bool, error) {
+	b.runHook(func() func() { return b.onFind })
+	return b.Tracker.Find(ctx, s, remoteID)
+}
+
+func (b *barrierTracker) Delete(ctx context.Context, s tracking.Session, t model.Track) error {
+	b.runHook(func() func() { return b.onDelete })
+	return b.Tracker.Delete(ctx, s, t)
+}
+
+func newBarrierEnv(t *testing.T) (*env, *barrierTracker) {
+	t.Helper()
+	e := newEnv(t)
+	bt := &barrierTracker{Tracker: tracking.NewAniList(e.al.Config())}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	e.svc = tracking.New(e.db, log, bt, tracking.NewBangumi(e.bgm.Config()))
+	if _, err := e.svc.Login(e.ctx, e.user, model.TrackerAniList, "", "al-token"); err != nil {
+		t.Fatal(err)
+	}
+	return e, bt
+}
+
+func runWithBarrier(t *testing.T, arm func(entered, release chan struct{}), op func() error, duringIO func()) error {
+	t.Helper()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	arm(entered, release)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- op()
+	}()
+	<-entered
+	duringIO()
+	close(release)
+	return <-errCh
+}
+
+func TestMangaTrackConcurrentWorkEdits(t *testing.T) {
+	t.Run("Bind standalone joins conflicting work during remote IO", func(t *testing.T) {
+		e, bt := newBarrierEnv(t)
+		a, b, c := e.manga, e.addManga(t, "/b"), e.addManga(t, "/c")
+		work, _, err := e.db.SaveWork(e.ctx, e.user, 0, 0, a, []model.MangaID{a, b})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.svc.BindWork(e.ctx, e.user, work.ID, model.TrackerAniList, 1001, nil, 0); err != nil {
+			t.Fatal(err)
+		}
+
+		// c starts Bind(1002) while standalone; during remote Add, c is added to work (bound to 1001).
+		err = runWithBarrier(t, func(entered, release chan struct{}) {
+			bt.setHooks(func() {
+				close(entered)
+				<-release
+			}, nil, nil, nil)
+		}, func() error {
+			_, err := e.svc.Bind(e.ctx, e.user, c, model.TrackerAniList, 1002, nil)
+			return err
+		}, func() {
+			if _, _, err := e.db.SaveWork(e.ctx, e.user, work.ID, work.Revision, a, []model.MangaID{a, b, c}); err != nil {
+				t.Errorf("SaveWork during Bind: %v", err)
+			}
+		})
+		bt.setHooks(nil, nil, nil, nil)
+
+		if !errors.Is(err, model.ErrConflict) {
+			t.Fatalf("Bind after joining conflicting work = %v, want ErrConflict", err)
+		}
+		if got := e.aniListRecords(t, c); len(got) != 0 {
+			t.Fatalf("standalone manga c got conflicting binding %v", got)
+		}
+		wr, err := e.svc.WorkRecords(e.ctx, e.user, work.ID)
+		if err != nil || len(wr) != 1 || wr[0].RemoteID != 1001 {
+			t.Fatalf("work records = %+v, %v; want single 1001 binding", wr, err)
+		}
+	})
+
+	t.Run("Bind work member detached during remote IO", func(t *testing.T) {
+		e, bt := newBarrierEnv(t)
+		a, b := e.manga, e.addManga(t, "/b")
+		work, _, err := e.db.SaveWork(e.ctx, e.user, 0, 0, a, []model.MangaID{a, b})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// b starts Bind(1001) as a member of work; during remote Add, b is detached from work.
+		var rec tracking.Record
+		err = runWithBarrier(t, func(entered, release chan struct{}) {
+			bt.setHooks(func() {
+				close(entered)
+				<-release
+			}, nil, nil, nil)
+		}, func() error {
+			var err error
+			rec, err = e.svc.Bind(e.ctx, e.user, b, model.TrackerAniList, 1001, nil)
+			return err
+		}, func() {
+			if _, _, err := e.db.SaveWork(e.ctx, e.user, work.ID, work.Revision, a, []model.MangaID{a}); err != nil {
+				t.Errorf("SaveWork detach during Bind: %v", err)
+			}
+		})
+		bt.setHooks(nil, nil, nil, nil)
+
+		if err != nil {
+			t.Fatalf("Bind of detached member failed: %v", err)
+		}
+		if rec.MangaID != b || rec.RemoteID != 1001 {
+			t.Fatalf("Bind record = %+v, want manga=%d remote=1001", rec, b)
+		}
+		if got := e.aniListRecords(t, b); !slices.Equal(got, []int64{1001}) {
+			t.Fatalf("detached manga b records = %v, want [1001]", got)
+		}
+		if got := e.aniListRecords(t, a); len(got) != 0 {
+			t.Fatalf("old work member a was polluted with records %v", got)
+		}
+	})
+
+	t.Run("Unbind work member detached during remote IO", func(t *testing.T) {
+		e, bt := newBarrierEnv(t)
+		a, b := e.manga, e.addManga(t, "/b")
+		work, _, err := e.db.SaveWork(e.ctx, e.user, 0, 0, a, []model.MangaID{a, b})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.svc.BindWork(e.ctx, e.user, work.ID, model.TrackerAniList, 1001, nil, 0); err != nil {
+			t.Fatal(err)
+		}
+		bRecs, err := e.svc.Records(e.ctx, e.user, b)
+		if err != nil || len(bRecs) != 1 {
+			t.Fatalf("member b records = %+v, %v", bRecs, err)
+		}
+
+		// b starts Unbind(deleteRemote=true) as a member of work; during remote Delete, b is detached.
+		err = runWithBarrier(t, func(entered, release chan struct{}) {
+			bt.setHooks(nil, nil, nil, func() {
+				close(entered)
+				<-release
+			})
+		}, func() error {
+			return e.svc.Unbind(e.ctx, e.user, bRecs[0].ID, true)
+		}, func() {
+			if _, _, err := e.db.SaveWork(e.ctx, e.user, work.ID, work.Revision, a, []model.MangaID{a}); err != nil {
+				t.Errorf("SaveWork detach during Unbind: %v", err)
+			}
+		})
+		bt.setHooks(nil, nil, nil, nil)
+
+		if err != nil {
+			t.Fatalf("Unbind of detached member failed: %v", err)
+		}
+		if got := e.aniListRecords(t, b); len(got) != 0 {
+			t.Fatalf("detached manga b still has records %v", got)
+		}
+		if got := e.aniListRecords(t, a); !slices.Equal(got, []int64{1001}) {
+			t.Fatalf("old work member a lost its binding: %v", got)
+		}
+	})
+
+	t.Run("Update non-primary work member detached during remote IO", func(t *testing.T) {
+		e, bt := newBarrierEnv(t)
+		a, b := e.manga, e.addManga(t, "/b")
+		work, _, err := e.db.SaveWork(e.ctx, e.user, 0, 0, a, []model.MangaID{a, b})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.svc.BindWork(e.ctx, e.user, work.ID, model.TrackerAniList, 1001, nil, 2); err != nil {
+			t.Fatal(err)
+		}
+		bRecs, err := e.svc.Records(e.ctx, e.user, b)
+		if err != nil || len(bRecs) != 1 {
+			t.Fatalf("member b records = %+v, %v", bRecs, err)
+		}
+
+		ch8 := 8.0
+		var updated tracking.Record
+		err = runWithBarrier(t, func(entered, release chan struct{}) {
+			bt.setHooks(nil, func() {
+				close(entered)
+				<-release
+			}, nil, nil)
+		}, func() error {
+			var err error
+			updated, err = e.svc.Update(e.ctx, e.user, bRecs[0].ID, tracking.Patch{LastChapterRead: &ch8})
+			return err
+		}, func() {
+			if _, _, err := e.db.SaveWork(e.ctx, e.user, work.ID, work.Revision, a, []model.MangaID{a}); err != nil {
+				t.Errorf("SaveWork detach during Update: %v", err)
+			}
+		})
+		bt.setHooks(nil, nil, nil, nil)
+
+		if err != nil {
+			t.Fatalf("Update of detached member failed: %v", err)
+		}
+		if updated.MangaID != b || updated.LastChapterRead != 8 {
+			t.Fatalf("updated record = %+v, want manga=%d ch=8", updated, b)
+		}
+		aRecs, err := e.svc.Records(e.ctx, e.user, a)
+		if err != nil || len(aRecs) != 1 || aRecs[0].LastChapterRead != 2 {
+			t.Fatalf("old work member a was modified: %+v, %v", aRecs, err)
+		}
+	})
+
+	t.Run("Update standalone joins conflicting work during remote IO", func(t *testing.T) {
+		e, bt := newBarrierEnv(t)
+		a, b, c := e.manga, e.addManga(t, "/b"), e.addManga(t, "/c")
+		work, _, err := e.db.SaveWork(e.ctx, e.user, 0, 0, a, []model.MangaID{a, b})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.svc.BindWork(e.ctx, e.user, work.ID, model.TrackerAniList, 1001, nil, 0); err != nil {
+			t.Fatal(err)
+		}
+		cRec, err := e.svc.Bind(e.ctx, e.user, c, model.TrackerAniList, 1002, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ch6 := 6.0
+		err = runWithBarrier(t, func(entered, release chan struct{}) {
+			bt.setHooks(nil, func() {
+				close(entered)
+				<-release
+			}, nil, nil)
+		}, func() error {
+			_, err := e.svc.Update(e.ctx, e.user, cRec.ID, tracking.Patch{LastChapterRead: &ch6})
+			return err
+		}, func() {
+			if _, _, err := e.db.SaveWork(e.ctx, e.user, work.ID, work.Revision, a, []model.MangaID{a, b, c}); err != nil {
+				t.Errorf("SaveWork join during Update: %v", err)
+			}
+		})
+		bt.setHooks(nil, nil, nil, nil)
+
+		if !errors.Is(err, model.ErrConflict) {
+			t.Fatalf("Update after joining conflicting work = %v, want ErrConflict", err)
+		}
+		cRecs, err := e.svc.Records(e.ctx, e.user, c)
+		if err != nil || len(cRecs) != 1 || cRecs[0].LastChapterRead != 0 {
+			t.Fatalf("c record should remain unmodified on conflict: %+v, %v", cRecs, err)
+		}
+	})
+
+	t.Run("Update standalone joins unbound work during remote IO syncs all members", func(t *testing.T) {
+		e, bt := newBarrierEnv(t)
+		a, b, c := e.manga, e.addManga(t, "/b"), e.addManga(t, "/c")
+		work, _, err := e.db.SaveWork(e.ctx, e.user, 0, 0, a, []model.MangaID{a, b})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cRec, err := e.svc.Bind(e.ctx, e.user, c, model.TrackerAniList, 1002, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ch9 := 9.0
+		var updated tracking.Record
+		err = runWithBarrier(t, func(entered, release chan struct{}) {
+			bt.setHooks(nil, func() {
+				close(entered)
+				<-release
+			}, nil, nil)
+		}, func() error {
+			var err error
+			updated, err = e.svc.Update(e.ctx, e.user, cRec.ID, tracking.Patch{LastChapterRead: &ch9})
+			return err
+		}, func() {
+			if _, _, err := e.db.SaveWork(e.ctx, e.user, work.ID, work.Revision, a, []model.MangaID{a, b, c}); err != nil {
+				t.Errorf("SaveWork join during Update: %v", err)
+			}
+		})
+		bt.setHooks(nil, nil, nil, nil)
+
+		if err != nil || updated.MangaID != c || updated.LastChapterRead != 9 {
+			t.Fatalf("Update after joining unbound work = %+v, %v", updated, err)
+		}
+		for _, m := range []model.MangaID{a, b, c} {
+			recs, err := e.svc.Records(e.ctx, e.user, m)
+			if err != nil || len(recs) != 1 || recs[0].RemoteID != 1002 || recs[0].LastChapterRead != 9 {
+				t.Fatalf("member %d records after join+Update = %+v, %v", m, recs, err)
+			}
+		}
+	})
+
+	t.Run("Refresh non-primary work member detached during remote IO", func(t *testing.T) {
+		e, bt := newBarrierEnv(t)
+		a, b := e.manga, e.addManga(t, "/b")
+		work, _, err := e.db.SaveWork(e.ctx, e.user, 0, 0, a, []model.MangaID{a, b})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.svc.BindWork(e.ctx, e.user, work.ID, model.TrackerAniList, 1001, nil, 2); err != nil {
+			t.Fatal(err)
+		}
+		entry, _ := e.al.Entry(1001)
+		e.al.PutEntry(trackingtest.AniListEntry{ID: entry.ID, MediaID: 1001, Status: "CURRENT", Progress: 14})
+		bRecs, err := e.svc.Records(e.ctx, e.user, b)
+		if err != nil || len(bRecs) != 1 {
+			t.Fatalf("member b records = %+v, %v", bRecs, err)
+		}
+
+		var refreshed tracking.Record
+		err = runWithBarrier(t, func(entered, release chan struct{}) {
+			bt.setHooks(nil, nil, func() {
+				close(entered)
+				<-release
+			}, nil)
+		}, func() error {
+			var err error
+			refreshed, err = e.svc.Refresh(e.ctx, e.user, bRecs[0].ID)
+			return err
+		}, func() {
+			if _, _, err := e.db.SaveWork(e.ctx, e.user, work.ID, work.Revision, a, []model.MangaID{a}); err != nil {
+				t.Errorf("SaveWork detach during Refresh: %v", err)
+			}
+		})
+		bt.setHooks(nil, nil, nil, nil)
+
+		if err != nil {
+			t.Fatalf("Refresh of detached member failed: %v", err)
+		}
+		if refreshed.MangaID != b || refreshed.LastChapterRead != 14 {
+			t.Fatalf("refreshed record = %+v, want manga=%d ch=14", refreshed, b)
+		}
+		aRecs, err := e.svc.Records(e.ctx, e.user, a)
+		if err != nil || len(aRecs) != 1 || aRecs[0].LastChapterRead != 2 {
+			t.Fatalf("old work member a was modified by detached Refresh: %+v, %v", aRecs, err)
+		}
+	})
+
+	t.Run("Refresh standalone joins conflicting work during remote IO", func(t *testing.T) {
+		e, bt := newBarrierEnv(t)
+		a, b, c := e.manga, e.addManga(t, "/b"), e.addManga(t, "/c")
+		work, _, err := e.db.SaveWork(e.ctx, e.user, 0, 0, a, []model.MangaID{a, b})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.svc.BindWork(e.ctx, e.user, work.ID, model.TrackerAniList, 1001, nil, 0); err != nil {
+			t.Fatal(err)
+		}
+		cRec, err := e.svc.Bind(e.ctx, e.user, c, model.TrackerAniList, 1002, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry, _ := e.al.Entry(1002)
+		e.al.PutEntry(trackingtest.AniListEntry{ID: entry.ID, MediaID: 1002, Status: "CURRENT", Progress: 11})
+
+		err = runWithBarrier(t, func(entered, release chan struct{}) {
+			bt.setHooks(nil, nil, func() {
+				close(entered)
+				<-release
+			}, nil)
+		}, func() error {
+			_, err := e.svc.Refresh(e.ctx, e.user, cRec.ID)
+			return err
+		}, func() {
+			if _, _, err := e.db.SaveWork(e.ctx, e.user, work.ID, work.Revision, a, []model.MangaID{a, b, c}); err != nil {
+				t.Errorf("SaveWork join during Refresh: %v", err)
+			}
+		})
+		bt.setHooks(nil, nil, nil, nil)
+
+		if !errors.Is(err, model.ErrConflict) {
+			t.Fatalf("Refresh after joining conflicting work = %v, want ErrConflict", err)
+		}
+		cRecs, err := e.svc.Records(e.ctx, e.user, c)
+		if err != nil || len(cRecs) != 1 || cRecs[0].LastChapterRead != 0 {
+			t.Fatalf("c record should remain unmodified on conflict: %+v, %v", cRecs, err)
+		}
+	})
+
+	t.Run("Bind work member when work is deleted during remote IO", func(t *testing.T) {
+		e, bt := newBarrierEnv(t)
+		a, b := e.manga, e.addManga(t, "/b")
+		work, _, err := e.db.SaveWork(e.ctx, e.user, 0, 0, a, []model.MangaID{a, b})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var rec tracking.Record
+		err = runWithBarrier(t, func(entered, release chan struct{}) {
+			bt.setHooks(func() {
+				close(entered)
+				<-release
+			}, nil, nil, nil)
+		}, func() error {
+			var err error
+			rec, err = e.svc.Bind(e.ctx, e.user, b, model.TrackerAniList, 1001, nil)
+			return err
+		}, func() {
+			if _, err := e.db.DeleteWork(e.ctx, e.user, work.ID, work.Revision); err != nil {
+				t.Errorf("DeleteWork during Bind: %v", err)
+			}
+		})
+		bt.setHooks(nil, nil, nil, nil)
+
+		if err != nil || rec.MangaID != b || rec.RemoteID != 1001 {
+			t.Fatalf("Bind after DeleteWork = %+v, %v", rec, err)
+		}
+		if got := e.aniListRecords(t, b); !slices.Equal(got, []int64{1001}) {
+			t.Fatalf("b records = %v, want [1001]", got)
+		}
+		if got := e.aniListRecords(t, a); len(got) != 0 {
+			t.Fatalf("former member a polluted with %v", got)
+		}
+	})
+
+	t.Run("Bind work member merged into conflicting work during remote IO", func(t *testing.T) {
+		e, bt := newBarrierEnv(t)
+		a, b := e.manga, e.addManga(t, "/b")
+		c, d := e.addManga(t, "/c"), e.addManga(t, "/d")
+		w1, _, err := e.db.SaveWork(e.ctx, e.user, 0, 0, a, []model.MangaID{a, b})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w2, _, err := e.db.SaveWork(e.ctx, e.user, 0, 0, c, []model.MangaID{c, d})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.svc.BindWork(e.ctx, e.user, w1.ID, model.TrackerAniList, 1001, nil, 0); err != nil {
+			t.Fatal(err)
+		}
+
+		// c starts Bind(1002) while w2 is unbound; during remote Add, w2 is merged into w1 (bound to 1001).
+		err = runWithBarrier(t, func(entered, release chan struct{}) {
+			bt.setHooks(func() {
+				close(entered)
+				<-release
+			}, nil, nil, nil)
+		}, func() error {
+			_, err := e.svc.Bind(e.ctx, e.user, c, model.TrackerAniList, 1002, nil)
+			return err
+		}, func() {
+			if _, err := e.db.MergeWorks(e.ctx, e.user, w1.ID, w1.Revision, w2.ID, w2.Revision); err != nil {
+				t.Errorf("MergeWorks during Bind: %v", err)
+			}
+		})
+		bt.setHooks(nil, nil, nil, nil)
+
+		if !errors.Is(err, model.ErrConflict) {
+			t.Fatalf("Bind after MergeWorks into conflicting work = %v, want ErrConflict", err)
+		}
+		wr, err := e.svc.WorkRecords(e.ctx, e.user, w1.ID)
+		if err != nil || len(wr) != 1 || wr[0].RemoteID != 1001 {
+			t.Fatalf("merged work records = %+v, %v; want single 1001", wr, err)
+		}
+	})
+
+	t.Run("Unbind standalone joins work during remote IO removes only matching remote", func(t *testing.T) {
+		e, bt := newBarrierEnv(t)
+		a, b, c := e.manga, e.addManga(t, "/b"), e.addManga(t, "/c")
+		work, _, err := e.db.SaveWork(e.ctx, e.user, 0, 0, a, []model.MangaID{a, b})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.svc.BindWork(e.ctx, e.user, work.ID, model.TrackerAniList, 1001, nil, 0); err != nil {
+			t.Fatal(err)
+		}
+		cRec, err := e.svc.Bind(e.ctx, e.user, c, model.TrackerAniList, 1002, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		err = runWithBarrier(t, func(entered, release chan struct{}) {
+			bt.setHooks(nil, nil, nil, func() {
+				close(entered)
+				<-release
+			})
+		}, func() error {
+			return e.svc.Unbind(e.ctx, e.user, cRec.ID, true)
+		}, func() {
+			if _, _, err := e.db.SaveWork(e.ctx, e.user, work.ID, work.Revision, a, []model.MangaID{a, b, c}); err != nil {
+				t.Errorf("SaveWork join during Unbind: %v", err)
+			}
+		})
+		bt.setHooks(nil, nil, nil, nil)
+
+		if err != nil {
+			t.Fatalf("Unbind after joining work failed: %v", err)
+		}
+		if got := e.aniListRecords(t, c); len(got) != 0 {
+			t.Fatalf("c still has records %v", got)
+		}
+		for _, m := range []model.MangaID{a, b} {
+			if got := e.aniListRecords(t, m); !slices.Equal(got, []int64{1001}) {
+				t.Fatalf("member %d lost unrelated 1001 binding: %v", m, got)
+			}
+		}
+	})
 }
