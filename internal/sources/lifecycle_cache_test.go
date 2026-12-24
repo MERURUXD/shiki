@@ -27,6 +27,8 @@ type lifecycleSite struct {
 	v1Lists  atomic.Int32
 	v2Lists  atomic.Int32
 	imgCount atomic.Int32
+	// onDetail, if set, runs once while v1 waits for a manga's details.
+	onDetail atomic.Pointer[func()]
 }
 
 func (s *lifecycleSite) handler() http.Handler {
@@ -36,6 +38,11 @@ func (s *lifecycleSite) handler() http.Handler {
 			fmt.Fprint(w, `{"items":[{"id":"1","title":"甲","cover":"https://img.fiction.test/cover.png"}]}`)
 		})
 		mux.HandleFunc("GET "+host+"/manga/1", func(w http.ResponseWriter, r *http.Request) {
+			if host == "api.fiction.test" {
+				if fn := s.onDetail.Swap(nil); fn != nil {
+					(*fn)()
+				}
+			}
 			fmt.Fprint(w, `{"id":"1","title":"甲","cover":"https://img.fiction.test/cover.png"}`)
 		})
 		mux.HandleFunc("GET "+host+"/manga/1/chapters", func(w http.ResponseWriter, r *http.Request) {
@@ -360,5 +367,49 @@ func TestLifecycleCacheConcurrentRace(t *testing.T) {
 	}
 	if got := readPageBody(t, im); !strings.HasSuffix(got, "v1-a-p0.png") {
 		t.Fatalf("PageImage after concurrent lifecycle = %q, want v1-a-p0.png", got)
+	}
+}
+
+// TestRefreshOutlivesPluginChange: an update closes the plugin a refresh is
+// using between its two calls; the refresh goes on with the new version, and
+// after an uninstall it fails as any other without a plugin.
+func TestRefreshOutlivesPluginChange(t *testing.T) {
+	t.Parallel()
+	ctx, db, m, site := newLifecycleEnv(t, false)
+	if _, err := m.InstallFile(ctx, plugintest.Fiction(t, nil)); err != nil {
+		t.Fatal(err)
+	}
+	src := findSourceID(t, ctx, db, "fiction")
+	manga, _, err := m.Browse(ctx, src, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+	if err != nil || len(manga) == 0 {
+		t.Fatalf("browse = %+v, %v", manga, err)
+	}
+	during := func(change func() error) (store.SyncResult, error) {
+		t.Helper()
+		var changeErr error
+		changed := false
+		fn := func() { changed, changeErr = true, change() }
+		site.onDetail.Store(&fn)
+		res, err := m.Refresh(ctx, manga[0].ID)
+		if !changed || changeErr != nil {
+			t.Fatalf("plugin change during the refresh: ran %v, %v", changed, changeErr)
+		}
+		return res, err
+	}
+
+	if _, err := during(func() error { return m.Uninstall(ctx, "fiction") }); !errors.Is(err, model.ErrUnavailable) {
+		t.Errorf("refresh during uninstall = %v, want ErrUnavailable", err)
+	}
+	if _, err := m.InstallFile(ctx, plugintest.Fiction(t, nil)); err != nil {
+		t.Fatal(err)
+	}
+	res, err := during(func() error {
+		_, err := m.InstallFile(ctx, plugintest.Fiction(t, map[string]string{
+			"version": "1.1.0", "api": "https://api-v2.fiction.test", "hosts": "api-v2.fiction.test",
+		}))
+		return err
+	})
+	if err != nil || len(res.IDs) != 1 {
+		t.Fatalf("refresh during update = %+v, %v; want one chapter", res, err)
 	}
 }
