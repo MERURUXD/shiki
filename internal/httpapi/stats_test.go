@@ -5,20 +5,23 @@ import (
 	"time"
 
 	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/store"
 )
 
 func TestStatsNullableDateBucketsHTTP(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t, nil)
-	tok := e.setupAdmin().AccessToken
+	session := e.setupAdmin()
+	tok := session.AccessToken
 	_, chapters := e.seedManga("boundary-stats", 2)
 
 	maxAt := time.Date(9999, 12, 31, 23, 59, 59, 999e6, time.UTC)
-	e.want(200, "PATCH", "/api/v1/chapters/state", tok, api.PatchChapters{
-		ChapterIDs: chapters[:1],
-		Read:       ptr(true),
-		ReadAt:     &maxAt,
-	}, nil)
+	// Requests no longer store a time this far ahead, but older data has one.
+	if err := e.db.PatchChapterStates(t.Context(), model.UserID(session.User.ID), []model.ChapterID{model.ChapterID(chapters[0])},
+		store.StatePatch{Read: ptr(true), ReadAt: maxAt}); err != nil {
+		t.Fatal(err)
+	}
 
 	for _, tc := range []struct {
 		name     string

@@ -432,7 +432,13 @@ func (s *server) patchChapters(w http.ResponseWriter, r *http.Request) error {
 		if req.ReadAt.UnixMilli() <= 0 || req.ReadAt.UTC().Year() > 9999 {
 			return badRequest("readAt must be after 1970 and before the year 10000")
 		}
+		// A device whose clock runs ahead would otherwise make every other
+		// device's reads look older, and their progress would be dropped
+		// until the real time caught up.
 		p.ReadAt = *req.ReadAt
+		if now := time.Now(); p.ReadAt.After(now) {
+			p.ReadAt = now
+		}
 	}
 	uid, chapters := currentUser(r).ID, typed[model.ChapterID](req.ChapterIDs)
 	if err := s.checkLocalChapters(r, chapters); err != nil {

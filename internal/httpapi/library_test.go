@@ -567,6 +567,33 @@ func TestTimesPastJSONRange(t *testing.T) {
 	}
 }
 
+// A device whose clock runs ahead must not keep later reads by other devices
+// from moving the chapter's page and time.
+func TestReadAheadOfServerClockDoesNotBlockLaterReads(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, nil)
+	tok := e.setupAdmin().AccessToken
+	mid, chapters := e.seedManga("fast-clock", 1)
+	read := func(page int, at time.Time) api.ChapterState {
+		t.Helper()
+		e.want(200, "PATCH", "/api/v1/chapters/state", tok, api.PatchChapters{ChapterIDs: chapters, LastPage: &page, ReadAt: &at}, nil)
+		var d api.MangaDetail
+		e.want(200, "GET", fmt.Sprintf("/api/v1/manga/%d", mid), tok, nil, &d)
+		return d.Chapters[0].State
+	}
+	before := time.Now().Truncate(time.Millisecond)
+	fast := read(3, time.Now().Add(48*time.Hour))
+	if fast.LastPage != 3 || fast.LastReadAt == nil || fast.LastReadAt.Before(before) || fast.LastReadAt.After(time.Now()) {
+		t.Fatalf("read from a fast clock = %+v, want page 3 at the time it arrived", fast)
+	}
+	if later := read(20, time.Now()); later.LastPage != 20 {
+		t.Fatalf("later read from another device = %+v, want page 20", later)
+	}
+	if stale := read(5, before.Add(-time.Hour)); stale.LastPage != 20 {
+		t.Fatalf("late upload = %+v, want page 20 kept", stale)
+	}
+}
+
 func TestDeleteAndRestorePreset(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t, nil)
