@@ -71,33 +71,37 @@ func fingerprint(s *scanner, book item) (string, bool) {
 	return fmt.Sprintf("%x", h.Sum(nil)), true
 }
 
-func (m *Manager) Rescan(ctx context.Context, id string, report func(done, failed int)) (int, int, error) {
+func (m *Manager) Rescan(ctx context.Context, id string, report func(done, failed int)) (ScanResult, error) {
 	m.scan.Lock()
 	defer m.scan.Unlock()
 	m.mu.RLock()
 	old := m.roots[id]
 	m.mu.RUnlock()
 	if err := ctx.Err(); err != nil {
-		return 0, 0, err
+		return ScanResult{}, err
 	}
 	r, err := m.acquire(old)
 	if err != nil {
-		return 0, 0, err
+		return ScanResult{}, err
 	}
 	defer r.Close()
 	s := scanner{ctx: ctx, root: r, remaining: 250000, metadataLeft: 32 << 20}
 	entries, ok := s.list(".")
 	if err := ctx.Err(); err != nil {
-		return 0, 0, err
+		return ScanResult{}, err
 	}
 	if !ok {
-		return 0, s.failed, errRoot
+		return ScanResult{Failed: s.failed}, errRoot
 	}
 	walk := s
 	next := *old
 	next.Books = maps.Clone(old.Books)
 	seen := make(map[string]bool)
 	done, failed := 0, s.failed
+	changed := false
+	result := func() ScanResult {
+		return ScanResult{Books: done, Failed: failed, Changed: changed}
+	}
 	progress := func() {
 		if report != nil {
 			report(done, failed)
@@ -108,7 +112,11 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 		if m.roots[id] != old {
 			keep := m.keepBooksLocked()
 			m.mu.Unlock()
-			if err := m.markMissingExcept(context.Background(), keep); err != nil {
+			marked, err := m.markMissingExcept(context.Background(), keep)
+			if marked {
+				changed = true
+			}
+			if err != nil {
 				return errors.Join(cause, err)
 			}
 			return cause
@@ -122,12 +130,14 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 		if err != nil {
 			return errors.Join(cause, err)
 		}
+		changed = true
 		return cause
 	}
 	progress()
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
-			return done, failed, checkpoint(err)
+			err = checkpoint(err)
+			return result(), err
 		}
 		if !entry.dir && !isArchive(entry.name) {
 			continue
@@ -154,7 +164,8 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 		before := s.failed
 		s.chapter(&b, entry, true)
 		if err := ctx.Err(); err != nil {
-			return done, failed, checkpoint(err)
+			err = checkpoint(err)
+			return result(), err
 		}
 		if s.failed != before {
 			failed += s.failed - before
@@ -167,9 +178,13 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 		if b.Cover == nil {
 			b.Cover = &b.Chapters[0].Pages[0]
 		}
-		indexed, err := m.syncBook(ctx, id, old, url, stamp, b)
+		indexed, persisted, err := m.syncBook(ctx, id, old, url, stamp, b)
+		if persisted {
+			changed = true
+		}
 		if err != nil {
-			return done, failed, checkpoint(err)
+			err = checkpoint(err)
+			return result(), err
 		}
 		next.Books[url] = indexed
 		seen[url] = true
@@ -177,27 +192,33 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 		progress()
 	}
 	if err := ctx.Err(); err != nil {
-		return done, failed, checkpoint(err)
+		err = checkpoint(err)
+		return result(), err
 	}
 	m.mu.Lock()
 	if m.roots[id] != old {
 		keep := m.keepBooksLocked()
 		m.mu.Unlock()
-		if err := m.markMissingExcept(context.Background(), keep); err != nil {
-			return done, failed, errors.Join(errRoot, err)
+		marked, err := m.markMissingExcept(context.Background(), keep)
+		if marked {
+			changed = true
 		}
-		return done, failed, errRoot
+		if err != nil {
+			return result(), errors.Join(errRoot, err)
+		}
+		return result(), errRoot
 	}
 	current, err := m.acquire(old)
 	if err != nil {
 		if !booksEqual(old.Books, next.Books) {
 			if saveErr := m.replace(id, &next); saveErr != nil {
 				m.mu.Unlock()
-				return done, failed, errors.Join(err, saveErr)
+				return result(), errors.Join(err, saveErr)
 			}
+			changed = true
 		}
 		m.mu.Unlock()
-		return done, failed, err
+		return result(), err
 	}
 	defer current.Close()
 	// Only a complete scan of the still-authorized root confirms absence.
@@ -213,8 +234,9 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 	if !booksEqual(old.Books, next.Books) {
 		if err := m.replace(id, &next); err != nil {
 			m.mu.Unlock()
-			return done, failed, err
+			return result(), err
 		}
+		changed = true
 	}
 	var keep map[string]model.MangaID
 	if failed == 0 {
@@ -222,30 +244,34 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 	}
 	m.mu.Unlock()
 	if failed == 0 {
-		if err := m.markMissingExcept(ctx, keep); err != nil {
-			return done, failed, err
+		marked, err := m.markMissingExcept(ctx, keep)
+		if marked {
+			changed = true
+		}
+		if err != nil {
+			return result(), err
 		}
 	}
-	return done, failed, nil
+	return result(), nil
 }
 
-func (m *Manager) syncBook(ctx context.Context, id string, g *grant, url, stamp string, b Book) (indexedBook, error) {
+func (m *Manager) syncBook(ctx context.Context, id string, g *grant, url, stamp string, b Book) (indexedBook, bool, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if m.roots[id] != g {
-		return indexedBook{}, errRoot
+		return indexedBook{}, false, errRoot
 	}
 	if err := m.checkSource(ctx); err != nil {
-		return indexedBook{}, err
+		return indexedBook{}, false, err
 	}
 	info := model.MangaInfo{URL: url, Title: b.Title, Author: b.Author, Description: b.Description, ThumbnailURL: key(url, stamp)}
 	rows, err := m.db.AddBrowsedManga(ctx, m.source, []model.MangaInfo{info})
 	if err != nil {
-		return indexedBook{}, err
+		return indexedBook{}, false, err
 	}
 	book := indexedBook{ID: rows[0].ID, Title: b.Title, Stamp: stamp, Cover: *b.Cover, Chapters: make(map[string][]Page)}
 	if err = m.db.UpdateMangaDetails(ctx, book.ID, info); err != nil {
-		return indexedBook{}, err
+		return indexedBook{}, true, err
 	}
 	chapters := make([]model.ChapterInfo, len(b.Chapters))
 	for i, c := range b.Chapters {
@@ -255,18 +281,18 @@ func (m *Manager) syncBook(ctx context.Context, id string, g *grant, url, stamp 
 		book.Chapters[chapterURL] = c.Pages
 	}
 	if _, err = m.db.SyncChaptersByURL(ctx, book.ID, chapters); err != nil {
-		return indexedBook{}, err
+		return indexedBook{}, true, err
 	}
 	stored, err := m.db.Chapters(ctx, book.ID)
 	if err != nil {
-		return indexedBook{}, err
+		return indexedBook{}, true, err
 	}
 	for _, c := range stored {
 		if n := len(book.Chapters[c.URL]); n > 0 && n != c.PageCount {
 			if err = m.db.SetChapterPageCount(ctx, c.ID, n); err != nil {
-				return indexedBook{}, err
+				return indexedBook{}, true, err
 			}
 		}
 	}
-	return book, nil
+	return book, true, nil
 }

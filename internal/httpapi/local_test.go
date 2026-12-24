@@ -11,9 +11,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/jobs"
 	"github.com/MERURUXD/shiki/internal/localcomic"
 )
 
@@ -57,8 +60,8 @@ func TestLocalMediaErrorMappingAndNilSources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, f, err := lc.Rescan(ctx, root.ID, nil); err != nil || n != 1 || f != 0 {
-		t.Fatalf("rescan: n=%d f=%d err=%v", n, f, err)
+	if res, err := lc.Rescan(ctx, root.ID, nil); err != nil || res.Books != 1 || res.Failed != 0 {
+		t.Fatalf("rescan: %+v err=%v", res, err)
 	}
 	books, _, err := lc.Browse(ctx, "", 1)
 	if err != nil || len(books) != 1 {
@@ -150,8 +153,8 @@ func TestLocalMediaErrorMappingAndNilSources(t *testing.T) {
 	if err := os.RemoveAll(chapterDir); err != nil {
 		t.Fatal(err)
 	}
-	if n, f, err := lc.Rescan(ctx, root.ID, nil); err != nil || n != 0 || f != 0 {
-		t.Fatalf("rescan after delete: n=%d f=%d err=%v", n, f, err)
+	if res, err := lc.Rescan(ctx, root.ID, nil); err != nil || res.Books != 0 || res.Failed != 0 {
+		t.Fatalf("rescan after delete: %+v err=%v", res, err)
 	}
 	for _, path := range []string{
 		fmt.Sprintf("/api/v1/chapters/%d/pages", cid),
@@ -164,4 +167,218 @@ func TestLocalMediaErrorMappingAndNilSources(t *testing.T) {
 			t.Fatalf("missing %s = %+v, want not_found", path, apiErr)
 		}
 	}
+}
+
+func TestLocalScanSSEBroadcast(t *testing.T) {
+	setup := func(t *testing.T, bookCount int) (*env, *localcomic.Manager, string, string, string) {
+		t.Helper()
+		dataDir := t.TempDir()
+		base := t.TempDir()
+		rootPath := filepath.Join(base, "FictionalShelf")
+		if err := os.MkdirAll(rootPath, 0700); err != nil {
+			t.Fatal(err)
+		}
+		imgBytes := testLocalPNG(t)
+		for i := range bookCount {
+			dir := filepath.Join(rootPath, fmt.Sprintf("FictionalBook%02d", i), "Ch01")
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "1.png"), imgBytes, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		var lc *localcomic.Manager
+		e := newEnv(t, func(cfg *Config) {
+			var err error
+			lc, err = localcomic.Open(cfg.DB, dataDir, true, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(lc.Close)
+			cfg.LocalComics = lc
+		})
+		admin1 := e.setupAdmin().AccessToken
+		e.want(http.StatusCreated, "POST", "/api/v1/users", admin1, api.CreateUserRequest{
+			Name: "admin2", Password: "admin2-pass", Role: "admin",
+		}, nil)
+		admin2 := e.login("admin2", "admin2-pass").AccessToken
+		return e, lc, admin1, admin2, rootPath
+	}
+
+	collectUntilSentinel := func(t *testing.T, e *env, tok string, ch <-chan api.Event, label string) (libEvents, mangaEvents []api.Event) {
+		t.Helper()
+		e.want(http.StatusNoContent, "PUT", "/api/v1/meta", tok, api.MetaList{
+			Entries: []api.MetaEntry{{MetaKey: api.MetaKey{Scope: "global", Key: "test.local.scan.sentinel"}, Value: label}},
+		}, nil)
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case ev, ok := <-ch:
+				if !ok {
+					t.Fatalf("%s: SSE stream closed before sentinel", label)
+				}
+				switch ev.Type {
+				case api.EventMeta:
+					return libEvents, mangaEvents
+				case api.EventLibrary:
+					libEvents = append(libEvents, ev)
+				case api.EventManga:
+					mangaEvents = append(mangaEvents, ev)
+				}
+			case <-deadline:
+				t.Fatalf("%s: timed out waiting for sentinel SSE event", label)
+			}
+		}
+	}
+
+	t.Run("cancel_after_committed_book", func(t *testing.T) {
+		e, lc, admin1, admin2, rootPath := setup(t, 20)
+		var root api.LocalRoot
+		e.want(http.StatusCreated, "POST", "/api/v1/local/roots", admin1, api.AddLocalRoot{Path: rootPath}, &root)
+
+		evCh := e.sse(admin2)
+
+		e.s.jobs.ProgressInterval = 0
+		origOnChange := e.s.jobs.OnChange
+		closed := make(chan struct{})
+		var once sync.Once
+		e.s.jobs.OnChange = func(j jobs.Job) {
+			if origOnChange != nil {
+				origOnChange(j)
+			}
+			if j.Kind == jobLocalScan && j.State == jobs.Running && j.Done >= 1 {
+				once.Do(func() {
+					go func() {
+						e.s.jobs.Close()
+						close(closed)
+					}()
+					time.Sleep(20 * time.Millisecond)
+				})
+			}
+		}
+
+		var job api.Job
+		e.want(http.StatusAccepted, "POST", "/api/v1/local/roots/"+root.ID+"/scan", admin1, nil, &job)
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for canceled local scan job to stop")
+		}
+
+		var finalJob api.Job
+		e.want(http.StatusOK, "GET", "/api/v1/jobs/"+job.ID, admin1, nil, &finalJob)
+		if finalJob.State != string(jobs.Failed) {
+			t.Fatalf("job state = %q, want %q", finalJob.State, jobs.Failed)
+		}
+
+		books, _, err := lc.Browse(t.Context(), "", 1)
+		if err != nil || len(books) < 1 {
+			t.Fatalf("expected >= 1 committed book after cancel checkpoint, got len=%d err=%v", len(books), err)
+		}
+
+		libEvents, mangaEvents := collectUntilSentinel(t, e, admin2, evCh, "cancel_after_committed_book")
+		if len(libEvents) != 1 || len(mangaEvents) != 1 {
+			t.Fatalf("want 1 library and 1 manga SSE event after cancel checkpoint, got library=%d manga=%d", len(libEvents), len(mangaEvents))
+		}
+		if libEvents[0].Changed == nil || len(libEvents[0].Changed.MangaIDs) != 0 {
+			t.Fatalf("library event MangaIDs = %+v, want empty", libEvents[0].Changed)
+		}
+		if mangaEvents[0].Changed == nil || len(mangaEvents[0].Changed.MangaIDs) != 0 {
+			t.Fatalf("manga event MangaIDs = %+v, want empty", mangaEvents[0].Changed)
+		}
+	})
+
+	t.Run("offline_root_no_broadcast", func(t *testing.T) {
+		e, _, admin1, admin2, rootPath := setup(t, 2)
+		var root api.LocalRoot
+		e.want(http.StatusCreated, "POST", "/api/v1/local/roots", admin1, api.AddLocalRoot{Path: rootPath}, &root)
+
+		if err := os.Rename(rootPath, rootPath+".offline"); err != nil {
+			t.Fatal(err)
+		}
+
+		evCh := e.sse(admin2)
+		done := make(chan struct{})
+		origOnChange := e.s.jobs.OnChange
+		var once sync.Once
+		e.s.jobs.OnChange = func(j jobs.Job) {
+			if origOnChange != nil {
+				origOnChange(j)
+			}
+			if j.Kind == jobLocalScan && j.State != jobs.Running {
+				once.Do(func() { close(done) })
+			}
+		}
+
+		var job api.Job
+		e.want(http.StatusAccepted, "POST", "/api/v1/local/roots/"+root.ID+"/scan", admin1, nil, &job)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for offline scan job to finish")
+		}
+
+		var finalJob api.Job
+		e.want(http.StatusOK, "GET", "/api/v1/jobs/"+job.ID, admin1, nil, &finalJob)
+		if finalJob.State != string(jobs.Failed) {
+			t.Fatalf("job state = %q, want %q", finalJob.State, jobs.Failed)
+		}
+
+		libEvents, mangaEvents := collectUntilSentinel(t, e, admin2, evCh, "offline_root_no_broadcast")
+		if len(libEvents) != 0 || len(mangaEvents) != 0 {
+			t.Fatalf("want 0 library and 0 manga SSE events for offline root, got library=%d manga=%d", len(libEvents), len(mangaEvents))
+		}
+	})
+
+	t.Run("fast_path_cancel_no_broadcast", func(t *testing.T) {
+		e, lc, admin1, admin2, rootPath := setup(t, 20)
+		var root api.LocalRoot
+		e.want(http.StatusCreated, "POST", "/api/v1/local/roots", admin1, api.AddLocalRoot{Path: rootPath}, &root)
+
+		// Complete initial scan before subscribing so the second scan hits fastPathReady.
+		if _, err := lc.Rescan(t.Context(), root.ID, nil); err != nil {
+			t.Fatalf("initial rescan: %v", err)
+		}
+
+		evCh := e.sse(admin2)
+		e.s.jobs.ProgressInterval = 0
+		origOnChange := e.s.jobs.OnChange
+		closed := make(chan struct{})
+		var once sync.Once
+		e.s.jobs.OnChange = func(j jobs.Job) {
+			if origOnChange != nil {
+				origOnChange(j)
+			}
+			if j.Kind == jobLocalScan && j.State == jobs.Running && j.Done >= 1 {
+				once.Do(func() {
+					go func() {
+						e.s.jobs.Close()
+						close(closed)
+					}()
+					time.Sleep(20 * time.Millisecond)
+				})
+			}
+		}
+
+		var job api.Job
+		e.want(http.StatusAccepted, "POST", "/api/v1/local/roots/"+root.ID+"/scan", admin1, nil, &job)
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for fast-path canceled scan job to stop")
+		}
+
+		var finalJob api.Job
+		e.want(http.StatusOK, "GET", "/api/v1/jobs/"+job.ID, admin1, nil, &finalJob)
+		if finalJob.State != string(jobs.Failed) {
+			t.Fatalf("job state = %q, want %q", finalJob.State, jobs.Failed)
+		}
+
+		libEvents, mangaEvents := collectUntilSentinel(t, e, admin2, evCh, "fast_path_cancel_no_broadcast")
+		if len(libEvents) != 0 || len(mangaEvents) != 0 {
+			t.Fatalf("want 0 library and 0 manga SSE events for fast-path zero-write cancel, got library=%d manga=%d", len(libEvents), len(mangaEvents))
+		}
+	})
 }
