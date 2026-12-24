@@ -3,7 +3,9 @@ package store
 import (
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -325,5 +327,68 @@ func TestForecastTerminalWorkMember(t *testing.T) {
 	}
 	if q := caught.Predictions[1]; q.Reason != "" || q.Samples != 4 || !q.Start.Before(nextSecondary) || !q.End.After(nextSecondary) || !q.OverdueSince.IsZero() {
 		t.Fatalf("caught secondary = %+v", q)
+	}
+}
+
+// TestCalendarForecastsKeepWhatShows: leaving out cards before matching their
+// chapters never drops one with a release or a window in the period.
+func TestCalendarForecastsKeepWhatShows(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	ctx := t.Context()
+	rng := rand.New(rand.NewPCG(3, 1))
+	at := forecastEpoch.AddDate(3, 0, 0)
+	var ids []model.MangaID
+	for i := range 240 {
+		id := addWorkManga(t, f.db, f.source, fmt.Sprint("/calendar/", i))
+		// Up to the longest cadence that is still predicted, and beyond.
+		day := 1095 - rng.IntN(200)
+		gap, jitter := 1+rng.IntN(95), rng.IntN(4)
+		var days []int
+		for range 1 + rng.IntN(8) {
+			days = append(days, max(day, 0))
+			day -= gap + rng.IntN(jitter+1)
+		}
+		slices.Reverse(days)
+		if rng.IntN(5) == 0 {
+			days[rng.IntN(len(days))] = -1 // No date.
+		}
+		forecastSync(t, f, id, forecastChapters(days...))
+		if rng.IntN(3) == 0 {
+			if _, err := f.db.w.ExecContext(ctx, `UPDATE manga SET status = ? WHERE id = ?`, model.StatusCompleted, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := f.db.AddToLibrary(ctx, f.alice, id); err != nil {
+			t.Fatal(err)
+		}
+		if ids = append(ids, id); i%4 == 3 {
+			createTestWork(t, f.db, f.alice, id, ids[i-1], id)
+		}
+	}
+	all, err := f.db.Forecasts(ctx, f.alice, 0, 0, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, period := range [][2]int{{-30, 0}, {-3, 45}, {0, 30}, {60, 90}, {-400, -300}} {
+		since, until := at.AddDate(0, 0, period[0]), at.AddDate(0, 0, period[1])
+		shows := func(c Forecast) bool {
+			return slices.ContainsFunc(c.History, func(r Release) bool { return !r.At.Before(since) && r.At.Before(until) }) ||
+				slices.ContainsFunc(c.Predictions, func(p Prediction) bool { return !p.Start.IsZero() && p.Start.Before(until) && !p.End.Before(since) })
+		}
+		got, err := f.db.CalendarForecasts(ctx, f.alice, since, until, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) >= len(all) {
+			t.Errorf("%v: none of %d cards were left out", period, len(all))
+		}
+		want := slices.DeleteFunc(slices.Clone(all), func(c Forecast) bool { return !shows(c) })
+		if got = slices.DeleteFunc(got, func(c Forecast) bool { return !shows(c) }); !reflect.DeepEqual(got, want) {
+			t.Errorf("%v: %d cards show, want %d", period, len(got), len(want))
+		}
+		if len(want) < 10 && period[0] < 60 && period[0] > -400 {
+			t.Errorf("%v: only %d cards to compare", period, len(want))
+		}
 	}
 }
