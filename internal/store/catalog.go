@@ -190,8 +190,9 @@ type SyncResult struct {
 	LatestBefore float64
 }
 
-// Changed reports whether the sync changed the stored chapter list.
-func (r SyncResult) Changed() bool { return r.Added+r.Missing+r.Updated > 0 }
+// Changed reports whether the sync changed the stored chapter list or moved
+// user data between its chapters.
+func (r SyncResult) Changed() bool { return r.Added+r.Missing+r.Updated+r.Transferred > 0 }
 
 // SyncChapters makes the stored chapter list of a manga match a fresh one
 // from its source, keyed by URL. Stored chapters keep their ids; chapters
@@ -199,9 +200,10 @@ func (r SyncResult) Changed() bool { return r.Added+r.Missing+r.Updated > 0 }
 // carry user data. A newly listed chapter may take over after a URL change
 // if the number and scanlator yield a unique pairing. A chapter that was
 // already listed can also take over when an older matching URL disappears
-// after an overlap and their identifying metadata agrees. Transferring user
-// data leaves the predecessor marked missing so a replay of the old list
-// cannot make it look like a newly listed chapter.
+// after an overlap and their identifying metadata agrees, or when a user
+// writes to that older chapter after it disappeared. Transferring user data
+// leaves the predecessor marked missing so a replay of the old list cannot
+// make it look like a newly listed chapter.
 //
 // An empty list for a manga with listed chapters is refused: it is far more
 // likely a broken response than a manga that lost every chapter.
@@ -300,7 +302,7 @@ func (db *DB) syncChapters(ctx context.Context, manga model.MangaID, chapters []
 				res.Updated++
 			}
 		}
-		var gone []syncChapter
+		var gone, unused []syncChapter
 		for url, e := range existing {
 			if _, listed := seen[url]; listed {
 				continue
@@ -316,6 +318,7 @@ func (db *DB) syncChapters(ctx context.Context, manga model.MangaID, chapters []
 					return err
 				}
 				if !used {
+					unused = append(unused, e)
 					continue
 				}
 			}
@@ -325,7 +328,7 @@ func (db *DB) syncChapters(ctx context.Context, manga model.MangaID, chapters []
 		}
 		var fresh []syncChapter
 		if inferSuccessors {
-			fresh, err = reconcile(ctx, tx, listed, gone, &res)
+			fresh, err = reconcile(ctx, tx, listed, gone, unused, &res)
 			if err != nil {
 				return err
 			}
@@ -367,6 +370,7 @@ type syncChapter struct {
 	scanlator string
 	order     int
 	missing   bool
+	since     int64 // when it went missing, if it was before this sync
 	name      string
 	uploaded  sql.NullInt64
 }
@@ -378,7 +382,7 @@ type syncListing struct {
 }
 
 func syncedChapters(ctx context.Context, tx *sql.Tx, manga model.MangaID) (map[string]syncChapter, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id, url, number, scanlator, missing_since IS NOT NULL, name, source_order, uploaded_at
+	rows, err := tx.QueryContext(ctx, `SELECT id, url, number, scanlator, missing_since IS NOT NULL, coalesce(missing_since, 0), name, source_order, uploaded_at
 		FROM chapter WHERE manga_id = ?`, manga)
 	if err != nil {
 		return nil, err
@@ -388,7 +392,7 @@ func syncedChapters(ctx context.Context, tx *sql.Tx, manga model.MangaID) (map[s
 	for rows.Next() {
 		var c syncChapter
 		var url string
-		if err := rows.Scan(&c.id, &url, &c.number, &c.scanlator, &c.missing, &c.name, &c.order, &c.uploaded); err != nil {
+		if err := rows.Scan(&c.id, &url, &c.number, &c.scanlator, &c.missing, &c.since, &c.name, &c.order, &c.uploaded); err != nil {
 			return nil, err
 		}
 		out[url] = c
@@ -407,7 +411,8 @@ func conflictingUploadDates(a, b sql.NullInt64) bool {
 
 // reconcile transfers user data or inherits metadata for uniquely matched
 // replacements and returns the added chapters that took over no missing chapter.
-func reconcile(ctx context.Context, tx *sql.Tx, listed []syncListing, gone []syncChapter, res *SyncResult) ([]syncChapter, error) {
+// unused holds the chapters missing before this sync that carry no data.
+func reconcile(ctx context.Context, tx *sql.Tx, listed []syncListing, gone, unused []syncChapter, res *SyncResult) ([]syncChapter, error) {
 	goneByNumber := map[float64][]syncChapter{}
 	for _, c := range gone {
 		if c.number >= 0 {
@@ -426,7 +431,7 @@ func reconcile(ctx context.Context, tx *sql.Tx, listed []syncListing, gone []syn
 			continue
 		}
 		var predecessor syncChapter
-		matches, eligible := 0, false
+		matches, eligible, late := 0, false, false
 		for _, g := range goneByNumber[c.number] {
 			if !successor(c.syncChapter, g) {
 				continue
@@ -435,8 +440,21 @@ func reconcile(ctx context.Context, tx *sql.Tx, listed []syncListing, gone []syn
 			matches++
 			// A retained URL must have overlapped its predecessor. Newer IDs
 			// keep older lists from moving progress back to a previous URL.
-			eligible = eligible || c.added || (!g.missing && g.id < c.id && c.name != "" &&
-				c.name == g.name && c.scanlator == g.scanlator && !conflictingUploadDates(c.uploaded, g.uploaded))
+			agrees := g.id < c.id && c.name != "" && c.name == g.name && c.scanlator == g.scanlator &&
+				!conflictingUploadDates(c.uploaded, g.uploaded)
+			eligible = eligible || c.added || (!g.missing && agrees)
+			late = late || (g.missing && agrees)
+		}
+		// A reader that opened the chapter under its previous URL keeps
+		// writing to that ID after the list has moved on. A chapter that was
+		// still listed until then made the pair ambiguous, and still does.
+		if !eligible && late && matches == 1 && !slices.ContainsFunc(unused, func(other syncChapter) bool {
+			return other.since >= predecessor.since && successor(other, c.syncChapter)
+		}) {
+			var err error
+			if eligible, err = writtenSinceMissing(ctx, tx, predecessor.id); err != nil {
+				return nil, err
+			}
 		}
 		// Any plausible edition can make a pair ambiguous, regardless of
 		// whether it carries data or can itself take over a missing chapter.
@@ -466,6 +484,17 @@ func reconcile(ctx context.Context, tx *sql.Tx, listed []syncListing, gone []syn
 		}
 	}
 	return fresh, nil
+}
+
+// writtenSinceMissing reports whether a user saved state or a page bookmark
+// on a chapter after its source stopped listing it.
+func writtenSinceMissing(ctx context.Context, tx *sql.Tx, id int64) (bool, error) {
+	var late bool
+	err := tx.QueryRowContext(ctx, `SELECT
+		EXISTS (SELECT 1 FROM chapter_state s WHERE s.chapter_id = c.id AND s.updated_at > c.missing_since) OR
+		EXISTS (SELECT 1 FROM page_bookmark p WHERE p.chapter_id = c.id AND p.created_at > c.missing_since)
+		FROM chapter c WHERE c.id = ?`, id).Scan(&late)
+	return late, err
 }
 
 // Chapter returns one chapter.

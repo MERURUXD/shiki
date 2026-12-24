@@ -1,6 +1,8 @@
 package store
 
 import (
+	"database/sql"
+	"runtime"
 	"testing"
 	"time"
 
@@ -283,6 +285,167 @@ func TestSyncChaptersKeepsStateAfterURLReplay(t *testing.T) {
 				t.Fatalf("history = %+v, err=%v, want one entry for listed chapter %d", history, err, currentID)
 			}
 		})
+	}
+}
+
+// A reader that opened a chapter before its URL changed, or a device that was
+// offline then, still writes to the previous ID. The next refresh brings that
+// data to the listed chapter instead of leaving it on the missing one.
+func TestSyncChaptersMovesLateWritesToSuccessor(t *testing.T) {
+	t.Parallel()
+	old := model.ChapterInfo{URL: "fiction/1", Number: 1, Name: "Chapter 1", Scanlator: "Team A"}
+	keep := model.ChapterInfo{URL: "fiction/2", Number: 2, Name: "Chapter 2"}
+	current := old
+	current.URL = "mirror/fiction/1"
+	renamed := current
+	renamed.Name = "Revised edition"
+	readAt := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+	progress := func(t *testing.T, f fixture, id model.ChapterID, page int, at time.Time) {
+		t.Helper()
+		if err := f.db.PatchChapterStates(t.Context(), f.alice, []model.ChapterID{id}, StatePatch{LastPage: &page, ReadAt: at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		listed model.ChapterInfo
+		late   func(*testing.T, fixture, model.ChapterID)
+		page   int
+		at     time.Time
+		marks  string
+		moved  int
+	}{
+		{name: "progress", listed: current, page: 20, at: readAt.Add(time.Minute), moved: 1,
+			late: func(t *testing.T, f fixture, id model.ChapterID) { progress(t, f, id, 20, readAt.Add(time.Minute)) }},
+		{name: "page bookmark", listed: current, page: 3, at: readAt, marks: "5", moved: 1,
+			late: func(t *testing.T, f fixture, id model.ChapterID) {
+				key := model.MetaKey{Scope: model.MetaChapter, TargetID: int64(id), Key: testBookmarkKey}
+				if err := f.db.SetMeta(t.Context(), f.alice, map[model.MetaKey]string{key: "5"}); err != nil {
+					t.Fatal(err)
+				}
+			}},
+		{name: "different title", listed: renamed, page: 3, at: readAt,
+			late: func(t *testing.T, f fixture, id model.ChapterID) { progress(t, f, id, 20, readAt.Add(time.Minute)) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t)
+			syncReconcileChapters(t, f, old, keep)
+			oldID := f.chapters[0]
+			progress(t, f, oldID, 3, readAt)
+			first := syncReconcileChapters(t, f, tc.listed, keep)
+			if first.Transferred != 1 {
+				t.Fatalf("URL change = %+v, want one transfer", first)
+			}
+			id := first.IDs[0]
+			if tc.marks != "" {
+				tick() // a bookmark in the refresh's own millisecond stays put
+			}
+			tc.late(t, f, oldID)
+
+			next := syncReconcileChapters(t, f, tc.listed, keep)
+			if next.Transferred != tc.moved || next.Changed() != (tc.moved > 0) || len(next.New) != 0 {
+				t.Fatalf("refresh after a late write = %+v, want %d transfers and no news", next, tc.moved)
+			}
+			states, err := f.db.ChapterStates(t.Context(), f.alice, f.manga)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s := states[id]; s.LastPage != tc.page || !s.LastReadAt.Equal(tc.at) {
+				t.Fatalf("listed chapter = %+v, want page %d read at %v", s, tc.page, tc.at)
+			}
+			checkBookmarkRows(t, f.db, f.alice, int64(id), tc.marks, tc.marks)
+			if _, left := states[oldID]; left != (tc.moved == 0) {
+				t.Fatalf("previous chapter keeps state = %t after %d transfers", left, tc.moved)
+			}
+			if again := syncReconcileChapters(t, f, tc.listed, keep); again.Transferred != 0 || again.Changed() {
+				t.Fatalf("repeated refresh = %+v, want no change", again)
+			}
+		})
+	}
+}
+
+// A late write does not settle a match that was ambiguous when the chapter
+// disappeared, but an earlier URL of the same chapter does not make it so.
+func TestSyncChaptersLateWritesKeepAmbiguity(t *testing.T) {
+	t.Parallel()
+	old := model.ChapterInfo{URL: "fiction/1", Number: 1, Name: "Chapter 1", Scanlator: "Team A"}
+	keep := model.ChapterInfo{URL: "fiction/2", Number: 2, Name: "Chapter 2"}
+	current, rival := old, old
+	current.URL, rival.URL = "mirror/fiction/1", "alternate/fiction/1"
+	for _, tc := range []struct {
+		name  string
+		lists [][]model.ChapterInfo
+		late  string // URL written to after the last list
+		moved int
+	}{
+		{"rival disappeared together", [][]model.ChapterInfo{{old, rival, current}, {current}}, old.URL, 0},
+		{"rival disappeared later", [][]model.ChapterInfo{{old, rival, current}, {rival, current}, {current}}, old.URL, 0},
+		{"earlier URL of the chain", [][]model.ChapterInfo{{old}, {rival}, {current}}, rival.URL, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t)
+			for _, list := range tc.lists {
+				syncReconcileChapters(t, f, append(list, keep)...)
+				tick()
+			}
+			id := chaptersByURL(t, f.db, f.manga)[tc.late].ID
+			if err := f.db.PatchChapterStates(t.Context(), f.alice, []model.ChapterID{id}, StatePatch{LastPage: ptr(9)}); err != nil {
+				t.Fatal(err)
+			}
+			got := syncReconcileChapters(t, f, current, keep)
+			states, err := f.db.ChapterStates(t.Context(), f.alice, f.manga)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := id
+			if tc.moved > 0 {
+				want = got.IDs[0]
+			}
+			if got.Transferred != tc.moved || len(states) != 1 || states[want].LastPage != 9 {
+				t.Fatalf("transferred %d, states %+v; want %d and page 9 on chapter %d", got.Transferred, states, tc.moved, want)
+			}
+		})
+	}
+}
+
+// A write that waited for the refresh to release the write lock is dated
+// after it, so the next refresh still recognizes it as late.
+func TestStateWriteWaitingForRefreshIsDatedAfterIt(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	held, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 2)
+	var refreshed int64
+	go func() {
+		done <- f.db.tx(t.Context(), func(*sql.Tx) error {
+			close(held)
+			<-release
+			refreshed = now()
+			return nil
+		})
+	}()
+	<-held
+	waiting := f.db.w.Stats().WaitCount
+	go func() {
+		done <- f.db.PatchChapterStates(t.Context(), f.alice, f.chapters[:1], StatePatch{LastPage: ptr(9)})
+	}()
+	for f.db.w.Stats().WaitCount == waiting {
+		runtime.Gosched()
+	}
+	tick() // the refresh reads its clock well after the write was requested
+	close(release)
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	states, err := f.db.ChapterStates(t.Context(), f.alice, f.manga)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if at := states[f.chapters[0]].UpdatedAt.UnixMilli(); at < refreshed {
+		t.Fatalf("write dated %d, before the refresh at %d", at, refreshed)
 	}
 }
 

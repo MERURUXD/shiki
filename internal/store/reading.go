@@ -88,11 +88,13 @@ func (db *DB) patchChapterStates(ctx context.Context, uid model.UserID, chapters
 		set = append(set, "last_read_at = max(coalesce(last_read_at, 0), excluded.last_read_at)")
 	}
 	q := `INSERT INTO chapter_state (user_id, chapter_id, read, bookmarked, last_page, last_read_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+		VALUES (?1, ?2, ?3, ?4, ?5, ?6, max(?7, coalesce((SELECT missing_since + 1 FROM chapter WHERE id = ?2), 0)))
 		ON CONFLICT (user_id, chapter_id) DO UPDATE SET ` + strings.Join(set, ", ")
 	read, bookmarked, page := deref(p.Read), deref(p.Bookmarked), deref(p.LastPage)
-	updated := now()
 	return db.tx(ctx, func(tx *sql.Tx) error {
+		// Taken with the write lock held and kept above missing_since, so a
+		// refresh can tell this write from one before the chapter went missing.
+		updated := now()
 		st, err := tx.PrepareContext(ctx, q)
 		if err != nil {
 			return err
