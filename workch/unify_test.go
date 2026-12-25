@@ -464,6 +464,9 @@ func TestDecimalPartSuffixesStaySeparate(t *testing.T) {
 		{"10.5-1", Heading{Decimal, 10500, 0, "1"}},
 		{"10.5-2", Heading{Decimal, 10500, 0, "2"}},
 		{"第10.5话 番外", Heading{Special, 0, 0, "第10.5话"}},
+		{"第10.5-1话 番外", Heading{Special, 0, 0, "第10.5-1话"}},
+		{"Ch. 10.5-1 番外", Heading{Special, 0, 0, "Ch. 10.5-1"}},
+		{"10.5-1 番外", Heading{Special, 0, 0, "10.5-1"}},
 	} {
 		if got := Head("", tc.name); got != tc.want {
 			t.Errorf("Head(%q) = %+v; want %+v", tc.name, got, tc.want)

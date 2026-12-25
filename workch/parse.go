@@ -287,9 +287,11 @@ func scan(name, title string) (label, cuts) {
 	if at >= 0 {
 		if keep.b > keep.a {
 			s = blank(s, at, keep.a)
-			s = blank(s, keep.b, end)
 			used.add(at, keep.a)
-			used.add(keep.b, end)
+			if end > keep.b {
+				s = blank(s, keep.b, end)
+				used.add(keep.b, end)
+			}
 		} else {
 			s = blank(s, at, end)
 			used.add(at, end)
@@ -465,12 +467,7 @@ func chapterNumber(s string) (numHit, bool) {
 		// Hyphenated part numbers only apply to whole chapters; keep the suffix in the subtitle for decimals.
 		if nh.extra != "" && n%whole != 0 {
 			nh.extra = ""
-			if h.extraEnd == h.b {
-				nh.b = h.numEnd
-			} else {
-				_, tail := utf8.DecodeLastRuneInString(s[h.a:h.b])
-				nh.keep = span{h.numEnd, h.b - tail}
-			}
+			nh.keep = span{h.numEnd, h.extraEnd}
 		}
 		return nh, true
 	}
@@ -489,7 +486,7 @@ func chapterNumber(s string) (numHit, bool) {
 		if n%whole == 0 {
 			h.extra = s[m[4]:m[5]]
 		} else {
-			h.b = m[3]
+			h.keep = span{m[3], m[5]}
 		}
 	}
 	return h, ok
