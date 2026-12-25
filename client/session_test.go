@@ -690,3 +690,486 @@ func TestConcurrent401RefreshWithCancellationAndReuse(t *testing.T) {
 		t.Fatalf("%d refresh requests, %d sessions; want 1 each", n, m)
 	}
 }
+
+// TestChangePasswordClearsSession verifies that ChangePassword clears the local
+// session on success without invoking OnSession or triggering a doomed refresh
+// (even when a reverse proxy returns 502 on /api/v1/auth/refresh), and retains
+// the local session when ChangePassword fails.
+func TestChangePasswordClearsSession(t *testing.T) {
+	t.Parallel()
+	t.Run("success_clears_session_even_with_502_refresh", func(t *testing.T) {
+		h, admin := apiServer(t, time.Hour)
+		ctx := context.Background()
+		if _, err := admin.CreateUser(ctx, api.CreateUserRequest{Name: "alice", Password: "alice-pass-1", Role: "user"}); err != nil {
+			t.Fatal(err)
+		}
+
+		var refreshes atomic.Int32
+		var meAuthSent atomic.Bool
+		var inject502 atomic.Bool
+		spy := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if req.URL.Path == "/api/v1/auth/refresh" {
+				refreshes.Add(1)
+				if inject502.Load() {
+					http.Error(w, "bad gateway", http.StatusBadGateway)
+					return
+				}
+			}
+			if req.URL.Path == "/api/v1/me" && req.Header.Get("Authorization") != "" {
+				meAuthSent.Store(true)
+			}
+			h.ServeHTTP(w, req)
+		})
+
+		c := client.NewInProcess(spy)
+		var onSessionCalls atomic.Int32
+		c.OnSession = func(api.Session) { onSessionCalls.Add(1) }
+		if _, err := c.Login(ctx, "alice", "alice-pass-1"); err != nil {
+			t.Fatal(err)
+		}
+		if n := onSessionCalls.Load(); n != 1 {
+			t.Fatalf("OnSession calls after login = %d, want 1", n)
+		}
+
+		if err := c.ChangePassword(ctx, "alice-pass-1", "alice-pass-2"); err != nil {
+			t.Fatal(err)
+		}
+		if n := onSessionCalls.Load(); n != 1 {
+			t.Fatalf("OnSession calls after ChangePassword = %d, want 1 (must not fire on clear)", n)
+		}
+
+		inject502.Store(true)
+		_, err := c.Me(ctx)
+		if !client.IsCode(err, api.CodeUnauthorized) {
+			t.Fatalf("Me after ChangePassword got %v, want %s", err, api.CodeUnauthorized)
+		}
+		if meAuthSent.Load() {
+			t.Fatal("Me after ChangePassword still sent an Authorization header")
+		}
+		if n := refreshes.Load(); n != 0 {
+			t.Fatalf("refresh requests after ChangePassword = %d, want 0", n)
+		}
+		if n := onSessionCalls.Load(); n != 1 {
+			t.Fatalf("OnSession calls after Me = %d, want 1", n)
+		}
+	})
+
+	t.Run("failure_retains_session", func(t *testing.T) {
+		h, admin := apiServer(t, time.Hour)
+		ctx := context.Background()
+		if _, err := admin.CreateUser(ctx, api.CreateUserRequest{Name: "bob", Password: "bob-pass-1", Role: "user"}); err != nil {
+			t.Fatal(err)
+		}
+
+		c := client.NewInProcess(h)
+		if _, err := c.Login(ctx, "bob", "bob-pass-1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.ChangePassword(ctx, "wrong-current", "bob-pass-2"); !client.IsCode(err, api.CodeForbidden) {
+			t.Fatalf("wrong current password got %v, want %s", err, api.CodeForbidden)
+		}
+		if me, err := c.Me(ctx); err != nil || me.Name != "bob" {
+			t.Fatalf("session lost after 403 ChangePassword: %+v, %v", me, err)
+		}
+		if err := c.ChangePassword(ctx, "bob-pass-1", "short"); !client.IsCode(err, api.CodeInvalid) {
+			t.Fatalf("short password got %v, want %s", err, api.CodeInvalid)
+		}
+		if me, err := c.Me(ctx); err != nil || me.Name != "bob" {
+			t.Fatalf("session lost after 400 ChangePassword: %+v, %v", me, err)
+		}
+	})
+
+	t.Run("refresh_only_session_cleared_after_change", func(t *testing.T) {
+		h, admin := apiServer(t, time.Hour)
+		ctx := context.Background()
+		if _, err := admin.CreateUser(ctx, api.CreateUserRequest{Name: "carol", Password: "carol-pass-1", Role: "user"}); err != nil {
+			t.Fatal(err)
+		}
+		seed := client.NewInProcess(h)
+		s, err := seed.Login(ctx, "carol", "carol-pass-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var refreshes atomic.Int32
+		var meAuthSent atomic.Bool
+		spy := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if req.URL.Path == "/api/v1/auth/refresh" {
+				refreshes.Add(1)
+			}
+			if req.URL.Path == "/api/v1/me" && req.Header.Get("Authorization") != "" {
+				meAuthSent.Store(true)
+			}
+			h.ServeHTTP(w, req)
+		})
+		c := client.NewInProcess(spy)
+		c.SetSession(api.Session{RefreshToken: s.RefreshToken})
+		if err := c.ChangePassword(ctx, "carol-pass-1", "carol-pass-2"); err != nil {
+			t.Fatal(err)
+		}
+		refreshesBeforeMe := refreshes.Load()
+		if _, err := c.Me(ctx); !client.IsCode(err, api.CodeUnauthorized) {
+			t.Fatalf("Me after refresh-then-ChangePassword got %v, want %s", err, api.CodeUnauthorized)
+		}
+		if meAuthSent.Load() {
+			t.Fatal("Me sent Authorization header after ChangePassword")
+		}
+		if refreshes.Load() != refreshesBeforeMe {
+			t.Fatalf("unexpected refresh after ChangePassword: before=%d after=%d", refreshesBeforeMe, refreshes.Load())
+		}
+	})
+}
+
+// TestResetPasswordClearsOwnSessionOnly verifies that ResetPassword clears the
+// local session only when targeting the signed-in user on success, never when
+// targeting another user, failing, or when SetSession omitted User.ID.
+func TestResetPasswordClearsOwnSessionOnly(t *testing.T) {
+	t.Parallel()
+	t.Run("self_reset_clears_session_even_with_502_refresh", func(t *testing.T) {
+		h, _ := apiServer(t, time.Hour)
+		ctx := context.Background()
+
+		var refreshes atomic.Int32
+		var meAuthSent atomic.Bool
+		var inject502 atomic.Bool
+		spy := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if req.URL.Path == "/api/v1/auth/refresh" {
+				refreshes.Add(1)
+				if inject502.Load() {
+					http.Error(w, "bad gateway", http.StatusBadGateway)
+					return
+				}
+			}
+			if req.URL.Path == "/api/v1/me" && req.Header.Get("Authorization") != "" {
+				meAuthSent.Store(true)
+			}
+			h.ServeHTTP(w, req)
+		})
+
+		c := client.NewInProcess(spy)
+		var onSessionCalls atomic.Int32
+		c.OnSession = func(api.Session) { onSessionCalls.Add(1) }
+		s, err := c.Login(ctx, "admin", "admin-pass-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.ResetPassword(ctx, s.User.ID, "admin-pass-2"); err != nil {
+			t.Fatal(err)
+		}
+		if n := onSessionCalls.Load(); n != 1 {
+			t.Fatalf("OnSession calls after self ResetPassword = %d, want 1", n)
+		}
+
+		inject502.Store(true)
+		_, err = c.Me(ctx)
+		if !client.IsCode(err, api.CodeUnauthorized) {
+			t.Fatalf("Me after self ResetPassword got %v, want %s", err, api.CodeUnauthorized)
+		}
+		if meAuthSent.Load() {
+			t.Fatal("Me after self ResetPassword still sent an Authorization header")
+		}
+		if n := refreshes.Load(); n != 0 {
+			t.Fatalf("refresh requests after self ResetPassword = %d, want 0", n)
+		}
+	})
+
+	t.Run("other_user_reset_and_errors_retain_admin_session", func(t *testing.T) {
+		h, admin := apiServer(t, time.Hour)
+		ctx := context.Background()
+		u, err := admin.CreateUser(ctx, api.CreateUserRequest{Name: "dave", Password: "dave-pass-1", Role: "user"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		c := client.NewInProcess(h)
+		s, err := c.Login(ctx, "admin", "admin-pass-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.ResetPassword(ctx, u.ID, "dave-pass-2"); err != nil {
+			t.Fatal(err)
+		}
+		if me, err := c.Me(ctx); err != nil || me.ID != s.User.ID {
+			t.Fatalf("admin session lost after resetting other user: %+v, %v", me, err)
+		}
+		if err := c.ResetPassword(ctx, s.User.ID, "short"); !client.IsCode(err, api.CodeInvalid) {
+			t.Fatalf("short self reset got %v, want %s", err, api.CodeInvalid)
+		}
+		if me, err := c.Me(ctx); err != nil || me.ID != s.User.ID {
+			t.Fatalf("admin session lost after 400 ResetPassword: %+v, %v", me, err)
+		}
+		if err := c.ResetPassword(ctx, 999999, "valid-pass-1"); !client.IsCode(err, api.CodeNotFound) {
+			t.Fatalf("missing user reset got %v, want %s", err, api.CodeNotFound)
+		}
+		if me, err := c.Me(ctx); err != nil || me.ID != s.User.ID {
+			t.Fatalf("admin session lost after 404 ResetPassword: %+v, %v", me, err)
+		}
+	})
+
+	t.Run("zero_user_id_in_set_session_does_not_clear_on_other_reset", func(t *testing.T) {
+		h, admin := apiServer(t, time.Hour)
+		ctx := context.Background()
+		u, err := admin.CreateUser(ctx, api.CreateUserRequest{Name: "erin", Password: "erin-pass-1", Role: "user"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := admin.Login(ctx, "admin", "admin-pass-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		c := client.NewInProcess(h)
+		// Omit User.ID to simulate a caller that resumed only tokens.
+		c.SetSession(api.Session{AccessToken: s.AccessToken, RefreshToken: s.RefreshToken, ExpiresIn: s.ExpiresIn})
+		if err := c.ResetPassword(ctx, u.ID, "erin-pass-2"); err != nil {
+			t.Fatal(err)
+		}
+		if me, err := c.Me(ctx); err != nil || me.ID != s.User.ID {
+			t.Fatalf("session with zero User.ID cleared on resetting other user: %+v, %v", me, err)
+		}
+	})
+}
+
+// TestPasswordChangeSessionConcurrency verifies that a late password-change
+// completion does not clobber a newer session installed concurrently via Login
+// or SetSession, and that an in-flight refresh cannot overwrite a cleared
+// session after ChangePassword succeeds.
+func TestPasswordChangeSessionConcurrency(t *testing.T) {
+	t.Parallel()
+	t.Run("concurrent_relogin_survives_late_clear", func(t *testing.T) {
+		h, admin := apiServer(t, time.Hour)
+		ctx := context.Background()
+		if _, err := admin.CreateUser(ctx, api.CreateUserRequest{Name: "frank", Password: "frank-pass-1", Role: "user"}); err != nil {
+			t.Fatal(err)
+		}
+
+		committed := make(chan struct{})
+		releaseReply := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(releaseReply) }) }
+		t.Cleanup(unblock)
+
+		delayed := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if req.Method == http.MethodPut && req.URL.Path == "/api/v1/me/password" {
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				close(committed)
+				<-releaseReply
+				for k, vv := range rec.Header() {
+					w.Header()[k] = vv
+				}
+				w.WriteHeader(rec.Code)
+				_, _ = w.Write(rec.Body.Bytes())
+				return
+			}
+			h.ServeHTTP(w, req)
+		})
+
+		c := client.NewInProcess(delayed)
+		if _, err := c.Login(ctx, "frank", "frank-pass-1"); err != nil {
+			t.Fatal(err)
+		}
+
+		changeDone := make(chan error, 1)
+		go func() {
+			changeDone <- c.ChangePassword(ctx, "frank-pass-1", "frank-pass-2")
+		}()
+
+		select {
+		case <-committed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("ChangePassword did not commit on server")
+		}
+
+		// Concurrently log in with the new password before ChangePassword returns.
+		if _, err := c.Login(ctx, "frank", "frank-pass-2"); err != nil {
+			t.Fatalf("concurrent Login failed: %v", err)
+		}
+		unblock()
+
+		select {
+		case err := <-changeDone:
+			if err != nil {
+				t.Fatalf("ChangePassword failed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("ChangePassword did not return")
+		}
+
+		if me, err := c.Me(ctx); err != nil || me.Name != "frank" {
+			t.Fatalf("concurrent Login session clobbered by late ChangePassword clear: %+v, %v", me, err)
+		}
+	})
+
+	t.Run("inflight_refresh_does_not_reinstate_revoked_session", func(t *testing.T) {
+		h, admin := apiServer(t, time.Hour)
+		ctx := context.Background()
+		if _, err := admin.CreateUser(ctx, api.CreateUserRequest{Name: "grace", Password: "grace-pass-1", Role: "user"}); err != nil {
+			t.Fatal(err)
+		}
+
+		refreshStarted := make(chan struct{})
+		releaseRefresh := make(chan struct{})
+		refreshDone := make(chan struct{})
+		var releaseOnce sync.Once
+		unblockRefresh := func() { releaseOnce.Do(func() { close(releaseRefresh) }) }
+		t.Cleanup(func() {
+			unblockRefresh()
+			select {
+			case <-refreshStarted:
+				<-refreshDone
+			default:
+			}
+		})
+
+		var refreshCount atomic.Int32
+		handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if req.URL.Path == "/api/v1/auth/refresh" {
+				if refreshCount.Add(1) == 1 {
+					defer close(refreshDone)
+					// Complete the refresh on the server BEFORE ChangePassword revokes tokens,
+					// then hold the HTTP reply until after ChangePassword clears c.session.
+					rec := httptest.NewRecorder()
+					h.ServeHTTP(rec, req)
+					close(refreshStarted)
+					<-releaseRefresh
+					for k, vv := range rec.Header() {
+						w.Header()[k] = vv
+					}
+					w.WriteHeader(rec.Code)
+					_, _ = w.Write(rec.Body.Bytes())
+					return
+				}
+			}
+			h.ServeHTTP(w, req)
+		})
+
+		c := client.NewInProcess(handler)
+		var onSessionCalls atomic.Int32
+		c.OnSession = func(api.Session) { onSessionCalls.Add(1) }
+		s, err := c.Login(ctx, "grace", "grace-pass-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Trigger a proactive refresh by moving the clock into the refresh margin,
+		// while keeping the access token valid on the server for ChangePassword.
+		var proactive atomic.Bool
+		client.SetClock(c, func() time.Time {
+			if proactive.Load() {
+				return time.Now().Add(time.Hour - 20*time.Second)
+			}
+			return time.Now()
+		})
+
+		proactive.Store(true)
+		meDone := make(chan error, 1)
+		go func() {
+			_, err := c.Me(ctx)
+			meDone <- err
+		}()
+
+		select {
+		case <-refreshStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("in-flight refresh never started")
+		}
+
+		// Restore clock so ChangePassword uses the still-valid access token directly.
+		proactive.Store(false)
+		// Ensure the session still holds the original refresh token during ChangePassword.
+		_ = s
+		if err := c.ChangePassword(ctx, "grace-pass-1", "grace-pass-2"); err != nil {
+			t.Fatalf("ChangePassword failed: %v", err)
+		}
+
+		// Now release the stale refresh response; runRefresh must NOT overwrite the cleared session.
+		unblockRefresh()
+		select {
+		case <-meDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("background Me call did not complete")
+		}
+		select {
+		case <-refreshDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("refresh goroutine did not finish")
+		}
+
+		if n := onSessionCalls.Load(); n != 1 {
+			t.Fatalf("OnSession calls = %d, want 1 (stale refresh must not apply)", n)
+		}
+		if _, err := c.Me(ctx); !client.IsCode(err, api.CodeUnauthorized) {
+			t.Fatalf("Me after ChangePassword + stale refresh got %v, want %s", err, api.CodeUnauthorized)
+		}
+		if n := refreshCount.Load(); n != 1 {
+			t.Fatalf("refresh requests = %d, want 1 (no extra refresh after clear)", n)
+		}
+	})
+
+	t.Run("concurrent_set_session_survives_late_self_reset_clear", func(t *testing.T) {
+		h, _ := apiServer(t, time.Hour)
+		ctx := context.Background()
+
+		committed := make(chan struct{})
+		releaseReply := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(releaseReply) }) }
+		t.Cleanup(unblock)
+
+		delayed := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if req.Method == http.MethodPut && req.URL.Path == "/api/v1/users/1/password" {
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				close(committed)
+				<-releaseReply
+				for k, vv := range rec.Header() {
+					w.Header()[k] = vv
+				}
+				w.WriteHeader(rec.Code)
+				_, _ = w.Write(rec.Body.Bytes())
+				return
+			}
+			h.ServeHTTP(w, req)
+		})
+
+		c := client.NewInProcess(delayed)
+		s, err := c.Login(ctx, "admin", "admin-pass-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		resetDone := make(chan error, 1)
+		go func() {
+			resetDone <- c.ResetPassword(ctx, s.User.ID, "admin-pass-2")
+		}()
+
+		select {
+		case <-committed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("ResetPassword did not commit on server")
+		}
+
+		// Obtain a fresh session on another client and install it via SetSession
+		// before the in-flight self ResetPassword returns.
+		fresh, err := client.NewInProcess(h).Login(ctx, "admin", "admin-pass-2")
+		if err != nil {
+			t.Fatalf("fresh Login failed: %v", err)
+		}
+		c.SetSession(fresh)
+		unblock()
+
+		select {
+		case err := <-resetDone:
+			if err != nil {
+				t.Fatalf("ResetPassword failed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("ResetPassword did not return")
+		}
+
+		if me, err := c.Me(ctx); err != nil || me.ID != s.User.ID {
+			t.Fatalf("concurrent SetSession clobbered by late ResetPassword clear: %+v, %v", me, err)
+		}
+	})
+}

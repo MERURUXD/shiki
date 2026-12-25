@@ -35,6 +35,7 @@ type Client struct {
 
 	mu         sync.Mutex
 	session    api.Session
+	sessionGen uint64       // incremented when a session is installed or cleared
 	refreshAt  time.Time    // zero: refresh before the next call
 	refreshing *refreshCall // the refresh in flight, if any
 
@@ -61,6 +62,7 @@ func (c *Client) SetSession(s api.Session) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.session, c.refreshAt = s, time.Time{}
+	c.sessionGen++
 	if s.AccessToken != "" && s.ExpiresIn > 0 {
 		c.refreshAt = c.refreshTime(s)
 	}
@@ -101,21 +103,21 @@ func IsCode(err error, code string) bool {
 	return errors.As(err, &e) && e.Code == code
 }
 
-// token returns an access token, refreshing first when it is missing or
-// due and a refresh token is known.
-func (c *Client) token(ctx context.Context) (string, error) {
+// token returns an access token and its session generation, refreshing first
+// when it is missing or due and a refresh token is known.
+func (c *Client) token(ctx context.Context) (string, uint64, error) {
 	c.mu.Lock()
-	s, due := c.session, !c.clock().Before(c.refreshAt)
+	s, gen, due := c.session, c.sessionGen, !c.clock().Before(c.refreshAt)
 	c.mu.Unlock()
 	if s.RefreshToken != "" && (s.AccessToken == "" || due) {
 		if err := c.refresh(ctx, s.RefreshToken); err != nil {
-			return "", err
+			return "", 0, err
 		}
 		c.mu.Lock()
-		s = c.session
+		s, gen = c.session, c.sessionGen
 		c.mu.Unlock()
 	}
-	return s.AccessToken, nil
+	return s.AccessToken, gen, nil
 }
 
 // retryToken decides what to do after the server rejected used: retry with a
@@ -125,22 +127,22 @@ func (c *Client) token(ctx context.Context) (string, error) {
 // error came from refreshing (such as context cancellation, a transient
 // gateway/network failure, or 401 from /api/v1/auth/refresh) and should be
 // returned to the caller.
-func (c *Client) retryToken(ctx context.Context, used string) (tok string, err error) {
+func (c *Client) retryToken(ctx context.Context, used string) (tok string, gen uint64, err error) {
 	c.mu.Lock()
-	s := c.session
+	s, gen := c.session, c.sessionGen
 	c.mu.Unlock()
 	if s.AccessToken != used && s.AccessToken != "" {
-		return s.AccessToken, nil
+		return s.AccessToken, gen, nil
 	}
 	if s.RefreshToken == "" {
-		return "", nil
+		return "", 0, nil
 	}
 	if err := c.refresh(ctx, s.RefreshToken); err != nil {
-		return "", err
+		return "", 0, err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.session.AccessToken, nil
+	return c.session.AccessToken, c.sessionGen, nil
 }
 
 // refreshTimeout bounds a refresh, which runs apart from its callers.
@@ -206,6 +208,27 @@ func (c *Client) setSessionLocked(s api.Session) {
 	c.session, c.refreshAt = s, c.refreshTime(s)
 }
 
+func (c *Client) clearSessionLocked() {
+	c.session, c.refreshAt = api.Session{}, time.Time{}
+	c.sessionGen++
+}
+
+func (c *Client) clearSessionIfGen(gen uint64) {
+	c.mu.Lock()
+	if c.sessionGen == gen {
+		c.clearSessionLocked()
+	}
+	c.mu.Unlock()
+}
+
+func (c *Client) clearSessionIfUser(gen uint64, id int64) {
+	c.mu.Lock()
+	if c.sessionGen == gen && c.session.User.ID != 0 && c.session.User.ID == id {
+		c.clearSessionLocked()
+	}
+	c.mu.Unlock()
+}
+
 func (c *Client) sessionChanged(s api.Session) {
 	if c.OnSession != nil {
 		c.OnSession(s)
@@ -235,22 +258,27 @@ func (r errReader) Read([]byte) (int, error) { return 0, r.err }
 // server says the access token has expired. If refreshing fails, the refresh
 // error is returned instead of the initial 401.
 func (c *Client) call(ctx context.Context, method, path string, in body, out any) error {
-	tok, err := c.token(ctx)
+	_, err := c.callWithGen(ctx, method, path, in, out)
+	return err
+}
+
+func (c *Client) callWithGen(ctx context.Context, method, path string, in body, out any) (uint64, error) {
+	tok, gen, err := c.token(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	err = c.send(ctx, method, path, tok, in, out)
 	if !IsCode(err, api.CodeUnauthorized) || tok == "" {
-		return err
+		return gen, err
 	}
-	retry, refreshErr := c.retryToken(ctx, tok)
+	retry, retryGen, refreshErr := c.retryToken(ctx, tok)
 	if refreshErr != nil {
-		return refreshErr
+		return 0, refreshErr
 	}
 	if retry == "" {
-		return err
+		return gen, err
 	}
-	return c.send(ctx, method, path, retry, in, out)
+	return retryGen, c.send(ctx, method, path, retry, in, out)
 }
 
 // do sends a request and returns the response for the caller to read when
@@ -434,6 +462,7 @@ func (c *Client) startSession(ctx context.Context, path string, in any) (api.Ses
 	}
 	c.mu.Lock()
 	c.setSessionLocked(s)
+	c.sessionGen++
 	c.mu.Unlock()
 	c.sessionChanged(s)
 	return s, nil
@@ -443,7 +472,7 @@ func (c *Client) startSession(ctx context.Context, path string, in any) (api.Ses
 func (c *Client) Logout(ctx context.Context) error {
 	err := c.call(ctx, "POST", "/api/v1/auth/logout", body{}, nil)
 	c.mu.Lock()
-	c.session, c.refreshAt = api.Session{}, time.Time{}
+	c.clearSessionLocked()
 	c.mu.Unlock()
 	return err
 }
@@ -455,7 +484,12 @@ func (c *Client) Me(ctx context.Context) (api.User, error) {
 
 // ChangePassword ends every session of the user, this one included.
 func (c *Client) ChangePassword(ctx context.Context, current, next string) error {
-	return c.call(ctx, "PUT", "/api/v1/me/password", jsonBody(api.SetPasswordRequest{CurrentPassword: current, Password: next}), nil)
+	gen, err := c.callWithGen(ctx, "PUT", "/api/v1/me/password", jsonBody(api.SetPasswordRequest{CurrentPassword: current, Password: next}), nil)
+	if err != nil {
+		return err
+	}
+	c.clearSessionIfGen(gen)
+	return nil
 }
 
 func (c *Client) Users(ctx context.Context) ([]api.User, error) {
@@ -472,8 +506,15 @@ func (c *Client) DeleteUser(ctx context.Context, id int64) error {
 	return c.call(ctx, "DELETE", fmt.Sprintf("/api/v1/users/%d", id), body{}, nil)
 }
 
+// ResetPassword sets a user's password and ends every session of that user,
+// forgetting the local session if it belongs to the target user.
 func (c *Client) ResetPassword(ctx context.Context, id int64, password string) error {
-	return c.call(ctx, "PUT", fmt.Sprintf("/api/v1/users/%d/password", id), jsonBody(api.SetPasswordRequest{Password: password}), nil)
+	gen, err := c.callWithGen(ctx, "PUT", fmt.Sprintf("/api/v1/users/%d/password", id), jsonBody(api.SetPasswordRequest{Password: password}), nil)
+	if err != nil {
+		return err
+	}
+	c.clearSessionIfUser(gen, id)
+	return nil
 }
 
 // Library and categories.
@@ -759,7 +800,7 @@ func (c *Client) stream(ctx context.Context, path string) (*http.Response, error
 }
 
 func (c *Client) streamWith(ctx context.Context, path string, in body) (*http.Response, error) {
-	tok, err := c.token(ctx)
+	tok, _, err := c.token(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -767,7 +808,7 @@ func (c *Client) streamWith(ctx context.Context, path string, in body) (*http.Re
 	if !IsCode(err, api.CodeUnauthorized) || tok == "" {
 		return resp, err
 	}
-	retry, refreshErr := c.retryToken(ctx, tok)
+	retry, _, refreshErr := c.retryToken(ctx, tok)
 	if refreshErr != nil {
 		return nil, refreshErr
 	}
