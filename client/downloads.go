@@ -32,6 +32,15 @@ func (c *Client) VerifyDownloads(ctx context.Context) (api.Job, error) {
 	return v, c.call(ctx, "POST", "/api/v1/downloads/verify", jsonBody(struct{}{}), &v)
 }
 
+// ForgetMissingDownloads (admin) confirms that the files of finished
+// downloads are gone while api.Downloader.FilesMissing is set, and reports
+// how many downloads the server forgot. It needs API level 26.
+func (c *Client) ForgetMissingDownloads(ctx context.Context) (int, error) {
+	var v api.DownloadsForgotten
+	err := c.call(ctx, "POST", "/api/v1/downloads/forget-missing", jsonBody(struct{}{}), &v)
+	return v.Forgotten, err
+}
+
 // MoveDownload moves a chapter to index to of the queue Downloads lists.
 func (c *Client) MoveDownload(ctx context.Context, chapter int64, to int) error {
 	return c.call(ctx, "POST", "/api/v1/downloads/move", jsonBody(api.DownloadMove{ChapterID: chapter, To: to}), nil)

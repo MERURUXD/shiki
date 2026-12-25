@@ -108,7 +108,8 @@ const (
 //	23: smart shelf display policy (Shelf.Policy) and the hideFromHome policy key
 //	24: deletable and restorable presets, shelf icons, quickButton and pinFirst
 //	25: smart shelf rule preview (POST /shelves/preview)
-const Level = 25
+//	26: Downloader.FilesMissing and POST /downloads/forget-missing
+const Level = 26
 
 type ServerInfo struct {
 	Name    string `json:"name"`
@@ -1150,6 +1151,20 @@ type Downloader struct {
 	// Full says finished downloads have reached the server's
 	// DownloadsMaxMiB, so queued downloads wait. Clients cannot set it.
 	Full bool `json:"full"`
+	// FilesMissing says that none of the finished downloads' files are in
+	// the downloads directory, as when its volume is not mounted. The server
+	// then keeps their records and starts no download, and Paused is true
+	// too. Resuming succeeds once files are back and is CodeConflict until
+	// then; POST /downloads/forget-missing (admin) confirms that they are
+	// gone.
+	FilesMissing bool `json:"filesMissing"`
+}
+
+// DownloadsForgotten answers POST /downloads/forget-missing with how many
+// finished downloads were forgotten because their files are gone. Unless
+// Downloader.FilesMissing is set, the request does nothing.
+type DownloadsForgotten struct {
+	Forgotten int `json:"forgotten"`
 }
 
 // DownloaderChange is the body of PUT /downloader: what a client may set.
@@ -1214,7 +1229,7 @@ type DownloadProgress struct {
 const (
 	EventJob      = "job"
 	EventDownload = "download" // sent to every user
-	// EventDownloader says downloads were paused or resumed; sent to every
+	// EventDownloader says the Downloader state changed; sent to every
 	// user.
 	EventDownloader = "downloader"
 

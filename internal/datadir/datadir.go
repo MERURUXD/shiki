@@ -14,6 +14,11 @@ import (
 // ErrInUse indicates that the data directory already has an active lease.
 var ErrInUse = errors.New("data directory is already in use")
 
+// DownloadsRestoredFile is the file a restore leaves in the data directory
+// to tell the next start that the downloads the database lists were not in
+// the backup, so that it forgets them instead of waiting for their files.
+const DownloadsRestoredFile = "downloads.restored"
+
 // Lock holds an exclusive lease on a data directory.
 type Lock struct {
 	path  string

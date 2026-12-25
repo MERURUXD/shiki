@@ -531,3 +531,48 @@ func TestVerifyDownloadsBroadcastsReloadAndMangaAudience(t *testing.T) {
 		}
 	}
 }
+
+func TestForgetMissingDownloadsOverAPI(t *testing.T) {
+	t.Parallel()
+	e, dlDir := newDownloadsEnv(t)
+	admin, reader := e.twoUsers()
+	_, chs := e.seedManga("Synthetic Missing Manga", 1)
+	seedFinishedDownload(t, e.db, dlDir, chs[0], "missing-ch0.cbz")
+	if err := os.RemoveAll(dlDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dlDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.Sources.VerifyDownloads(t.Context(), func(int, int) {}); err == nil {
+		t.Fatal("verified without files")
+	}
+	var st api.Downloader
+	e.want(200, "GET", "/api/v1/downloader", reader, nil, &st)
+	if !st.FilesMissing || !st.Paused {
+		t.Fatalf("state = %+v", st)
+	}
+	e.want(409, "PUT", "/api/v1/downloader", reader, api.DownloaderChange{Paused: false}, nil)
+	e.want(403, "POST", "/api/v1/downloads/forget-missing", reader, struct{}{}, nil)
+	events, drop := e.s.bus.Subscribe(99)
+	defer drop()
+	var out api.DownloadsForgotten
+	e.want(200, "POST", "/api/v1/downloads/forget-missing", admin, struct{}{}, &out)
+	if out.Forgotten != 1 {
+		t.Fatalf("forgot %+v", out)
+	}
+	for {
+		select {
+		case ev := <-events:
+			if ev.Type != api.EventDownloader {
+				continue
+			}
+			if ev.Downloader.FilesMissing || ev.Downloader.Paused {
+				t.Fatalf("event = %+v", ev.Downloader)
+			}
+			return
+		case <-time.After(10 * time.Second):
+			t.Fatal("no downloader event")
+		}
+	}
+}
