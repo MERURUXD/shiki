@@ -194,3 +194,34 @@ func TestImportKeepsWorkMarks(t *testing.T) {
 		t.Fatalf("work marks after import = %+v", groups)
 	}
 }
+
+// TestImportKeepsUnreadableNumberedBookmarks: a numbered bookmark value that
+// is not a plain page list cannot be merged without losing pages, so one
+// side's value stands whole.
+func TestImportKeepsUnreadableNumberedBookmarks(t *testing.T) {
+	t.Parallel()
+	const key = "sukimi.pageBookmarks.1"
+	for _, tc := range []struct{ stored, incoming string }{
+		{"[1,4,7]", "[2,5,8]"},
+		{"1,4", "[2,5,8]"},
+		{"[1,4,7]", "2,5"},
+	} {
+		for _, prefer := range []bool{false, true} {
+			e := newEnv(t)
+			b := conflictBackup("1")
+			for _, v := range []string{tc.stored, tc.incoming} {
+				b.Manga[0].Chapters[0].Meta = map[string]string{key: v}
+				if _, err := Import(e.ctx, e.db, e.alice, b, Options{PreferBackup: prefer}, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := tc.stored
+			if prefer {
+				want = tc.incoming
+			}
+			if got := e.userMeta(t, e.alice)["chapter "+key]; got != want {
+				t.Errorf("%q then %q, prefer backup %v = %q, want %q", tc.stored, tc.incoming, prefer, got, want)
+			}
+		}
+	}
+}

@@ -464,10 +464,11 @@ func (st *chapterImport) importChapter(ctx context.Context, tx *sql.Tx, uid mode
 			continue
 		}
 		if strings.HasPrefix(k, pageBookmarkMetaKey+".") {
-			if err := restoreNumberedBookmarks(ctx, tx, uid, int64(cid), k, v); err != nil {
+			if merged, err := restoreNumberedBookmarks(ctx, tx, uid, int64(cid), k, v); err != nil {
 				return err
+			} else if merged {
+				continue
 			}
-			continue
 		}
 		if _, err := st.meta.ExecContext(ctx, uid, model.MetaChapter, int64(cid), k, v); err != nil {
 			return err
