@@ -251,14 +251,15 @@ func scan(name, title string) (label, cuts) {
 	}
 
 	at, end := -1, -1
+	var keep span
 	if h, ok := chapterNumber(s); ok {
-		at, end, l.num = h.a, h.b, h.n
+		at, end, l.num, keep = h.a, h.b, h.n, h.keep
 		if h.extra != "" {
 			l.part = small8(h.extra)
 		}
 	}
 	var part span
-	if at >= 0 && l.part == 0 {
+	if at >= 0 && l.num%whole == 0 && l.part == 0 {
 		s, part = l.readPart(s, end)
 	}
 
@@ -284,8 +285,17 @@ func scan(name, title string) (label, cuts) {
 		used.add(vol.a, vol.b)
 	}
 	if at >= 0 {
-		s = blank(s, at, end)
-		used.add(at, end)
+		if keep.b > keep.a {
+			s = blank(s, at, keep.a)
+			used.add(at, keep.a)
+			if end > keep.b {
+				s = blank(s, keep.b, end)
+				used.add(keep.b, end)
+			}
+		} else {
+			s = blank(s, at, end)
+			used.add(at, end)
+		}
 		if part.b > part.a {
 			used.add(part.a, part.b)
 		}
@@ -409,9 +419,11 @@ var emptyBrackets = regexp.MustCompile(`[(\[【（［]\s*[)\]】）］]`)
 const restTrim = " \t-–—:：·・|｜_,，.。、~～/"
 
 type hit struct {
-	a, b  int
-	num   string
-	extra string
+	a, b     int
+	num      string
+	numEnd   int
+	extra    string
+	extraEnd int
 }
 
 // find chooses the earliest first-capture position across the patterns and keeps the earlier pattern on ties.
@@ -427,10 +439,10 @@ func find(ps []pattern, s string) (hit, bool) {
 			continue
 		}
 		if m := p.re.FindStringSubmatchIndex(s); m != nil && (!found || m[2] < best.a) {
-			best, found = hit{a: m[2], b: m[3], num: s[m[4]:m[5]]}, true
+			best, found = hit{a: m[2], b: m[3], num: s[m[4]:m[5]], numEnd: m[5]}, true
 			before = marksOf(s[:best.a])
 			if len(m) >= 8 && m[6] >= 0 {
-				best.extra = s[m[6]:m[7]]
+				best.extra, best.extraEnd = s[m[6]:m[7]], m[7]
 			}
 		}
 	}
@@ -441,13 +453,23 @@ type numHit struct {
 	a, b  int
 	n     Num
 	extra string
+	keep  span // Subspan of [a, b) to keep in the subtitle, such as "-1" inside "第10.5-1话".
 }
 
 // chapterNumber tries explicit markers first. Only if none match, ignore quantities (see quantityRe) and accept the first bare number when no letter or digit precedes it or there is just one bare-number match.
 func chapterNumber(s string) (numHit, bool) {
 	if h, ok := find(chapterRes, s); ok {
 		n, ok := parseNum(h.num)
-		return numHit{h.a, h.b, n, h.extra}, ok
+		if !ok {
+			return numHit{}, false
+		}
+		nh := numHit{a: h.a, b: h.b, n: n, extra: h.extra}
+		// Hyphenated part numbers only apply to whole chapters; keep the suffix in the subtitle for decimals.
+		if nh.extra != "" && n%whole != 0 {
+			nh.extra = ""
+			nh.keep = span{h.numEnd, h.extraEnd}
+		}
+		return nh, true
 	}
 	locs := slices.DeleteFunc(bareRe.FindAllStringSubmatchIndex(s, -1), func(m []int) bool { return quantityRe.MatchString(s[m[1]:]) })
 	if len(locs) == 0 {
@@ -461,7 +483,11 @@ func chapterNumber(s string) (numHit, bool) {
 	n, ok := parseNum(s[m[2]:m[3]])
 	h := numHit{a: m[0], b: m[1], n: n}
 	if m[4] >= 0 {
-		h.extra = s[m[4]:m[5]]
+		if n%whole == 0 {
+			h.extra = s[m[4]:m[5]]
+		} else {
+			h.keep = span{m[3], m[5]}
+		}
 	}
 	return h, ok
 }
