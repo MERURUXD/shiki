@@ -114,7 +114,8 @@ func TestShelfOverridesValidationAndCleanup(t *testing.T) {
 		want  error
 	}{
 		{f.alice, shelf.ID, []model.MangaID{f.manga}, "pin", model.ErrInvalid},
-		{f.alice, shelf.ID, nil, ShelfInclude, model.ErrInvalid},
+		{f.alice, shelf.ID, nil, "pin", model.ErrInvalid},
+		{f.alice, shelf.ID, []model.MangaID{}, "pin", model.ErrInvalid},
 		{f.bob, shelf.ID, []model.MangaID{f.manga}, ShelfInclude, model.ErrNotFound},
 		{f.alice, shelf.ID + 1, []model.MangaID{f.manga}, ShelfInclude, model.ErrNotFound},
 	} {
@@ -124,6 +125,17 @@ func TestShelfOverridesValidationAndCleanup(t *testing.T) {
 	}
 	if err := f.db.SetShelfOverrides(ctx, f.alice, shelf.ID, []model.MangaID{f.manga, 99999}, ShelfInclude); err != nil {
 		t.Fatal(err)
+	}
+	// Empty and nil slices are no-ops and must not alter existing overrides.
+	for _, empty := range [][]model.MangaID{nil, {}} {
+		for _, mode := range []string{ShelfInclude, ShelfExclude, ""} {
+			if err := f.db.SetShelfOverrides(ctx, f.alice, shelf.ID, empty, mode); err != nil {
+				t.Fatalf("SetShelfOverrides(len=%d, mode=%q) = %v, want nil", len(empty), mode, err)
+			}
+		}
+	}
+	if got := shelfResult(t, f.db, f.alice, shelf.ID); !slices.Equal(got.Included, []model.MangaID{f.manga}) || len(got.Excluded) != 0 {
+		t.Fatalf("empty SetShelfOverrides altered overrides = %+v", got)
 	}
 	plan, err := f.db.DownloadWork(ctx, f.alice, f.manga, shelf.ID)
 	if err != nil || !plan.ShelfMatch {

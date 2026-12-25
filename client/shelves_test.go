@@ -111,6 +111,19 @@ func TestShelfOverridesOverAPI(t *testing.T) {
 	if err := c.SetShelfOverrides(ctx, s.ID, api.ShelfOverrides{MangaIDs: []int64{id}, Mode: "pin"}); !client.IsCode(err, api.CodeInvalid) {
 		t.Fatalf("bad mode: %v", err)
 	}
+	if err := c.SetShelfOverrides(ctx, s.ID, api.ShelfOverrides{MangaIDs: []int64{}, Mode: "clear"}); err != nil {
+		t.Fatalf("empty batch clear: %v", err)
+	}
+	if got := customShelves(t, c); len(got[0].Included) != 1 || got[0].Included[0] != id {
+		t.Fatalf("empty batch altered overrides = %+v", got)
+	}
+	overBatch := make([]int64, api.MaxBatch+1)
+	for i := range overBatch {
+		overBatch[i] = int64(i + 1)
+	}
+	if err := c.SetShelfOverrides(ctx, s.ID, api.ShelfOverrides{MangaIDs: overBatch, Mode: "include"}); !client.IsCode(err, api.CodeInvalid) {
+		t.Fatalf("over maxBatch: %v", err)
+	}
 	if err := c.SetShelfOverrides(ctx, s.ID, api.ShelfOverrides{MangaIDs: []int64{id}, Mode: "clear"}); err != nil {
 		t.Fatal(err)
 	}
