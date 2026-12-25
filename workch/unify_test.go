@@ -457,6 +457,12 @@ func TestDecimalPartSuffixesStaySeparate(t *testing.T) {
 		{"Ch. 10.5 Part 2", Heading{Decimal, 10500, 0, "Part 2"}},
 		{"第10.5话(1)", Heading{Decimal, 10500, 0, "(1)"}},
 		{"第10.5话(2)", Heading{Decimal, 10500, 0, "(2)"}},
+		{"第10.5-1话", Heading{Decimal, 10500, 0, "1"}},
+		{"第10.5-2话", Heading{Decimal, 10500, 0, "2"}},
+		{"Ch. 10.5-1", Heading{Decimal, 10500, 0, "1"}},
+		{"Ch. 10.5-2", Heading{Decimal, 10500, 0, "2"}},
+		{"10.5-1", Heading{Decimal, 10500, 0, "1"}},
+		{"10.5-2", Heading{Decimal, 10500, 0, "2"}},
 		{"第10.5话 番外", Heading{Special, 0, 0, "第10.5话"}},
 	} {
 		if got := Head("", tc.name); got != tc.want {
@@ -488,6 +494,24 @@ func TestDecimalPartSuffixesStaySeparate(t *testing.T) {
 			b:      "第10.5话(2)",
 			wantAB: []string{"= A:第10话 B:第10话", "A:第10.5话(1)", "B:第10.5话(2)", "= A:第11话 B:第11话"},
 		},
+		{
+			name:   "Chinese hyphenated -1/-2",
+			a:      "第10.5-1话",
+			b:      "第10.5-2话",
+			wantAB: []string{"= A:第10话 B:第10话", "A:第10.5-1话", "B:第10.5-2话", "= A:第11话 B:第11话"},
+		},
+		{
+			name:   "English hyphenated -1/-2",
+			a:      "Ch. 10.5-1",
+			b:      "Ch. 10.5-2",
+			wantAB: []string{"= A:第10话 B:第10话", "A:Ch. 10.5-1", "B:Ch. 10.5-2", "= A:第11话 B:第11话"},
+		},
+		{
+			name:   "Bare hyphenated -1/-2",
+			a:      "10.5-1",
+			b:      "10.5-2",
+			wantAB: []string{"= A:第10话 B:第10话", "A:10.5-1", "B:10.5-2", "= A:第11话 B:第11话"},
+		},
 	} {
 		t.Run("distinct/"+tc.name, func(t *testing.T) {
 			a := source(1, "灯塔之歌", "第10话", tc.a, "第11话")
@@ -504,6 +528,9 @@ func TestDecimalPartSuffixesStaySeparate(t *testing.T) {
 		{"Chinese script variant", "第10.5话 上", "第10.5話 上"},
 		{"English Part 1", "Ch. 10.5 Part 1", "Ch. 10.5 Part 1"},
 		{"Bracketed (1)", "第10.5话(1)", "第10.5話(1)"},
+		{"Chinese hyphenated -1", "第10.5-1话", "第10.5-1話"},
+		{"English hyphenated -1", "Ch. 10.5-1", "Ch. 10.5-1"},
+		{"Bare hyphenated -1", "10.5-1", "10.5-1"},
 	} {
 		t.Run("same/"+tc.name, func(t *testing.T) {
 			a := source(1, "灯塔之歌", "第10话", tc.a, "第11话")
