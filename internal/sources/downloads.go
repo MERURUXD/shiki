@@ -629,7 +629,9 @@ func (m *Manager) dispatch() {
 					delete(m.dl.running, d.ChapterID)
 					m.dl.mu.Unlock()
 					cancel()
-					skipped = true
+					if err == nil {
+						skipped = true
+					}
 					continue // cancelled meanwhile
 				}
 				m.dl.mu.Lock()

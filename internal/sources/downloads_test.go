@@ -2326,3 +2326,58 @@ func TestVerifyDownloadsEarlyReturnWakesAndNotifies(t *testing.T) {
 		_ = waitChapterDone(t, e, ch2, old2.File)
 	})
 }
+
+// TestStartDownloadErrorRespectsRetryBackoff: a database write error in
+// StartDownload must wait for the dispatcher's retry backoff instead of
+// waking itself into a tight loop.
+func TestStartDownloadErrorRespectsRetryBackoff(t *testing.T) {
+	t.Parallel()
+	e := newImageEnv(t, 1, false)
+	logs := &logCaptureHandler{}
+	e.cfg.Log = slog.New(logs)
+	e.restart(t)
+
+	var attempts atomic.Int32
+	sources.SetBeforeDownloadStart(e.m, func(id model.ChapterID) {
+		if id == e.chapter {
+			attempts.Add(1)
+		}
+	})
+
+	raw, err := sql.Open("sqlite", filepath.Join(e.dir, "shiki.db")+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { raw.Close() })
+	if _, err := raw.Exec(`CREATE TRIGGER refuse_start BEFORE UPDATE ON download
+		WHEN OLD.state = 'queued' AND NEW.state = 'downloading'
+		BEGIN SELECT RAISE(ABORT, 'synthetic start failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	if n, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil || n != 1 {
+		t.Fatalf("enqueue = %d, %v", n, err)
+	}
+	waitFor(t, "a refused start", func() bool {
+		return logs.contains("ERROR:starting a download failed")
+	})
+
+	// While retry backoff (10s) is active, dispatch must not immediately wake
+	// itself and spin on the failing StartDownload write.
+	time.Sleep(200 * time.Millisecond)
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("StartDownload attempted %d times during retry backoff, want 1", got)
+	}
+	if d := e.download(t); d.State != store.DownloadQueued || d.Tries != 0 {
+		t.Fatalf("download after refused start = %+v, want queued with tries=0", d)
+	}
+
+	// Clearing the DB failure and waking the dispatcher lets the chapter finish.
+	if _, err := raw.Exec(`DROP TRIGGER refuse_start`); err != nil {
+		t.Fatal(err)
+	}
+	e.m.SetLimits(3, 0)
+	if d := e.waitState(t, store.DownloadDone); d.Tries != 1 {
+		t.Fatalf("download after recovery = %+v, want done with tries=1", d)
+	}
+}
