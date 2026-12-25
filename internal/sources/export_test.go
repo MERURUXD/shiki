@@ -114,6 +114,10 @@ func DownloadPageForTest(ctx context.Context, m *Manager, id model.ChapterID, in
 // FetchWaiting reports how many callers wait for the shared fetch of key.
 func FetchWaiting(m *Manager, key string) int { return m.fetches.Waiting(key) }
 
+// DownloadWakePending reports whether a wake signal is currently queued for the
+// download dispatcher.
+func DownloadWakePending(m *Manager) bool { return len(m.dl.wake) > 0 }
+
 // ErrDiskFull is the error the system reports for a full disk.
 var ErrDiskFull = errDiskFull
 

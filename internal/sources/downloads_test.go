@@ -1913,14 +1913,18 @@ func (h *logCaptureHandler) Handle(_ context.Context, r slog.Record) error {
 func (h *logCaptureHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h *logCaptureHandler) WithGroup(string) slog.Handler      { return h }
 func (h *logCaptureHandler) contains(substr string) bool {
+	return h.count(substr) > 0
+}
+func (h *logCaptureHandler) count(substr string) int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	n := 0
 	for _, s := range h.records {
 		if strings.Contains(s, substr) {
-			return true
+			n++
 		}
 	}
-	return false
+	return n
 }
 
 // TestFinishDownloadOrphanRemoveFailure verifies that when DB.FinishDownload
@@ -2358,15 +2362,32 @@ func TestStartDownloadErrorRespectsRetryBackoff(t *testing.T) {
 	if n, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil || n != 1 {
 		t.Fatalf("enqueue = %d, %v", n, err)
 	}
-	waitFor(t, "a refused start", func() bool {
-		return logs.contains("ERROR:starting a download failed")
+
+	// Wait for the initial attempt — and at most one follow-up if dispatch's
+	// startup pass read the queued row before EnqueueDownloads sent its wake
+	// signal — to finish and drain the wake channel.
+	var settled int32
+	waitFor(t, "dispatch settles into retry backoff", func() bool {
+		cur := attempts.Load()
+		if cur > 2 {
+			t.Fatalf("StartDownload attempted %d times during retry backoff, dispatch is self-waking", cur)
+		}
+		if cur == 0 || sources.DownloadWakePending(e.m) || logs.count("ERROR:starting a download failed") < int(cur) {
+			return false
+		}
+		time.Sleep(50 * time.Millisecond)
+		if attempts.Load() == cur && !sources.DownloadWakePending(e.m) && logs.count("ERROR:starting a download failed") == int(cur) {
+			settled = cur
+			return true
+		}
+		return false
 	})
 
-	// While retry backoff (10s) is active, dispatch must not immediately wake
-	// itself and spin on the failing StartDownload write.
+	// While retry backoff (10s) is active, dispatch must not wake itself and
+	// spin on the failing StartDownload write.
 	time.Sleep(200 * time.Millisecond)
-	if got := attempts.Load(); got != 1 {
-		t.Fatalf("StartDownload attempted %d times during retry backoff, want 1", got)
+	if got := attempts.Load(); got != settled {
+		t.Fatalf("StartDownload attempted %d times during retry backoff (settled at %d), want no further attempts", got, settled)
 	}
 	if d := e.download(t); d.State != store.DownloadQueued || d.Tries != 0 {
 		t.Fatalf("download after refused start = %+v, want queued with tries=0", d)
