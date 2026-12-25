@@ -417,22 +417,29 @@ func (m *Manager) Remove(id string) error {
 		m.mu.Unlock()
 		return model.ErrNotFound
 	}
+	removed := make(map[string]model.MangaID, len(old.Books))
+	for url, book := range old.Books {
+		removed[url] = book.ID
+	}
+	if m.lost {
+		// Only the index still says whose books these are, so it lets go of
+		// them last: a failure leaves the directory there to remove again.
+		if err := m.db.MarkLocalBooksMissing(context.Background(), removed); err != nil {
+			m.mu.Unlock()
+			return err
+		}
+	}
 	if err := m.replace(id, nil); err != nil {
 		m.mu.Unlock()
 		return err
 	}
-	var keep, removed map[string]model.MangaID
-	if lockedScan {
-		keep = m.keepBooksLocked()
-	} else {
-		removed = make(map[string]model.MangaID, len(old.Books))
-		for url, book := range old.Books {
-			removed[url] = book.ID
-		}
-	}
+	keep := m.keepBooksLocked()
 	m.mu.Unlock()
+	if m.lost {
+		return nil
+	}
 	if lockedScan {
-		_, err := m.markMissingExcept(context.Background(), keep, old.Books)
+		_, err := m.markMissingExcept(context.Background(), keep)
 		return err
 	}
 	return m.db.MarkLocalBooksMissing(context.Background(), removed)

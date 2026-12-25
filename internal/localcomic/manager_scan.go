@@ -224,11 +224,22 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 	// Only a complete scan of the still-authorized root confirms absence.
 	// Persist the updated index before marking missing in SQLite so a write
 	// failure never leaves active index entries marked missing in DB.
+	// While an index is lost the order is reversed, as no later scan could
+	// tell that a book dropped from this one was ever in this directory.
 	if failed == 0 {
-		for url := range next.Books {
+		gone := make(map[string]model.MangaID)
+		for url, book := range next.Books {
 			if !seen[url] {
+				gone[url] = book.ID
 				delete(next.Books, url)
 			}
+		}
+		if m.lost && len(gone) > 0 {
+			if err := m.db.MarkLocalBooksMissing(ctx, gone); err != nil {
+				m.mu.Unlock()
+				return result(), err
+			}
+			changed = true
 		}
 	}
 	if !booksEqual(old.Books, next.Books) {
@@ -239,12 +250,13 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 		changed = true
 	}
 	var keep map[string]model.MangaID
-	if failed == 0 {
+	reconcile := failed == 0 && !m.lost
+	if reconcile {
 		keep = m.keepBooksLocked()
 	}
 	m.mu.Unlock()
-	if failed == 0 {
-		marked, err := m.markMissingExcept(ctx, keep, old.Books, next.Books)
+	if reconcile {
+		marked, err := m.markMissingExcept(ctx, keep)
 		if marked {
 			changed = true
 		}

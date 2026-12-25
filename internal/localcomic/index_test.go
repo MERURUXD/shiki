@@ -1,6 +1,7 @@
 package localcomic
 
 import (
+	"database/sql"
 	"encoding/json"
 	"maps"
 	"os"
@@ -225,5 +226,62 @@ func TestUnreadableIndexIsNotReplaced(t *testing.T) {
 	m = mustOpen(t, db, dir, true)
 	if _, err := m.Add(path); err != nil || m.Problem() != nil {
 		t.Fatalf("after the fix: %v, problem %v", err, m.Problem())
+	}
+}
+
+// Once a book has left the index, no later scan can tell whose it was, so a
+// failure to mark it missing must leave it there to be retried.
+func TestLostIndexRetriesMarkingMissing(t *testing.T) {
+	t.Parallel()
+	db, dir := managerDB(t)
+	path := t.TempDir()
+	png := fixturePNG(t)
+	putFixture(t, path, "Keep/1.png", png)
+	putFixture(t, path, "Gone/1.png", png)
+	if err := os.WriteFile(filepath.Join(dir, "localcomic.json"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := mustOpen(t, db, dir, true)
+	root := addAndScan(t, m, path, 2)
+	_, keep := bookChapter(t, db, m, "Keep")
+	_, gone := bookChapter(t, db, m, "Gone")
+	if err := os.RemoveAll(filepath.Join(path, "Gone")); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := sql.Open("sqlite", filepath.Join(dir, "fiction.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	exec := func(q string) {
+		t.Helper()
+		if _, err := raw.ExecContext(t.Context(), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const block = `CREATE TRIGGER block_missing BEFORE UPDATE OF missing_since ON chapter
+		WHEN NEW.missing_since IS NOT NULL BEGIN SELECT RAISE(FAIL, 'blocked'); END`
+	exec(block)
+	if _, err := m.Rescan(t.Context(), root.ID, nil); err == nil {
+		t.Fatal("scan hid the database failure")
+	}
+	exec("DROP TRIGGER block_missing")
+	m = mustOpen(t, db, dir, true)
+	addAndScan(t, m, path, 1)
+	if !missing(t, db, gone) || missing(t, db, keep) {
+		t.Fatal("want only the deleted book missing after the retry")
+	}
+
+	exec(block)
+	if err := m.Remove(root.ID); err == nil {
+		t.Fatal("removal hid the database failure")
+	}
+	exec("DROP TRIGGER block_missing")
+	if err := m.Remove(root.ID); err != nil {
+		t.Fatal(err)
+	}
+	if !missing(t, db, keep) {
+		t.Fatal("removed directory still has active books")
 	}
 }
