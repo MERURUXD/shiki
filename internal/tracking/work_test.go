@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -1057,4 +1058,56 @@ func TestMangaTrackConcurrentWorkEdits(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestUnbindWorkUnknownTracker(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	const unknownTracker = model.TrackerID(99)
+	a, b := e.manga, e.addManga(t, "/b-unknown")
+	work, _, err := e.db.SaveWork(e.ctx, e.user, 0, 0, a, []model.MangaID{a, b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.db.SaveTrack(e.ctx, model.Track{
+		UserID:   e.user,
+		MangaID:  a,
+		Tracker:  unknownTracker,
+		RemoteID: 9001,
+		Title:    "Legacy Entry A",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.db.SaveTrack(e.ctx, model.Track{
+		UserID:   e.user,
+		MangaID:  b,
+		Tracker:  unknownTracker,
+		RemoteID: 9002,
+		Title:    "Legacy Entry B",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := e.svc.UnbindWork(e.ctx, e.user, work.ID, unknownTracker, 9002, true); !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("UnbindWork(deleteRemote=true) = %v, want ErrUnavailable", err)
+	}
+	if recs, err := e.svc.WorkRecords(e.ctx, e.user, work.ID); err != nil || len(recs) != 2 {
+		t.Fatalf("work records after failed remote unbind = %+v, %v", recs, err)
+	}
+
+	if _, err := e.svc.UnbindWork(e.ctx, e.user, work.ID, unknownTracker, 9999, false); !errors.Is(err, model.ErrNotFound) || !strings.Contains(err.Error(), "tracker 99") {
+		t.Fatalf("UnbindWork(missing remote, deleteRemote=false) = %v, want ErrNotFound mentioning tracker 99", err)
+	}
+
+	members, err := e.svc.UnbindWork(e.ctx, e.user, work.ID, unknownTracker, 9002, false)
+	if err != nil {
+		t.Fatalf("UnbindWork(deleteRemote=false) = %v, want nil", err)
+	}
+	if !slices.Equal(members, []model.MangaID{a, b}) {
+		t.Fatalf("UnbindWork members = %v, want %v", members, []model.MangaID{a, b})
+	}
+	recs, err := e.svc.WorkRecords(e.ctx, e.user, work.ID)
+	if err != nil || len(recs) != 1 || recs[0].Tracker != unknownTracker || recs[0].RemoteID != 9001 || !slices.Equal(recs[0].MangaIDs, []model.MangaID{a}) {
+		t.Fatalf("work records after resolving unknown tracker conflict = %+v, %v", recs, err)
+	}
 }

@@ -571,3 +571,33 @@ func TestLoginChangedDuringRenewalWins(t *testing.T) {
 		t.Fatalf("the renewal replaced the pasted login: %+v", l)
 	}
 }
+
+func TestUnbindUnknownTracker(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	const unknownTracker = model.TrackerID(99)
+	tr, err := e.db.SaveTrack(e.ctx, model.Track{
+		UserID:   e.user,
+		MangaID:  e.manga,
+		Tracker:  unknownTracker,
+		RemoteID: 9001,
+		Title:    "Legacy Entry",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := e.svc.Unbind(e.ctx, e.user, tr.ID, true); !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("Unbind(deleteRemote=true) = %v, want ErrUnavailable", err)
+	}
+	if got, err := e.db.Tracks(e.ctx, e.user, e.manga); err != nil || len(got) != 1 || got[0].ID != tr.ID {
+		t.Fatalf("local record after failed remote unbind = %+v, %v", got, err)
+	}
+
+	if err := e.svc.Unbind(e.ctx, e.user, tr.ID, false); err != nil {
+		t.Fatalf("Unbind(deleteRemote=false) = %v, want nil", err)
+	}
+	if got, err := e.db.Tracks(e.ctx, e.user, e.manga); err != nil || len(got) != 0 {
+		t.Fatalf("local records after local unbind = %+v, %v", got, err)
+	}
+}
