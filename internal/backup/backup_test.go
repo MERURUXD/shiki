@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -684,4 +685,224 @@ func TestExportImportDuplicateLegacySortRoundTrip(t *testing.T) {
 	}
 	reexported := throughMihonWire(t, e.mustExport(t, e.bob))
 	assertMangaCategories(t, reexported, want)
+}
+
+func TestSyncDeletedHistoryNotResurrectedByExportImport(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	scope := []byte("fiction-history-tombstone")
+	if _, err := e.db.SyncDevice(e.ctx, e.alice, scope, true); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		mangaURL   = "/comic/fictional-history"
+		deletedCh  = "fictional-history/ch/1"
+		retainedCh = "fictional-history/ch/2"
+	)
+
+	// Round 1: pull initial manga, chapters, and reading history from SyncYomi.
+	r1, err := e.db.PrepareSync(e.ctx, e.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initReply := &mihon.SyncBackup{}
+	initReply.Sources = []mihon.Source{{Name: "Fiction Source", SourceID: copyID}}
+	initReply.Manga = []mihon.Manga{{
+		Source:   copyID,
+		URL:      mangaURL,
+		Title:    "Fictional History",
+		Favorite: true,
+		Chapters: []mihon.Chapter{
+			{URL: deletedCh, Name: "Chapter 1", ChapterNumber: 1, SourceOrder: 1, DateFetch: 1690000001000},
+			{URL: retainedCh, Name: "Chapter 2", ChapterNumber: 2, SourceOrder: 2, DateFetch: 1690000002000},
+		},
+		History: []mihon.History{
+			{URL: deletedCh, LastRead: 1700000100000, ReadDuration: 45000},
+			{URL: retainedCh, LastRead: 1700000200000, ReadDuration: 60000},
+		},
+	}}
+	if err := e.db.CommitSync(e.ctx, r1, syncyomi.Response{Cursor: 1, Backup: initReply}); err != nil {
+		t.Fatal(err)
+	}
+
+	hist, _, err := e.db.History(e.ctx, e.alice, store.HistoryQuery{Limit: 10, PerChapter: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hist) != 2 {
+		t.Fatalf("initial history count = %d, want 2", len(hist))
+	}
+
+	// Round 2: apply a SyncYomi history deletion tombstone for chapter 1.
+	r2, err := e.db.PrepareSync(e.ctx, e.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delKey := fmt.Sprintf("%d|%s\x1f%s", copyID, mangaURL, deletedCh)
+	delReply := &mihon.SyncBackup{
+		Deletions: []mihon.Deletion{{Kind: "history", Key: delKey}},
+	}
+	if err := e.db.CommitSync(e.ctx, r2, syncyomi.Response{Cursor: 2, Backup: delReply}); err != nil {
+		t.Fatal(err)
+	}
+
+	// After tombstone: db.History excludes deletedCh, while read_event rows stay for local stats.
+	hist, _, err = e.db.History(e.ctx, e.alice, store.HistoryQuery{Limit: 10, PerChapter: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hist) != 1 || hist[0].Chapter.URL != retainedCh {
+		t.Fatalf("history after tombstone = %+v, want only %q", hist, retainedCh)
+	}
+
+	countReadEvents := func() int {
+		t.Helper()
+		conn, err := sql.Open("sqlite", e.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		var n int
+		if err := conn.QueryRowContext(e.ctx, `SELECT count(*) FROM read_event WHERE user_id = ?`, e.alice).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := countReadEvents(); n != 2 {
+		t.Fatalf("read_event count after tombstone = %d, want 2 (local stats preserved)", n)
+	}
+
+	countSyncHistory := func(b *mihon.SyncBackup) []mihon.History {
+		var out []mihon.History
+		for _, m := range b.Manga {
+			out = append(out, m.History...)
+		}
+		return out
+	}
+
+	// Pre-export PrepareSync must not include deletedCh.
+	r3, err := e.db.PrepareSync(e.ctx, e.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := countSyncHistory(r3.Request.Backup); len(got) != 0 {
+		t.Fatalf("pre-export PrepareSync delta history = %+v, want empty", got)
+	}
+	if err := e.db.CommitSync(e.ctx, r3, syncyomi.Response{Cursor: 3, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Export .tachibk and verify deletedCh is omitted while retainedCh keeps timestamp and duration.
+	exported := throughMihonWire(t, e.mustExport(t, e.alice))
+	m, ok := byKey(exported)[[2]any{int64(copyID), mangaURL}]
+	if !ok {
+		t.Fatalf("exported backup missing manga %q", mangaURL)
+	}
+	wantHistory := []mihon.History{{URL: retainedCh, LastRead: 1700000200000, ReadDuration: 60000}}
+	if !reflect.DeepEqual(m.History, wantHistory) {
+		t.Fatalf("exported history = %+v, want %+v", m.History, wantHistory)
+	}
+
+	// Re-import into the same user and into a fresh user: deletedCh must stay absent.
+	e.mustImport(t, e.alice, exported)
+	hist, _, err = e.db.History(e.ctx, e.alice, store.HistoryQuery{Limit: 10, PerChapter: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hist) != 1 || hist[0].Chapter.URL != retainedCh {
+		t.Fatalf("history after re-import = %+v, want only %q", hist, retainedCh)
+	}
+
+	e.mustImport(t, e.bob, exported)
+	bobHist, _, err := e.db.History(e.ctx, e.bob, store.HistoryQuery{Limit: 10, PerChapter: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bobHist) != 1 || bobHist[0].Chapter.URL != retainedCh {
+		t.Fatalf("bob history after import = %+v, want only %q", bobHist, retainedCh)
+	}
+
+	// Subsequent PrepareSync must not re-upload the deleted history.
+	r4, err := e.db.PrepareSync(e.ctx, e.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := countSyncHistory(r4.Request.Backup); len(got) != 0 {
+		t.Fatalf("post-import PrepareSync re-uploaded history = %+v, want empty", got)
+	}
+
+	// Local read_event rows for deletedCh remain intact.
+	if n := countReadEvents(); n < 2 {
+		t.Fatalf("read_event count after round-trip = %d, want >= 2", n)
+	}
+}
+
+func TestSyncDeletedHistoryPreservesResidueWithoutTimestamp(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	scope := []byte("fiction-history-residue")
+	if _, err := e.db.SyncDevice(e.ctx, e.alice, scope, true); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		mangaURL = "/comic/fictional-residue"
+		chURL    = "fictional-residue/ch/1"
+	)
+	unknownField := []byte{0x58, 0x02} // field 11 varint 2
+
+	// Import a backup carrying both reading history and unknown history residue.
+	e.mustImport(t, e.alice, throughMihonWire(t, &mihon.Backup{
+		Sources: []mihon.Source{{Name: "Fiction Source", SourceID: copyID}},
+		Manga: []mihon.Manga{{
+			Source:   copyID,
+			URL:      mangaURL,
+			Title:    "Fictional Residue",
+			Favorite: true,
+			Chapters: []mihon.Chapter{{URL: chURL, Name: "Chapter 1", ChapterNumber: 1, SourceOrder: 1, DateFetch: 1690000001000}},
+			History:  []mihon.History{{URL: chURL, LastRead: 1700000300000, ReadDuration: 30000, Unknown: unknownField}},
+		}},
+	}))
+
+	// Sync once, then apply a SyncYomi history deletion tombstone.
+	r1, err := e.db.PrepareSync(e.ctx, e.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.db.CommitSync(e.ctx, r1, syncyomi.Response{Cursor: 1, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatal(err)
+	}
+	r2, err := e.db.PrepareSync(e.ctx, e.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delKey := fmt.Sprintf("%d|%s\x1f%s", copyID, mangaURL, chURL)
+	if err := e.db.CommitSync(e.ctx, r2, syncyomi.Response{
+		Cursor: 2,
+		Backup: &mihon.SyncBackup{Deletions: []mihon.Deletion{{Kind: "history", Key: delKey}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Export must keep the unknown history residue bytes, but with zero LastRead and ReadDuration.
+	exported := throughMihonWire(t, e.mustExport(t, e.alice))
+	m, ok := byKey(exported)[[2]any{int64(copyID), mangaURL}]
+	if !ok {
+		t.Fatalf("exported backup missing manga %q", mangaURL)
+	}
+	wantHistory := []mihon.History{{URL: chURL, LastRead: 0, ReadDuration: 0, Unknown: unknownField}}
+	if !reflect.DeepEqual(m.History, wantHistory) {
+		t.Fatalf("exported history with residue = %+v, want %+v", m.History, wantHistory)
+	}
+
+	// Re-importing the exported backup must not resurrect db.History.
+	e.mustImport(t, e.alice, exported)
+	hist, _, err := e.db.History(e.ctx, e.alice, store.HistoryQuery{Limit: 10, PerChapter: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hist) != 0 {
+		t.Fatalf("history after re-importing residue-only entry = %+v, want empty", hist)
+	}
 }
