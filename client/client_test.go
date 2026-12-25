@@ -297,6 +297,9 @@ func TestAccounts(t *testing.T) {
 		if err := c.ResetPassword(ctx, u.ID, "reset-pass-3"); err != nil {
 			t.Fatal(err)
 		}
+		if me := must[api.User](t)(c.Me(ctx)); me.Role != "admin" {
+			t.Fatalf("admin session after resetting another user = %+v", me)
+		}
 		must[api.Session](t)(r.Login(ctx, "reader", "reset-pass-3"))
 		if err := r.Logout(ctx); err != nil {
 			t.Fatal(err)
@@ -306,6 +309,13 @@ func TestAccounts(t *testing.T) {
 		}
 		if err := c.DeleteUser(ctx, u.ID); err != nil {
 			t.Fatal(err)
+		}
+		admin := must[api.User](t)(c.Me(ctx))
+		if err := c.ResetPassword(ctx, admin.ID, "admin-pass-2"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Me(ctx); !client.IsCode(err, api.CodeUnauthorized) {
+			t.Fatalf("admin session survived self password reset: %v", err)
 		}
 	})
 }
