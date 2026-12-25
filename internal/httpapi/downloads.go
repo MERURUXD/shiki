@@ -23,6 +23,7 @@ func (s *server) downloadRoutes(user, admin route) {
 	user("POST /api/v1/downloads/cancel", s.cancelDownloads)
 	admin("POST /api/v1/downloads/delete", s.deleteDownloads)
 	admin("POST /api/v1/downloads/verify", s.verifyDownloads)
+	admin("POST /api/v1/downloads/forget-missing", s.forgetMissingDownloads)
 	user("POST /api/v1/downloads/move", s.moveDownload)
 	user("GET /api/v1/downloader", s.downloaderState)
 	user("PUT /api/v1/downloader", s.setDownloader)
@@ -56,6 +57,27 @@ func (s *server) verifyDownloads(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	return writeJSON(w, http.StatusAccepted, s.toAPIJob(j))
+}
+
+// forgetMissingDownloads drops the finished downloads whose files are gone,
+// which the server otherwise keeps while it holds downloads for them.
+func (s *server) forgetMissingDownloads(w http.ResponseWriter, r *http.Request) error {
+	m, err := s.manager()
+	if err != nil {
+		return err
+	}
+	var req struct{}
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	n, manga, err := m.ForgetMissingDownloads(r.Context())
+	if err != nil {
+		return err
+	}
+	if len(manga) > 0 {
+		s.sharedMangaChanged(manga)
+	}
+	return writeJSON(w, http.StatusOK, api.DownloadsForgotten{Forgotten: n})
 }
 
 func (s *server) moveDownload(w http.ResponseWriter, r *http.Request) error {
@@ -110,11 +132,12 @@ func (s *server) setDownloader(w http.ResponseWriter, r *http.Request) error {
 }
 
 func downloaderState(m *sources.Manager) api.Downloader {
-	return api.Downloader{Paused: m.DownloadsPaused(), Full: m.DownloadsFull()}
+	missing := m.DownloadsMissing()
+	return api.Downloader{Paused: m.DownloadsPaused() || missing, Full: m.DownloadsFull(), FilesMissing: missing}
 }
 
 // publishDownloader tells everyone the queue stopped or resumed for lack
-// of space. It holds the lock pause and resume hold, so each event carries
+// of space or of the downloaded files. It holds the lock pause and resume hold, so each event carries
 // the state as of its turn.
 func (s *server) publishDownloader() {
 	s.downloader.Lock()

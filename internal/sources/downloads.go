@@ -84,7 +84,14 @@ type downloads struct {
 	// download over the cap.
 	measure sync.Mutex
 
+	// claim serializes checking and claiming the directory; see
+	// downloadsMarker.
+	claim sync.Mutex
+
 	mu sync.Mutex
+	// missing holds downloads because the files of finished ones are
+	// missing.
+	missing bool
 	// paused starts no download; it lasts until resumed or a restart.
 	paused bool
 	// full says finished downloads reached maxBytes when the dispatcher
@@ -94,7 +101,7 @@ type downloads struct {
 	// removed yet, with their sizes: they still take space under maxBytes
 	// until a retry removes them.
 	unremoved   map[string]int64
-	changed     func() // told when full changes
+	changed     func() // told when full or missing changes
 	running     map[model.ChapterID]context.CancelFunc
 	progress    map[model.ChapterID][2]int
 	notify      func(DownloadProgress)
@@ -103,7 +110,8 @@ type downloads struct {
 }
 
 // OnDownloaderChange sets the function told when the queue as a whole
-// stops or resumes for lack of space (DownloadsFull). It must not block.
+// stops or resumes for lack of space (DownloadsFull) or of the downloaded
+// files (DownloadsMissing). It must not block.
 func (m *Manager) OnDownloaderChange(fn func()) {
 	m.dl.mu.Lock()
 	m.dl.changed = fn
@@ -196,13 +204,20 @@ func (m *Manager) downloadsEnabled() error {
 // startDownloads recovers the queue after a restart and starts the
 // workers. The database is the truth: interrupted downloads are queued
 // again, a finished download whose file is gone is forgotten, and files no
-// download claims are removed.
+// download claims are removed. Without the files of any finished download it
+// does neither, but holds downloads; see downloadsMarker.
 func (m *Manager) startDownloads() error {
 	if err := os.MkdirAll(m.dl.dir, 0o755); err != nil {
 		return err
 	}
 	ctx := m.ctx
 	if err := m.cfg.DB.RequeueInterrupted(ctx); err != nil {
+		return err
+	}
+	if err := m.openDownloadsDir(ctx); errors.Is(err, errDownloadsMissing) {
+		m.background(m.dispatch)
+		return nil
+	} else if err != nil {
 		return err
 	}
 	done, err := m.cfg.DB.Downloads(ctx, store.DownloadDone)
@@ -238,6 +253,9 @@ func (m *Manager) startDownloads() error {
 	if err := m.sweepDownloadLeftovers(ctx, entries, keep, os.Remove); err != nil {
 		return err
 	}
+	if err := os.Remove(m.restoredFlag()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		m.log.Warn("removing the restore marker failed", "err", err)
+	}
 	m.background(m.dispatch)
 	return nil
 }
@@ -249,10 +267,10 @@ func (m *Manager) sweepDownloadLeftovers(ctx context.Context, entries []os.DirEn
 	}
 	present := map[string]bool{}
 	for _, e := range entries {
-		if e.IsDir() {
+		name := e.Name()
+		if e.IsDir() || name == downloadsMarker {
 			continue
 		}
-		name := e.Name()
 		present[name] = true
 		_, orphan := orphans[name]
 		switch {
@@ -449,9 +467,13 @@ func (m *Manager) PauseDownloads() error {
 	return nil
 }
 
-// ResumeDownloads undoes PauseDownloads.
+// ResumeDownloads undoes PauseDownloads. It also ends the hold on missing
+// files if they are back, and fails with model.ErrConflict if they are not.
 func (m *Manager) ResumeDownloads() error {
 	if err := m.downloadsEnabled(); err != nil {
+		return err
+	}
+	if err := m.recheckDownloadsDir(m.ctx); err != nil {
 		return err
 	}
 	m.dl.mu.Lock()
@@ -555,7 +577,7 @@ func (m *Manager) dispatch() {
 			m.setFull(full)
 		}
 		maxDownloads := int(m.dl.atOnce.Load())
-		if err == nil && running < maxDownloads && !full && !m.DownloadsPaused() {
+		if err == nil && running < maxDownloads && !full && !m.DownloadsPaused() && !m.DownloadsMissing() {
 			queue, err := m.cfg.DB.Downloads(m.ctx, store.DownloadQueued)
 			if err != nil && m.ctx.Err() == nil {
 				m.log.Error("reading the download queue failed", "err", err)
@@ -576,6 +598,13 @@ func (m *Manager) dispatch() {
 				}
 				if busy[d.SourceID] {
 					continue
+				}
+				if err := m.checkDownloadsDir(m.ctx); err != nil {
+					if !errors.Is(err, errDownloadsMissing) && m.ctx.Err() == nil {
+						m.log.Error("checking the downloads directory failed", "err", err)
+						retry = time.After(retryAfter)
+					}
+					break
 				}
 				ctx, cancel := context.WithCancel(m.ctx)
 				m.dl.mu.Lock()

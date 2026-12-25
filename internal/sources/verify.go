@@ -34,10 +34,14 @@ var errDamaged = errors.New("damaged download")
 // VerifyDownloads reads every finished download through and queues the
 // damaged ones to download again, removing their files. A read failure
 // that does not show the file is damaged leaves it alone, since a file
-// that is only in use is still good.
+// that is only in use is still good. It fails with model.ErrConflict while
+// downloads are held for missing files.
 func (m *Manager) VerifyDownloads(ctx context.Context, progress func(done, total int)) (VerifyReport, error) {
 	var rep VerifyReport
 	if err := m.downloadsEnabled(); err != nil {
+		return rep, err
+	}
+	if err := m.checkDownloadsDir(ctx); err != nil {
 		return rep, err
 	}
 	list, err := m.cfg.DB.Downloads(ctx, store.DownloadDone)
@@ -64,6 +68,10 @@ func (m *Manager) VerifyDownloads(ctx context.Context, progress func(done, total
 		switch {
 		case err == nil:
 		case errors.Is(err, errDamaged):
+			// The volume may have gone away since the last file.
+			if err := m.checkDownloadsDir(ctx); err != nil {
+				return rep, err
+			}
 			m.log.Warn("damaged download", "chapter", d.ChapterID, "err", err)
 			ok, err := m.requeueDamaged(ctx, d)
 			if err != nil {
