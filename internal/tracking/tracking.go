@@ -737,7 +737,7 @@ func (s *Service) fetch(ctx context.Context, ss Session, t Tracker, tr model.Tra
 // Unbind forgets the record, and with deleteRemote also removes the entry
 // from the user's list on trackers that allow it.
 func (s *Service) Unbind(ctx context.Context, uid model.UserID, id model.TrackID, deleteRemote bool) error {
-	tr, _, err := s.loadRecord(ctx, uid, id)
+	tr, err := s.db.Track(ctx, uid, id)
 	if err != nil {
 		return err
 	}
@@ -746,13 +746,19 @@ func (s *Service) Unbind(ctx context.Context, uid model.UserID, id model.TrackID
 		return err
 	}
 	defer release()
-	tr, t, err := s.loadRecord(ctx, uid, id)
+	tr, err = s.db.Track(ctx, uid, id)
 	if err != nil {
 		return err
 	}
-	if deleteRemote && t.Info().Delete {
-		if err := s.call(ctx, uid, t, func(ss Session, _ model.TrackerLogin) error { return t.Delete(ctx, ss, tr) }); err != nil {
-			return err
+	if deleteRemote {
+		t, err := s.tracker(tr.Tracker)
+		if err != nil {
+			return fmt.Errorf("%w: tracker %d is not supported", model.ErrUnavailable, tr.Tracker)
+		}
+		if t.Info().Delete {
+			if err := s.call(ctx, uid, t, func(ss Session, _ model.TrackerLogin) error { return t.Delete(ctx, ss, tr) }); err != nil {
+				return err
+			}
 		}
 	}
 	return s.db.DeleteMangaTrack(ctx, uid, tr.MangaID, tr.Tracker, tr.RemoteID)

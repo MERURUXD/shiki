@@ -228,7 +228,7 @@ func (s *Service) AdvanceWork(ctx context.Context, uid model.UserID, id model.Wo
 // members.
 func (s *Service) UnbindWork(ctx context.Context, uid model.UserID, id model.WorkID, tracker model.TrackerID, remote int64, deleteRemote bool) ([]model.MangaID, error) {
 	t, err := s.tracker(tracker)
-	if err != nil {
+	if err != nil && deleteRemote {
 		return nil, fmt.Errorf("%w: tracker %d is not supported", model.ErrUnavailable, tracker)
 	}
 	release, err := s.turn(ctx, writeKey{uid, tracker})
@@ -242,7 +242,11 @@ func (s *Service) UnbindWork(ctx context.Context, uid model.UserID, id model.Wor
 	}
 	i := slices.IndexFunc(tracks, func(x model.Track) bool { return x.Tracker == tracker && x.RemoteID == remote })
 	if i < 0 {
-		return nil, fmt.Errorf("%w: the work is not bound to entry %d on %s", model.ErrNotFound, remote, t.Info().Name)
+		name := fmt.Sprintf("tracker %d", tracker)
+		if t != nil {
+			name = t.Info().Name
+		}
+		return nil, fmt.Errorf("%w: the work is not bound to entry %d on %s", model.ErrNotFound, remote, name)
 	}
 	if deleteRemote && t.Info().Delete {
 		if err := s.call(ctx, uid, t, func(ss Session, _ model.TrackerLogin) error { return t.Delete(ctx, ss, tracks[i]) }); err != nil {
