@@ -14,6 +14,7 @@ import (
 func (s *server) serverBackupRoutes(admin route) {
 	admin("GET /api/v1/server-backups", s.listServerBackups)
 	admin("POST /api/v1/server-backups", s.createServerBackup)
+	admin("GET /api/v1/server-backups/status", s.serverBackupStatus)
 	admin("GET /api/v1/server-backups/{name}", s.downloadServerBackup)
 	admin("DELETE /api/v1/server-backups/{name}", s.deleteServerBackup)
 }
@@ -41,6 +42,18 @@ func (s *server) listServerBackups(w http.ResponseWriter, r *http.Request) error
 	out := make([]api.ServerBackup, len(all))
 	for i, b := range all {
 		out[i] = toAPIServerBackup(b)
+	}
+	return writeJSON(w, http.StatusOK, out)
+}
+
+func (s *server) serverBackupStatus(w http.ResponseWriter, r *http.Request) error {
+	m, err := s.backups()
+	if err != nil {
+		return err
+	}
+	var out api.ServerBackupStatus
+	if f := m.LastFailure(); f != nil {
+		out.LastFailure = &api.ServerBackupFailure{At: f.At, Auto: f.Auto, DamagedPlugins: f.DamagedPlugins}
 	}
 	return writeJSON(w, http.StatusOK, out)
 }

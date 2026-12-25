@@ -109,7 +109,9 @@ const (
 //	24: deletable and restorable presets, shelf icons, quickButton and pinFirst
 //	25: smart shelf rule preview (POST /shelves/preview)
 //	26: Downloader.FilesMissing and POST /downloads/forget-missing
-const Level = 26
+//	27: GET /server-backups/status; installing the installed version of a
+//	    plugin again repairs its module file
+const Level = 27
 
 type ServerInfo struct {
 	Name    string `json:"name"`
@@ -640,6 +642,23 @@ type ServerBackup struct {
 	Size      int64     `json:"size"`
 	CreatedAt time.Time `json:"createdAt"`
 	Auto      bool      `json:"auto"` // made on schedule and pruned by it
+}
+
+// ServerBackupStatus tells how server backups are going. Admins only.
+type ServerBackupStatus struct {
+	// LastFailure is absent once a backup succeeds, by hand or on schedule,
+	// and after a restart until one fails. Failed scheduled backups are
+	// tried again within the hour.
+	LastFailure *ServerBackupFailure `json:"lastFailure,omitempty"`
+}
+
+type ServerBackupFailure struct {
+	At   time.Time `json:"at"`
+	Auto bool      `json:"auto"` // the backup was on schedule
+	// DamagedPlugins lists plugins whose module files were missing or
+	// damaged; no backup is made without them. Installing the same version
+	// again repairs one. Empty when the backup failed for another reason.
+	DamagedPlugins []string `json:"damagedPlugins,omitempty"`
 }
 
 // ReadingSession is one visit to a chapter. Keep SessionID, ChapterID,

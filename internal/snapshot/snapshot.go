@@ -28,6 +28,7 @@ import (
 
 	"github.com/MERURUXD/shiki/internal/datadir"
 	"github.com/MERURUXD/shiki/internal/fsutil"
+	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/plugin"
 	"github.com/MERURUXD/shiki/internal/store"
 )
@@ -173,6 +174,7 @@ func stage(ctx context.Context, src Source, dbFile string) (Manifest, error) {
 		return Manifest{}, err
 	}
 	man := Manifest{Format: Format, Shiki: src.Version, Schema: meta.Schema, CreatedAt: time.Now().UTC(), Plugins: []string{}}
+	var damaged DamagedPluginsError
 	for _, p := range meta.Plugins {
 		if err := ctx.Err(); err != nil {
 			return Manifest{}, err
@@ -189,12 +191,56 @@ func stage(ctx context.Context, src Source, dbFile string) (Manifest, error) {
 			return Manifest{}, err
 		}
 		err = checkModule(filepath.Join(src.PluginDir, name), p.SHA256, dst)
-		if err := errors.Join(err, dst.Close()); err != nil {
+		closeErr := dst.Close()
+		var bad *moduleError
+		if errors.As(err, &bad) {
+			// Go on, to name every plugin that needs repair at once.
+			damaged.IDs = append(damaged.IDs, p.ID)
+			damaged.Err = errors.Join(damaged.Err, err)
+			continue
+		}
+		if err := errors.Join(err, closeErr); err != nil {
 			return Manifest{}, err
 		}
 		man.Plugins = append(man.Plugins, name)
 	}
+	if len(damaged.IDs) > 0 {
+		return Manifest{}, &damaged
+	}
 	return man, nil
+}
+
+// DamagedPluginsError means a backup was not made because module files of
+// installed plugins are missing, unreadable or altered. Its message is fit
+// for clients; Err has the details, which name files.
+type DamagedPluginsError struct {
+	IDs []string
+	Err error
+}
+
+func (e *DamagedPluginsError) Error() string {
+	return "no backup made: module files are missing or damaged for plugins " + strings.Join(e.IDs, ", ") +
+		"; install the same versions again to repair them"
+}
+
+func (e *DamagedPluginsError) Unwrap() []error { return []error{model.ErrUnavailable, e.Err} }
+
+// moduleError is a fault of the module file itself, as opposed to one of
+// copying it elsewhere.
+type moduleError struct{ err error }
+
+func (e *moduleError) Error() string { return e.err.Error() }
+func (e *moduleError) Unwrap() error { return e.err }
+
+// moduleReader marks read errors as faults of the module file.
+type moduleReader struct{ r io.Reader }
+
+func (r moduleReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if err != nil && err != io.EOF {
+		err = &moduleError{err}
+	}
+	return n, err
 }
 
 func moduleFilename(p store.PluginHash) (string, error) {
@@ -205,25 +251,27 @@ func moduleFilename(p store.PluginHash) (string, error) {
 	return plugin.ModuleFilename(p.ID, p.SHA256), nil
 }
 
+// checkModule copies a module to dst and checks its hash. It returns a
+// *moduleError when the file itself is at fault.
 func checkModule(file, expected string, dst io.Writer) error {
 	info, err := os.Lstat(file)
 	if err != nil {
-		return fmt.Errorf("snapshot: finding registered plugin %s: %w", filepath.Base(file), err)
+		return &moduleError{fmt.Errorf("snapshot: finding registered plugin %s: %w", filepath.Base(file), err)}
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("snapshot: registered plugin %s is not a regular file", filepath.Base(file))
+		return &moduleError{fmt.Errorf("snapshot: registered plugin %s is not a regular file", filepath.Base(file))}
 	}
 	f, err := os.Open(file)
 	if err != nil {
-		return fmt.Errorf("snapshot: opening registered plugin %s: %w", filepath.Base(file), err)
+		return &moduleError{fmt.Errorf("snapshot: opening registered plugin %s: %w", filepath.Base(file), err)}
 	}
 	defer f.Close()
 	hash := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(dst, hash), f); err != nil {
+	if _, err := io.Copy(io.MultiWriter(dst, hash), moduleReader{f}); err != nil {
 		return fmt.Errorf("snapshot: reading plugin %s: %w", filepath.Base(file), err)
 	}
 	if hex.EncodeToString(hash.Sum(nil)) != expected {
-		return fmt.Errorf("snapshot: plugin %s does not match its registered SHA-256", filepath.Base(file))
+		return &moduleError{fmt.Errorf("snapshot: plugin %s does not match its registered SHA-256", filepath.Base(file))}
 	}
 	return nil
 }
