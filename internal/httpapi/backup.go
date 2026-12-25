@@ -186,6 +186,13 @@ func (s *server) importBackup(w http.ResponseWriter, r *http.Request) error {
 		}
 		opts.MetaAccount = &n
 	}
+	switch v := r.URL.Query().Get(api.ImportPreferParam); v {
+	case "", api.ImportPreferCurrent:
+	case api.ImportPreferBackup:
+		opts.PreferBackup = true
+	default:
+		return badRequest("%s must be %s or %s", api.ImportPreferParam, api.ImportPreferCurrent, api.ImportPreferBackup)
+	}
 	b, release, err := s.readBackup(w, r)
 	if err != nil {
 		return err

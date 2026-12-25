@@ -111,7 +111,8 @@ const (
 //	26: Downloader.FilesMissing and POST /downloads/forget-missing
 //	27: GET /server-backups/status; installing the installed version of a
 //	    plugin again repairs its module file
-const Level = 27
+//	28: ImportPreferParam; without it an import keeps the caller's own values
+const Level = 28
 
 type ServerInfo struct {
 	Name    string `json:"name"`
@@ -1065,6 +1066,25 @@ type ImportFailure struct {
 // decides: a single account is taken as the user's. Servers below level 2
 // ignore it.
 const ImportMetaAccountParam = "metaAccount"
+
+// ImportPreferParam is the query parameter of POST /backup/import saying
+// whose value stands where the caller and the backup both have one:
+// ImportPreferCurrent, the default, or ImportPreferBackup. It applies to
+// metadata, such as tags, NSFW marks and per-manga reader settings, and to
+// the join times of favorites and later. A value the caller has removed
+// counts as missing, so the backup fills it in. Reading progress, page
+// bookmarks and category memberships add up either way, and the marks of a
+// work, which a backup cannot hold, stay as they are.
+//
+// It needs API level 28. Servers below it ignore the parameter and always
+// prefer the backup.
+const ImportPreferParam = "prefer"
+
+// Values of ImportPreferParam.
+const (
+	ImportPreferCurrent = "current"
+	ImportPreferBackup  = "backup"
+)
 
 // BackupExportPreview is the answer of GET /backup/export/preview: what a
 // Mihon-compatible export would leave out before it runs. Skipped counts

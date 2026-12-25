@@ -401,7 +401,7 @@ func TestUnifiedShelfImportRoutesDiscardShelfToPreset(t *testing.T) {
 	f := newFixture(t)
 	ctx := t.Context()
 	shelf := mustCategories(t, f.db, f.alice)[2]
-	ids, err := f.db.ImportCategories(ctx, f.alice, []ImportCategory{{Name: "搁置", Meta: map[string]string{"sukimi.shelf": "1"}}}, 1<<20,
+	ids, err := f.db.ImportCategories(ctx, f.alice, []ImportCategory{{Name: "搁置", Meta: map[string]string{"sukimi.shelf": "1"}}}, false, 1<<20,
 		func(existing, incoming []byte, _ int) ([]byte, error) { return existing, nil })
 	if err != nil {
 		t.Fatal(err)

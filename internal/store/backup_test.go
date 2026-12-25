@@ -60,7 +60,7 @@ func TestImportCategoriesLegacyResidue(t *testing.T) {
 	if _, err := db.ImportCategories(ctx, user.ID, []ImportCategory{
 		{Name: "large", Flags: 64},
 		{Name: "one", Residue: field},
-	}, limit, mihon.MergeCategoryResidue); err != nil {
+	}, false, limit, mihon.MergeCategoryResidue); err != nil {
 		t.Fatalf("zero-growth import within read budget: %v", err)
 	}
 
@@ -71,13 +71,13 @@ func TestImportCategoriesLegacyResidue(t *testing.T) {
 	}
 	if _, err := db.ImportCategories(ctx, user.ID, []ImportCategory{
 		{Name: "large", Residue: field},
-	}, limit, merge); err == nil || merges != 0 {
+	}, false, limit, merge); err == nil || merges != 0 {
 		t.Fatalf("oversized legacy row: error %v, merges %d, want rejection before merge", err, merges)
 	}
 	if _, err := db.ImportCategories(ctx, user.ID, []ImportCategory{
 		{Name: "one", Residue: field, Flags: 128},
 		{Name: "two", Residue: field},
-	}, limit, merge); err == nil || merges != 1 {
+	}, false, limit, merge); err == nil || merges != 1 {
 		t.Fatalf("oversized legacy aggregate: error %v, merges %d, want rejection before second merge", err, merges)
 	}
 	out, err := db.ExportUser(ctx, user.ID)

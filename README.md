@@ -23,7 +23,7 @@ If a repository starts signing with another key, refreshing, installing and upda
 
 ## Back up and restore
 
-Use a Mihon `.tachibk` backup to transfer a user's library, reading progress and compatible history. Imports merge with the account's data. Use a Shiki server snapshot to recover the database and installed plugins. Downloads and the image cache start empty after a restore.
+Use a Mihon `.tachibk` backup to transfer a user's library, reading progress and compatible history. Imports merge with the account's data: where both have a value, such as a manga's tags or NSFW mark, the account's own stays unless the import asks to prefer the backup (`prefer=backup`, API level 28). Use a Shiki server snapshot to recover the database and installed plugins. Downloads and the image cache start empty after a restore.
 
 A `.tachibk` backup omits manga whose source has no Mihon id. API level 3 adds `GET /api/v1/backup/export/preview`, which reports the skipped count and some of their titles before exporting; that preview is advisory, and the export's `X-Shiki-Skipped` header counts what the file actually left out. For full server recovery, use a Shiki snapshot instead.
 
