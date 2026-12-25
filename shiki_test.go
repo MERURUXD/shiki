@@ -198,6 +198,28 @@ func TestFailedStartupReleasesDataDirectory(t *testing.T) {
 	defer s.Close()
 }
 
+func TestDamagedLocalComicIndexDoesNotStopStartup(t *testing.T) {
+	t.Parallel()
+	for _, embedded := range []bool{true, false} {
+		dir := t.TempDir()
+		storetest.SeedFile(t, filepath.Join(dir, "shiki.db"))
+		if err := os.WriteFile(filepath.Join(dir, "localcomic.json"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s := open(t, Options{DataDir: dir, Embedded: embedded})
+		defer s.Close()
+		if rec := serve(t, s, http.MethodGet, "/api/v1/health", ""); rec.Code != http.StatusOK {
+			t.Errorf("embedded %v: health = %d", embedded, rec.Code)
+		}
+		if !embedded {
+			continue
+		}
+		if rec := serve(t, s, http.MethodGet, "/api/v1/local/roots", ""); rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != "[]" {
+			t.Errorf("local roots = %d %s", rec.Code, rec.Body)
+		}
+	}
+}
+
 func TestNewRequiresDataDir(t *testing.T) {
 	t.Parallel()
 	if _, err := New(context.Background(), Options{}); err == nil {

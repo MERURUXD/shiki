@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/MERURUXD/shiki/internal/fsutil"
@@ -55,7 +56,20 @@ type Manager struct {
 	source    model.SourceID
 	roots     map[string]*grant
 	cache     readCache
+
+	// lost is set while a damaged index is kept beside the current one.
+	// Books in the database may then belong to a directory that has not been
+	// added back, so being in no known directory does not make them missing.
+	lost bool
+	// unread is set when an index exists but could be neither read nor moved
+	// aside. Nothing may replace it.
+	unread  bool
+	problem error
 }
+
+// Problem reports why the saved directories were not loaded, or nil. Local
+// comics then start with none, and the rest of the server is unaffected.
+func (m *Manager) Problem() error { return m.problem }
 
 // Close releases all cached archive file handles.
 func (m *Manager) Close() {
@@ -96,24 +110,90 @@ func Open(db *store.DB, dir string, embedded bool, allowed []string) (*Manager, 
 			m.source = s.ID
 		}
 	}
+	if err := m.load(); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+const damagedSuffix = ".damaged"
+
+// load reads the index of authorized directories. One it cannot use disables
+// local comics rather than the server. No grant is taken from a damaged
+// index, not even from the entries that still look valid.
+func (m *Manager) load() error {
+	entries, err := os.ReadDir(m.dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), filepath.Base(m.file)+damagedSuffix) {
+			m.lost = true
+		}
+	}
 	data, err := os.ReadFile(m.file)
 	if errors.Is(err, os.ErrNotExist) {
-		return m, nil
+		return nil
 	}
-	if err != nil || json.Unmarshal(data, &m.roots) != nil || m.roots == nil {
-		return nil, errInvalid
+	if err != nil {
+		// The contents may be fine, so leave the file for the next start.
+		m.unread = true
+		m.problem = fmt.Errorf("local comic index cannot be read, fix access to it and restart: %w", err)
+		return nil
 	}
-	for id, g := range m.roots {
-		if g == nil || g.Identity == "" || g.Books == nil || id != key(SourceKey, g.Path) {
-			return nil, errInvalid
+	roots, err := parseIndex(data)
+	if err != nil {
+		kept, e := m.setAside()
+		if e != nil {
+			m.unread = true
+			m.problem = fmt.Errorf("local comic index is damaged and could not be moved aside: %w", errors.Join(err, e))
+			return nil
 		}
+		m.lost = true
+		m.problem = fmt.Errorf("local comic index is damaged and kept as %s; add the directories again, then that file can be deleted: %w", filepath.Base(kept), err)
+		return nil
+	}
+	m.roots = roots
+	for _, g := range roots {
 		// A configured disk may be unmounted at startup. Only its previously
 		// authorized directory may come back online without a fresh grant.
 		if identity, listed := m.allowed[g.Path]; listed && identity == "" {
 			m.allowed[g.Path] = g.Identity
 		}
 	}
-	return m, nil
+	return nil
+}
+
+func parseIndex(data []byte) (map[string]*grant, error) {
+	var roots map[string]*grant
+	if err := json.Unmarshal(data, &roots); err != nil {
+		return nil, err
+	}
+	if roots == nil {
+		return nil, errInvalid
+	}
+	for id, g := range roots {
+		if g == nil || g.Identity == "" || g.Books == nil || id != key(SourceKey, g.Path) {
+			return nil, errInvalid
+		}
+	}
+	return roots, nil
+}
+
+// setAside renames the damaged index without replacing an earlier one.
+func (m *Manager) setAside() (string, error) {
+	for n := 1; ; n++ {
+		kept := m.file + damagedSuffix
+		if n > 1 {
+			kept = fmt.Sprintf("%s-%d", kept, n)
+		}
+		if _, err := os.Lstat(kept); err == nil {
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		return kept, os.Rename(m.file, kept)
+	}
 }
 
 func (m *Manager) SourceID() model.SourceID {
@@ -223,6 +303,9 @@ func (m *Manager) Roots() []Root {
 
 // Publish immutable snapshots only after the replacement is durable.
 func (m *Manager) replace(id string, g *grant) error {
+	if m.unread {
+		return errInvalid
+	}
 	next := maps.Clone(m.roots)
 	if g == nil {
 		delete(next, id)
@@ -297,13 +380,19 @@ func (m *Manager) keepBooksLocked() map[string]model.MangaID {
 	return keep
 }
 
-func (m *Manager) markMissingExcept(ctx context.Context, keep map[string]model.MangaID) (bool, error) {
+// markMissingExcept marks the active books that are not in keep. While the
+// index is lost it goes no further than the books in known, which the caller
+// has seen in a directory itself.
+func (m *Manager) markMissingExcept(ctx context.Context, keep map[string]model.MangaID, known ...map[string]indexedBook) (bool, error) {
 	active, err := m.db.ActiveLocalBooks(ctx)
 	if err != nil {
 		return false, err
 	}
 	missing := make(map[string]model.MangaID)
 	for url, mid := range active {
+		if m.lost && !slices.ContainsFunc(known, func(books map[string]indexedBook) bool { return books[url].ID == mid }) {
+			continue
+		}
 		if keepID, ok := keep[url]; !ok || keepID != mid {
 			missing[url] = mid
 		}
@@ -343,7 +432,7 @@ func (m *Manager) Remove(id string) error {
 	}
 	m.mu.Unlock()
 	if lockedScan {
-		_, err := m.markMissingExcept(context.Background(), keep)
+		_, err := m.markMissingExcept(context.Background(), keep, old.Books)
 		return err
 	}
 	return m.db.MarkLocalBooksMissing(context.Background(), removed)

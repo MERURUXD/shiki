@@ -177,6 +177,9 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	if err != nil {
 		return fail(err)
 	}
+	if err := local.Problem(); err != nil {
+		log.Error("saved local comic directories were not loaded", "err", err)
+	}
 	cfg := httpapi.Config{LocalComics: local, DB: db, InstanceID: instance, Settings: s.settings, Version: Version, Log: log, Sources: s.sources, Backups: s.backups,
 		ExportTempDir: exportCacheDir,
 		Tracking:      tracking.New(db, log, trackers(&http.Client{Transport: s.outbound, Timeout: 30 * time.Second})...)}

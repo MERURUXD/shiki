@@ -112,7 +112,7 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 		if m.roots[id] != old {
 			keep := m.keepBooksLocked()
 			m.mu.Unlock()
-			marked, err := m.markMissingExcept(context.Background(), keep)
+			marked, err := m.markMissingExcept(context.Background(), keep, old.Books, next.Books)
 			if marked {
 				changed = true
 			}
@@ -199,7 +199,7 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 	if m.roots[id] != old {
 		keep := m.keepBooksLocked()
 		m.mu.Unlock()
-		marked, err := m.markMissingExcept(context.Background(), keep)
+		marked, err := m.markMissingExcept(context.Background(), keep, old.Books, next.Books)
 		if marked {
 			changed = true
 		}
@@ -244,7 +244,7 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 	}
 	m.mu.Unlock()
 	if failed == 0 {
-		marked, err := m.markMissingExcept(ctx, keep)
+		marked, err := m.markMissingExcept(ctx, keep, old.Books, next.Books)
 		if marked {
 			changed = true
 		}
