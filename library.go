@@ -47,9 +47,19 @@ func (s *Server) scheduledUpdate(ctx context.Context) error {
 		}
 		return err
 	}
-	s.log.Info("scheduled library update done", "manga", len(ids), "refreshed", rep.Refreshed,
-		"newChapters", rep.NewChapters, "unavailable", rep.Unavailable, "failed", len(rep.Failed))
+	skipped := 0
 	for _, f := range rep.Failed {
+		if f.Skipped {
+			// The manager logs one line per source for these.
+			skipped++
+		}
+	}
+	s.log.Info("scheduled library update done", "manga", len(ids), "refreshed", rep.Refreshed,
+		"newChapters", rep.NewChapters, "unavailable", rep.Unavailable, "failed", len(rep.Failed)-skipped, "skipped", skipped)
+	for _, f := range rep.Failed {
+		if f.Skipped {
+			continue
+		}
 		s.log.Warn("scheduled update of a manga failed", "manga", f.Manga.ID, "err", f.Err)
 	}
 	return nil

@@ -15,6 +15,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -164,6 +165,10 @@ var ErrClosed = errors.New("plugin: closed")
 // ErrUnsupported matches an Error whose source does not offer the call.
 var ErrUnsupported = errors.New("plugin: unsupported")
 
+// ErrTimeout matches an Error whose call ran out of time, or failed when the
+// last request it made to its site did.
+var ErrTimeout = errors.New("plugin: timed out")
+
 // Error is a failed plugin call: one the plugin reported (codes
 // unsupported, http, failed, panic), or one the host saw (timeout, crashed,
 // bad_reply). Message is safe to show: URLs in it keep no query, fragment
@@ -173,6 +178,10 @@ type Error struct {
 	Code    string
 	Message string
 	Err     error
+	// siteTimeout is set when the site did not answer the call's last
+	// request in time. The guest sees only an error text and may reword
+	// it, so the host keeps track itself.
+	siteTimeout bool
 }
 
 func (e *Error) Error() string {
@@ -184,7 +193,15 @@ func (e *Error) Error() string {
 
 func (e *Error) Unwrap() error { return e.Err }
 
-func (e *Error) Is(target error) bool { return target == ErrUnsupported && e.Code == "unsupported" }
+func (e *Error) Is(target error) bool {
+	switch target {
+	case ErrUnsupported:
+		return e.Code == "unsupported"
+	case ErrTimeout:
+		return e.Code == "timeout" || e.siteTimeout
+	}
+	return false
+}
 
 type Runtime struct {
 	cfg            Config
@@ -1253,6 +1270,9 @@ type callState struct {
 	src *sourceState
 	// secrets are the call's secret values, masked in what it logs.
 	secrets []string
+	// siteTimeout is whether the call's last HTTP request timed out. Only
+	// the goroutine running the guest touches it.
+	siteTimeout bool
 }
 
 // do runs one call. Prefs travel inside the request and are never logged.
@@ -1294,6 +1314,9 @@ func (p *Plugin) do(ctx context.Context, c call, out any) error {
 		return &Error{Plugin: p.man.ID, Code: "crashed", Message: c.Method + " crashed", Err: err}
 	}
 	err = p.decodeReply(c.Method, raw, secrets, out)
+	if pe, ok := errors.AsType[*Error](err); ok {
+		pe.siteTimeout = st.siteTimeout
+	}
 	healthy = replyHealthy(err)
 	return err
 }
@@ -1354,10 +1377,14 @@ func (r *Runtime) hostHTTP(ctx context.Context, mod api.Module, ptr, n uint32) u
 		var req httpRequest
 		if err := json.Unmarshal(b, &req); err != nil {
 			rep.Error = "bad request: " + err.Error()
-		} else if resp, err := st.src.do(ctx, req); err != nil {
-			rep.Error = err.Error()
 		} else {
-			rep.Response = resp
+			resp, err := st.src.do(ctx, req)
+			st.siteTimeout = isTimeout(err)
+			if err != nil {
+				rep.Error = err.Error()
+			} else {
+				rep.Response = resp
+			}
 		}
 	}
 	out := mustJSON(rep)
@@ -1366,6 +1393,23 @@ func (r *Runtime) hostHTTP(ctx context.Context, mod api.Module, ptr, n uint32) u
 		return 0
 	}
 	return uint64(p)<<32 | uint64(len(out))
+}
+
+// isTimeout reports whether a request failed for want of an answer in time,
+// be it the dial, a proxy, the TLS handshake, the response or its body.
+func isTimeout(err error) bool {
+	// url.Error looks only at the error it directly holds, so look past it.
+	if ue, ok := errors.AsType[*url.Error](err); ok {
+		if ue.Timeout() {
+			return true
+		}
+		err = ue.Err
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	ne, ok := errors.AsType[net.Error](err)
+	return ok && ne.Timeout()
 }
 
 var allowedMethods = map[string]bool{"GET": true, "HEAD": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true}

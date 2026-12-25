@@ -843,6 +843,8 @@ type LibraryUpdateResult struct {
 	Skipped int `json:"skipped"`
 	// Unavailable counts manga whose source no installed plugin serves.
 	Unavailable int `json:"unavailable"`
+	// FailedCount includes the manga left for the next update because
+	// their source kept timing out.
 	FailedCount int `json:"failedCount"`
 	// Failed lists the failures of the caller's own update. The shared
 	// scheduled update spans every user's library and lists none.
