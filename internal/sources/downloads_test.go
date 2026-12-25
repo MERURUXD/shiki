@@ -67,7 +67,9 @@ func (e *imageEnv) files(t *testing.T) []string {
 	}
 	var out []string
 	for _, f := range entries {
-		out = append(out, f.Name())
+		if f.Name() != ".shiki-downloads" { // marks the directory, not a download
+			out = append(out, f.Name())
+		}
 	}
 	return out
 }
@@ -1070,7 +1072,9 @@ func TestDownloadSyncsItsFileBeforeDone(t *testing.T) {
 		var names []string
 		entries, rerr := os.ReadDir(dir)
 		for _, f := range entries {
-			names = append(names, f.Name())
+			if f.Name() != ".shiki-downloads" {
+				names = append(names, f.Name())
+			}
 		}
 		mu.Lock()
 		defer mu.Unlock()

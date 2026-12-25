@@ -769,3 +769,54 @@ func TestStartupCleansStaleExportsOnly(t *testing.T) {
 		t.Fatalf("symlink %s was modified or removed: info=%v err=%v", symlinkExport, info, err)
 	}
 }
+
+// TestRestoredServerForgetsDownloads: a server backup holds no downloads, so
+// a start after a restore must not wait for their files.
+func TestRestoredServerForgetsDownloads(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "data")
+	s := open(t, Options{DataDir: dir, Embedded: true})
+	src, err := s.db.UpsertSource(ctx, model.Source{Key: "synthetic", Kind: model.SourcePlugin, Name: "Synthetic"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manga, err := s.db.AddBrowsedManga(ctx, src, []model.MangaInfo{{URL: "/book", Title: "Book"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chs, err := s.db.SyncChapters(ctx, manga[0].ID, []model.ChapterInfo{{URL: "/1", Name: "Chapter 1", Number: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.EnqueueDownloads(ctx, chs.IDs); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.db.StartDownload(ctx, chs.IDs[0]); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if ok, err := s.db.FinishDownload(ctx, chs.IDs[0], "1-synthetic.cbz", 1, 4); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	archive := filepath.Join(t.TempDir(), "backup.zip")
+	if _, err := snapshot.Write(ctx, snapshot.Source{DB: s.db, Version: "test"}, archive); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := snapshot.Restore(ctx, archive, dir); err != nil {
+		t.Fatal(err)
+	}
+	s = open(t, Options{DataDir: dir, Embedded: true})
+	defer s.Close()
+	if s.sources.DownloadsMissing() {
+		t.Fatal("waits for downloads the backup never held")
+	}
+	if _, err := s.db.Download(ctx, chs.IDs[0]); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("download after a restore: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, datadir.DownloadsRestoredFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("restore marker left behind: %v", err)
+	}
+}

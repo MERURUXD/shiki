@@ -27,6 +27,8 @@ Use a Mihon `.tachibk` backup to transfer a user's library, reading progress and
 
 A `.tachibk` backup omits manga whose source has no Mihon id. API level 3 adds `GET /api/v1/backup/export/preview`, which reports the skipped count and some of their titles before exporting; that preview is advisory, and the export's `X-Shiki-Skipped` header counts what the file actually left out. For full server recovery, use a Shiki snapshot instead.
 
+If `downloads` in the data directory is a volume of its own, Shiki may start before it is mounted. When none of the downloaded files are there, Shiki keeps their records, touches no files and starts no downloads, and `GET /api/v1/downloader` reports `filesMissing`. Mount the volume and restart Shiki or resume downloads. If the files really are gone, an administrator confirms it with `POST /api/v1/downloads/forget-missing` and body `{}`. Shiki keeps a small `.shiki-downloads` file in the directory to recognize it.
+
 Stop the server before restoring a snapshot into its data directory.
 
 ```sh

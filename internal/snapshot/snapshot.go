@@ -290,6 +290,9 @@ func Restore(ctx context.Context, archive, dataDir string) (aside string, err er
 	if err := unpack(ctx, archive, tmp); err != nil {
 		return "", err
 	}
+	if err := fsutil.WriteFileAtomic(filepath.Join(tmp, datadir.DownloadsRestoredFile), nil, 0o600); err != nil {
+		return "", err
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
