@@ -99,6 +99,13 @@ func (s *server) setShelfOverrides(w http.ResponseWriter, r *http.Request) error
 	default:
 		return badRequest("mode must be include, exclude or clear")
 	}
+	if len(req.MangaIDs) > maxBatch {
+		return badRequest("mangaIds must list at most %d manga", maxBatch)
+	}
+	if len(req.MangaIDs) == 0 {
+		w.WriteHeader(http.StatusNoContent)
+		return nil
+	}
 	manga := make([]model.MangaID, len(req.MangaIDs))
 	for i, m := range req.MangaIDs {
 		if m <= 0 {

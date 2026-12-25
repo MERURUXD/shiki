@@ -36,7 +36,7 @@ func (db *DB) SetShelfOverrides(ctx context.Context, uid model.UserID, shelf int
 		return fmt.Errorf("%w: shelf override mode %q", model.ErrInvalid, mode)
 	}
 	if len(manga) == 0 {
-		return fmt.Errorf("%w: no manga to change", model.ErrInvalid)
+		return nil
 	}
 	return db.tx(ctx, func(tx *sql.Tx) error {
 		system, err := shelfSystem(ctx, tx, uid, shelf)
