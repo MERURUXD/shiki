@@ -35,9 +35,10 @@ type DB struct {
 	w    *sql.DB
 	r    *sql.DB
 	path string
-	// Statements on r for the lookups made for every page served, where
-	// preparing a statement each time cost more than running it.
-	mangaStmt, chapterStmt, downloadStmt *sql.Stmt
+	// Statements on r for hot lookups where preparing a statement each time
+	// costs more than running it.
+	mangaStmt, chapterStmt, downloadStmt                    *sql.Stmt
+	nextQueuedOneStmt, nextQueuedOneBusyStmt, nextRetryStmt *sql.Stmt
 }
 
 // Open opens or creates the database at path and applies pending
@@ -73,7 +74,14 @@ func Open(ctx context.Context, path string) (*DB, error) {
 	for _, s := range []struct {
 		dst **sql.Stmt
 		q   string
-	}{{&db.mangaStmt, mangaByID}, {&db.chapterStmt, chapterByID}, {&db.downloadStmt, downloadByChapter}} {
+	}{
+		{&db.mangaStmt, mangaByID},
+		{&db.chapterStmt, chapterByID},
+		{&db.downloadStmt, downloadByChapter},
+		{&db.nextQueuedOneStmt, nextQueuedOneQuery},
+		{&db.nextQueuedOneBusyStmt, nextQueuedOneBusyQuery},
+		{&db.nextRetryStmt, nextQueuedRetryQuery},
+	} {
 		if *s.dst, err = r.PrepareContext(ctx, s.q); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("store: open %s: %w", path, err)
@@ -84,7 +92,10 @@ func Open(ctx context.Context, path string) (*DB, error) {
 
 func (db *DB) Close() error {
 	var errs []error
-	for _, s := range []*sql.Stmt{db.mangaStmt, db.chapterStmt, db.downloadStmt} {
+	for _, s := range []*sql.Stmt{
+		db.mangaStmt, db.chapterStmt, db.downloadStmt,
+		db.nextQueuedOneStmt, db.nextQueuedOneBusyStmt, db.nextRetryStmt,
+	} {
 		if s != nil {
 			errs = append(errs, s.Close())
 		}

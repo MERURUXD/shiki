@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -83,6 +84,73 @@ func (db *DB) Downloads(ctx context.Context, states ...DownloadState) ([]Downloa
 		out = append(out, d)
 	}
 	return out, rows.Err()
+}
+
+const (
+	nextQueuedOneQuery = `SELECT ` + downloadColumns + downloadFrom +
+		` WHERE d.state = 'queued' AND (d.retry_at IS NULL OR d.retry_at <= ?)` +
+		` ORDER BY d.position, d.chapter_id LIMIT 1`
+	nextQueuedOneBusyQuery = `SELECT ` + downloadColumns + downloadFrom +
+		` WHERE d.state = 'queued' AND (d.retry_at IS NULL OR d.retry_at <= ?)` +
+		` AND m.source_id NOT IN (SELECT value FROM json_each(?))` +
+		` ORDER BY d.position, d.chapter_id LIMIT 1`
+	nextQueuedRetryQuery = `SELECT MIN(retry_at) FROM download WHERE state = 'queued' AND retry_at > ?`
+)
+
+func formatSourceIDsJSON(ids []model.SourceID) string {
+	var b strings.Builder
+	b.Grow(2 + len(ids)*4)
+	b.WriteByte('[')
+	for i, id := range ids {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.FormatInt(int64(id), 10))
+	}
+	b.WriteByte(']')
+	return b.String()
+}
+
+// NextQueuedDownloads returns up to limit queued downloads that are ready to
+// start at now (at most one per source, excluding busySources) in queue order,
+// along with the earliest future retry time among queued downloads when fewer
+// than limit ready downloads were found.
+func (db *DB) NextQueuedDownloads(ctx context.Context, now time.Time, busySources []model.SourceID, limit int) ([]Download, time.Time, error) {
+	if limit <= 0 {
+		return nil, time.Time{}, nil
+	}
+	nowMs := now.UnixMilli()
+	excluded := make([]model.SourceID, len(busySources), len(busySources)+limit)
+	copy(excluded, busySources)
+
+	var out []Download
+	for len(out) < limit {
+		var row *sql.Row
+		if len(excluded) == 0 {
+			row = db.nextQueuedOneStmt.QueryRowContext(ctx, nowMs)
+		} else {
+			row = db.nextQueuedOneBusyStmt.QueryRowContext(ctx, nowMs, formatSourceIDsJSON(excluded))
+		}
+		d, err := scanDownload(row)
+		if errors.Is(err, sql.ErrNoRows) {
+			break
+		}
+		if err != nil {
+			return nil, time.Time{}, err
+		}
+		out = append(out, d)
+		excluded = append(excluded, d.SourceID)
+	}
+
+	var nextRetry time.Time
+	if len(out) < limit {
+		var next sql.NullInt64
+		if err := db.nextRetryStmt.QueryRowContext(ctx, nowMs).Scan(&next); err != nil {
+			return nil, time.Time{}, err
+		}
+		nextRetry = fromNullMillis(next)
+	}
+	return out, nextRetry, nil
 }
 
 // Download returns the download of a chapter.
@@ -194,6 +262,9 @@ func (db *DB) PostponeDownload(ctx context.Context, id model.ChapterID, msg stri
 // when withDone is set, and returns what it deleted. Files are the
 // caller's to remove.
 func (db *DB) RemoveDownloads(ctx context.Context, ids []model.ChapterID, withDone bool) ([]Download, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
 	var out []Download
 	err := db.tx(ctx, func(tx *sql.Tx) error {
 		var err error
@@ -203,23 +274,74 @@ func (db *DB) RemoveDownloads(ctx context.Context, ids []model.ChapterID, withDo
 	return out, err
 }
 
+// removeDownloadsBatchSize bounds SQLite bind parameters per batch well below
+// the 999 / 32766 variable limits.
+const removeDownloadsBatchSize = 500
+
 func removeDownloads(ctx context.Context, tx *sql.Tx, ids []model.ChapterID, withDone bool) ([]Download, error) {
-	var out []Download
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	unique := make([]model.ChapterID, 0, len(ids))
+	seen := make(map[model.ChapterID]struct{}, len(ids))
 	for _, id := range ids {
-		d, err := scanDownload(tx.QueryRowContext(ctx, `SELECT `+downloadColumns+downloadFrom+` WHERE d.chapter_id = ?`, id))
-		if errors.Is(err, sql.ErrNoRows) {
+		if _, ok := seen[id]; ok {
 			continue
 		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+
+	var out []Download
+	for start := 0; start < len(unique); start += removeDownloadsBatchSize {
+		batch := unique[start:min(start+removeDownloadsBatchSize, len(unique))]
+		placeholders := `?` + strings.Repeat(`,?`, len(batch)-1)
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			args[i] = id
+		}
+
+		q := `SELECT ` + downloadColumns + downloadFrom + ` WHERE d.chapter_id IN (` + placeholders + `)`
+		if !withDone {
+			q += ` AND d.state != 'done'`
+		}
+		rows, err := tx.QueryContext(ctx, q, args...)
 		if err != nil {
 			return nil, err
 		}
-		if d.State == DownloadDone && !withDone {
-			continue
+		byID := make(map[model.ChapterID]Download, len(batch))
+		for rows.Next() {
+			d, err := scanDownload(rows)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			byID[d.ChapterID] = d
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM download WHERE chapter_id = ?`, id); err != nil {
+		rowsErr := rows.Err()
+		if err := rows.Close(); err != nil {
 			return nil, err
 		}
-		out = append(out, d)
+		if rowsErr != nil {
+			return nil, rowsErr
+		}
+		if len(byID) == 0 {
+			continue
+		}
+
+		delArgs := make([]any, 0, len(byID))
+		for _, id := range batch {
+			d, ok := byID[id]
+			if !ok {
+				continue
+			}
+			out = append(out, d)
+			delArgs = append(delArgs, id)
+		}
+		delPlaceholders := `?` + strings.Repeat(`,?`, len(delArgs)-1)
+		if _, err := tx.ExecContext(ctx, `DELETE FROM download WHERE chapter_id IN (`+delPlaceholders+`)`, delArgs...); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }

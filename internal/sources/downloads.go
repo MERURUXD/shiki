@@ -578,26 +578,24 @@ func (m *Manager) dispatch() {
 		}
 		maxDownloads := int(m.dl.atOnce.Load())
 		if err == nil && running < maxDownloads && !full && !m.DownloadsPaused() && !m.DownloadsMissing() {
-			queue, err := m.cfg.DB.Downloads(m.ctx, store.DownloadQueued)
+			now := time.Now()
+			limit := maxDownloads - running
+			var busySources []model.SourceID
+			for src, isBusy := range busy {
+				if isBusy {
+					busySources = append(busySources, src)
+				}
+			}
+			queue, next, err := m.cfg.DB.NextQueuedDownloads(m.ctx, now, busySources, limit)
 			if err != nil && m.ctx.Err() == nil {
 				m.log.Error("reading the download queue failed", "err", err)
 				retry = time.After(retryAfter)
 			}
-			now := time.Now()
-			var next time.Time
 			due = nil
+			skipped := false
 			for _, d := range queue {
 				if running >= maxDownloads {
 					break
-				}
-				if d.RetryAt.After(now) {
-					if next.IsZero() || d.RetryAt.Before(next) {
-						next = d.RetryAt
-					}
-					continue
-				}
-				if busy[d.SourceID] {
-					continue
 				}
 				if err := m.checkDownloadsDir(m.ctx); err != nil {
 					if !errors.Is(err, errDownloadsMissing) && m.ctx.Err() == nil {
@@ -631,6 +629,9 @@ func (m *Manager) dispatch() {
 					delete(m.dl.running, d.ChapterID)
 					m.dl.mu.Unlock()
 					cancel()
+					if err == nil {
+						skipped = true
+					}
 					continue // cancelled meanwhile
 				}
 				m.dl.mu.Lock()
@@ -659,6 +660,7 @@ func (m *Manager) dispatch() {
 						if paused || m.ctx.Err() != nil {
 							break
 						}
+						skipped = true
 						continue
 					}
 				}
@@ -684,7 +686,10 @@ func (m *Manager) dispatch() {
 					return
 				}
 			}
-			if !next.IsZero() {
+			if skipped && running < maxDownloads && !m.DownloadsPaused() && !m.DownloadsMissing() {
+				m.wakeDownloads()
+			}
+			if !next.IsZero() && running < maxDownloads {
 				due = time.After(next.Sub(now))
 			}
 		}

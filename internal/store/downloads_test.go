@@ -575,3 +575,267 @@ func TestDeleteReadDownloadsCountsWorkFollowers(t *testing.T) {
 		t.Fatalf("deleted %+v (%v), want the chapter alice read", gone, err)
 	}
 }
+
+// referenceNextQueuedDownloads mirrors the pre-optimization Manager.dispatch
+// selection logic (full queue scan + Go-side filtering) for equivalence checks.
+func referenceNextQueuedDownloads(t *testing.T, db *DB, now time.Time, busySources []model.SourceID, limit int) ([]Download, time.Time) {
+	t.Helper()
+	if limit <= 0 {
+		return nil, time.Time{}
+	}
+	queue, err := db.Downloads(context.Background(), DownloadQueued)
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy := make(map[model.SourceID]bool, len(busySources)+limit)
+	for _, s := range busySources {
+		busy[s] = true
+	}
+	var out []Download
+	var next time.Time
+	for _, d := range queue {
+		if len(out) >= limit {
+			break
+		}
+		if d.RetryAt.After(now) {
+			if next.IsZero() || d.RetryAt.Before(next) {
+				next = d.RetryAt
+			}
+			continue
+		}
+		if busy[d.SourceID] {
+			continue
+		}
+		busy[d.SourceID] = true
+		out = append(out, d)
+	}
+	return out, next
+}
+
+func TestNextQueuedDownloadsEquivalence(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.UnixMilli(1700000000000).UTC()
+	nowMs := now.UnixMilli()
+
+	// Empty queue case.
+	emptyDB, err := Open(ctx, t.TempDir()+"/empty.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { emptyDB.Close() })
+	got, next, err := emptyDB.NextQueuedDownloads(ctx, now, []model.SourceID{1}, 3)
+	if err != nil || len(got) != 0 || !next.IsZero() {
+		t.Fatalf("empty queue = %+v, next=%v, err=%v", got, next, err)
+	}
+
+	// Populated queue with multiple sources, retry boundaries, tied positions,
+	// and non-queued states.
+	db, err := Open(ctx, t.TempDir()+"/shiki.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	setup := []string{
+		`INSERT INTO source (id, key, kind, name) VALUES
+			(1, 's1', 'plugin', 'S1'),
+			(2, 's2', 'plugin', 'S2'),
+			(3, 's3', 'plugin', 'S3'),
+			(4, 's4', 'plugin', 'S4'),
+			(5, 's5', 'plugin', 'S5')`,
+		fmt.Sprintf(`INSERT INTO manga (id, source_id, url, title, created_at) VALUES
+			(1, 1, '/m1', 'M1', %d),
+			(2, 2, '/m2', 'M2', %d),
+			(3, 3, '/m3', 'M3', %d),
+			(4, 4, '/m4', 'M4', %d),
+			(5, 5, '/m5', 'M5', %d)`, nowMs, nowMs, nowMs, nowMs, nowMs),
+		fmt.Sprintf(`INSERT INTO chapter (id, manga_id, url, name, number, source_order, fetched_at) VALUES
+			(10, 1, '/c10', 'C10', 10, 10, %d),
+			(11, 1, '/c11', 'C11', 11, 11, %d),
+			(20, 2, '/c20', 'C20', 20, 20, %d),
+			(21, 2, '/c21', 'C21', 21, 21, %d),
+			(30, 3, '/c30', 'C30', 30, 30, %d),
+			(31, 3, '/c31', 'C31', 31, 31, %d),
+			(40, 4, '/c40', 'C40', 40, 40, %d),
+			(41, 4, '/c41', 'C41', 41, 41, %d),
+			(50, 5, '/c50', 'C50', 50, 50, %d),
+			(51, 5, '/c51', 'C51', 51, 51, %d)`,
+			nowMs, nowMs, nowMs, nowMs, nowMs, nowMs, nowMs, nowMs, nowMs, nowMs),
+		// Queue layout:
+		// ch 10 (src 1, pos 1): future retry (now + 30s)
+		// ch 11 (src 1, pos 2): ready (retry_at = NULL)
+		// ch 20 (src 2, pos 3): ready (retry_at = now - 1ms)
+		// ch 21 (src 2, pos 4): ready (retry_at = NULL) - duplicate source 2
+		// ch 30 (src 3, pos 5): ready (retry_at = now exact boundary)
+		// ch 31 (src 3, pos 5): downloading (ignored)
+		// ch 40 (src 4, pos 5): ready (retry_at = NULL) - ties pos 5 with ch 30, ordered by chapter_id
+		// ch 41 (src 4, pos 6): future retry (now + 10s, earliest future retry)
+		// ch 50 (src 5, pos 7): done (ignored)
+		// ch 51 (src 5, pos 8): failed (ignored)
+		fmt.Sprintf(`INSERT INTO download (chapter_id, state, position, retry_at, queued_at) VALUES
+			(10, 'queued', 1, %d, %d),
+			(11, 'queued', 2, NULL, %d),
+			(20, 'queued', 3, %d, %d),
+			(21, 'queued', 4, NULL, %d),
+			(30, 'queued', 5, %d, %d),
+			(31, 'downloading', 5, NULL, %d),
+			(40, 'queued', 5, NULL, %d),
+			(41, 'queued', 6, %d, %d),
+			(50, 'done', 7, NULL, %d),
+			(51, 'failed', 8, NULL, %d)`,
+			now.Add(30*time.Second).UnixMilli(), nowMs,
+			nowMs,
+			nowMs-1, nowMs,
+			nowMs,
+			nowMs, nowMs,
+			nowMs,
+			nowMs,
+			now.Add(10*time.Second).UnixMilli(), nowMs,
+			nowMs,
+			nowMs),
+	}
+	for _, q := range setup {
+		if _, err := db.w.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+
+	cases := []struct {
+		name  string
+		busy  []model.SourceID
+		limit int
+	}{
+		{"zero_limit", nil, 0},
+		{"negative_limit", nil, -2},
+		{"no_busy_limit_1", nil, 1},
+		{"no_busy_limit_2", nil, 2},
+		{"no_busy_limit_3", nil, 3},
+		{"no_busy_limit_10", nil, 10},
+		{"busy_src1_limit_3", []model.SourceID{1}, 3},
+		{"busy_src1_src2_limit_3", []model.SourceID{1, 2}, 3},
+		{"busy_dup_sources", []model.SourceID{2, 2, 3}, 3},
+		{"all_ready_sources_busy", []model.SourceID{1, 2, 3, 4}, 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want, wantNext := referenceNextQueuedDownloads(t, db, now, tc.busy, tc.limit)
+			got, gotNext, err := db.NextQueuedDownloads(ctx, now, tc.busy, tc.limit)
+			if err != nil {
+				t.Fatalf("NextQueuedDownloads error: %v", err)
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("ready mismatch:\ngot:  %+v\nwant: %+v", got, want)
+			}
+			// When fewer than limit ready items were found, nextRetry must
+			// match the earliest future retry across queued rows.
+			if len(got) < tc.limit && !gotNext.Equal(wantNext) {
+				t.Fatalf("nextRetry = %v, want %v", gotNext, wantNext)
+			}
+		})
+	}
+}
+
+func TestRemoveDownloadsBatch(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.UnixMilli(1700000000000).UTC()
+
+	// Empty input.
+	f := newFixture(t)
+	if gone, err := f.db.RemoveDownloads(ctx, nil, false); err != nil || gone != nil {
+		t.Fatalf("empty nil = %+v, %v", gone, err)
+	}
+	if gone, err := f.db.RemoveDownloads(ctx, []model.ChapterID{}, true); err != nil || gone != nil {
+		t.Fatalf("empty slice = %+v, %v", gone, err)
+	}
+
+	// Duplicate IDs, missing IDs, order preservation, and withDone=false/true.
+	c0, c1 := f.chapters[0], f.chapters[1]
+	if _, err := f.db.EnqueueDownloads(ctx, []model.ChapterID{c0, c1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.StartDownload(ctx, c0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.FinishDownload(ctx, c0, "c0.cbz", 2, 20); err != nil {
+		t.Fatal(err)
+	}
+
+	gone, err := f.db.RemoveDownloads(ctx, []model.ChapterID{999, c0, c1, c1, c0, 888}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gone) != 1 || gone[0].ChapterID != c1 {
+		t.Fatalf("withDone=false removed %+v, want [%d]", gone, c1)
+	}
+	if d, err := f.db.Download(ctx, c0); err != nil || d.State != DownloadDone {
+		t.Fatalf("done download should remain: %+v, %v", d, err)
+	}
+	gone, err = f.db.RemoveDownloads(ctx, []model.ChapterID{c0, c0, 999}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gone) != 1 || gone[0].ChapterID != c0 || gone[0].File != "c0.cbz" {
+		t.Fatalf("withDone=true removed %+v, want [%d]", gone, c0)
+	}
+
+	// Multi-batch (>500 IDs) with duplicates, missing IDs, and reverse order.
+	const total = 1050
+	db, err := Open(ctx, t.TempDir()+"/batch.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	ids := seedQueuedDownloads(t, db, total, 5, 0, now)
+
+	// Mark every 10th chapter as done to verify withDone=false across batches.
+	if _, err := db.w.ExecContext(ctx, `UPDATE download SET state = 'done', file = chapter_id || '.cbz' WHERE chapter_id % 10 = 0`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Request in reverse order with duplicates and missing IDs interspersed.
+	req := make([]model.ChapterID, 0, total+120)
+	var wantNonDone []model.ChapterID
+	var wantDone []model.ChapterID
+	for i := len(ids) - 1; i >= 0; i-- {
+		id := ids[i]
+		req = append(req, id)
+		if i%25 == 0 {
+			req = append(req, id)                         // duplicate
+			req = append(req, model.ChapterID(total+i+1)) // missing
+		}
+		if id%10 == 0 {
+			wantDone = append(wantDone, id)
+		} else {
+			wantNonDone = append(wantNonDone, id)
+		}
+	}
+
+	removed, err := db.RemoveDownloads(ctx, req, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotIDs := make([]model.ChapterID, len(removed))
+	for i, d := range removed {
+		gotIDs[i] = d.ChapterID
+	}
+	if !slices.Equal(gotIDs, wantNonDone) {
+		t.Fatalf("multi-batch withDone=false len=%d, want %d (first mismatch)", len(gotIDs), len(wantNonDone))
+	}
+
+	// Now remove the remaining done downloads with withDone=true.
+	removedDone, err := db.RemoveDownloads(ctx, req, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotDoneIDs := make([]model.ChapterID, len(removedDone))
+	for i, d := range removedDone {
+		gotDoneIDs[i] = d.ChapterID
+	}
+	if !slices.Equal(gotDoneIDs, wantDone) {
+		t.Fatalf("multi-batch withDone=true len=%d, want %d", len(gotDoneIDs), len(wantDone))
+	}
+	if left := downloadStates(t, db); len(left) != 0 {
+		t.Fatalf("remaining downloads = %d, want 0", len(left))
+	}
+}
