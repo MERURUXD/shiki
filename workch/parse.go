@@ -258,7 +258,7 @@ func scan(name, title string) (label, cuts) {
 		}
 	}
 	var part span
-	if at >= 0 && l.part == 0 {
+	if at >= 0 && l.num%whole == 0 && l.part == 0 {
 		s, part = l.readPart(s, end)
 	}
 

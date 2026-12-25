@@ -445,6 +445,78 @@ func TestDecimalsNeedEqualName(t *testing.T) {
 	}})
 }
 
+// Fractional chapters keep part-like suffixes as subtitle text so distinct parts do not collapse to an empty name and merge across sources.
+func TestDecimalPartSuffixesStaySeparate(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want Heading
+	}{
+		{"第10.5话 上", Heading{Decimal, 10500, 0, "上"}},
+		{"第10.5话 下", Heading{Decimal, 10500, 0, "下"}},
+		{"Ch. 10.5 Part 1", Heading{Decimal, 10500, 0, "Part 1"}},
+		{"Ch. 10.5 Part 2", Heading{Decimal, 10500, 0, "Part 2"}},
+		{"第10.5话(1)", Heading{Decimal, 10500, 0, "(1)"}},
+		{"第10.5话(2)", Heading{Decimal, 10500, 0, "(2)"}},
+		{"第10.5话 番外", Heading{Special, 0, 0, "第10.5话"}},
+	} {
+		if got := Head("", tc.name); got != tc.want {
+			t.Errorf("Head(%q) = %+v; want %+v", tc.name, got, tc.want)
+		}
+	}
+
+	// Distinct part suffixes on the same decimal chapter stay separate across sources.
+	for _, tc := range []struct {
+		name   string
+		a, b   string
+		wantAB []string
+	}{
+		{
+			name:   "Chinese upper/lower",
+			a:      "第10.5话 上",
+			b:      "第10.5话 下",
+			wantAB: []string{"= A:第10话 B:第10话", "A:第10.5话 上", "B:第10.5话 下", "= A:第11话 B:第11话"},
+		},
+		{
+			name:   "English Part 1/Part 2",
+			a:      "Ch. 10.5 Part 1",
+			b:      "Ch. 10.5 Part 2",
+			wantAB: []string{"= A:第10话 B:第10话", "A:Ch. 10.5 Part 1", "B:Ch. 10.5 Part 2", "= A:第11话 B:第11话"},
+		},
+		{
+			name:   "Bracketed (1)/(2)",
+			a:      "第10.5话(1)",
+			b:      "第10.5话(2)",
+			wantAB: []string{"= A:第10话 B:第10话", "A:第10.5话(1)", "B:第10.5话(2)", "= A:第11话 B:第11话"},
+		},
+	} {
+		t.Run("distinct/"+tc.name, func(t *testing.T) {
+			a := source(1, "灯塔之歌", "第10话", tc.a, "第11话")
+			b := source(2, "灯塔之歌", "第10话", tc.b, "第11话")
+			check(t, renderAll(Unify(1, []Source{a, b}, nil), a, b), [][]string{tc.wantAB})
+		})
+	}
+
+	// Identical part suffixes on the same decimal chapter still merge as Same across sources.
+	for _, tc := range []struct {
+		name string
+		a, b string
+	}{
+		{"Chinese script variant", "第10.5话 上", "第10.5話 上"},
+		{"English Part 1", "Ch. 10.5 Part 1", "Ch. 10.5 Part 1"},
+		{"Bracketed (1)", "第10.5话(1)", "第10.5話(1)"},
+	} {
+		t.Run("same/"+tc.name, func(t *testing.T) {
+			a := source(1, "灯塔之歌", "第10话", tc.a, "第11话")
+			b := source(2, "燈塔之歌", "第10話", tc.b, "第11話")
+			check(t, renderAll(Unify(1, []Source{a, b}, nil), a, b), [][]string{{
+				"= A:第10话 B:第10話",
+				"= A:" + tc.a + " B:" + tc.b,
+				"= A:第11话 B:第11話",
+			}})
+		})
+	}
+}
+
 // 5b. Prologues, extras and notices never merge across sources. Keep source order, including unnumbered "最终话", whose chapter number is unknown.
 // "第0话" is explicitly Chapter 0; two sources that number it can merge it.
 func TestProloguesAndSpecialsNeverMerge(t *testing.T) {
