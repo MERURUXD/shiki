@@ -194,7 +194,7 @@ func (s SyncTx) applySync(ctx context.Context, b *mihon.Backup, skipLibrary map[
 	for _, src := range b.Sources {
 		names[src.SourceID] = src.Name
 	}
-	st, err := prepareChapterImport(ctx, s.tx)
+	st, err := prepareChapterImport(ctx, s.tx, false)
 	if err != nil {
 		return err
 	}

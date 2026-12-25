@@ -156,7 +156,7 @@ func TestImportRestoresOnlyKeyedPreset(t *testing.T) {
 		}
 	}
 	for i, c := range backup.Categories {
-		ids, err := f.db.ImportCategories(ctx, f.alice, []ImportCategory{{Name: c.Name, Meta: c.Meta}}, 1<<20, nil)
+		ids, err := f.db.ImportCategories(ctx, f.alice, []ImportCategory{{Name: c.Name, Meta: c.Meta}}, false, 1<<20, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

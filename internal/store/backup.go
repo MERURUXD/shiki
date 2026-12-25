@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -17,7 +18,9 @@ import (
 // Imported data never overwrites what Shiki already knows about shared
 // manga and chapters: a backup only fills empty fields and adds missing
 // rows. Personal state is merged so nothing read is ever lost: read and
-// bookmark are OR-ed, page and last-read time take the maximum.
+// bookmark are OR-ed, page and last-read time take the maximum. Values with
+// no such merge, which are the user's meta and the join times of favorites
+// and later, stay as the user has them unless the import prefers the backup.
 
 // ForeignSourceKey is the key of a source known only by its Mihon id.
 func ForeignSourceKey(mihonID int64) string { return "mihon:" + strconv.FormatInt(mihonID, 10) }
@@ -128,8 +131,9 @@ type ImportCategory struct {
 
 // ImportCategories creates the user's missing categories in the given order
 // and merges existing categories by name. mergeResidue preserves the stored
-// bytes and may add at most maxGrowth bytes to them.
-func (db *DB) ImportCategories(ctx context.Context, uid model.UserID, cats []ImportCategory, residueLimit int, mergeResidue func(existing, incoming []byte, maxGrowth int) ([]byte, error)) (map[string]model.CategoryID, error) {
+// bytes and may add at most maxGrowth bytes to them. preferBackup makes the
+// backup's meta replace the user's own.
+func (db *DB) ImportCategories(ctx context.Context, uid model.UserID, cats []ImportCategory, preferBackup bool, residueLimit int, mergeResidue func(existing, incoming []byte, maxGrowth int) ([]byte, error)) (map[string]model.CategoryID, error) {
 	ids := map[string]model.CategoryID{}
 	err := db.tx(ctx, func(tx *sql.Tx) error {
 		var remaining int
@@ -209,7 +213,7 @@ func (db *DB) ImportCategories(ctx context.Context, uid model.UserID, cats []Imp
 			ids[c.Name] = id
 			meta := maps.Clone(c.Meta)
 			delete(meta, presetCategoryKey)
-			if err := setMetaTx(ctx, tx, uid, model.MetaCategory, int64(id), meta); err != nil {
+			if err := importMetaTx(ctx, tx, uid, model.MetaCategory, int64(id), meta, preferBackup); err != nil {
 				return err
 			}
 			if legacyDiscard && preset == 0 {
@@ -233,6 +237,8 @@ type ImportManga struct {
 	Meta          map[string]string
 	Residue       []byte
 	OrphanHistory map[string][]byte
+	// PreferBackup makes the backup's meta replace the user's own.
+	PreferBackup bool
 }
 
 // ImportTrack is a track record from a backup, with the entry it was read
@@ -316,7 +322,7 @@ func (db *DB) ImportManga(ctx context.Context, uid model.UserID, src model.Sourc
 			}
 		}
 
-		st, err := prepareChapterImport(ctx, tx)
+		st, err := prepareChapterImport(ctx, tx, m.PreferBackup)
 		if err != nil {
 			return err
 		}
@@ -331,7 +337,7 @@ func (db *DB) ImportManga(ctx context.Context, uid model.UserID, src model.Sourc
 				return fmt.Errorf("track on %d: %w", t.Tracker, err)
 			}
 		}
-		if err := setMetaTx(ctx, tx, uid, model.MetaManga, int64(mid), m.Meta); err != nil {
+		if err := importMetaTx(ctx, tx, uid, model.MetaManga, int64(mid), m.Meta, m.PreferBackup); err != nil {
 			return err
 		}
 		for url, data := range m.OrphanHistory {
@@ -371,7 +377,7 @@ type chapterImport struct {
 	chapter, state, event, meta *sql.Stmt
 }
 
-func prepareChapterImport(ctx context.Context, tx *sql.Tx) (*chapterImport, error) {
+func prepareChapterImport(ctx context.Context, tx *sql.Tx, preferBackup bool) (*chapterImport, error) {
 	var st chapterImport
 	for _, p := range []struct {
 		dst **sql.Stmt
@@ -403,7 +409,7 @@ func prepareChapterImport(ctx context.Context, tx *sql.Tx) (*chapterImport, erro
 		{&st.event, `INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms, imported)
 			VALUES (?, ?, ?, ?, 1) ON CONFLICT (user_id, chapter_id) WHERE imported = 1
 			DO UPDATE SET read_at = max(read_at, excluded.read_at), duration_ms = max(duration_ms, excluded.duration_ms)`},
-		{&st.meta, upsertMetaSQL},
+		{&st.meta, importMetaSQL(preferBackup)},
 	} {
 		var err error
 		if *p.dst, err = tx.PrepareContext(ctx, p.q); err != nil {
@@ -457,6 +463,13 @@ func (st *chapterImport) importChapter(ctx context.Context, tx *sql.Tx, uid mode
 			}
 			continue
 		}
+		if strings.HasPrefix(k, pageBookmarkMetaKey+".") {
+			if merged, err := restoreNumberedBookmarks(ctx, tx, uid, int64(cid), k, v); err != nil {
+				return err
+			} else if merged {
+				continue
+			}
+		}
 		if _, err := st.meta.ExecContext(ctx, uid, model.MetaChapter, int64(cid), k, v); err != nil {
 			return err
 		}
@@ -475,20 +488,32 @@ func (db *DB) SetBackupResidue(ctx context.Context, uid model.UserID, data []byt
 	return err
 }
 
-func setMetaTx(ctx context.Context, tx *sql.Tx, uid model.UserID, scope model.MetaScope, target int64, kv map[string]string) error {
+func importMetaTx(ctx context.Context, tx *sql.Tx, uid model.UserID, scope model.MetaScope, target int64, kv map[string]string, preferBackup bool) error {
+	q := importMetaSQL(preferBackup)
 	for k, v := range kv {
 		if k == "" {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, upsertMetaSQL, uid, scope, target, k, v); err != nil {
+		if _, err := tx.ExecContext(ctx, q, uid, scope, target, k, v); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-const upsertMetaSQL = `INSERT INTO user_meta (user_id, scope, target_id, key, value) VALUES (?, ?, ?, ?, ?)
-	ON CONFLICT DO UPDATE SET value = excluded.value`
+const (
+	insertMetaSQL = `INSERT INTO user_meta (user_id, scope, target_id, key, value) VALUES (?, ?, ?, ?, ?)
+	ON CONFLICT DO `
+	upsertMetaSQL = insertMetaSQL + `UPDATE SET value = excluded.value`
+	addMetaSQL    = insertMetaSQL + `NOTHING`
+)
+
+func importMetaSQL(preferBackup bool) string {
+	if preferBackup {
+		return upsertMetaSQL
+	}
+	return addMetaSQL
+}
 
 func nilIfEmpty(b []byte) []byte {
 	if len(b) == 0 {
@@ -507,8 +532,9 @@ type BackupMangaRef struct {
 // names its manga by the exporting server's manga ID, which on another
 // server is an unrelated manga or none, so it is kept only when that ID
 // resolves here to the manga of one of the backup's entries, by source and
-// URL; any other legacy mark is dropped.
-func (db *DB) ImportGlobalMeta(ctx context.Context, uid model.UserID, entries map[model.MetaKey]string, manga []BackupMangaRef) error {
+// URL; any other legacy mark is dropped. preferBackup makes the backup's
+// values replace the user's own.
+func (db *DB) ImportGlobalMeta(ctx context.Context, uid model.UserID, entries map[model.MetaKey]string, manga []BackupMangaRef, preferBackup bool) error {
 	for k := range entries {
 		if err := validMetaKey(k); err != nil {
 			return err
@@ -519,9 +545,18 @@ func (db *DB) ImportGlobalMeta(ctx context.Context, uid model.UserID, entries ma
 		refs[m] = true
 	}
 	return db.tx(ctx, func(tx *sql.Tx) error {
+		var own ownMarks
+		if !preferBackup {
+			// Read once, before any write: the backup's own spellings of one
+			// mark must not count as the user's.
+			var err error
+			if own, err = readOwnMarks(ctx, tx, uid); err != nil {
+				return err
+			}
+		}
 		matches := map[model.MangaID]bool{}
 		for k, v := range entries {
-			if _, id, ok := parseLegacyWorkMarkKey(k.Key); ok && k.Scope == model.MetaGlobal {
+			if feature, id, ok := parseLegacyWorkMarkKey(k.Key); ok && k.Scope == model.MetaGlobal {
 				match, known := matches[id]
 				if !known {
 					var err error
@@ -530,7 +565,7 @@ func (db *DB) ImportGlobalMeta(ctx context.Context, uid model.UserID, entries ma
 					}
 					matches[id] = match
 				}
-				if !match {
+				if !match || own.has(feature, id) {
 					continue
 				}
 			}
@@ -545,7 +580,7 @@ func (db *DB) ImportGlobalMeta(ctx context.Context, uid model.UserID, entries ma
 			if k.Scope == model.MetaChapter && k.Key == pageBookmarkMetaKey {
 				err = restoreBookmarkPages(ctx, tx, uid, k.TargetID, v)
 			} else {
-				_, err = tx.ExecContext(ctx, upsertMetaSQL, uid, k.Scope, k.TargetID, k.Key, v)
+				_, err = tx.ExecContext(ctx, importMetaSQL(preferBackup), uid, k.Scope, k.TargetID, k.Key, v)
 			}
 			if isForeignKeyViolation(err) {
 				return fmt.Errorf("%w: user %d", model.ErrNotFound, uid)
@@ -556,6 +591,56 @@ func (db *DB) ImportGlobalMeta(ctx context.Context, uid model.UserID, entries ma
 		}
 		return nil
 	})
+}
+
+// ownMarks are the legacy marks a user already has a value for, by feature
+// and manga.
+type ownMarks map[string]map[model.MangaID]bool
+
+func (o ownMarks) has(feature string, id model.MangaID) bool { return o[feature][id] }
+
+func (o ownMarks) add(feature string, id model.MangaID) {
+	if o[feature] == nil {
+		o[feature] = map[model.MangaID]bool{}
+	}
+	o[feature][id] = true
+}
+
+// readOwnMarks collects the user's marks under any spelling of their key.
+// A work's record also speaks for its members' tags and NSFW marks,
+// explicit clears included. Favorites and later are shelf memberships, which
+// belong to each manga and add up, so only a member's own join time counts.
+func readOwnMarks(ctx context.Context, tx *sql.Tx, uid model.UserID) (ownMarks, error) {
+	meta, err := globalMarks(ctx, tx, uid)
+	if err != nil {
+		return nil, err
+	}
+	own := ownMarks{}
+	for key := range meta {
+		if feature, id, ok := parseLegacyWorkMarkKey(key); ok {
+			own.add(feature, id)
+		}
+	}
+	works, err := workMemberLists(ctx, tx, uid, nil)
+	if err != nil {
+		return nil, err
+	}
+	for work, members := range works {
+		values, err := decodeWorkMarks(meta[workMarkKey(work)])
+		if err != nil {
+			// No record, or a broken one its readers report.
+			continue
+		}
+		for feature := range values {
+			if isPresetMark(feature) {
+				continue
+			}
+			for _, id := range members {
+				own.add(feature, id)
+			}
+		}
+	}
+	return own, nil
 }
 
 // backupHasManga reports whether a backup entry resolves to manga id: a

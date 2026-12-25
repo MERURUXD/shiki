@@ -344,7 +344,7 @@ func TestImportCategoriesMatchesPresetsByKey(t *testing.T) {
 	ids, err := f.db.ImportCategories(ctx, f.alice, []ImportCategory{
 		{Name: "旧名", Meta: map[string]string{presetCategoryKey: "favorite", "sukimi.color": "red"}},
 		{Name: "特别关心"},
-	}, 1<<20, nil)
+	}, false, 1<<20, nil)
 	if err != nil || ids["旧名"] != id || ids["特别关心"] == id {
 		t.Fatalf("imported ids = %v, %v; want only the keyed shelf in preset %d", ids, err, id)
 	}

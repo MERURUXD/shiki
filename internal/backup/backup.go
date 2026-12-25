@@ -78,6 +78,12 @@ type Options struct {
 	// its per-account chapter meta is copied bare. Nil leaves it to the
 	// backup, which decides only when it holds a single account.
 	MetaAccount *int64
+	// PreferBackup makes the backup's values replace the user's own where
+	// both have one: metadata such as tags and NSFW marks, and the join
+	// times of favorites and later. Otherwise the backup only fills in what
+	// the user lacks. What merges without loss, such as reading progress,
+	// does so either way.
+	PreferBackup bool
 }
 
 type Failure struct {
@@ -139,7 +145,7 @@ func Import(ctx context.Context, db *store.DB, uid model.UserID, b *mihon.Backup
 			Name: c.Name, Flags: c.Flags, Meta: maps.Clone(c.Meta), Residue: slices.Clip(c.Unknown),
 		})
 	}
-	catIDs, err := db.ImportCategories(ctx, uid, cats, mihon.MaxCategoryResidueBytes, mihon.MergeCategoryResidue)
+	catIDs, err := db.ImportCategories(ctx, uid, cats, opts.PreferBackup, mihon.MaxCategoryResidueBytes, mihon.MergeCategoryResidue)
 	if err != nil {
 		return rep, fmt.Errorf("backup: categories: %w", err)
 	}
@@ -149,7 +155,7 @@ func Import(ctx context.Context, db *store.DB, uid model.UserID, b *mihon.Backup
 	for i, m := range b.Manga {
 		refs[i] = store.BackupMangaRef{MihonSource: m.Source, URL: m.URL}
 	}
-	if err := db.ImportGlobalMeta(ctx, uid, globalMeta(b.Meta), refs); err != nil {
+	if err := db.ImportGlobalMeta(ctx, uid, globalMeta(b.Meta), refs, opts.PreferBackup); err != nil {
 		return rep, fmt.Errorf("backup: global meta: %w", err)
 	}
 	if err := db.SetBackupResidue(ctx, uid, b.Unknown); err != nil {
@@ -198,6 +204,7 @@ func Import(ctx context.Context, db *store.DB, uid model.UserID, b *mihon.Backup
 		if importErr == nil {
 			in, orphans, unknownCats, importErr = toImport(m, byOrder, catIDs, account, src.chapterRule)
 			if importErr == nil {
+				in.PreferBackup = opts.PreferBackup
 				_, importErr = db.ImportManga(ctx, uid, src.id, in)
 			}
 		}

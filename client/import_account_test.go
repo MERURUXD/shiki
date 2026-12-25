@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/MERURUXD/shiki/api"
@@ -44,5 +46,55 @@ func TestImportBackupAs(t *testing.T) {
 	d := must[api.MangaDetail](t)(c.Manga(ctx, lib.Entries[0].Manga.ID))
 	if got := d.Chapters[0].Meta; got["sukimi.pageBookmarks"] != "[5]" || got["sukimi.pageBookmarks.0"] != "[2]" {
 		t.Fatalf("chapter meta = %v", got)
+	}
+}
+
+// TestImportBackupPreference: an import keeps the user's own values unless
+// it asks to prefer the backup, and the server refuses a preference it does
+// not know rather than guess.
+func TestImportBackupPreference(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s, _ := newServer(t, true)
+	c := client.NewInProcess(s.Handler())
+	b := &mihon.Backup{
+		Sources: []mihon.Source{{Name: "虚构源", SourceID: 42}},
+		Manga: []mihon.Manga{{Source: 42, URL: "/comic/甲", Title: "甲", Favorite: true,
+			Meta: map[string]string{"sukimi.reader.mode": "old"}}},
+	}
+	var buf bytes.Buffer
+	if err := mihon.Encode(&buf, b); err != nil {
+		t.Fatal(err)
+	}
+	run := func(opts client.ImportOptions) {
+		t.Helper()
+		if j := waitJob(t, c, must[api.Job](t)(c.ImportBackupWith(ctx, buf.Bytes(), opts))); j.State != api.JobSucceeded {
+			t.Fatalf("import = %+v", j)
+		}
+	}
+	run(client.ImportOptions{})
+	mid := must[api.Library](t)(c.Library(ctx)).Entries[0].Manga.ID
+	key := api.MetaKey{Scope: "manga", Target: mid, Key: "sukimi.reader.mode"}
+	if err := c.SetMeta(ctx, api.MetaEntry{MetaKey: key, Value: "new"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		opts client.ImportOptions
+		want string
+	}{{client.ImportOptions{}, "new"}, {client.ImportOptions{PreferBackup: true}, "old"}} {
+		run(tc.opts)
+		got := must[[]api.MetaEntry](t)(c.Meta(ctx, client.MetaQuery{Scope: "manga", Target: &mid}))
+		if len(got) != 1 || got[0].Value != tc.want {
+			t.Fatalf("meta after import with %+v = %+v, want %q", tc.opts, got, tc.want)
+		}
+	}
+
+	for prefer, want := range map[string]int{api.ImportPreferCurrent: http.StatusAccepted, "newest": http.StatusBadRequest} {
+		r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/backup/import?"+api.ImportPreferParam+"="+prefer, bytes.NewReader(buf.Bytes()))
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		if w.Code != want {
+			t.Errorf("import with prefer=%s = %d %s, want %d", prefer, w.Code, w.Body, want)
+		}
 	}
 }

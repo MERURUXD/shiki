@@ -697,8 +697,33 @@ func (c *Client) ImportBackup(ctx context.Context, backup []byte) (api.Job, erro
 // api.ImportMetaAccountParam). It needs API level 2: older servers ignore
 // the account.
 func (c *Client) ImportBackupAs(ctx context.Context, backup []byte, account int64) (api.Job, error) {
+	return c.ImportBackupWith(ctx, backup, ImportOptions{MetaAccount: &account})
+}
+
+// ImportOptions adjusts ImportBackupWith.
+type ImportOptions struct {
+	// MetaAccount is the account of ImportBackupAs. Nil leaves it to the
+	// backup.
+	MetaAccount *int64
+	// PreferBackup lets the backup's values replace the user's own (see
+	// api.ImportPreferParam). Servers below API level 28 always do.
+	PreferBackup bool
+}
+
+// ImportBackupWith is ImportBackup with options.
+func (c *Client) ImportBackupWith(ctx context.Context, backup []byte, opts ImportOptions) (api.Job, error) {
+	q := url.Values{}
+	if opts.MetaAccount != nil {
+		q.Set(api.ImportMetaAccountParam, strconv.FormatInt(*opts.MetaAccount, 10))
+	}
+	if opts.PreferBackup {
+		q.Set(api.ImportPreferParam, api.ImportPreferBackup)
+	}
+	path := "/api/v1/backup/import"
+	if len(q) > 0 {
+		path += "?" + q.Encode()
+	}
 	var v api.Job
-	path := "/api/v1/backup/import?" + url.Values{api.ImportMetaAccountParam: {strconv.FormatInt(account, 10)}}.Encode()
 	return v, c.call(ctx, "POST", path, backupBody(backup), &v)
 }
 

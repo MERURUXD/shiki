@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/MERURUXD/shiki/internal/model"
 )
@@ -82,6 +84,34 @@ func restoreBookmarkPages(ctx context.Context, tx *sql.Tx, uid model.UserID, cid
 	_, err := tx.ExecContext(ctx, `INSERT INTO user_meta(user_id, scope, target_id, key, value)
 		VALUES (?, 'chapter', ?, ?, ?)`+mergeBookmarkCSV, uid, cid, pageBookmarkMetaKey, raw)
 	return err
+}
+
+// restoreNumberedBookmarks adds a backup's pages to one of Suwayomi's
+// per-account bookmark keys. The bare key's pages add up on import, and this
+// one must not fall behind it: an export hands it back to Suwayomi. It
+// reports false, and writes nothing, when the user has a value and either is
+// not a plain page list: merging would lose what it cannot read.
+func restoreNumberedBookmarks(ctx context.Context, tx *sql.Tx, uid model.UserID, cid int64, key, raw string) (bool, error) {
+	var stored string
+	err := tx.QueryRowContext(ctx, `SELECT value FROM user_meta
+		WHERE user_id = ? AND scope = 'chapter' AND target_id = ? AND key = ?`, uid, cid, key).Scan(&stored)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+	case err != nil:
+		return false, err
+	default:
+		both := stored + "," + raw
+		if strings.IndexFunc(both, func(r rune) bool { return r != ',' && (r < '0' || r > '9') && !unicode.IsSpace(r) }) >= 0 {
+			return false, nil
+		}
+		pages := bookmarkPagesJSON(both)
+		if pages == bookmarkPagesJSON(stored) {
+			return true, nil
+		}
+		raw = strings.Trim(pages, "[]")
+	}
+	_, err = tx.ExecContext(ctx, upsertMetaSQL, uid, model.MetaChapter, cid, key, raw)
+	return true, err
 }
 
 // A source migration copies one user's rows. A catalog merge moves every user's rows.

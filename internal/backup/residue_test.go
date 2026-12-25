@@ -239,8 +239,8 @@ func TestMihonExistingCategoryImportRoundTrip(t *testing.T) {
 		meta    map[string]string
 	}{
 		{"fill locally created category", old, slices.Concat(shared, first), map[string]string{"shared": "old", "first": "1"}},
-		{"merge different backup", next, merged, map[string]string{"shared": "new", "first": "1", "second": "2"}},
-		{"repeat different backup", next, merged, map[string]string{"shared": "new", "first": "1", "second": "2"}},
+		{"merge different backup", next, merged, map[string]string{"shared": "old", "first": "1", "second": "2"}},
+		{"repeat different backup", next, merged, map[string]string{"shared": "old", "first": "1", "second": "2"}},
 		{"repeat first backup", old, merged, map[string]string{"shared": "old", "first": "1", "second": "2"}},
 	} {
 		t.Run(step.name, func(t *testing.T) {
