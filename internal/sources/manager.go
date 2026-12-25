@@ -273,12 +273,34 @@ func (m *Manager) readModule(id, sum string) ([]byte, error) {
 	if err != nil {
 		// Its error, which names the file, goes to the log only.
 		m.log.Error("plugin module unreadable", "plugin", id, "err", err)
-		return nil, fmt.Errorf("%w: plugin %s: module file unreadable", model.ErrUnavailable, id)
+		return nil, fmt.Errorf("%w: plugin %s: module file unreadable; install the same version again to repair it", model.ErrUnavailable, id)
 	}
 	if digest(b) != sum {
-		return nil, fmt.Errorf("%w: plugin %s: module file does not match the installed plugin", model.ErrUnavailable, id)
+		return nil, fmt.Errorf("%w: plugin %s: module file does not match the installed plugin; install the same version again to repair it", model.ErrUnavailable, id)
 	}
 	return b, nil
+}
+
+// moduleIntact reports whether the module file is what a backup accepts: a
+// regular file with the registered bytes.
+func (m *Manager) moduleIntact(id, sum string) bool {
+	info, err := os.Lstat(m.modulePath(id, sum))
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	_, err = m.readModule(id, sum)
+	return err == nil
+}
+
+// repairModule puts back the file of an installed plugin. The caller has
+// checked that wasm hashes to sum, the registered hash, so the registration
+// stands, including which repository the plugin is bound to, and a copy
+// already loaded stays in use.
+func (m *Manager) repairModule(id, sum string, wasm []byte) error {
+	// Windows cannot replace the file while a reader or a backup has it open.
+	m.filesMu.Lock()
+	defer m.filesMu.Unlock()
+	return fsutil.WriteFileAtomic(m.modulePath(id, sum), wasm, 0o600)
 }
 
 func (m *Manager) moduleLoader(id, sum string) func() ([]byte, error) {
@@ -395,7 +417,8 @@ type Installed struct {
 }
 
 // InstallFile installs or updates a plugin from a module the admin
-// uploaded. It cannot replace a plugin installed from a repository.
+// uploaded. It cannot replace a plugin installed from a repository, but like
+// every install it repairs a damaged module file when given the same bytes.
 func (m *Manager) InstallFile(ctx context.Context, wasm []byte) (Installed, error) {
 	return m.install(ctx, 0, wasm, nil)
 }
@@ -457,18 +480,27 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 			m.prunePluginCache(m.ctx)
 		}
 	}()
-	if err := man.ValidateLangs(); err != nil {
-		return Installed{}, fmt.Errorf("%w: plugin manifest: %v", model.ErrInvalid, err)
-	}
 	if want != nil && (man.ID != want.ID || man.Version != want.Version) {
 		return Installed{}, fmt.Errorf("%w: module is %s %s, index lists %s %s", model.ErrInvalid, man.ID, man.Version, want.ID, want.Version)
 	}
 	old, err := m.cfg.DB.Plugin(ctx, man.ID)
-	switch {
-	case errors.Is(err, model.ErrNotFound):
-	case err != nil:
+	installed := err == nil
+	if err != nil && !errors.Is(err, model.ErrNotFound) {
 		return Installed{}, err
-	default:
+	}
+	// Ahead of the rules for new modules: this one is already registered,
+	// perhaps from before one of them.
+	if installed && old.SHA256 == sum && old.Version == man.Version && !m.moduleIntact(old.ID, sum) {
+		if err := m.repairModule(old.ID, sum, wasm); err != nil {
+			return Installed{}, err
+		}
+		m.log.Info("plugin module repaired", "plugin", old.ID, "version", old.Version)
+		return Installed{Manifest: man, InstallResult: store.InstallResult{Record: old}}, nil
+	}
+	if err := man.ValidateLangs(); err != nil {
+		return Installed{}, fmt.Errorf("%w: plugin manifest: %v", model.ErrInvalid, err)
+	}
+	if installed {
 		// Only ever forward, so a replayed old index cannot roll back.
 		ov, _ := plugin.ParseVersion(old.Version)
 		nv, _ := plugin.ParseVersion(man.Version)

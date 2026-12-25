@@ -940,6 +940,12 @@ func (c *Client) ServerBackups(ctx context.Context) ([]api.ServerBackup, error) 
 	return v, c.get(ctx, "/api/v1/server-backups", &v)
 }
 
+// ServerBackupStatus reports whether the last server backup failed.
+func (c *Client) ServerBackupStatus(ctx context.Context) (api.ServerBackupStatus, error) {
+	var v api.ServerBackupStatus
+	return v, c.get(ctx, "/api/v1/server-backups/status", &v)
+}
+
 func (c *Client) CreateServerBackup(ctx context.Context) (api.ServerBackup, error) {
 	var v api.ServerBackup
 	return v, c.call(ctx, "POST", "/api/v1/server-backups", body{}, &v)

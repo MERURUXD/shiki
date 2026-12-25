@@ -46,7 +46,22 @@ type Manager struct {
 	mu    sync.Mutex // one backup at a time
 	keep  atomic.Int64
 	sched *schedule.Loop
+
+	failure atomic.Pointer[Failure]
 }
+
+// Failure is a backup that could not be made.
+type Failure struct {
+	At   time.Time
+	Auto bool // on schedule
+	// DamagedPlugins are the plugins whose module files have to be repaired
+	// first; empty when something else went wrong.
+	DamagedPlugins []string
+}
+
+// LastFailure returns why the last backup was not made, or nil if it was. It
+// covers backups by hand and on schedule since the server started.
+func (m *Manager) LastFailure() *Failure { return m.failure.Load() }
 
 const stamp = "20060102-150405.000"
 
@@ -151,8 +166,19 @@ func (m *Manager) create(ctx context.Context, auto bool) (Backup, error) {
 	}
 	name := prefix + time.Now().UTC().Format(stamp) + ".zip"
 	if _, err := Write(ctx, m.cfg.Source, filepath.Join(m.cfg.Dir, name)); err != nil {
+		// One given up, by its caller or a stopping server, says nothing
+		// about the next.
+		if ctx.Err() == nil {
+			f := &Failure{At: time.Now().UTC(), Auto: auto}
+			if damaged := (*DamagedPluginsError)(nil); errors.As(err, &damaged) {
+				f.DamagedPlugins = damaged.IDs
+				m.cfg.Log.Error("plugin modules are missing or damaged", "plugins", damaged.IDs, "err", damaged.Err)
+			}
+			m.failure.Store(f)
+		}
 		return Backup{}, err
 	}
+	m.failure.Store(nil)
 	return m.stat(name)
 }
 
