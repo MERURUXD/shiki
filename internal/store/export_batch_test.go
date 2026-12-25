@@ -388,10 +388,14 @@ type exportStatePerManga struct {
 
 func exportStatesPerManga(ctx context.Context, q querier, uid model.UserID, manga model.MangaID) (map[model.ChapterID]exportStatePerManga, error) {
 	rows, err := q.QueryContext(ctx, `SELECT s.chapter_id, s.read, s.bookmarked, s.last_page,
-			nullif(max(coalesce(s.last_read_at, 0), coalesce((SELECT max(read_at) FROM read_event e
-				WHERE e.user_id = s.user_id AND e.chapter_id = s.chapter_id), 0)), 0),
+			CASE WHEN s.last_read_at IS NOT NULL THEN
+				nullif(max(s.last_read_at, coalesce((SELECT max(read_at) FROM read_event e
+					WHERE e.user_id = s.user_id AND e.chapter_id = s.chapter_id), 0)), 0)
+			END,
 			s.updated_at, s.residue, s.history_residue,
-			(SELECT coalesce(sum(duration_ms), 0) FROM counted_read_event e WHERE e.user_id = s.user_id AND e.chapter_id = s.chapter_id)
+			CASE WHEN s.last_read_at IS NOT NULL THEN
+				(SELECT coalesce(sum(duration_ms), 0) FROM counted_read_event e WHERE e.user_id = s.user_id AND e.chapter_id = s.chapter_id)
+			ELSE 0 END
 		FROM chapter_state s JOIN chapter c ON c.id = s.chapter_id
 		WHERE s.user_id = ? AND c.manga_id = ?`, uid, manga)
 	if err != nil {
@@ -511,10 +515,10 @@ func TestUserReadEventsAggregation(t *testing.T) {
 	if byID[105].HasState || byID[105].ReadDuration != 0 {
 		t.Errorf("ch 105 should have no state or duration: %+v", byID[105])
 	}
-	if got := byID[106].ReadDuration; got != 250*time.Millisecond {
-		t.Errorf("ch 106 ReadDuration = %v, want 250ms", got)
+	if got := byID[106].ReadDuration; got != 0 {
+		t.Errorf("ch 106 ReadDuration = %v, want 0", got)
 	}
-	if got := byID[106].State.LastReadAt; !got.Equal(fromMillis(4500)) {
-		t.Errorf("ch 106 LastReadAt = %v, want %v", got, fromMillis(4500))
+	if got := byID[106].State.LastReadAt; !got.IsZero() {
+		t.Errorf("ch 106 LastReadAt = %v, want zero", got)
 	}
 }

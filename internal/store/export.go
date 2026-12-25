@@ -476,17 +476,19 @@ func exportLibrary(ctx context.Context, tx *sql.Tx, uid model.UserID, meta map[m
 			return nil, err
 		}
 		if c.HasState {
-			var stateRead, eventRead int64
-			if readAt.Valid {
-				stateRead = readAt.Int64
-			}
-			if agg, ok := readEvents[c.ID]; ok {
-				eventRead = agg.maxReadAt
-				c.ReadDuration = millisDuration(agg.durationMs)
-			}
 			c.State.ChapterID, c.State.UpdatedAt = c.ID, fromMillis(updated)
-			if lastRead := max(stateRead, eventRead); lastRead != 0 {
-				c.State.LastReadAt = fromMillis(lastRead)
+			// Gate history export on chapter_state.last_read_at IS NOT NULL so
+			// SyncYomi history tombstones (which preserve read_event for local
+			// statistics) are not resurrected into exported backups.
+			if readAt.Valid {
+				lastRead := readAt.Int64
+				if agg, ok := readEvents[c.ID]; ok {
+					lastRead = max(lastRead, agg.maxReadAt)
+					c.ReadDuration = millisDuration(agg.durationMs)
+				}
+				if lastRead != 0 {
+					c.State.LastReadAt = fromMillis(lastRead)
+				}
 			}
 		}
 		c.Meta = meta[metaTarget{model.MetaChapter, int64(c.ID)}]
