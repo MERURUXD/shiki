@@ -51,7 +51,7 @@ func (e *env) post(path, token string, body []byte) *http.Response {
 	e.t.Helper()
 	req, _ := http.NewRequest("POST", e.url+path, bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := e.hc.Do(req)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -75,7 +75,7 @@ func (e *env) sse(token string) <-chan api.Event {
 	ctx, cancel := context.WithCancel(context.Background())
 	req, _ := http.NewRequestWithContext(ctx, "GET", e.url+"/api/v1/events", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := e.hc.Do(req)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -176,7 +176,7 @@ func TestBackupImportAndExport(t *testing.T) {
 	// Export round-trips the user's data, not anyone else's.
 	req, _ := http.NewRequest("GET", e.url+"/api/v1/backup/export", nil)
 	req.Header.Set("Authorization", "Bearer "+reader)
-	er, err := http.DefaultClient.Do(req)
+	er, err := e.hc.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -355,7 +355,7 @@ func TestEmptyLibraryBackupRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := e.hc.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -395,7 +395,7 @@ func TestBackupsDecodeOneAtATime(t *testing.T) {
 		t.Cleanup(cancel)
 		req, _ := http.NewRequestWithContext(ctx, method, e.url+path, bytes.NewReader(fictionalBackup()))
 		req.Header.Set("Authorization", "Bearer "+tok)
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := e.hc.Do(req)
 		if err == nil {
 			t.Cleanup(func() { resp.Body.Close() })
 		}
@@ -491,7 +491,7 @@ func TestStalledBackupUploadFreesTheSlot(t *testing.T) {
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, "POST", e.url+"/api/v1/backup/validate", bytes.NewReader(file))
 	req.Header.Set("Authorization", "Bearer "+admin)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := e.hc.Do(req)
 	if err != nil {
 		t.Fatalf("another user's backup behind a stalled upload: %v", err)
 	}

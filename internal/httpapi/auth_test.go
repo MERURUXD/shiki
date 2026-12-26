@@ -39,6 +39,7 @@ type env struct {
 	s   *server
 	h   *Handler
 	url string
+	hc  *http.Client
 	log *syncBuffer
 }
 
@@ -78,6 +79,9 @@ func newEnv(t *testing.T, mutate func(*Config)) *env {
 	ts := httptest.NewServer(h)
 	t.Cleanup(ts.Close)
 	e.url = ts.URL
+	// Not http.DefaultClient: closing any httptest server drops the default
+	// transport's idle connections, which can fail a parallel test's request.
+	e.hc = ts.Client()
 	return e
 }
 
@@ -101,7 +105,7 @@ func (e *env) call(method, path, token string, body, out any) int {
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := e.hc.Do(req)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -414,6 +418,7 @@ func TestEmbeddedModeGuardsPreserveStandaloneData(t *testing.T) {
 		ts := httptest.NewServer(h)
 		t.Cleanup(ts.Close)
 		e.url = ts.URL
+		e.hc = ts.Client()
 		return e
 	}
 
@@ -487,6 +492,7 @@ func TestEmbeddedModeRefreshPreservesStandaloneSession(t *testing.T) {
 		ts := httptest.NewServer(h)
 		t.Cleanup(ts.Close)
 		e.url = ts.URL
+		e.hc = ts.Client()
 		return e
 	}
 

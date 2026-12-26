@@ -108,7 +108,7 @@ func TestEventsEndOnSessionRevocation(t *testing.T) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		t.Cleanup(cancel)
-		hc := http.DefaultClient
+		hc := e.hc
 		var handlerDone <-chan struct{}
 		if unread {
 			done := make(chan struct{})

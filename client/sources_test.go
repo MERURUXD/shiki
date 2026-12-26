@@ -125,7 +125,7 @@ func pluginHandlerLogging(t *testing.T, tcp bool, dir string, log *slog.Logger) 
 	if tcp {
 		srv := httptest.NewServer(h)
 		t.Cleanup(srv.Close)
-		newClient = func() *client.Client { return client.New(srv.URL, nil) }
+		newClient = func() *client.Client { return client.New(srv.URL, srv.Client()) }
 	}
 	admin = newClient()
 	if _, err := admin.Setup(ctx, "admin", "admin-pass-1", "tok"); err != nil {
