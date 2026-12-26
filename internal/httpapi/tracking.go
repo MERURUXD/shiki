@@ -180,6 +180,9 @@ func (s *server) bindTrack(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
 	}
+	if err := s.checkLocalManga(r, []model.MangaID{model.MangaID(id)}); err != nil {
+		return err
+	}
 	uid := currentUser(r).ID
 	rec, err := s.Tracking.Bind(r.Context(), uid, model.MangaID(id), model.TrackerID(req.TrackerID), req.RemoteID, req.Private)
 	if err != nil {

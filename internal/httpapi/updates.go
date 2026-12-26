@@ -42,6 +42,9 @@ func (s *server) migrate(w http.ResponseWriter, r *http.Request) error {
 	if from == to {
 		return badRequest("targetId must be another manga")
 	}
+	if err := s.checkLocalManga(r, []model.MangaID{from, to}); err != nil {
+		return err
+	}
 	if _, err := s.DB.Manga(r.Context(), from); err != nil {
 		return err
 	}

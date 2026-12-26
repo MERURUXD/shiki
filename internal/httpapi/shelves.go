@@ -113,6 +113,9 @@ func (s *server) setShelfOverrides(w http.ResponseWriter, r *http.Request) error
 		}
 		manga[i] = model.MangaID(m)
 	}
+	if err := s.checkLocalManga(r, manga); err != nil {
+		return err
+	}
 	uid := currentUser(r).ID
 	if err := s.DB.SetShelfOverrides(r.Context(), uid, id, manga, mode); err != nil {
 		return err
