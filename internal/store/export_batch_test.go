@@ -95,7 +95,6 @@ func exportFixture(t *testing.T, db *DB, seed uint64) []model.UserID {
 		exec(`INSERT INTO source_alias (mihon_id, source_id, chapter_url_rule) VALUES (100, 1, ''), (205, 2, ''), (201, 2, ''),
 			(199, 2, 'rule'), (400, 4, ''), (0, 3, 'rule')`)
 
-		var chapters []model.ChapterID
 		chaptersOf := map[model.MangaID][]model.ChapterID{}
 		const manga = 60
 		for i := 1; i <= manga; i++ {
@@ -109,7 +108,6 @@ func exportFixture(t *testing.T, db *DB, seed uint64) []model.UserID {
 					missing_since, page_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 					id, i*3, "/c/"+strconv.Itoa(int(id)), "C"+strconv.Itoa(j), "s", float64(j)/2, r.IntN(4),
 					nullTime(0.3), 1_650_000_000_000+int64(j), nullTime(0.8), []any{nil, 20}[r.IntN(2)])
-				chapters = append(chapters, id)
 				chaptersOf[model.MangaID(i*3)] = append(chaptersOf[model.MangaID(i*3)], id)
 				if maybe(0.2) {
 					exec(`INSERT INTO download (chapter_id, state, position, queued_at) VALUES (?, ?, ?, 0)`,

@@ -377,7 +377,6 @@ func TestMangaAudienceUsesIndex(t *testing.T) {
 	db := openTest(t)
 	for name, q := range map[string]string{
 		"Followers":            followersQuery,
-		"FollowedManga":        followedMangaQuery,
 		"CatalogMangaAudience": catalogMangaAudienceQuery,
 		"manga foreign key":    `DELETE FROM manga WHERE id = ?`,
 	} {

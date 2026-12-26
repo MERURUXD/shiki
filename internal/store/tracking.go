@@ -174,18 +174,6 @@ func saveTrack(ctx context.Context, tx *sql.Tx, t model.Track) (model.Track, err
 	return t, err
 }
 
-// DeleteTrack removes one of the user's track records.
-func (db *DB) DeleteTrack(ctx context.Context, uid model.UserID, id model.TrackID) error {
-	res, err := db.w.ExecContext(ctx, `DELETE FROM track WHERE user_id = ? AND id = ?`, uid, id)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("%w: track %d", model.ErrNotFound, id)
-	}
-	return nil
-}
-
 // copyTracks gives manga to the user's records of manga from on trackers
 // to has none on yet.
 const copyTracks = `INSERT OR IGNORE INTO track (user_id, manga_id, tracker, remote_id, library_id, title, url,

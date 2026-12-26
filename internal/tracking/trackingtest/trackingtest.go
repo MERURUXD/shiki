@@ -349,12 +349,6 @@ func (f *Bangumi) Collection(id int64) (BangumiCollection, bool) {
 	return *c, true
 }
 
-func (f *Bangumi) PutCollection(id int64, c BangumiCollection) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.Collections[id] = &c
-}
-
 // FailNextRefresh makes the next refresh fail with status, as a busy
 // server would, without spending the refresh token.
 func (f *Bangumi) FailNextRefresh(status int) {
