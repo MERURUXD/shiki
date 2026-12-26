@@ -57,10 +57,23 @@ func (m *Manager) Browse(ctx context.Context, query string, page int) ([]model.M
 	}
 	start := (page - 1) * size
 	end := min(start+size, len(matches))
-	for _, b := range matches[start:end] {
-		row, err := m.db.Manga(ctx, b.id)
-		if err != nil {
-			return nil, false, err
+	pageMatches := matches[start:end]
+	if len(pageMatches) == 0 {
+		return out, false, nil
+	}
+	ids := make([]model.MangaID, len(pageMatches))
+	for i, b := range pageMatches {
+		ids[i] = b.id
+	}
+	rows, err := m.db.MangaByIDs(ctx, ids)
+	if err != nil {
+		return nil, false, err
+	}
+	out = make([]model.Manga, 0, len(pageMatches))
+	for _, b := range pageMatches {
+		row, ok := rows[b.id]
+		if !ok {
+			return nil, false, model.ErrNotFound
 		}
 		if row.SourceID != m.source || row.URL != b.url {
 			return nil, false, errInvalid

@@ -37,7 +37,7 @@ type DB struct {
 	path string
 	// Statements on r for hot lookups where preparing a statement each time
 	// costs more than running it.
-	mangaStmt, chapterStmt, downloadStmt                    *sql.Stmt
+	mangaStmt, mangaByIDsStmt, chapterStmt, downloadStmt    *sql.Stmt
 	nextQueuedOneStmt, nextQueuedOneBusyStmt, nextRetryStmt *sql.Stmt
 }
 
@@ -76,6 +76,7 @@ func Open(ctx context.Context, path string) (*DB, error) {
 		q   string
 	}{
 		{&db.mangaStmt, mangaByID},
+		{&db.mangaByIDsStmt, mangaByIDsQuery},
 		{&db.chapterStmt, chapterByID},
 		{&db.downloadStmt, downloadByChapter},
 		{&db.nextQueuedOneStmt, nextQueuedOneQuery},
@@ -93,7 +94,7 @@ func Open(ctx context.Context, path string) (*DB, error) {
 func (db *DB) Close() error {
 	var errs []error
 	for _, s := range []*sql.Stmt{
-		db.mangaStmt, db.chapterStmt, db.downloadStmt,
+		db.mangaStmt, db.mangaByIDsStmt, db.chapterStmt, db.downloadStmt,
 		db.nextQueuedOneStmt, db.nextQueuedOneBusyStmt, db.nextRetryStmt,
 	} {
 		if s != nil {

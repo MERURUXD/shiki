@@ -503,3 +503,154 @@ func TestSetChapterPageCounts(t *testing.T) {
 		t.Fatalf("SetChapterPageCounts result differs from per-chapter SetChapterPageCount:\ngot:  %+v\nwant: %+v", gotCh, wantCh)
 	}
 }
+
+func TestMangaByIDs(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := openTest(t)
+
+	src, err := db.UpsertSource(ctx, model.Source{Key: "batch-src", Kind: model.SourceForeign, Name: "Batch"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	added, err := db.AddBrowsedManga(ctx, src, []model.MangaInfo{
+		{URL: "/m/1", Title: "Alpha", Author: "A", Genres: []string{"Action", "Comedy"}},
+		{URL: "/m/2", Title: "Beta", Author: "B", Genres: []string{"Drama"}},
+		{URL: "/m/3", Title: "Gamma", Author: "C"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateMangaDetails(ctx, added[0].ID, model.MangaInfo{
+		Title: "Alpha", Author: "A", Description: "desc", Genres: []string{"Action", "Comedy"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty input returns empty map with no error.
+	got, err := db.MangaByIDs(ctx, nil)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("MangaByIDs(nil) = %+v, %v", got, err)
+	}
+
+	// Single existing ID matches DB.Manga.
+	want0, err := db.Manga(ctx, added[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = db.MangaByIDs(ctx, []model.MangaID{added[0].ID})
+	if err != nil || len(got) != 1 || !reflect.DeepEqual(got[added[0].ID], want0) {
+		t.Fatalf("MangaByIDs(single) = %+v, %v; want %+v", got, err, want0)
+	}
+
+	// Single missing ID returns empty map, not ErrNotFound.
+	got, err = db.MangaByIDs(ctx, []model.MangaID{99999})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("MangaByIDs(single missing) = %+v, %v; want empty map", got, err)
+	}
+
+	// Multiple IDs with missing and duplicate entries match individual DB.Manga reads.
+	got, err = db.MangaByIDs(ctx, []model.MangaID{added[2].ID, 99999, added[0].ID, added[2].ID})
+	if err != nil || len(got) != 2 {
+		t.Fatalf("MangaByIDs(multi) = %+v, %v; want 2 entries", got, err)
+	}
+	for _, id := range []model.MangaID{added[0].ID, added[2].ID} {
+		want, err := db.Manga(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got[id], want) {
+			t.Fatalf("MangaByIDs[%d] = %+v, want %+v", id, got[id], want)
+		}
+	}
+}
+
+func TestSourceActiveCatalog(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := openTest(t)
+
+	// Source 0 returns empty snapshot without error.
+	snap, err := db.SourceActiveCatalog(ctx, 0)
+	if err != nil || len(snap.MangaURLs) != 0 || len(snap.ActiveChapters) != 0 {
+		t.Fatalf("SourceActiveCatalog(0) = %+v, %v", snap, err)
+	}
+
+	src1, err := db.UpsertSource(ctx, model.Source{Key: "snap-src-1", Kind: model.SourceForeign, Name: "S1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src2, err := db.UpsertSource(ctx, model.Source{Key: "snap-src-2", Kind: model.SourceForeign, Name: "S2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty source returns empty snapshot.
+	snap, err = db.SourceActiveCatalog(ctx, src1)
+	if err != nil || len(snap.MangaURLs) != 0 || len(snap.ActiveChapters) != 0 {
+		t.Fatalf("SourceActiveCatalog(empty) = %+v, %v", snap, err)
+	}
+
+	m1, err := db.AddBrowsedManga(ctx, src1, []model.MangaInfo{
+		{URL: "local:a", Title: "A"},
+		{URL: "local:b", Title: "B"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2, err := db.AddBrowsedManga(ctx, src2, []model.MangaInfo{
+		{URL: "other:x", Title: "X"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := db.SyncChaptersByURL(ctx, m1[0].ID, []model.ChapterInfo{
+		{URL: "local:a/1", Name: "1", Number: 1, SourceOrder: 1},
+		{URL: "local:a/2", Name: "2", Number: 2, SourceOrder: 0},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Mark local:a/1 missing.
+	if _, err := db.w.ExecContext(ctx, `UPDATE chapter SET missing_since = 12345 WHERE manga_id = ? AND url = ?`, m1[0].ID, "local:a/1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SyncChaptersByURL(ctx, m1[1].ID, []model.ChapterInfo{
+		{URL: "local:b/1", Name: "1", Number: 1, SourceOrder: 0},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Mark all chapters of m1[1] missing.
+	if _, err := db.w.ExecContext(ctx, `UPDATE chapter SET missing_since = 12345 WHERE manga_id = ?`, m1[1].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SyncChaptersByURL(ctx, m2[0].ID, []model.ChapterInfo{
+		{URL: "other:x/1", Name: "1", Number: 1, SourceOrder: 0},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err = db.SourceActiveCatalog(ctx, src1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantManga := map[model.MangaID]string{
+		m1[0].ID: "local:a",
+		m1[1].ID: "local:b",
+	}
+	if !reflect.DeepEqual(snap.MangaURLs, wantManga) {
+		t.Fatalf("MangaURLs = %+v, want %+v", snap.MangaURLs, wantManga)
+	}
+	if _, ok := snap.MangaURLs[m2[0].ID]; ok {
+		t.Fatalf("snapshot leaked manga from other source: %+v", snap.MangaURLs)
+	}
+	if len(snap.ActiveChapters[m1[0].ID]) != 1 {
+		t.Fatalf("m1[0] active chapters = %+v, want only local:a/2", snap.ActiveChapters[m1[0].ID])
+	}
+	if _, ok := snap.ActiveChapters[m1[0].ID]["local:a/2"]; !ok {
+		t.Fatalf("m1[0] missing active chapter local:a/2: %+v", snap.ActiveChapters[m1[0].ID])
+	}
+	if len(snap.ActiveChapters[m1[1].ID]) != 0 {
+		t.Fatalf("m1[1] active chapters = %+v, want empty", snap.ActiveChapters[m1[1].ID])
+	}
+}

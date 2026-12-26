@@ -520,3 +520,33 @@ func TestShelfMembersReadWorksOnce(t *testing.T) {
 		t.Fatalf("checked %d queries, want the facts, categories, overrides and chapters", checked)
 	}
 }
+
+// TestLocalComicBatchQueryPlans verifies that MangaByIDs and
+// SourceActiveCatalog use the existing primary/unique indexes without scanning
+// manga or chapter, touching download, or joining chapter via json_each.
+func TestLocalComicBatchQueryPlans(t *testing.T) {
+	t.Parallel()
+	db := openTest(t)
+
+	plan := queryPlan(t, db, mangaByIDsQuery, `[1,2]`)
+	t.Logf("mangaByIDsQuery: %s", plan)
+	if !strings.Contains(plan, "SEARCH m USING INTEGER PRIMARY KEY") || strings.Contains(plan, "SCAN m") || strings.Contains(plan, "TEMP B-TREE") {
+		t.Errorf("mangaByIDsQuery does not use primary key lookup: %s", plan)
+	}
+
+	plan = queryPlan(t, db, sourceMangaURLsQuery, 1)
+	t.Logf("sourceMangaURLsQuery: %s", plan)
+	if !strings.Contains(plan, "SEARCH m USING COVERING INDEX sqlite_autoindex_manga_1 (source_id=?)") || strings.Contains(plan, "SCAN m") || strings.Contains(plan, "TEMP B-TREE") {
+		t.Errorf("sourceMangaURLsQuery does not use manga(source_id, url) covering index: %s", plan)
+	}
+
+	plan = queryPlan(t, db, sourceActiveChapterURLsQuery, 1)
+	t.Logf("sourceActiveChapterURLsQuery: %s", plan)
+	usesChapterMangaIndex := strings.Contains(plan, "SEARCH c USING INDEX sqlite_autoindex_chapter_1 (manga_id=?)") ||
+		strings.Contains(plan, "SEARCH c USING INDEX chapter_manga_fetched (manga_id=?)")
+	if !strings.Contains(plan, "SEARCH m USING COVERING INDEX sqlite_autoindex_manga_1 (source_id=?)") ||
+		!usesChapterMangaIndex ||
+		strings.Contains(plan, "SCAN c") || strings.Contains(plan, "download") || strings.Contains(plan, "json_each") || strings.Contains(plan, "TEMP B-TREE") {
+		t.Errorf("sourceActiveChapterURLsQuery does not use manga(source_id, url) and chapter(manga_id, ...) indexes: %s", plan)
+	}
+}

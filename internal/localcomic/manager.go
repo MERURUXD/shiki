@@ -47,8 +47,24 @@ type indexedBook struct {
 	Chapters     map[string][]Page
 }
 
+type localStore interface {
+	Source(ctx context.Context, id model.SourceID) (model.Source, error)
+	UpsertSource(ctx context.Context, s model.Source) (model.SourceID, error)
+	ActiveLocalBooks(ctx context.Context) (map[string]model.MangaID, error)
+	MarkLocalBooksMissing(ctx context.Context, books map[string]model.MangaID) error
+	Manga(ctx context.Context, id model.MangaID) (model.Manga, error)
+	MangaByIDs(ctx context.Context, ids []model.MangaID) (map[model.MangaID]model.Manga, error)
+	SourceActiveCatalog(ctx context.Context, source model.SourceID) (store.LocalCatalogSnapshot, error)
+	Chapter(ctx context.Context, id model.ChapterID) (model.Chapter, error)
+	Chapters(ctx context.Context, manga model.MangaID) ([]model.Chapter, error)
+	AddBrowsedManga(ctx context.Context, src model.SourceID, list []model.MangaInfo) ([]model.Manga, error)
+	UpdateMangaDetails(ctx context.Context, id model.MangaID, m model.MangaInfo) error
+	SyncChaptersByURL(ctx context.Context, manga model.MangaID, list []model.ChapterInfo) (store.SyncResult, error)
+	SetChapterPageCounts(ctx context.Context, counts map[model.ChapterID]int) error
+}
+
 type Manager struct {
-	db        *store.DB
+	db        localStore
 	dir, file string
 	allowed   map[string]string // nil only for embedded mode
 	scan      sync.Mutex
