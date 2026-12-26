@@ -86,6 +86,43 @@ func missingShelfRules(ctx context.Context, tx *sql.Tx, uid model.UserID, rules 
 	return missing, rows.Err()
 }
 
+func revalidateInvalidShelves(ctx context.Context, tx *sql.Tx, uid model.UserID) error {
+	rows, err := tx.QueryContext(ctx, `SELECT id, rules FROM smart_shelf WHERE user_id = ? AND invalid_category = 1`, uid)
+	if err != nil {
+		return err
+	}
+	type candidate struct {
+		id    int64
+		rules string
+	}
+	var shelves []candidate
+	for rows.Next() {
+		var c candidate
+		if err := rows.Scan(&c.id, &c.rules); err != nil {
+			rows.Close()
+			return err
+		}
+		shelves = append(shelves, c)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for _, c := range shelves {
+		missing, err := missingShelfRules(ctx, tx, uid, []byte(c.rules))
+		if err != nil {
+			return err
+		}
+		if len(missing) != 0 {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE smart_shelf SET invalid_category = 0, revision = revision + 1
+			WHERE user_id = ? AND id = ? AND invalid_category = 1`, uid, c.id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (db *DB) SaveShelf(ctx context.Context, uid model.UserID, shelf Shelf) (Shelf, error) {
 	if err := validateShelf(shelf); err != nil {
 		return Shelf{}, err
