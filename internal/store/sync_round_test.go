@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"math"
@@ -1269,5 +1270,245 @@ func TestSyncLocalDeletionConcurrentSameTimestampRecreate(t *testing.T) {
 	r3 := prepare()
 	if len(r3.Request.Backup.Manga) != 1 || len(r3.Request.Backup.Manga[0].History) != 1 {
 		t.Fatalf("concurrently restored history was not uploaded on next round: %+v", r3.Request.Backup.Manga)
+	}
+}
+
+func roundTripSyncBackup(t *testing.T, b *mihon.SyncBackup) *mihon.SyncBackup {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := mihon.EncodeSync(&buf, b); err != nil {
+		t.Fatalf("EncodeSync: %v", err)
+	}
+	decoded, err := mihon.DecodeSync(&buf, 1<<20)
+	if err != nil {
+		t.Fatalf("DecodeSync: %v", err)
+	}
+	return decoded
+}
+
+func mangaCategoryRows(t *testing.T, db *DB, uid model.UserID, mid model.MangaID) map[model.CategoryID]int64 {
+	t.Helper()
+	rows, err := db.r.QueryContext(t.Context(), `SELECT category_id, added_at FROM category_manga WHERE user_id = ? AND manga_id = ?`, uid, mid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	out := make(map[model.CategoryID]int64)
+	for rows.Next() {
+		var cid model.CategoryID
+		var addedAt int64
+		if err := rows.Scan(&cid, &addedAt); err != nil {
+			t.Fatal(err)
+		}
+		out[cid] = addedAt
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestSyncRemoteClearCategoriesRoundTrip(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f, prepare := syncFixture(t)
+	clearSyncPresets(t, f)
+
+	catA, err := f.db.CreateCategory(ctx, f.alice, "Alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	catB, err := f.db.CreateCategory(ctx, f.alice, "Beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetMangaCategories(ctx, f.alice, f.manga, []model.CategoryID{catA.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 1: establish a favorited manga with categories and sync.
+	r1 := prepare()
+	if len(r1.Request.Backup.Manga) != 1 || len(r1.Request.Backup.Manga[0].Categories) != 1 {
+		t.Fatalf("round 1 expected 1 manga with 1 category, got %+v", r1.Request.Backup.Manga)
+	}
+	catOrderByName := make(map[string]int64, len(r1.Request.Backup.Categories))
+	for _, c := range r1.Request.Backup.Categories {
+		catOrderByName[c.Name] = c.Order
+	}
+	v1, _, _ := mihon.SyncVersion(r1.Request.Backup.Manga[0].Unknown, "manga")
+	if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 10, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 2: remote clears all categories while keeping Favorite=true (version v2).
+	// Round-trip through protobuf EncodeSync/DecodeSync so m.Categories decodes as nil.
+	r2 := prepare()
+	v2 := v1 + 1
+	remoteClear := roundTripSyncBackup(t, &mihon.SyncBackup{
+		Backup: mihon.Backup{
+			Manga: []mihon.Manga{{
+				Source:     9,
+				URL:        "/comic/fiction",
+				Title:      "Fiction",
+				Favorite:   true,
+				DateAdded:  1700000100000,
+				Categories: []int64{},
+				Unknown:    mihon.SetSyncVersion(nil, "manga", v2, 1700000100, ""),
+			}},
+		},
+	})
+	if len(remoteClear.Manga) != 1 || remoteClear.Manga[0].Categories != nil {
+		t.Fatalf("expected protobuf DecodeSync to yield nil Categories, got %#v", remoteClear.Manga)
+	}
+	if err := f.db.CommitSync(ctx, r2, syncyomi.Response{Cursor: 11, Backup: remoteClear}); err != nil {
+		t.Fatal(err)
+	}
+	if got := mangaCategoryRows(t, f.db, f.alice, f.manga); len(got) != 0 {
+		t.Fatalf("round 2 local category_manga not cleared after remote empty categories: %+v", got)
+	}
+	state := syncPersistedState(t, f.db, f.alice)
+	if got := state["m9|/comic/fiction"].Version; got != v2 {
+		t.Fatalf("round 2 persisted manga version = %d, want %d", got, v2)
+	}
+
+	// Round 3: PrepareSync must emit 0 manga deltas, must not bump version, and must not resurrect categories.
+	r3 := prepare()
+	if len(r3.Request.Backup.Manga) != 0 {
+		t.Fatalf("round 3 resurrected cleared categories or bumped version: %+v", r3.Request.Backup.Manga)
+	}
+
+	// Edge case: idempotent repeated empty-category sync.
+	v3 := v2 + 1
+	remoteClearAgain := roundTripSyncBackup(t, &mihon.SyncBackup{
+		Backup: mihon.Backup{
+			Manga: []mihon.Manga{{
+				Source:     9,
+				URL:        "/comic/fiction",
+				Title:      "Fiction",
+				Favorite:   true,
+				DateAdded:  1700000100000,
+				Categories: []int64{},
+				Unknown:    mihon.SetSyncVersion(nil, "manga", v3, 1700000200, ""),
+			}},
+		},
+	})
+	if err := f.db.CommitSync(ctx, r3, syncyomi.Response{Cursor: 12, Backup: remoteClearAgain}); err != nil {
+		t.Fatal(err)
+	}
+	if got := mangaCategoryRows(t, f.db, f.alice, f.manga); len(got) != 0 {
+		t.Fatalf("repeated empty categories left local rows: %+v", got)
+	}
+	r4 := prepare()
+	if len(r4.Request.Backup.Manga) != 0 {
+		t.Fatalf("repeated empty categories caused spurious upload: %+v", r4.Request.Backup.Manga)
+	}
+
+	// Edge case: re-adding a category from empty, then adding a second category while preserving added_at.
+	v4 := v3 + 1
+	const firstJoinAt int64 = 1700000300000
+	remoteReAdd := roundTripSyncBackup(t, &mihon.SyncBackup{
+		Backup: mihon.Backup{
+			Categories: r1.Request.Backup.Categories,
+			Manga: []mihon.Manga{{
+				Source:     9,
+				URL:        "/comic/fiction",
+				Title:      "Fiction",
+				Favorite:   true,
+				DateAdded:  firstJoinAt,
+				Categories: []int64{catOrderByName["Alpha"]},
+				Unknown:    mihon.SetSyncVersion(nil, "manga", v4, 1700000300, ""),
+			}},
+		},
+	})
+	if err := f.db.CommitSync(ctx, r4, syncyomi.Response{Cursor: 13, Backup: remoteReAdd}); err != nil {
+		t.Fatal(err)
+	}
+	gotRows := mangaCategoryRows(t, f.db, f.alice, f.manga)
+	if len(gotRows) != 1 || gotRows[catA.ID] != firstJoinAt {
+		t.Fatalf("re-add from empty categories = %+v, want {%d: %d}", gotRows, catA.ID, firstJoinAt)
+	}
+
+	r5 := prepare()
+	v5 := v4 + 1
+	const secondJoinAt int64 = 1700000400000
+	remoteAddSecond := roundTripSyncBackup(t, &mihon.SyncBackup{
+		Backup: mihon.Backup{
+			Categories: r1.Request.Backup.Categories,
+			Manga: []mihon.Manga{{
+				Source:     9,
+				URL:        "/comic/fiction",
+				Title:      "Fiction",
+				Favorite:   true,
+				DateAdded:  secondJoinAt,
+				Categories: []int64{catOrderByName["Alpha"], catOrderByName["Beta"]},
+				Unknown:    mihon.SetSyncVersion(nil, "manga", v5, 1700000400, ""),
+			}},
+		},
+	})
+	if err := f.db.CommitSync(ctx, r5, syncyomi.Response{Cursor: 14, Backup: remoteAddSecond}); err != nil {
+		t.Fatal(err)
+	}
+	gotRows = mangaCategoryRows(t, f.db, f.alice, f.manga)
+	if len(gotRows) != 2 || gotRows[catA.ID] != firstJoinAt || gotRows[catB.ID] != secondJoinAt {
+		t.Fatalf("non-empty category update altered existing added_at: %+v, want Alpha=%d Beta=%d", gotRows, firstJoinAt, secondJoinAt)
+	}
+
+	// Edge case: local dirty edit during in-flight round (skipLibrary protection) must not be wiped by remote empty categories.
+	r6 := prepare()
+	if err := f.db.SetMangaCategories(ctx, f.alice, f.manga, []model.CategoryID{catB.ID}); err != nil {
+		t.Fatal(err)
+	}
+	v6 := v5 + 1
+	remoteClearWhileDirty := roundTripSyncBackup(t, &mihon.SyncBackup{
+		Backup: mihon.Backup{
+			Manga: []mihon.Manga{{
+				Source:     9,
+				URL:        "/comic/fiction",
+				Title:      "Fiction",
+				Favorite:   true,
+				DateAdded:  secondJoinAt,
+				Categories: []int64{},
+				Unknown:    mihon.SetSyncVersion(nil, "manga", v6, 1700000500, ""),
+			}},
+		},
+	})
+	if err := f.db.CommitSync(ctx, r6, syncyomi.Response{Cursor: 15, Backup: remoteClearWhileDirty}); err != nil {
+		t.Fatal(err)
+	}
+	gotRows = mangaCategoryRows(t, f.db, f.alice, f.manga)
+	if len(gotRows) != 1 || gotRows[catB.ID] == 0 {
+		t.Fatalf("skipLibrary protection failed to preserve concurrent local edit: %+v", gotRows)
+	}
+	r7 := prepare()
+	if len(r7.Request.Backup.Manga) != 1 || !slices.Equal(r7.Request.Backup.Manga[0].Categories, []int64{catOrderByName["Beta"]}) {
+		t.Fatalf("dirty local category edit was not uploaded on next round: %+v", r7.Request.Backup.Manga)
+	}
+	if err := f.db.CommitSync(ctx, r7, syncyomi.Response{Cursor: 16, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Edge case: Favorite=false unfavorite removal path remains intact.
+	r8 := prepare()
+	v8 := v6 + 2
+	remoteUnfavorite := roundTripSyncBackup(t, &mihon.SyncBackup{
+		Backup: mihon.Backup{
+			Manga: []mihon.Manga{{
+				Source:     9,
+				URL:        "/comic/fiction",
+				Title:      "Fiction",
+				Favorite:   false,
+				Categories: []int64{},
+				Unknown:    mihon.SetSyncVersion(nil, "manga", v8, 1700000600, ""),
+			}},
+		},
+	})
+	if err := f.db.CommitSync(ctx, r8, syncyomi.Response{Cursor: 17, Backup: remoteUnfavorite}); err != nil {
+		t.Fatal(err)
+	}
+	if lib, err := f.db.Library(ctx, f.alice); err != nil || len(lib) != 0 {
+		t.Fatalf("Favorite=false did not remove library entry: lib=%+v err=%v", lib, err)
+	}
+	if got := mangaCategoryRows(t, f.db, f.alice, f.manga); len(got) != 0 {
+		t.Fatalf("Favorite=false left category_manga rows: %+v", got)
 	}
 }

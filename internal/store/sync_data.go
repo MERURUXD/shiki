@@ -305,7 +305,7 @@ func (s SyncTx) syncMembership(ctx context.Context, mid model.MangaID, m mihon.M
 		ON CONFLICT (user_id, manga_id) DO UPDATE SET added_at = excluded.added_at`, s.userID, mid, addedAt); err != nil {
 		return err
 	}
-	keep, err := json.Marshal(m.Categories)
+	keep, err := json.Marshal(nonNil(m.Categories))
 	if err != nil {
 		return err
 	}
