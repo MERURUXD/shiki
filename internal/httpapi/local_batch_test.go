@@ -21,6 +21,8 @@ import (
 	"github.com/MERURUXD/shiki/internal/settings"
 	"github.com/MERURUXD/shiki/internal/sources"
 	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/tracking"
+	"github.com/MERURUXD/shiki/internal/tracking/trackingtest"
 )
 
 type localBatchFixture struct {
@@ -36,7 +38,7 @@ type localBatchFixture struct {
 	localChapters []model.ChapterID
 }
 
-func newLocalBatchFixture(tb testing.TB, withSources bool, remoteMangaCount, chapsPerManga int) *localBatchFixture {
+func newLocalBatchFixture(tb testing.TB, withSources bool, remoteMangaCount, chapsPerManga int, mutate ...func(*Config)) *localBatchFixture {
 	tb.Helper()
 	ctx := tb.Context()
 
@@ -80,6 +82,11 @@ func newLocalBatchFixture(tb testing.TB, withSources bool, remoteMangaCount, cha
 				}
 				t.Cleanup(mgr.Close)
 				cfg.Sources = mgr
+			}
+			for _, fn := range mutate {
+				if fn != nil {
+					fn(cfg)
+				}
 			}
 		})
 	} else {
@@ -454,6 +461,282 @@ func TestLocalBatchHTTPEndpoints(t *testing.T) {
 		// Admin bypasses checkLocalChapters and reaches PlanAhead (400 invalid successor instead of 404).
 		fix.env.want(http.StatusBadRequest, http.MethodPut, "/api/v1/downloads/ahead", fix.adminToken,
 			api.DownloadAhead{Anchor: rcOldest, ChapterIDs: []int64{rcNext1, lc1}}, nil)
+	})
+}
+
+func TestLocalWriteEndpointsIsolation(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	al := trackingtest.NewAniList(t)
+	fix := newLocalBatchFixture(t, true, 4, 2, func(cfg *Config) {
+		cfg.Tracking = tracking.New(cfg.DB, nil, tracking.NewAniList(al.Config()))
+	})
+
+	rm1 := int64(fix.remoteManga[0])
+	rm3 := int64(fix.remoteManga[2])
+	rm4 := int64(fix.remoteManga[3])
+	lm := int64(fix.localManga)
+	const unknownID int64 = 999999
+
+	// Baseline: regular user cannot read the hidden local manga.
+	var apiErr api.Error
+	fix.env.want(http.StatusNotFound, http.MethodGet, fmt.Sprintf("/api/v1/manga/%d", lm), fix.userToken, nil, &apiErr)
+	if apiErr.Code != api.CodeNotFound {
+		t.Fatalf("baseline GET local manga code = %q, want %q", apiErr.Code, api.CodeNotFound)
+	}
+
+	assertUserMetaEmpty := func(t *testing.T, label string) {
+		t.Helper()
+		var meta api.MetaList
+		fix.env.want(http.StatusOK, http.MethodGet, "/api/v1/meta", fix.userToken, nil, &meta)
+		if len(meta.Entries) != 0 {
+			t.Fatalf("%s: expected zero user_meta entries, got %+v", label, meta.Entries)
+		}
+	}
+
+	t.Run("setWorkMarks", func(t *testing.T) {
+		// Regular user targeting local manga alone -> 404 not_found, zero writes.
+		apiErr := api.Error{}
+		fix.env.want(http.StatusNotFound, http.MethodPut, "/api/v1/work-marks", fix.userToken, []api.WorkMarkEdit{
+			{MangaID: lm, Feature: "nsfw", Value: "1"},
+		}, &apiErr)
+		if apiErr.Code != api.CodeNotFound {
+			t.Fatalf("local work-mark code = %q, want %q", apiErr.Code, api.CodeNotFound)
+		}
+		assertUserMetaEmpty(t, "after local work-mark")
+
+		// Regular user targeting mixed remote + local batch -> 404 not_found, zero writes (neither remote nor local written).
+		apiErr = api.Error{}
+		fix.env.want(http.StatusNotFound, http.MethodPut, "/api/v1/work-marks", fix.userToken, []api.WorkMarkEdit{
+			{MangaID: rm1, Feature: "nsfw", Value: "1"},
+			{MangaID: lm, Feature: "nsfw", Value: "1"},
+		}, &apiErr)
+		if apiErr.Code != api.CodeNotFound {
+			t.Fatalf("mixed work-mark code = %q, want %q", apiErr.Code, api.CodeNotFound)
+		}
+		assertUserMetaEmpty(t, "after mixed work-mark")
+
+		// Empty slice -> 204.
+		fix.env.want(http.StatusNoContent, http.MethodPut, "/api/v1/work-marks", fix.userToken, []api.WorkMarkEdit{}, nil)
+
+		// Unknown manga ID -> preserves store's 404 not_found.
+		apiErr = api.Error{}
+		fix.env.want(http.StatusNotFound, http.MethodPut, "/api/v1/work-marks", fix.userToken, []api.WorkMarkEdit{
+			{MangaID: unknownID, Feature: "nsfw", Value: "1"},
+		}, &apiErr)
+		if apiErr.Code != api.CodeNotFound {
+			t.Fatalf("unknown manga work-mark code = %q, want %q", apiErr.Code, api.CodeNotFound)
+		}
+
+		// Pure workId mark (MangaID == 0) bypasses checkLocalManga and preserves store's 400 invalid error.
+		work, _, err := fix.env.db.SaveWork(ctx, fix.regularUser.ID, 0, 0, fix.remoteManga[0], []model.MangaID{fix.remoteManga[0], fix.remoteManga[1]})
+		if err != nil {
+			t.Fatal(err)
+		}
+		apiErr = api.Error{}
+		fix.env.want(http.StatusBadRequest, http.MethodPut, "/api/v1/work-marks", fix.userToken, []api.WorkMarkEdit{
+			{WorkID: int64(work.ID), Feature: "favorite", Value: "1001"},
+		}, &apiErr)
+		if apiErr.Code != api.CodeInvalid {
+			t.Fatalf("pure workId mark code = %q, want %q", apiErr.Code, api.CodeInvalid)
+		}
+
+		// Remote manga mark with matching workId -> 204.
+		fix.env.want(http.StatusNoContent, http.MethodPut, "/api/v1/work-marks", fix.userToken, []api.WorkMarkEdit{
+			{MangaID: rm1, WorkID: int64(work.ID), Feature: "favorite", Value: "1001"},
+		}, nil)
+
+		// Standalone remote manga mark -> 204.
+		fix.env.want(http.StatusNoContent, http.MethodPut, "/api/v1/work-marks", fix.userToken, []api.WorkMarkEdit{
+			{MangaID: rm3, Feature: "later", Value: "1002"},
+		}, nil)
+
+		// Admin targeting local manga -> 204.
+		fix.env.want(http.StatusNoContent, http.MethodPut, "/api/v1/work-marks", fix.adminToken, []api.WorkMarkEdit{
+			{MangaID: lm, Feature: "nsfw", Value: "1"},
+		}, nil)
+	})
+
+	t.Run("setShelfOverrides", func(t *testing.T) {
+		// Create a custom smart shelf for regular user.
+		var customShelf api.Shelf
+		fix.env.want(http.StatusOK, http.MethodPost, "/api/v1/shelves", fix.userToken, api.SaveShelf{
+			Name:  "Synthetic Isolation Shelf",
+			Match: "all",
+			Rules: []api.ShelfRule{{Field: "unread", Op: "gte", Number: 100000}},
+		}, &customShelf)
+
+		// Locate built-in nsfw shelf for regular user and admin.
+		findNSFW := func(tok string) int64 {
+			t.Helper()
+			var shelves []api.ShelfResult
+			fix.env.want(http.StatusOK, http.MethodGet, "/api/v1/shelves", tok, nil, &shelves)
+			for _, sh := range shelves {
+				if sh.System == "nsfw" {
+					return sh.ID
+				}
+			}
+			t.Fatalf("built-in nsfw shelf not found in %+v", shelves)
+			return 0
+		}
+		userNSFWShelfID := findNSFW(fix.userToken)
+		adminNSFWShelfID := findNSFW(fix.adminToken)
+
+		// Capture baseline user meta count before shelf override attempts.
+		var beforeMeta api.MetaList
+		fix.env.want(http.StatusOK, http.MethodGet, "/api/v1/meta", fix.userToken, nil, &beforeMeta)
+
+		// Regular user on custom shelf with mixed [local, unknown] and [remote, local] -> 404 not_found, zero overrides.
+		for _, batch := range [][]int64{{lm}, {lm, unknownID}, {rm1, lm}} {
+			apiErr := api.Error{}
+			fix.env.want(http.StatusNotFound, http.MethodPut, fmt.Sprintf("/api/v1/shelves/%d/overrides", customShelf.ID), fix.userToken, api.ShelfOverrides{
+				MangaIDs: batch,
+				Mode:     "exclude",
+			}, &apiErr)
+			if apiErr.Code != api.CodeNotFound {
+				t.Fatalf("custom shelf overrides %v code = %q, want %q", batch, apiErr.Code, api.CodeNotFound)
+			}
+		}
+
+		// Verify custom shelf has zero included/excluded overrides written.
+		var shelves []api.ShelfResult
+		fix.env.want(http.StatusOK, http.MethodGet, "/api/v1/shelves", fix.userToken, nil, &shelves)
+		for _, sh := range shelves {
+			if sh.ID == customShelf.ID && (len(sh.Included) != 0 || len(sh.Excluded) != 0) {
+				t.Fatalf("custom shelf overrides were written despite local manga rejection: %+v", sh)
+			}
+		}
+
+		// Regular user on built-in nsfw shelf with [local, unknown] -> 404 not_found, zero user_meta writes.
+		apiErr := api.Error{}
+		fix.env.want(http.StatusNotFound, http.MethodPut, fmt.Sprintf("/api/v1/shelves/%d/overrides", userNSFWShelfID), fix.userToken, api.ShelfOverrides{
+			MangaIDs: []int64{lm, unknownID},
+			Mode:     "exclude",
+		}, &apiErr)
+		if apiErr.Code != api.CodeNotFound {
+			t.Fatalf("nsfw shelf overrides code = %q, want %q", apiErr.Code, api.CodeNotFound)
+		}
+		var afterMeta api.MetaList
+		fix.env.want(http.StatusOK, http.MethodGet, "/api/v1/meta", fix.userToken, nil, &afterMeta)
+		if len(afterMeta.Entries) != len(beforeMeta.Entries) {
+			t.Fatalf("nsfw shelf override wrote user_meta: before=%d after=%d entries=%+v", len(beforeMeta.Entries), len(afterMeta.Entries), afterMeta.Entries)
+		}
+
+		// Empty mangaIds -> 204.
+		fix.env.want(http.StatusNoContent, http.MethodPut, fmt.Sprintf("/api/v1/shelves/%d/overrides", customShelf.ID), fix.userToken, api.ShelfOverrides{
+			MangaIDs: []int64{},
+			Mode:     "exclude",
+		}, nil)
+
+		// Remote manga and unknown ID -> 204 (preserves existing behavior).
+		fix.env.want(http.StatusNoContent, http.MethodPut, fmt.Sprintf("/api/v1/shelves/%d/overrides", customShelf.ID), fix.userToken, api.ShelfOverrides{
+			MangaIDs: []int64{rm1, unknownID},
+			Mode:     "include",
+		}, nil)
+
+		// Admin on built-in nsfw shelf with local manga -> 204.
+		fix.env.want(http.StatusNoContent, http.MethodPut, fmt.Sprintf("/api/v1/shelves/%d/overrides", adminNSFWShelfID), fix.adminToken, api.ShelfOverrides{
+			MangaIDs: []int64{lm},
+			Mode:     "exclude",
+		}, nil)
+	})
+
+	t.Run("bindTrack", func(t *testing.T) {
+		// Log in both regular user and admin to the fake AniList tracker.
+		fix.env.want(http.StatusOK, http.MethodPost, fmt.Sprintf("/api/v1/trackers/%d/login", model.TrackerAniList), fix.userToken, api.TrackerLogin{Token: "al-token"}, nil)
+		fix.env.want(http.StatusOK, http.MethodPost, fmt.Sprintf("/api/v1/trackers/%d/login", model.TrackerAniList), fix.adminToken, api.TrackerLogin{Token: "al-token"}, nil)
+
+		// Regular user binding local manga -> 404 not_found, zero track records written.
+		apiErr := api.Error{}
+		fix.env.want(http.StatusNotFound, http.MethodPost, fmt.Sprintf("/api/v1/manga/%d/tracks", lm), fix.userToken, api.TrackBind{
+			TrackerID: int64(model.TrackerAniList),
+			RemoteID:  1001,
+		}, &apiErr)
+		if apiErr.Code != api.CodeNotFound {
+			t.Fatalf("bindTrack local code = %q, want %q", apiErr.Code, api.CodeNotFound)
+		}
+		var tracks api.Tracks
+		fix.env.want(http.StatusOK, http.MethodGet, "/api/v1/tracks", fix.userToken, nil, &tracks)
+		if len(tracks.Tracks) != 0 {
+			t.Fatalf("bindTrack created track record for local manga: %+v", tracks.Tracks)
+		}
+
+		// Regular user binding unknown manga -> preserves 404 not_found.
+		apiErr = api.Error{}
+		fix.env.want(http.StatusNotFound, http.MethodPost, fmt.Sprintf("/api/v1/manga/%d/tracks", unknownID), fix.userToken, api.TrackBind{
+			TrackerID: int64(model.TrackerAniList),
+			RemoteID:  1001,
+		}, &apiErr)
+		if apiErr.Code != api.CodeNotFound {
+			t.Fatalf("bindTrack unknown code = %q, want %q", apiErr.Code, api.CodeNotFound)
+		}
+
+		// Regular user binding remote manga -> 200.
+		var bound api.Track
+		fix.env.want(http.StatusOK, http.MethodPost, fmt.Sprintf("/api/v1/manga/%d/tracks", rm1), fix.userToken, api.TrackBind{
+			TrackerID: int64(model.TrackerAniList),
+			RemoteID:  1001,
+		}, &bound)
+		if bound.MangaID != rm1 {
+			t.Fatalf("bindTrack remote = %+v, want mangaID %d", bound, rm1)
+		}
+
+		// Admin binding local manga -> 200.
+		bound = api.Track{}
+		fix.env.want(http.StatusOK, http.MethodPost, fmt.Sprintf("/api/v1/manga/%d/tracks", lm), fix.adminToken, api.TrackBind{
+			TrackerID: int64(model.TrackerAniList),
+			RemoteID:  1001,
+		}, &bound)
+		if bound.MangaID != lm {
+			t.Fatalf("bindTrack admin local = %+v, want mangaID %d", bound, lm)
+		}
+	})
+
+	t.Run("migrate", func(t *testing.T) {
+		// Regular user migrating from local -> remote: must return 404 not_found (never 503 unavailable from m.Refresh).
+		apiErr := api.Error{}
+		fix.env.want(http.StatusNotFound, http.MethodPost, fmt.Sprintf("/api/v1/manga/%d/migrate", lm), fix.userToken, api.MigrateRequest{
+			TargetID: rm1,
+		}, &apiErr)
+		if apiErr.Code != api.CodeNotFound {
+			t.Fatalf("migrate from=local code = %q, want %q", apiErr.Code, api.CodeNotFound)
+		}
+
+		// Regular user migrating from remote -> local: must return 404 not_found.
+		apiErr = api.Error{}
+		fix.env.want(http.StatusNotFound, http.MethodPost, fmt.Sprintf("/api/v1/manga/%d/migrate", rm1), fix.userToken, api.MigrateRequest{
+			TargetID: lm,
+		}, &apiErr)
+		if apiErr.Code != api.CodeNotFound {
+			t.Fatalf("migrate to=local code = %q, want %q", apiErr.Code, api.CodeNotFound)
+		}
+
+		// Regular user migrating from unknown -> remote: preserves 404 not_found.
+		apiErr = api.Error{}
+		fix.env.want(http.StatusNotFound, http.MethodPost, fmt.Sprintf("/api/v1/manga/%d/migrate", unknownID), fix.userToken, api.MigrateRequest{
+			TargetID: rm1,
+		}, &apiErr)
+		if apiErr.Code != api.CodeNotFound {
+			t.Fatalf("migrate unknown from code = %q, want %q", apiErr.Code, api.CodeNotFound)
+		}
+
+		// Regular user migrating remote -> remote bypasses checkLocalManga and reaches m.Refresh (503 unavailable for synthetic plugin).
+		apiErr = api.Error{}
+		fix.env.want(http.StatusServiceUnavailable, http.MethodPost, fmt.Sprintf("/api/v1/manga/%d/migrate", rm3), fix.userToken, api.MigrateRequest{
+			TargetID: rm4,
+		}, &apiErr)
+		if apiErr.Code != api.CodeUnavailable {
+			t.Fatalf("migrate remote->remote code = %q, want %q", apiErr.Code, api.CodeUnavailable)
+		}
+
+		// Admin migrating local -> remote bypasses checkLocalManga and reaches m.Refresh (503 unavailable for synthetic plugin).
+		apiErr = api.Error{}
+		fix.env.want(http.StatusServiceUnavailable, http.MethodPost, fmt.Sprintf("/api/v1/manga/%d/migrate", lm), fix.adminToken, api.MigrateRequest{
+			TargetID: rm1,
+		}, &apiErr)
+		if apiErr.Code != api.CodeUnavailable {
+			t.Fatalf("migrate admin local->remote code = %q, want %q", apiErr.Code, api.CodeUnavailable)
+		}
 	})
 }
 

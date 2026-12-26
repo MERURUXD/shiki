@@ -193,9 +193,16 @@ func (s *server) setWorkMarks(w http.ResponseWriter, r *http.Request) error {
 	}
 	uid := currentUser(r).ID
 	edits := make([]store.WorkMarkEdit, len(req))
+	var mangaIDs []model.MangaID
 	for i, e := range req {
+		if e.MangaID > 0 {
+			mangaIDs = append(mangaIDs, model.MangaID(e.MangaID))
+		}
 		edits[i] = store.WorkMarkEdit{MangaID: model.MangaID(e.MangaID), WorkID: model.WorkID(e.WorkID),
 			Feature: e.Feature, Previous: e.Previous, Value: e.Value, RequireUnset: e.RequireUnset}
+	}
+	if err := s.checkLocalManga(r, mangaIDs); err != nil {
+		return err
 	}
 	changed, err := s.DB.SetWorkMarks(r.Context(), uid, edits)
 	if err != nil {
