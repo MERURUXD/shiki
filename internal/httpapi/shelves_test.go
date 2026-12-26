@@ -116,3 +116,113 @@ func TestSetShelfOverridesBatchContract(t *testing.T) {
 	}
 	h.expectEvents("maxBatch+1 rejected")
 }
+
+func TestPresetRestoreRevalidatesShelvesHTTP(t *testing.T) {
+	t.Parallel()
+	h := newSSEHarness(t)
+	m1, _ := h.e.seedManga("fictional-preset-http-1", 1)
+
+	h.e.want(http.StatusNoContent, "PUT", fmt.Sprintf("/api/v1/library/%d", m1), h.reader, nil, nil)
+
+	var favShelf api.Shelf
+	h.e.want(http.StatusOK, "POST", "/api/v1/shelves", h.reader, api.SaveShelf{
+		Name:  "Fictional Fav HTTP",
+		Match: "all",
+		Rules: []api.ShelfRule{{Field: "favorite", Op: "is"}},
+	}, &favShelf)
+
+	var laterShelf api.Shelf
+	h.e.want(http.StatusOK, "POST", "/api/v1/shelves", h.reader, api.SaveShelf{
+		Name:  "Fictional Later IsNot HTTP",
+		Match: "all",
+		Rules: []api.ShelfRule{{Field: "later", Op: "isNot"}},
+	}, &laterShelf)
+
+	var cats []api.Category
+	h.e.want(http.StatusOK, "GET", "/api/v1/categories", h.reader, nil, &cats)
+	for _, c := range cats {
+		if c.Preset == "favorite" || c.Preset == "later" {
+			h.e.want(http.StatusNoContent, "DELETE", fmt.Sprintf("/api/v1/categories/%d", c.ID), h.reader, nil, nil)
+		}
+	}
+
+	findShelf := func(id int64) api.ShelfResult {
+		t.Helper()
+		var all []api.ShelfResult
+		h.e.want(http.StatusOK, "GET", "/api/v1/shelves", h.reader, nil, &all)
+		for _, s := range all {
+			if s.ID == id {
+				return s
+			}
+		}
+		t.Fatalf("shelf %d not found in %+v", id, all)
+		return api.ShelfResult{}
+	}
+
+	blockedFav := findShelf(favShelf.ID)
+	blockedLater := findShelf(laterShelf.ID)
+	if blockedFav.BackgroundBlock != "missingCategory" || len(blockedFav.Matched) != 0 || blockedFav.Revision != favShelf.Revision+1 {
+		t.Fatalf("blocked fav shelf = %+v, want missingCategory and rev %d", blockedFav, favShelf.Revision+1)
+	}
+	if blockedLater.BackgroundBlock != "missingCategory" || len(blockedLater.Matched) != 0 || blockedLater.Revision != laterShelf.Revision+1 {
+		t.Fatalf("blocked later shelf = %+v, want missingCategory and rev %d", blockedLater, laterShelf.Revision+1)
+	}
+
+	var restored []api.Category
+	h.e.want(http.StatusOK, "POST", "/api/v1/categories/presets/restore", h.reader, nil, &restored)
+	var restoredFavID int64
+	for _, c := range restored {
+		if c.Preset == "favorite" {
+			restoredFavID = c.ID
+		}
+	}
+	if restoredFavID == 0 {
+		t.Fatalf("restored categories missing favorite: %+v", restored)
+	}
+
+	h.e.want(http.StatusNoContent, "PUT", fmt.Sprintf("/api/v1/library/%d/categories", m1), h.reader, api.SetCategories{
+		CategoryIDs: []int64{restoredFavID},
+	}, nil)
+
+	gotFav := findShelf(favShelf.ID)
+	gotLater := findShelf(laterShelf.ID)
+	if gotFav.BackgroundBlock != "" || gotFav.Revision != blockedFav.Revision+1 || !slices.Equal(gotFav.Matched, []int64{m1}) || len(gotFav.Unknown) != 0 {
+		t.Fatalf("restored fav shelf = %+v, want unblocked rev %d matched [%d]", gotFav, blockedFav.Revision+1, m1)
+	}
+	if gotLater.BackgroundBlock != "" || gotLater.Revision != blockedLater.Revision+1 || !slices.Equal(gotLater.Matched, []int64{m1}) || len(gotLater.Unknown) != 0 {
+		t.Fatalf("restored later shelf = %+v, want unblocked rev %d matched [%d]", gotLater, blockedLater.Revision+1, m1)
+	}
+
+	// GET /api/v1/shelves and POST /api/v1/shelves/preview must agree.
+	for _, s := range []api.ShelfResult{gotFav, gotLater} {
+		var preview api.ShelfPreview
+		h.e.want(http.StatusOK, "POST", "/api/v1/shelves/preview", h.reader, api.PreviewShelf{
+			ID:    s.ID,
+			Match: s.Match,
+			Rules: s.Rules,
+		}, &preview)
+		if !slices.Equal(s.Matched, preview.Matched) || !slices.Equal(s.Unknown, preview.Unknown) {
+			t.Fatalf("shelf %q GET/preview mismatch: get=(%v,%v) preview=(%v,%v)", s.Name, s.Matched, s.Unknown, preview.Matched, preview.Unknown)
+		}
+		if len(preview.Rules) != 1 || preview.Rules[0].Missing {
+			t.Fatalf("shelf %q preview rules = %+v, want missing=false", s.Name, preview.Rules)
+		}
+	}
+
+	// Stale pre-restore revision must return 409 Conflict; refreshed revision succeeds with 200 OK.
+	staleReq := blockedFav.SaveShelf
+	staleReq.Name = "Stale Client Save"
+	var apiErr api.Error
+	h.e.want(http.StatusConflict, "PUT", fmt.Sprintf("/api/v1/shelves/%d", favShelf.ID), h.reader, staleReq, &apiErr)
+	if apiErr.Code != api.CodeConflict {
+		t.Fatalf("stale save code = %q, want %q", apiErr.Code, api.CodeConflict)
+	}
+
+	freshReq := gotFav.SaveShelf
+	freshReq.Name = "Refreshed Client Save"
+	var saved api.Shelf
+	h.e.want(http.StatusOK, "PUT", fmt.Sprintf("/api/v1/shelves/%d", favShelf.ID), h.reader, freshReq, &saved)
+	if saved.Revision != gotFav.Revision+1 {
+		t.Fatalf("saved revision = %d, want %d", saved.Revision, gotFav.Revision+1)
+	}
+}

@@ -45,12 +45,20 @@ func ensureMarkPreset(ctx context.Context, tx *sql.Tx, uid model.UserID, key str
 		SELECT ?1, ?2, (SELECT coalesce(max(sort), -1) + 1 FROM category WHERE user_id = ?1),
 			preset_key, icon, policy, outside, inclusion, inclusion FROM preset_defaults WHERE preset_key = ?3
 		ON CONFLICT (user_id, name) DO NOTHING RETURNING id`)
-	if err != nil || key != "discarded" {
+	if err != nil {
+		return 0, err
+	}
+	if key == "discarded" {
+		// Older Sukimi clients find their discard shelf by this category meta.
+		_, err = tx.ExecContext(ctx, upsertMetaSQL, uid, model.MetaCategory, int64(id), shelfCategoryKey, "1")
 		return id, err
 	}
-	// Older Sukimi clients find their discard shelf by this category meta.
-	_, err = tx.ExecContext(ctx, upsertMetaSQL, uid, model.MetaCategory, int64(id), shelfCategoryKey, "1")
-	return id, err
+	if isPresetMark(key) {
+		if err := revalidateInvalidShelves(ctx, tx, uid); err != nil {
+			return 0, err
+		}
+	}
+	return id, nil
 }
 
 func ensurePresets(ctx context.Context, tx *sql.Tx, uid model.UserID) error {

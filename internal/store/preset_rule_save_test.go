@@ -51,7 +51,15 @@ func TestSaveShelfRejectsDismissedPresetRule(t *testing.T) {
 	if _, err := f.db.RestorePresets(ctx, f.alice); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.db.SaveShelf(ctx, f.alice, stored); err != nil {
+	if _, err := f.db.SaveShelf(ctx, f.alice, stored); !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("save with stale revision after restore: %v, want conflict", err)
+	}
+	restored := shelfResult(t, f.db, f.alice, s.ID).Shelf
+	if restored.InvalidCategory || restored.Revision != stored.Revision+1 {
+		t.Fatalf("shelf after restore = %+v, want valid and revision %d", restored, stored.Revision+1)
+	}
+	restored.Icon = &icon
+	if _, err := f.db.SaveShelf(ctx, f.alice, restored); err != nil {
 		t.Fatalf("save after restore: %v", err)
 	}
 }
