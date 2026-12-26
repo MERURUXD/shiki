@@ -51,11 +51,11 @@ func TestLocalComicsOverAPI(t *testing.T) {
 			if !embedded {
 				tcp := httptest.NewServer(srv.Handler())
 				defer tcp.Close()
-				c = client.New(tcp.URL, nil)
+				c = client.New(tcp.URL, tcp.Client())
 				token := must[[]byte](t)(os.ReadFile(filepath.Join(dir, shiki.SetupTokenFile)))
 				must[api.Session](t)(c.Setup(ctx, "admin", "admin-pass-1", strings.TrimSpace(string(token))))
 				must[api.User](t)(c.CreateUser(ctx, api.CreateUserRequest{Name: "other", Password: "other-pass-1", Role: "user"}))
-				other = client.New(tcp.URL, nil)
+				other = client.New(tcp.URL, tcp.Client())
 				must[api.Session](t)(other.Login(ctx, "other", "other-pass-1"))
 				if _, err := other.LocalRoots(ctx); !client.IsCode(err, api.CodeForbidden) {
 					t.Fatalf("roots: %v", err)
@@ -238,7 +238,7 @@ func TestLocalComicMediaErrorContract(t *testing.T) {
 			if !embedded {
 				tcp := httptest.NewServer(srv.Handler())
 				defer tcp.Close()
-				c = client.New(tcp.URL, nil)
+				c = client.New(tcp.URL, tcp.Client())
 				token := must[[]byte](t)(os.ReadFile(filepath.Join(dir, shiki.SetupTokenFile)))
 				must[api.Session](t)(c.Setup(ctx, "admin", "admin-pass-1", strings.TrimSpace(string(token))))
 			}

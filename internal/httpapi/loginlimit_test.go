@@ -33,7 +33,7 @@ func TestLoginThrottlesFailuresPerClient(t *testing.T) {
 	e.want(429, "POST", "/api/v1/auth/login", "", map[string]string{"name": "admin", "password": "admin-pass-1"}, nil)
 
 	req, _ := http.NewRequest("POST", e.url+"/api/v1/auth/login", strings.NewReader(`{"name":"admin","password":"x"}`))
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := e.hc.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}

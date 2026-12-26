@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/MERURUXD/shiki/internal/images"
 	"github.com/MERURUXD/shiki/internal/model"
@@ -29,6 +30,8 @@ type lifecycleSite struct {
 	imgCount atomic.Int32
 	// onDetail, if set, runs once while v1 waits for a manga's details.
 	onDetail atomic.Pointer[func()]
+	// onImage, if set, runs once before a page image is answered.
+	onImage atomic.Pointer[func()]
 }
 
 func (s *lifecycleSite) handler() http.Handler {
@@ -64,6 +67,9 @@ func (s *lifecycleSite) handler() http.Handler {
 	mux.HandleFunc("GET img.fiction.test/{file}", func(w http.ResponseWriter, r *http.Request) {
 		f := r.PathValue("file")
 		s.imgCount.Add(1)
+		if fn := s.onImage.Swap(nil); fn != nil {
+			(*fn)()
+		}
 		s.mu.Lock()
 		if s.headers == nil {
 			s.headers = map[string]http.Header{}
@@ -298,6 +304,60 @@ func TestLifecycleCacheInvalidationOnSourceRenameAndRelease(t *testing.T) {
 	}
 	if n, err := m.PageCount(ctx, ch); !errors.Is(err, model.ErrUnavailable) {
 		t.Fatalf("PageCount after source release = (%d, %v), want ErrUnavailable", n, err)
+	}
+}
+
+// TestPageReadAfterReinstallStartsAfresh: a page fetch begun before the
+// plugin was reinstalled may already have seen it gone, or be stuck on what
+// the old plugin listed. A read after the reinstall must not share its fate.
+func TestPageReadAfterReinstallStartsAfresh(t *testing.T) {
+	t.Parallel()
+	ctx, db, m, site := newLifecycleEnv(t, true)
+	v1 := plugintest.Fiction(t, nil)
+	if _, err := m.InstallFile(ctx, v1); err != nil {
+		t.Fatal(err)
+	}
+	src := findSourceID(t, ctx, db, "fiction")
+	manga, _, err := m.Browse(ctx, src, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+	if err != nil || len(manga) == 0 {
+		t.Fatalf("browse = %+v, %v", manga, err)
+	}
+	if _, err := m.Refresh(ctx, manga[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	chs, err := db.Chapters(ctx, manga[0].ID)
+	if err != nil || len(chs) == 0 {
+		t.Fatalf("chapters = %+v, %v", chs, err)
+	}
+	ch := chs[0].ID
+
+	started, release := make(chan struct{}), make(chan struct{})
+	hold := func() { close(started); <-release }
+	site.onImage.Store(&hold)
+	old := make(chan struct{})
+	go func() {
+		defer close(old)
+		if im, err := m.PageImage(ctx, ch, 0); err == nil {
+			im.Close()
+		}
+	}()
+	defer func() { close(release); <-old }()
+	<-started
+	if err := m.Uninstall(ctx, "fiction"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.InstallFile(ctx, v1); err != nil {
+		t.Fatal(err)
+	}
+
+	readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	im, err := m.PageImage(readCtx, ch, 0)
+	if err != nil {
+		t.Fatalf("PageImage after reinstall = %v", err)
+	}
+	if got := readPageBody(t, im); got != string(png("v1-a-p0.png")) {
+		t.Fatalf("PageImage after reinstall = %q", got)
 	}
 }
 

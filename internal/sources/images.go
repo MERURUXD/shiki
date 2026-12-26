@@ -224,12 +224,22 @@ func (m *Manager) settingsSnap(ctx context.Context, sourceID model.SourceID) set
 	}
 }
 
-func (m *Manager) chapterPageKey(ctx context.Context, c model.Chapter, index int) string {
-	mg, err := m.cfg.DB.Manga(ctx, c.MangaID)
-	if err != nil {
-		return pageKey(c, "0", index)
+// chapterPageKey returns a page's cache key and the key its fetch is shared
+// under.
+func (m *Manager) chapterPageKey(ctx context.Context, c model.Chapter, index int) (key, flight string) {
+	snap := settingsSnap{hash: "0"}
+	if mg, err := m.cfg.DB.Manga(ctx, c.MangaID); err == nil {
+		snap = m.settingsSnap(ctx, mg.SourceID)
 	}
-	return pageKey(c, m.settingsSnap(ctx, mg.SourceID).hash, index)
+	return pageKey(c, snap.hash, index), pageFlight(c, snap, index)
+}
+
+// pageFlight names the shared fetch of a page. A fetch begun before the
+// source's plugin or settings changed may fail or answer for the old state,
+// so later readers must not join it, even when the settings end up the same
+// and the cache key with them.
+func pageFlight(c model.Chapter, snap settingsSnap, index int) string {
+	return fmt.Sprintf("%s@%d", pageKey(c, snap.hash, index), snap.gen)
 }
 
 // PageCount returns how many pages a chapter has, from its download or
@@ -276,7 +286,7 @@ func (m *Manager) sourcePage(ctx context.Context, id model.ChapterID, index int)
 	if err != nil {
 		return nil, err
 	}
-	key := m.chapterPageKey(ctx, c, index)
+	key, flight := m.chapterPageKey(ctx, c, index)
 	for recheck := true; ; recheck = false {
 		if im := m.cached(key); im != nil {
 			m.prefetch(c, index)
@@ -290,7 +300,7 @@ func (m *Manager) sourcePage(ctx context.Context, id model.ChapterID, index int)
 		// and ended since the lookup above; the page is then read from the
 		// cache rather than fetched again. Only once, so a cache entry
 		// that cannot be read does not keep the page from the site.
-		f, err := m.fetches.Do(ctx, key, m.cache != nil, func(ctx context.Context) (fetched, error) {
+		f, err := m.fetches.Do(ctx, flight, m.cache != nil, func(ctx context.Context) (fetched, error) {
 			if recheck && m.cache != nil && m.cache.Has(key) {
 				return fetched{cached: true}, nil
 			}
@@ -460,9 +470,8 @@ func (m *Manager) prefetch(c model.Chapter, index int) {
 	if !ok || l.url != c.URL {
 		return
 	}
-	prefHash := l.snap.hash
 	for j := index + 1; j <= index+prefetchAhead && j < len(l.pages); j++ {
-		key := pageKey(c, prefHash, j)
+		key, flight := pageKey(c, l.snap.hash, j), pageFlight(c, l.snap, j)
 		if m.cache.Has(key) {
 			continue
 		}
@@ -473,7 +482,7 @@ func (m *Manager) prefetch(c model.Chapter, index int) {
 		}
 		started := m.background(func() {
 			defer func() { <-m.prefetchSlots }()
-			_, err := m.fetches.Do(m.ctx, key, true, func(ctx context.Context) (fetched, error) {
+			_, err := m.fetches.Do(m.ctx, flight, true, func(ctx context.Context) (fetched, error) {
 				if m.cache.Has(key) { // stored by a reader's call that ended since
 					return fetched{cached: true}, nil
 				}

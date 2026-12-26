@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -50,6 +51,7 @@ type Server struct {
 	InstanceID string
 	Shiki      *shiki.Server
 	t          testing.TB
+	hc         *http.Client
 }
 
 func init() { auth.Iterations = 1000 }
@@ -71,7 +73,7 @@ func Start(t testing.TB) *Server {
 		ts.Close()
 		s.Close()
 	})
-	srv := &Server{URL: ts.URL, Shiki: s, t: t}
+	srv := &Server{URL: ts.URL, Shiki: s, t: t, hc: ts.Client()}
 	tok, err := os.ReadFile(filepath.Join(dir, shiki.SetupTokenFile))
 	if err != nil {
 		t.Fatal(err)
@@ -88,7 +90,7 @@ func Start(t testing.TB) *Server {
 	return srv
 }
 
-func (s *Server) client() *client.Client { return client.New(s.URL, nil) }
+func (s *Server) client() *client.Client { return client.New(s.URL, s.hc) }
 
 // Login returns a client logged in as name.
 func (s *Server) Login(name, password string) *client.Client {
