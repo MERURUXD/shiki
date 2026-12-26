@@ -86,8 +86,21 @@ func missingShelfRules(ctx context.Context, tx *sql.Tx, uid model.UserID, rules 
 	return missing, rows.Err()
 }
 
+// Category IDs can be reused after deletion (see 0036_smart_shelves.sql), so
+// shelves referencing any numeric category ID must remain invalid until saved
+// explicitly. Only shelves invalidated solely by favorite/later preset rules
+// are revalidated here.
 func revalidateInvalidShelves(ctx context.Context, tx *sql.Tx, uid model.UserID) error {
-	rows, err := tx.QueryContext(ctx, `SELECT id, rules FROM smart_shelf WHERE user_id = ? AND invalid_category = 1`, uid)
+	rows, err := tx.QueryContext(ctx, `SELECT id, rules FROM smart_shelf
+		WHERE user_id = ? AND invalid_category = 1
+			AND EXISTS (
+				SELECT 1 FROM json_each(smart_shelf.rules)
+				WHERE value ->> 'field' IN ('favorite', 'later')
+			)
+			AND NOT EXISTS (
+				SELECT 1 FROM json_each(smart_shelf.rules)
+				WHERE value ->> 'field' = 'category' AND value ->> 'number' > 0
+			)`, uid)
 	if err != nil {
 		return err
 	}

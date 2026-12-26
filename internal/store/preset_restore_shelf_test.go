@@ -197,6 +197,97 @@ func TestRestorePresetsPreservesMixedMissingDependency(t *testing.T) {
 	}
 }
 
+func TestRestorePresetsDoesNotRebindCategoryRuleOnIDReuse(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	ctx := t.Context()
+
+	custom, err := f.db.CreateCategory(ctx, f.alice, "Fictional Recycled Custom Cat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := f.db.SaveShelf(ctx, f.alice, Shelf{
+		Name:  "Fictional Category Only Shelf",
+		Match: "all",
+		Rules: []ShelfRule{
+			{Field: "category", Op: "is", Number: int64(custom.ID)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	favCat := mustPresetCategory(t, f.db, f.alice, "favorite")
+	if err := f.db.DeleteCategory(ctx, f.alice, favCat.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.DeleteCategory(ctx, f.alice, custom.ID); err != nil {
+		t.Fatal(err)
+	}
+	blocked := shelfResult(t, f.db, f.alice, s.ID)
+	if !blocked.InvalidCategory || blocked.BackgroundBlock() != "missingCategory" || blocked.Revision != s.Revision+1 {
+		t.Fatalf("category shelf after deletes = %+v, want invalid and rev %d", blocked, s.Revision+1)
+	}
+
+	if _, err := f.db.RestorePresets(ctx, f.alice); err != nil {
+		t.Fatal(err)
+	}
+	if restoredFav := mustPresetCategory(t, f.db, f.alice, "favorite"); restoredFav.ID != custom.ID {
+		t.Fatalf("expected restored favorite to reuse custom ID %d, got %d", custom.ID, restoredFav.ID)
+	}
+
+	after := shelfResult(t, f.db, f.alice, s.ID)
+	if !after.InvalidCategory || after.BackgroundBlock() != "missingCategory" || after.Revision != blocked.Revision {
+		t.Fatalf("category shelf after preset restore with ID reuse = %+v, want still invalid and rev %d", after, blocked.Revision)
+	}
+}
+
+func TestRestorePresetsDoesNotRebindMixedFavoriteAndCategoryOnIDReuse(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	ctx := t.Context()
+
+	custom, err := f.db.CreateCategory(ctx, f.alice, "Fictional Recycled Mixed Cat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := f.db.SaveShelf(ctx, f.alice, Shelf{
+		Name:  "Fictional Mixed Recycled Shelf",
+		Match: "all",
+		Rules: []ShelfRule{
+			{Field: "favorite", Op: "is"},
+			{Field: "category", Op: "is", Number: int64(custom.ID)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	favCat := mustPresetCategory(t, f.db, f.alice, "favorite")
+	if err := f.db.DeleteCategory(ctx, f.alice, favCat.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.DeleteCategory(ctx, f.alice, custom.ID); err != nil {
+		t.Fatal(err)
+	}
+	blocked := shelfResult(t, f.db, f.alice, s.ID)
+	if !blocked.InvalidCategory || blocked.BackgroundBlock() != "missingCategory" || blocked.Revision != s.Revision+1 {
+		t.Fatalf("mixed shelf after deletes = %+v, want invalid and rev %d", blocked, s.Revision+1)
+	}
+
+	if _, err := f.db.RestorePresets(ctx, f.alice); err != nil {
+		t.Fatal(err)
+	}
+	if restoredFav := mustPresetCategory(t, f.db, f.alice, "favorite"); restoredFav.ID != custom.ID {
+		t.Fatalf("expected restored favorite to reuse custom ID %d, got %d", custom.ID, restoredFav.ID)
+	}
+
+	after := shelfResult(t, f.db, f.alice, s.ID)
+	if !after.InvalidCategory || after.BackgroundBlock() != "missingCategory" || after.Revision != blocked.Revision {
+		t.Fatalf("mixed shelf after preset restore with ID reuse = %+v, want still invalid and rev %d", after, blocked.Revision)
+	}
+}
+
 func TestImportCategoriesPartialAndFullPresetRestore(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
