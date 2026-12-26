@@ -90,32 +90,20 @@ func (db *DB) Followers(ctx context.Context, manga model.MangaID) ([]model.UserI
 
 const followersQuery = `SELECT user_id FROM library_entry WHERE manga_id = ? ORDER BY user_id`
 
-// FollowedManga groups changed manga by the users who follow them.
-func (db *DB) FollowedManga(ctx context.Context, manga []model.MangaID) (map[model.UserID][]model.MangaID, error) {
-	return db.mangaAudience(ctx, manga, followedMangaQuery)
-}
-
-const followedMangaQuery = `SELECT user_id, manga_id FROM library_entry
-		WHERE manga_id IN (SELECT value FROM json_each(?)) ORDER BY manga_id`
-
-// CatalogMangaAudience includes users with a changed manga in their
-// library or in a work, with each manga listed once per user.
-func (db *DB) CatalogMangaAudience(ctx context.Context, manga []model.MangaID) (map[model.UserID][]model.MangaID, error) {
-	return db.mangaAudience(ctx, manga, catalogMangaAudienceQuery)
-}
-
 const catalogMangaAudienceQuery = `WITH changed(id) AS (SELECT value FROM json_each(?))
 		SELECT user_id, manga_id FROM library_entry WHERE manga_id IN (SELECT id FROM changed)
 		UNION
 		SELECT user_id, manga_id FROM work_member WHERE manga_id IN (SELECT id FROM changed)
 		ORDER BY manga_id`
 
-func (db *DB) mangaAudience(ctx context.Context, manga []model.MangaID, query string) (map[model.UserID][]model.MangaID, error) {
+// CatalogMangaAudience includes users with a changed manga in their
+// library or in a work, with each manga listed once per user.
+func (db *DB) CatalogMangaAudience(ctx context.Context, manga []model.MangaID) (map[model.UserID][]model.MangaID, error) {
 	list, err := json.Marshal(manga)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.r.QueryContext(ctx, query, string(list))
+	rows, err := db.r.QueryContext(ctx, catalogMangaAudienceQuery, string(list))
 	if err != nil {
 		return nil, err
 	}
