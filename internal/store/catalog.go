@@ -123,6 +123,113 @@ func (db *DB) Manga(ctx context.Context, id model.MangaID) (model.Manga, error) 
 	return m, err
 }
 
+const mangaByIDsQuery = `SELECT ` + mangaColumns + ` FROM manga m WHERE m.id IN (SELECT value FROM json_each(?))`
+
+// MangaByIDs returns the manga rows that exist for ids, keyed by ID.
+// Single-ID lookups reuse the prepared point-lookup statement.
+func (db *DB) MangaByIDs(ctx context.Context, ids []model.MangaID) (map[model.MangaID]model.Manga, error) {
+	if len(ids) == 0 {
+		return map[model.MangaID]model.Manga{}, nil
+	}
+	if len(ids) == 1 {
+		m, err := db.Manga(ctx, ids[0])
+		if errors.Is(err, model.ErrNotFound) {
+			return map[model.MangaID]model.Manga{}, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return map[model.MangaID]model.Manga{m.ID: m}, nil
+	}
+	list, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.mangaByIDsStmt.QueryContext(ctx, string(list))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[model.MangaID]model.Manga, len(ids))
+	for rows.Next() {
+		var m model.Manga
+		if err := scanManga(rows, &m); err != nil {
+			return nil, err
+		}
+		out[m.ID] = m
+	}
+	return out, rows.Err()
+}
+
+// LocalCatalogSnapshot holds the minimal per-source manga URLs and non-missing
+// chapter URLs needed by localcomic incremental rescanning.
+type LocalCatalogSnapshot struct {
+	MangaURLs      map[model.MangaID]string
+	ActiveChapters map[model.MangaID]map[string]struct{}
+}
+
+const (
+	sourceMangaURLsQuery         = `SELECT m.id, m.url FROM manga m WHERE m.source_id = ?`
+	sourceActiveChapterURLsQuery = `SELECT c.manga_id, c.url FROM manga m JOIN chapter c ON c.manga_id = m.id WHERE m.source_id = ? AND c.missing_since IS NULL`
+)
+
+// SourceActiveCatalog loads all manga (id -> url) and non-missing chapter URLs
+// (manga_id -> set of urls) belonging to source using existing unique indexes.
+func (db *DB) SourceActiveCatalog(ctx context.Context, source model.SourceID) (LocalCatalogSnapshot, error) {
+	if source == 0 {
+		return LocalCatalogSnapshot{}, nil
+	}
+	rows, err := db.r.QueryContext(ctx, sourceMangaURLsQuery, source)
+	if err != nil {
+		return LocalCatalogSnapshot{}, err
+	}
+	mangaURLs := make(map[model.MangaID]string)
+	for rows.Next() {
+		var id model.MangaID
+		var u string
+		if err := rows.Scan(&id, &u); err != nil {
+			rows.Close()
+			return LocalCatalogSnapshot{}, err
+		}
+		mangaURLs[id] = u
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return LocalCatalogSnapshot{}, err
+	}
+	rows.Close()
+	if len(mangaURLs) == 0 {
+		return LocalCatalogSnapshot{MangaURLs: mangaURLs}, nil
+	}
+
+	crows, err := db.r.QueryContext(ctx, sourceActiveChapterURLsQuery, source)
+	if err != nil {
+		return LocalCatalogSnapshot{}, err
+	}
+	defer crows.Close()
+	activeChapters := make(map[model.MangaID]map[string]struct{}, len(mangaURLs))
+	for crows.Next() {
+		var mid model.MangaID
+		var chURL string
+		if err := crows.Scan(&mid, &chURL); err != nil {
+			return LocalCatalogSnapshot{}, err
+		}
+		set := activeChapters[mid]
+		if set == nil {
+			set = make(map[string]struct{})
+			activeChapters[mid] = set
+		}
+		set[chURL] = struct{}{}
+	}
+	if err := crows.Err(); err != nil {
+		return LocalCatalogSnapshot{}, err
+	}
+	return LocalCatalogSnapshot{
+		MangaURLs:      mangaURLs,
+		ActiveChapters: activeChapters,
+	}, nil
+}
+
 // querier is satisfied by *sql.DB and *sql.Tx.
 type querier interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)

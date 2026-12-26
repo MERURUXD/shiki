@@ -9,32 +9,28 @@ import (
 	"path/filepath"
 
 	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/store"
 )
 
 func booksEqual(a, b map[string]indexedBook) bool {
 	return maps.EqualFunc(a, b, func(x, y indexedBook) bool { return x.ID == y.ID && x.Stamp == y.Stamp })
 }
 
-func (m *Manager) fastPathReady(ctx context.Context, url string, prior indexedBook) bool {
-	row, err := m.db.Manga(ctx, prior.ID)
-	if err != nil || row.URL != url || row.SourceID != m.SourceID() {
+func fastPathReady(snap store.LocalCatalogSnapshot, url string, prior indexedBook) bool {
+	gotURL, ok := snap.MangaURLs[prior.ID]
+	if !ok || gotURL != url {
 		return false
 	}
-	chapters, err := m.db.Chapters(ctx, prior.ID)
-	if err != nil {
+	active := snap.ActiveChapters[prior.ID]
+	if len(active) < len(prior.Chapters) {
 		return false
 	}
-	active := 0
-	for _, c := range chapters {
-		if _, ok := prior.Chapters[c.URL]; !ok {
-			continue
-		}
-		if !c.MissingSince.IsZero() {
+	for chURL := range prior.Chapters {
+		if _, ok := active[chURL]; !ok {
 			return false
 		}
-		active++
 	}
-	return active == len(prior.Chapters)
+	return true
 }
 
 // Fingerprint the same two directory levels the scanner consumes, without
@@ -76,6 +72,7 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 	defer m.scan.Unlock()
 	m.mu.RLock()
 	old := m.roots[id]
+	sourceID := m.source
 	m.mu.RUnlock()
 	if err := ctx.Err(); err != nil {
 		return ScanResult{}, err
@@ -133,6 +130,24 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 		changed = true
 		return cause
 	}
+	var (
+		snapshotLoaded bool
+		snapshotOK     bool
+		snapshot       store.LocalCatalogSnapshot
+	)
+	loadSnapshot := func() bool {
+		if snapshotLoaded {
+			return snapshotOK
+		}
+		snapshotLoaded = true
+		if sourceID == 0 || len(old.Books) == 0 {
+			return false
+		}
+		var err error
+		snapshot, err = m.db.SourceActiveCatalog(ctx, sourceID)
+		snapshotOK = err == nil
+		return snapshotOK
+	}
 	progress()
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
@@ -150,7 +165,7 @@ func (m *Manager) Rescan(ctx context.Context, id string, report func(done, faile
 			continue
 		}
 		if prior, exists := old.Books[url]; exists && prior.Stamp == stamp {
-			if m.fastPathReady(ctx, url, prior) {
+			if loadSnapshot() && fastPathReady(snapshot, url, prior) {
 				seen[url] = true
 				done++
 				progress()
