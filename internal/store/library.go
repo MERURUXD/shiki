@@ -222,7 +222,7 @@ const maxExpandedMembers = 50_000
 // expandWorkMembers resolves the given manga to every member of their works in
 // one query, keeping ungrouped manga as they are.
 func expandWorkMembers(ctx context.Context, tx *sql.Tx, uid model.UserID, manga []model.MangaID) ([]model.MangaID, error) {
-	list, err := json.Marshal(manga)
+	list, err := json.Marshal(nonNil(manga))
 	if err != nil {
 		return nil, err
 	}
@@ -260,7 +260,7 @@ func replaceCategoryMembers(ctx context.Context, tx *sql.Tx, uid model.UserID, m
 	if err != nil {
 		return false, err
 	}
-	catList, err := json.Marshal(cats)
+	catList, err := json.Marshal(nonNil(cats))
 	if err != nil {
 		return false, err
 	}
@@ -522,12 +522,12 @@ func (db *DB) ChangeMangaCategoriesWithMeta(ctx context.Context, uid model.UserI
 		if err != nil {
 			return err
 		}
-		list, err := json.Marshal(expanded)
+		list, err := json.Marshal(nonNil(expanded))
 		if err != nil {
 			return err
 		}
 		var missing int
-		original, _ := json.Marshal(manga)
+		original, _ := json.Marshal(nonNil(manga))
 		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM (SELECT DISTINCT value FROM json_each(?2))
 			WHERE value NOT IN (SELECT manga_id FROM library_entry WHERE user_id = ?1)`, uid, string(original)).Scan(&missing); err != nil {
 			return err
@@ -537,7 +537,7 @@ func (db *DB) ChangeMangaCategoriesWithMeta(ctx context.Context, uid model.UserI
 		}
 		// Removal from a category not the user's would touch nothing and
 		// pass unnoticed; check both lists before changing anything.
-		cats, err := json.Marshal(append(slices.Clone(add), remove...))
+		cats, err := json.Marshal(nonNil(append(slices.Clone(add), remove...)))
 		if err != nil {
 			return err
 		}

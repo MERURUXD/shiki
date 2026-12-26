@@ -537,3 +537,39 @@ func TestMigrationSanitizesNonFiniteChapterNumbers(t *testing.T) {
 		t.Fatalf("bob json.Marshal(chapters) after migration 0044: %v", err)
 	}
 }
+
+func TestReplaceCategoryMembersNilSlice(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+	clearSyncPresets(t, f)
+
+	catA, err := f.db.CreateCategory(ctx, f.alice, "Alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetMangaCategories(ctx, f.alice, f.manga, []model.CategoryID{catA.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Passing a nil category slice must clear all memberships without error.
+	if err := f.db.SetMangaCategories(ctx, f.alice, f.manga, nil); err != nil {
+		t.Fatalf("SetMangaCategories(nil): %v", err)
+	}
+	if got := mangaCategoryRows(t, f.db, f.alice, f.manga); len(got) != 0 {
+		t.Fatalf("SetMangaCategories(nil) left category_manga rows: %+v", got)
+	}
+
+	// Calling replaceCategoryMembers directly with nil when the user owns zero categories
+	// must also succeed (must not misclassify NULL from json_each('null') as a missing category).
+	if err := f.db.DeleteCategory(ctx, f.alice, catA.ID); err != nil {
+		t.Fatal(err)
+	}
+	err = f.db.tx(ctx, func(tx *sql.Tx) error {
+		_, err := replaceCategoryMembers(ctx, tx, f.alice, []model.MangaID{f.manga}, nil)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("replaceCategoryMembers(nil) with zero user categories: %v", err)
+	}
+}
