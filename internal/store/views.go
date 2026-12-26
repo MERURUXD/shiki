@@ -599,37 +599,177 @@ func (db *DB) ClearHistoryWithActivity(ctx context.Context, uid model.UserID, c 
 	return int(n), n > 0 || activity > 0, err
 }
 
+const (
+	chaptersOfSingleQuery = `SELECT ` + chapterColumns + ` FROM chapter c
+		WHERE c.manga_id = ? AND c.missing_since IS NULL
+		ORDER BY c.source_order, c.id`
+
+	chaptersOfSingleExcludingSourceQuery = `SELECT ` + chapterColumns + ` FROM manga m
+		JOIN chapter c ON c.manga_id = m.id AND c.missing_since IS NULL
+		WHERE m.id = ? AND m.source_id != ?
+		ORDER BY c.source_order, c.id`
+
+	chaptersOfSingleStatesQuery = `SELECT s.chapter_id, s.read, s.bookmarked, s.last_page, s.last_read_at, s.updated_at
+		FROM chapter c
+		CROSS JOIN chapter_state s ON s.user_id = ? AND s.chapter_id = c.id
+		WHERE c.manga_id = ? AND c.missing_since IS NULL`
+
+	chaptersOfBatchQuery = `SELECT ` + chapterColumns + ` FROM json_each(?) w
+		JOIN chapter c ON c.manga_id = w.value AND c.missing_since IS NULL
+		ORDER BY w.key, c.source_order, c.id`
+
+	chaptersOfBatchExcludingSourceQuery = `SELECT ` + chapterColumns + ` FROM json_each(?) w
+		JOIN manga m ON m.id = w.value AND m.source_id != ?
+		JOIN chapter c ON c.manga_id = m.id AND c.missing_since IS NULL
+		ORDER BY w.key, c.source_order, c.id`
+
+	chaptersOfBatchStatesQuery = `SELECT s.chapter_id, s.read, s.bookmarked, s.last_page, s.last_read_at, s.updated_at
+		FROM json_each(?) w
+		CROSS JOIN chapter c ON c.manga_id = w.value AND c.missing_since IS NULL
+		CROSS JOIN chapter_state s ON s.user_id = ? AND s.chapter_id = c.id`
+
+	chaptersOfBatchStatesExcludingSourceQuery = `SELECT s.chapter_id, s.read, s.bookmarked, s.last_page, s.last_read_at, s.updated_at
+		FROM json_each(?) w
+		CROSS JOIN manga m ON m.id = w.value AND m.source_id != ?
+		CROSS JOIN chapter c ON c.manga_id = m.id AND c.missing_since IS NULL
+		CROSS JOIN chapter_state s ON s.user_id = ? AND s.chapter_id = c.id`
+)
+
 // ChaptersOf lists the available chapters of each manga with the user's state on
 // them, manga in the order given, each manga's chapters in source order.
 // Unknown manga are left out.
 func (db *DB) ChaptersOf(ctx context.Context, uid model.UserID, manga []model.MangaID) ([]model.Chapter, map[model.ChapterID]model.ChapterState, error) {
-	var chs []model.Chapter
-	states := map[model.ChapterID]model.ChapterState{}
-	err := db.readTx(ctx, func(tx *sql.Tx) error {
-		chs = nil
-		clear(states)
-		seen := map[model.MangaID]bool{}
-		for _, id := range manga {
-			if seen[id] {
-				continue
+	return db.ChaptersOfExcludingSource(ctx, uid, manga, 0)
+}
+
+// ChaptersOfExcludingSource behaves like ChaptersOf while silently skipping any
+// manga belonging to excludeSource when excludeSource is non-zero.
+func (db *DB) ChaptersOfExcludingSource(ctx context.Context, uid model.UserID, manga []model.MangaID, excludeSource model.SourceID) ([]model.Chapter, map[model.ChapterID]model.ChapterState, error) {
+	if len(manga) == 0 {
+		return []model.Chapter{}, map[model.ChapterID]model.ChapterState{}, nil
+	}
+	unique := dedupMangaIDs(manga)
+	var (
+		chs    []model.Chapter
+		states map[model.ChapterID]model.ChapterState
+	)
+	if len(unique) == 1 {
+		id := unique[0]
+		err := db.readTx(ctx, func(tx *sql.Tx) error {
+			var (
+				rows *sql.Rows
+				err  error
+			)
+			if excludeSource != 0 {
+				rows, err = tx.QueryContext(ctx, chaptersOfSingleExcludingSourceQuery, id, excludeSource)
+			} else {
+				rows, err = tx.QueryContext(ctx, chaptersOfSingleQuery, id)
 			}
-			seen[id] = true
-			list, err := listChapters(ctx, tx, id, false)
 			if err != nil {
 				return err
 			}
-			st, err := chapterStates(ctx, tx, uid, id)
+			chs, err = scanChapters(rows)
+			rows.Close()
 			if err != nil {
 				return err
 			}
-			chs = append(chs, list...)
-			for _, ch := range list {
-				if state, ok := st[ch.ID]; ok {
-					states[ch.ID] = state
-				}
+			if len(chs) == 0 {
+				states = map[model.ChapterID]model.ChapterState{}
+				return nil
 			}
+			stRows, err := tx.QueryContext(ctx, chaptersOfSingleStatesQuery, uid, id)
+			if err != nil {
+				return err
+			}
+			states, err = scanChapterStates(stRows)
+			stRows.Close()
+			return err
+		})
+		return chs, states, err
+	}
+
+	raw, err := json.Marshal(unique)
+	if err != nil {
+		return nil, nil, err
+	}
+	list := string(raw)
+	err = db.readTx(ctx, func(tx *sql.Tx) error {
+		var (
+			rows *sql.Rows
+			err  error
+		)
+		if excludeSource != 0 {
+			rows, err = tx.QueryContext(ctx, chaptersOfBatchExcludingSourceQuery, list, excludeSource)
+		} else {
+			rows, err = tx.QueryContext(ctx, chaptersOfBatchQuery, list)
 		}
-		return nil
+		if err != nil {
+			return err
+		}
+		chs, err = scanChapters(rows)
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		if len(chs) == 0 {
+			states = map[model.ChapterID]model.ChapterState{}
+			return nil
+		}
+		var stRows *sql.Rows
+		if excludeSource != 0 {
+			stRows, err = tx.QueryContext(ctx, chaptersOfBatchStatesExcludingSourceQuery, list, excludeSource, uid)
+		} else {
+			stRows, err = tx.QueryContext(ctx, chaptersOfBatchStatesQuery, list, uid)
+		}
+		if err != nil {
+			return err
+		}
+		states, err = scanChapterStates(stRows)
+		stRows.Close()
+		return err
 	})
 	return chs, states, err
+}
+
+func dedupMangaIDs(manga []model.MangaID) []model.MangaID {
+	if len(manga) <= 1 {
+		return manga
+	}
+	seen := make(map[model.MangaID]struct{}, len(manga))
+	out := make([]model.MangaID, 0, len(manga))
+	for _, id := range manga {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+func scanChapters(rows *sql.Rows) ([]model.Chapter, error) {
+	out := []model.Chapter{}
+	for rows.Next() {
+		// Scanning into the slice keeps each row from escaping on its own.
+		out = append(out, model.Chapter{})
+		if err := scanChapter(rows, &out[len(out)-1]); err != nil {
+			return nil, err
+		}
+	}
+	return out, rows.Err()
+}
+
+func scanChapterStates(rows *sql.Rows) (map[model.ChapterID]model.ChapterState, error) {
+	out := map[model.ChapterID]model.ChapterState{}
+	for rows.Next() {
+		var s model.ChapterState
+		var readAt sql.NullInt64
+		var updated int64
+		if err := rows.Scan(&s.ChapterID, &s.Read, &s.Bookmarked, &s.LastPage, &readAt, &updated); err != nil {
+			return nil, err
+		}
+		s.LastReadAt, s.UpdatedAt = fromNullMillis(readAt), fromMillis(updated)
+		out[s.ChapterID] = s
+	}
+	return out, rows.Err()
 }

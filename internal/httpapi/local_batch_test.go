@@ -580,6 +580,102 @@ func TestLocalBatchPermissionCheckNoNPlusOne(t *testing.T) {
 			t.Fatalf("downloadAhead(50) local permission check triggered N+1 overhead: extra=%.0f allocs/op (want <= %d)", extra, maxExtraAllocs)
 		}
 	})
+
+	t.Run("chaptersOf", func(t *testing.T) {
+		const maxChaptersOfExtraAllocs = 200
+		chapFix := newLocalBatchFixture(t, false, 200, 1)
+		mangaIDs := make([]int64, len(chapFix.remoteManga))
+		for i, id := range chapFix.remoteManga {
+			mangaIDs[i] = int64(id)
+		}
+		payload, err := json.Marshal(api.MangaIDs{IDs: mangaIDs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runOnce := func(token string) {
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/chapters/of", bytes.NewReader(payload))
+			req.Header.Set("Authorization", "Bearer "+token)
+			rec := httptest.NewRecorder()
+			chapFix.env.h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("chaptersOf(200): status=%d want=%d body=%s", rec.Code, http.StatusOK, rec.Body.String())
+			}
+		}
+		runOnce(chapFix.adminToken)
+		runOnce(chapFix.userToken)
+		lowest := func(token string, runs int, enough func(float64) bool) float64 {
+			low := math.Inf(1)
+			for range runs {
+				low = min(low, testing.AllocsPerRun(1, func() { runOnce(token) }))
+				if enough(low) {
+					break
+				}
+			}
+			return low
+		}
+		adminAllocs := lowest(chapFix.adminToken, 5, func(float64) bool { return false })
+		userAllocs := lowest(chapFix.userToken, 20, func(n float64) bool { return n-adminAllocs <= maxChaptersOfExtraAllocs })
+		extra := userAllocs - adminAllocs
+		t.Logf("chaptersOf(200): admin=%.0f allocs/op, user=%.0f allocs/op, extra=%.0f allocs/op", adminAllocs, userAllocs, extra)
+		if extra > maxChaptersOfExtraAllocs {
+			t.Fatalf("chaptersOf(200) local permission check triggered N+1 overhead: extra=%.0f allocs/op (want <= %d)", extra, maxChaptersOfExtraAllocs)
+		}
+	})
+}
+
+func TestLocalBatchChaptersOfVisibility(t *testing.T) {
+	fix := newLocalBatchFixture(t, false, 2, 2)
+	r1, r2 := int64(fix.remoteManga[0]), int64(fix.remoteManga[1])
+	loc := int64(fix.localManga)
+	const unknown int64 = 999999
+
+	// Non-admin with mixed remote/local/unknown/duplicate IDs in reverse order:
+	// local and unknown are silently skipped; duplicates are emitted once in first-seen order.
+	var userChs []api.Chapter
+	fix.env.want(http.StatusOK, http.MethodPost, "/api/v1/chapters/of", fix.userToken,
+		api.MangaIDs{IDs: []int64{r2, loc, unknown, r1, r2, loc}}, &userChs)
+	if len(userChs) != 4 {
+		t.Fatalf("user chapters len = %d, want 4", len(userChs))
+	}
+	if userChs[0].MangaID != r2 || userChs[1].MangaID != r2 || userChs[2].MangaID != r1 || userChs[3].MangaID != r1 {
+		t.Fatalf("user chapters order = [%d %d %d %d], want [%d %d %d %d]",
+			userChs[0].MangaID, userChs[1].MangaID, userChs[2].MangaID, userChs[3].MangaID, r2, r2, r1, r1)
+	}
+
+	// Admin sees both remote and local manga chapters in requested order.
+	var adminChs []api.Chapter
+	fix.env.want(http.StatusOK, http.MethodPost, "/api/v1/chapters/of", fix.adminToken,
+		api.MangaIDs{IDs: []int64{r2, loc, unknown, r1, r2}}, &adminChs)
+	if len(adminChs) != 6 {
+		t.Fatalf("admin chapters len = %d, want 6", len(adminChs))
+	}
+	if adminChs[0].MangaID != r2 || adminChs[2].MangaID != loc || adminChs[4].MangaID != r1 {
+		t.Fatalf("admin chapters manga order mismatch: %+v", adminChs)
+	}
+
+	// Non-admin with only local and unknown IDs gets 200 OK with JSON [] (not null, not 404).
+	for name, ids := range map[string][]int64{
+		"only_local_single": {loc},
+		"only_local_multi":  {loc, unknown},
+		"empty":             {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			payload, err := json.Marshal(api.MangaIDs{IDs: ids})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/chapters/of", bytes.NewReader(payload))
+			req.Header.Set("Authorization", "Bearer "+fix.userToken)
+			rec := httptest.NewRecorder()
+			fix.env.h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s: status=%d want=200 body=%s", name, rec.Code, rec.Body.String())
+			}
+			if got := string(bytes.TrimSpace(rec.Body.Bytes())); got != "[]" {
+				t.Fatalf("%s: body=%s want=[]", name, got)
+			}
+		})
+	}
 }
 
 func BenchmarkCheckLocalState(b *testing.B) {
