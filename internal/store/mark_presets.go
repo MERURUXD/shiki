@@ -262,24 +262,72 @@ func writeLegacyPresetMark(ctx context.Context, tx *sql.Tx, uid model.UserID, k 
 	return true, setPresetMark(ctx, tx, uid, feature, []model.MangaID{mid}, value)
 }
 
+const smallInListLimit = 64
+
+func sqlPlaceholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(2*n - 1)
+	for i := range n {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('?')
+	}
+	return b.String()
+}
+
+func sqlNumberedPlaceholders(start, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(4 * n)
+	for i := range n {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('?')
+		b.WriteString(strconv.Itoa(start + i))
+	}
+	return b.String()
+}
+
 // presetMarkTimes reads the join times of the mark presets, of the given
 // manga or, for nil, all of them.
 func presetMarkTimes(ctx context.Context, q querier, uid model.UserID, manga []model.MangaID) (map[model.MangaID]map[string]int64, error) {
-	args := []any{uid}
+	if manga != nil && len(manga) == 0 {
+		return map[model.MangaID]map[string]int64{}, nil
+	}
+	args := make([]any, 0, 1+min(len(manga), smallInListLimit))
+	args = append(args, uid)
 	filter := ""
 	if manga != nil {
-		list, err := json.Marshal(manga)
-		if err != nil {
-			return nil, err
+		if len(manga) == 1 {
+			filter = ` AND x.manga_id = ?2`
+			args = append(args, manga[0])
+		} else if len(manga) <= smallInListLimit {
+			filter = ` AND x.manga_id IN (` + sqlNumberedPlaceholders(2, len(manga)) + `)`
+			for _, id := range manga {
+				args = append(args, id)
+			}
+		} else {
+			list, err := json.Marshal(manga)
+			if err != nil {
+				return nil, err
+			}
+			filter = ` AND x.manga_id IN (SELECT value FROM json_each(?2))`
+			args = append(args, string(list))
 		}
-		filter = ` AND x.manga_id IN (SELECT value FROM json_each(?2))`
-		args = append(args, string(list))
 	}
 	// Start from the two presets, so only their members are read.
 	part := func(table string) string {
 		return `SELECT x.manga_id, c.preset_key, x.added_at FROM category c
-			JOIN ` + table + ` x ON x.user_id = c.user_id AND x.category_id = c.id
-			WHERE c.user_id = ?1 AND c.preset_key IN ('favorite', 'later')` + filter
+			CROSS JOIN ` + table + ` x
+			WHERE c.user_id = ?1 AND c.preset_key <> '' AND c.preset_key IN ('favorite', 'later')
+			  AND x.user_id = ?1 AND x.category_id = c.id` + filter
 	}
 	query := part("category_manga") + " UNION ALL " + part("category_external_manga")
 	rows, err := q.QueryContext(ctx, query, args...)
@@ -351,20 +399,7 @@ func overlayPresetMarks(ctx context.Context, q querier, uid model.UserID, meta m
 			// A broken record stays for its readers to report.
 			continue
 		}
-		for _, f := range presetMarkFeatures {
-			best := int64(-1)
-			for _, mid := range members[id] {
-				if at, ok := times[mid][f]; ok && at > best {
-					best = at
-				}
-			}
-			switch {
-			case best >= 0:
-				values[f] = strconv.FormatInt(best, 10)
-			case values[f] != "":
-				delete(values, f)
-			}
-		}
+		overlayWorkPresetMarks(values, members[id], times)
 		data, err := json.Marshal(values)
 		if err != nil {
 			return err
@@ -374,15 +409,87 @@ func overlayPresetMarks(ctx context.Context, q querier, uid model.UserID, meta m
 	return nil
 }
 
+func overlayWorkPresetMarks(values workMarkValues, members []model.MangaID, times map[model.MangaID]map[string]int64) {
+	for _, f := range presetMarkFeatures {
+		best := int64(-1)
+		for _, mid := range members {
+			if at, ok := times[mid][f]; ok && at > best {
+				best = at
+			}
+		}
+		switch {
+		case best >= 0:
+			values[f] = strconv.FormatInt(best, 10)
+		case values[f] != "":
+			delete(values, f)
+		}
+	}
+}
+
 func workMemberLists(ctx context.Context, q querier, uid model.UserID, manga []model.MangaID) (map[model.WorkID][]model.MangaID, error) {
+	if manga != nil && len(manga) == 0 {
+		return map[model.WorkID][]model.MangaID{}, nil
+	}
 	query := `SELECT work_id, manga_id FROM work_member WHERE user_id = ?1`
-	args := []any{uid}
+	args := make([]any, 0, 1+min(len(manga), smallInListLimit))
+	args = append(args, uid)
 	if manga != nil {
-		list, err := json.Marshal(manga)
+		if len(manga) == 1 {
+			query += ` AND work_id = (SELECT work_id FROM work_member WHERE user_id = ?1 AND manga_id = ?2)`
+			args = append(args, manga[0])
+		} else if len(manga) <= smallInListLimit {
+			query += ` AND work_id IN (SELECT work_id FROM work_member WHERE user_id = ?1 AND manga_id IN (` + sqlNumberedPlaceholders(2, len(manga)) + `))`
+			for _, id := range manga {
+				args = append(args, id)
+			}
+		} else {
+			list, err := json.Marshal(manga)
+			if err != nil {
+				return nil, err
+			}
+			query += ` AND work_id IN (SELECT work_id FROM work_member WHERE user_id = ?1 AND manga_id IN (SELECT value FROM json_each(?2)))`
+			args = append(args, string(list))
+		}
+	}
+	query += ` ORDER BY work_id, manga_id`
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[model.WorkID][]model.MangaID{}
+	for rows.Next() {
+		var w model.WorkID
+		var m model.MangaID
+		if err := rows.Scan(&w, &m); err != nil {
+			return nil, err
+		}
+		out[w] = append(out[w], m)
+	}
+	return out, rows.Err()
+}
+
+func workMemberListsByWorkIDs(ctx context.Context, q querier, uid model.UserID, workIDs []model.WorkID) (map[model.WorkID][]model.MangaID, error) {
+	if len(workIDs) == 0 {
+		return map[model.WorkID][]model.MangaID{}, nil
+	}
+	query := `SELECT work_id, manga_id FROM work_member WHERE user_id = ?1`
+	args := make([]any, 0, 1+min(len(workIDs), smallInListLimit))
+	args = append(args, uid)
+	if len(workIDs) == 1 {
+		query += ` AND work_id = ?2`
+		args = append(args, workIDs[0])
+	} else if len(workIDs) <= smallInListLimit {
+		query += ` AND work_id IN (` + sqlNumberedPlaceholders(2, len(workIDs)) + `)`
+		for _, id := range workIDs {
+			args = append(args, id)
+		}
+	} else {
+		list, err := json.Marshal(workIDs)
 		if err != nil {
 			return nil, err
 		}
-		query += ` AND work_id IN (SELECT work_id FROM work_member WHERE user_id = ?1 AND manga_id IN (SELECT value FROM json_each(?2)))`
+		query += ` AND work_id IN (SELECT value FROM json_each(?2))`
 		args = append(args, string(list))
 	}
 	rows, err := q.QueryContext(ctx, query, args...)

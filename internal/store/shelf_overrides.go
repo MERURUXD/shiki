@@ -95,27 +95,54 @@ func setShelfNSFW(ctx context.Context, tx *sql.Tx, uid model.UserID, list, value
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	meta, err := globalMarks(ctx, tx, uid)
+	if len(ids) == 0 {
+		return nil
+	}
+	workMembers, err := workMemberLists(ctx, tx, uid, ids)
+	if err != nil {
+		return err
+	}
+	mangaWork := make(map[model.MangaID]model.WorkID)
+	for wid, members := range workMembers {
+		for _, mid := range members {
+			mangaWork[mid] = wid
+		}
+	}
+	var workIDs []model.WorkID
+	seenWork := make(map[model.WorkID]bool)
+	var presetMangaIDs []model.MangaID
+	var nsfwMangaIDs []model.MangaID
+	for _, mid := range ids {
+		wid := mangaWork[mid]
+		if wid == 0 {
+			nsfwMangaIDs = append(nsfwMangaIDs, mid)
+			continue
+		}
+		if !seenWork[wid] {
+			seenWork[wid] = true
+			workIDs = append(workIDs, wid)
+			presetMangaIDs = append(presetMangaIDs, workMembers[wid]...)
+		}
+	}
+	scoped, err := loadScopedWorkMarks(ctx, tx, uid, workIDs, workMembers, presetMangaIDs, nsfwMangaIDs, nil)
 	if err != nil {
 		return err
 	}
 	done := map[model.WorkID]bool{}
 	for _, mid := range ids {
-		work, err := workForManga(ctx, tx, uid, mid)
-		if errors.Is(err, model.ErrNotFound) {
-			if err := setLegacyWorkMark(ctx, tx, uid, mid, "nsfw", value, meta); err != nil {
+		wid := mangaWork[mid]
+		if wid == 0 {
+			if err := scoped.setLegacyWorkMark(ctx, tx, uid, mid, "nsfw", value); err != nil {
 				return err
 			}
 			continue
 		}
-		if err != nil {
-			return err
-		}
-		if done[work.ID] {
+		if done[wid] {
 			continue
 		}
-		done[work.ID] = true
-		values, err := ensureWorkMarks(ctx, tx, uid, work, meta)
+		done[wid] = true
+		work := Work{ID: wid, MangaIDs: workMembers[wid]}
+		values, err := scoped.ensureWorkMarks(ctx, tx, uid, work)
 		if err != nil {
 			return err
 		}
@@ -123,10 +150,10 @@ func setShelfNSFW(ctx context.Context, tx *sql.Tx, uid model.UserID, list, value
 			continue
 		}
 		values["nsfw"] = value
-		if err := deleteGlobalMark(ctx, tx, uid, workLinkKey(work.ID)); err != nil {
+		if err := deleteGlobalMark(ctx, tx, uid, workLinkKey(wid)); err != nil {
 			return err
 		}
-		if err := putWorkMarkValues(ctx, tx, uid, work.ID, values); err != nil {
+		if err := putWorkMarkValues(ctx, tx, uid, wid, values); err != nil {
 			return err
 		}
 	}
