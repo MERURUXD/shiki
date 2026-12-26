@@ -266,22 +266,11 @@ func (s *server) chaptersOf(w http.ResponseWriter, r *http.Request) error {
 	if len(req.IDs) > maxChaptersOf {
 		return badRequest("ids must list at most %d manga", maxChaptersOf)
 	}
-	manga := typed[model.MangaID](req.IDs)
-	if currentUser(r).Role != model.RoleAdmin && s.LocalComics != nil && s.LocalComics.SourceID() != 0 {
-		visible := manga[:0]
-		for _, id := range manga {
-			_, err := s.localMedia(r, id, 0)
-			if err == model.ErrNotFound {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			visible = append(visible, id)
-		}
-		manga = visible
+	var excludeSource model.SourceID
+	if currentUser(r).Role != model.RoleAdmin && s.LocalComics != nil {
+		excludeSource = s.LocalComics.SourceID()
 	}
-	chs, states, err := s.DB.ChaptersOf(r.Context(), currentUser(r).ID, manga)
+	chs, states, err := s.DB.ChaptersOfExcludingSource(r.Context(), currentUser(r).ID, typed[model.MangaID](req.IDs), excludeSource)
 	if err != nil {
 		return err
 	}
