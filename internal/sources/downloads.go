@@ -937,7 +937,7 @@ func (m *Manager) writeChapter(ctx context.Context, id model.ChapterID) (file st
 // fetches it without filling the cache: a long queue would otherwise evict
 // what readers are using.
 func (m *Manager) downloadPage(ctx context.Context, c model.Chapter, index int) (fetched, error) {
-	key := m.chapterPageKey(ctx, c, index)
+	key, flight := m.chapterPageKey(ctx, c, index)
 	for {
 		if err := ctx.Err(); err != nil {
 			return fetched{}, err
@@ -958,7 +958,7 @@ func (m *Manager) downloadPage(ctx context.Context, c model.Chapter, index int) 
 		// A concurrent reader or prefetch Flight may return a cache-hit sentinel
 		// (f.cached == true); re-read the cache and, if evicted or unreadable,
 		// retry through the shared Flight so concurrent readers still share it.
-		f, err := m.fetches.Do(ctx, key, false, func(ctx context.Context) (fetched, error) {
+		f, err := m.fetches.Do(ctx, flight, false, func(ctx context.Context) (fetched, error) {
 			return m.fetchPage(ctx, c, index)
 		})
 		if err != nil {

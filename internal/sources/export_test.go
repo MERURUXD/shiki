@@ -82,7 +82,7 @@ func HoldCachedSentinelFlight(ctx context.Context, m *Manager, id model.ChapterI
 	if err != nil {
 		return "", nil, nil, err
 	}
-	key = m.chapterPageKey(ctx, c, index)
+	_, key = m.chapterPageKey(ctx, c, index)
 	startedCh := make(chan struct{})
 	doneCh := make(chan error, 1)
 	go func() {

@@ -613,8 +613,8 @@ func TestBackupExportGlobalConcurrencyLimit(t *testing.T) {
 	}
 }
 
+// Not parallel: it lowers a limit every server in the process shares.
 func TestBackupExportGlobalTempBytesLimit(t *testing.T) {
-	t.Parallel()
 	e := newEnv(t, nil)
 	admin, reader := e.twoUsers()
 
