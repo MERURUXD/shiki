@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -218,13 +217,327 @@ func setLegacyWorkMark(ctx context.Context, tx *sql.Tx, uid model.UserID, mid mo
 	return nil
 }
 
+type scopedWorkMarks struct {
+	rawWorks      map[model.WorkID]string
+	presetTimes   map[model.MangaID]map[string]int64
+	legacyByManga map[model.MangaID]map[string]string
+}
+
+func (s *scopedWorkMarks) setLegacyEntry(mid model.MangaID, key, value string) {
+	if s.legacyByManga == nil {
+		s.legacyByManga = make(map[model.MangaID]map[string]string)
+	}
+	m := s.legacyByManga[mid]
+	if m == nil {
+		m = make(map[string]string)
+		s.legacyByManga[mid] = m
+	}
+	m[key] = value
+}
+
+func (s *scopedWorkMarks) fuseLegacy(mangaIDs []model.MangaID) workMarkValues {
+	if len(mangaIDs) == 0 || len(s.legacyByManga) == 0 {
+		return make(workMarkValues)
+	}
+	if len(mangaIDs) == 1 {
+		return fuseLegacyWorkMarks(mangaIDs, s.legacyByManga[mangaIDs[0]])
+	}
+	subset := make(map[string]string)
+	for _, mid := range mangaIDs {
+		for k, v := range s.legacyByManga[mid] {
+			subset[k] = v
+		}
+	}
+	return fuseLegacyWorkMarks(mangaIDs, subset)
+}
+
+func (s *scopedWorkMarks) ensureWorkMarks(ctx context.Context, tx *sql.Tx, uid model.UserID, work Work) (workMarkValues, error) {
+	if raw, ok := s.rawWorks[work.ID]; ok {
+		values, err := decodeWorkMarks(raw)
+		if err != nil {
+			return nil, err
+		}
+		overlayWorkPresetMarks(values, work.MangaIDs, s.presetTimes)
+		return values, nil
+	}
+	marks := s.fuseLegacy(work.MangaIDs)
+	return marks, putWorkMarkValues(ctx, tx, uid, work.ID, marks)
+}
+
+func (s *scopedWorkMarks) setLegacyWorkMark(ctx context.Context, tx *sql.Tx, uid model.UserID, mid model.MangaID, feature, value string) error {
+	if s.legacyByManga == nil {
+		s.legacyByManga = make(map[model.MangaID]map[string]string)
+	}
+	m := s.legacyByManga[mid]
+	if m == nil {
+		m = make(map[string]string)
+		s.legacyByManga[mid] = m
+	}
+	return setLegacyWorkMark(ctx, tx, uid, mid, feature, value, m)
+}
+
+func loadGlobalMetaKeys(ctx context.Context, q querier, uid model.UserID, keys []string) (map[string]string, error) {
+	if len(keys) == 0 {
+		return map[string]string{}, nil
+	}
+	query := `SELECT key, value FROM user_meta WHERE user_id = ? AND scope = 'global' AND target_id = 0`
+	args := make([]any, 0, 1+min(len(keys), smallInListLimit))
+	args = append(args, uid)
+	if len(keys) == 1 {
+		query += ` AND key = ?`
+		args = append(args, keys[0])
+	} else if len(keys) <= smallInListLimit {
+		query += ` AND key IN (` + sqlPlaceholders(len(keys)) + `)`
+		for _, k := range keys {
+			args = append(args, k)
+		}
+	} else {
+		raw, err := json.Marshal(keys)
+		if err != nil {
+			return nil, err
+		}
+		query += ` AND key IN (SELECT value FROM json_each(?))`
+		args = append(args, string(raw))
+	}
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]string, len(keys))
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		out[k] = v
+	}
+	return out, rows.Err()
+}
+
+func loadExistingMangaIDs(ctx context.Context, q querier, mangaIDs []model.MangaID) (map[model.MangaID]bool, error) {
+	if len(mangaIDs) == 0 {
+		return map[model.MangaID]bool{}, nil
+	}
+	query := `SELECT id FROM manga WHERE id IN (`
+	args := make([]any, 0, min(len(mangaIDs), smallInListLimit))
+	if len(mangaIDs) == 1 {
+		query = `SELECT id FROM manga WHERE id = ?`
+		args = append(args, mangaIDs[0])
+	} else if len(mangaIDs) <= smallInListLimit {
+		query += sqlPlaceholders(len(mangaIDs)) + `)`
+		for _, id := range mangaIDs {
+			args = append(args, id)
+		}
+	} else {
+		raw, err := json.Marshal(mangaIDs)
+		if err != nil {
+			return nil, err
+		}
+		query += `SELECT value FROM json_each(?))`
+		args = append(args, string(raw))
+	}
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[model.MangaID]bool, len(mangaIDs))
+	for rows.Next() {
+		var id model.MangaID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
+
+func loadScopedWorkMarks(
+	ctx context.Context,
+	q querier,
+	uid model.UserID,
+	workIDs []model.WorkID,
+	workMembers map[model.WorkID][]model.MangaID,
+	presetMangaIDs []model.MangaID,
+	nsfwMangaIDs []model.MangaID,
+	tagsNeeded map[model.MangaID]bool,
+) (*scopedWorkMarks, error) {
+	s := &scopedWorkMarks{
+		rawWorks: make(map[model.WorkID]string, len(workIDs)),
+	}
+
+	keys := make([]string, 0, len(workIDs)+len(nsfwMangaIDs))
+	for _, wid := range workIDs {
+		keys = append(keys, workMarkKey(wid))
+	}
+	for _, mid := range nsfwMangaIDs {
+		keys = append(keys, legacyWorkMarkKey("nsfw", mid))
+	}
+	if len(keys) > 0 {
+		loaded, err := loadGlobalMetaKeys(ctx, q, uid, keys)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range loaded {
+			if wid, ok := parseWorkMarkKey(k); ok {
+				s.rawWorks[wid] = v
+				continue
+			}
+			if f, mid, ok := parseLegacyWorkMarkKey(k); ok && f == "nsfw" {
+				s.setLegacyEntry(mid, k, v)
+			}
+		}
+	}
+
+	var unmatNSFWKeys []string
+	for _, wid := range workIDs {
+		if _, ok := s.rawWorks[wid]; ok {
+			continue
+		}
+		for _, mid := range workMembers[wid] {
+			unmatNSFWKeys = append(unmatNSFWKeys, legacyWorkMarkKey("nsfw", mid))
+			if tagsNeeded == nil {
+				tagsNeeded = make(map[model.MangaID]bool)
+			}
+			tagsNeeded[mid] = true
+		}
+	}
+	if len(unmatNSFWKeys) > 0 {
+		loaded, err := loadGlobalMetaKeys(ctx, q, uid, unmatNSFWKeys)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range loaded {
+			if f, mid, ok := parseLegacyWorkMarkKey(k); ok && f == "nsfw" {
+				s.setLegacyEntry(mid, k, v)
+			}
+		}
+	}
+
+	if len(tagsNeeded) > 0 {
+		rows, err := q.QueryContext(ctx, `SELECT key, value FROM user_meta
+			WHERE user_id = ? AND scope = 'global' AND target_id = 0
+			  AND key >= 'sukimi.tags.' AND key < 'sukimi.tags/'`, uid)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var k, v string
+			if err := rows.Scan(&k, &v); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if f, mid, ok := parseLegacyWorkMarkKey(k); ok && f == "tags" && tagsNeeded[mid] {
+				s.setLegacyEntry(mid, k, v)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+
+	if len(presetMangaIDs) > 0 {
+		times, err := presetMarkTimes(ctx, q, uid, presetMangaIDs)
+		if err != nil {
+			return nil, err
+		}
+		s.presetTimes = times
+		for mid, features := range times {
+			for f, at := range features {
+				s.setLegacyEntry(mid, legacyWorkMarkKey(f, mid), strconv.FormatInt(at, 10))
+			}
+		}
+	}
+
+	return s, nil
+}
+
 func (db *DB) SetWorkMarks(ctx context.Context, uid model.UserID, edits []WorkMarkEdit) (bool, error) {
+	if len(edits) == 0 {
+		return false, nil
+	}
 	changed := false
 	err := db.tx(ctx, func(tx *sql.Tx) error {
-		meta, err := globalMarks(ctx, tx, uid)
+		seenEditManga := make(map[model.MangaID]bool, len(edits))
+		editMangaIDs := make([]model.MangaID, 0, len(edits))
+		for _, edit := range edits {
+			if edit.MangaID > 0 && !seenEditManga[edit.MangaID] {
+				seenEditManga[edit.MangaID] = true
+				editMangaIDs = append(editMangaIDs, edit.MangaID)
+			}
+		}
+		existingManga, err := loadExistingMangaIDs(ctx, tx, editMangaIDs)
 		if err != nil {
 			return err
 		}
+		workMembers, err := workMemberLists(ctx, tx, uid, editMangaIDs)
+		if err != nil {
+			return err
+		}
+		mangaWork := make(map[model.MangaID]model.WorkID)
+		for wid, members := range workMembers {
+			for _, mid := range members {
+				mangaWork[mid] = wid
+			}
+		}
+
+		var workIDs []model.WorkID
+		seenWork := make(map[model.WorkID]bool)
+		var presetMangaIDs []model.MangaID
+		seenPresetManga := make(map[model.MangaID]bool)
+		var nsfwMangaIDs []model.MangaID
+		seenNSFWManga := make(map[model.MangaID]bool)
+		var tagsNeeded map[model.MangaID]bool
+
+		for _, edit := range edits {
+			if edit.MangaID <= 0 || edit.WorkID < 0 || !existingManga[edit.MangaID] {
+				continue
+			}
+			wid := mangaWork[edit.MangaID]
+			if wid != edit.WorkID {
+				continue
+			}
+			if wid != 0 {
+				if !seenWork[wid] {
+					seenWork[wid] = true
+					workIDs = append(workIDs, wid)
+					for _, mid := range workMembers[wid] {
+						if !seenPresetManga[mid] {
+							seenPresetManga[mid] = true
+							presetMangaIDs = append(presetMangaIDs, mid)
+						}
+					}
+				}
+				continue
+			}
+			switch edit.Feature {
+			case "favorite", "later":
+				if !seenPresetManga[edit.MangaID] {
+					seenPresetManga[edit.MangaID] = true
+					presetMangaIDs = append(presetMangaIDs, edit.MangaID)
+				}
+			case "nsfw":
+				if !seenNSFWManga[edit.MangaID] {
+					seenNSFWManga[edit.MangaID] = true
+					nsfwMangaIDs = append(nsfwMangaIDs, edit.MangaID)
+				}
+			case "tags":
+				if tagsNeeded == nil {
+					tagsNeeded = make(map[model.MangaID]bool)
+				}
+				tagsNeeded[edit.MangaID] = true
+			}
+		}
+
+		scoped, err := loadScopedWorkMarks(ctx, tx, uid, workIDs, workMembers, presetMangaIDs, nsfwMangaIDs, tagsNeeded)
+		if err != nil {
+			return err
+		}
+
+		dismissedCache := make(map[string]bool, 2)
 		workValues := make(map[model.WorkID]workMarkValues)
 		dirty := make(map[model.WorkID]bool)
 		for _, edit := range edits {
@@ -232,53 +545,51 @@ func (db *DB) SetWorkMarks(ctx context.Context, uid model.UserID, edits []WorkMa
 				len(edit.Value) > 64<<10 || !validWorkMarkValue(edit.Feature, edit.Value) {
 				return fmt.Errorf("%w: invalid work mark", model.ErrInvalid)
 			}
-			var exists bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM manga WHERE id = ?)`, edit.MangaID).Scan(&exists); err != nil {
-				return err
-			}
-			if !exists {
+			if !existingManga[edit.MangaID] {
 				return model.ErrNotFound
 			}
-			work, err := workForManga(ctx, tx, uid, edit.MangaID)
-			if err != nil && !errors.Is(err, model.ErrNotFound) {
-				return err
-			}
-			if work.ID != edit.WorkID {
+			wid := mangaWork[edit.MangaID]
+			if wid != edit.WorkID {
 				return fmt.Errorf("%w: manga changed works", model.ErrConflict)
 			}
 			if isPresetMark(edit.Feature) {
-				dismissed, err := presetDismissed(ctx, tx, uid, edit.Feature)
-				if err != nil {
-					return err
+				dismissed, ok := dismissedCache[edit.Feature]
+				if !ok {
+					dismissed, err = presetDismissed(ctx, tx, uid, edit.Feature)
+					if err != nil {
+						return err
+					}
+					dismissedCache[edit.Feature] = dismissed
 				}
 				if dismissed {
 					continue
 				}
 			}
 			var values workMarkValues
-			if work.ID == 0 {
-				values = fuseLegacyWorkMarks([]model.MangaID{edit.MangaID}, meta)
+			if wid == 0 {
+				values = scoped.fuseLegacy([]model.MangaID{edit.MangaID})
 			} else {
-				values = workValues[work.ID]
+				values = workValues[wid]
 				if values == nil {
-					values, err = ensureWorkMarks(ctx, tx, uid, work, meta)
+					work := Work{ID: wid, MangaIDs: workMembers[wid]}
+					values, err = scoped.ensureWorkMarks(ctx, tx, uid, work)
 					if err != nil {
 						return err
 					}
-					workValues[work.ID] = values
+					workValues[wid] = values
 				}
 			}
 			current, explicit := values[edit.Feature]
-			if current == edit.Value && (explicit || work.ID == 0) {
+			if current == edit.Value && (explicit || wid == 0) {
 				continue
 			}
 			if current != edit.Previous || edit.RequireUnset && explicit {
 				return fmt.Errorf("%w: work mark changed", model.ErrConflict)
 			}
-			if work.ID != 0 {
+			if wid != 0 {
 				value := edit.Value
 				if isPresetMark(edit.Feature) {
-					if err := setPresetMark(ctx, tx, uid, edit.Feature, work.MangaIDs, value); err != nil {
+					if err := setPresetMark(ctx, tx, uid, edit.Feature, workMembers[wid], value); err != nil {
 						return err
 					}
 					if value != "" {
@@ -287,8 +598,8 @@ func (db *DB) SetWorkMarks(ctx context.Context, uid model.UserID, edits []WorkMa
 					}
 				}
 				values[edit.Feature] = value
-				dirty[work.ID] = true
-			} else if err := setLegacyWorkMark(ctx, tx, uid, edit.MangaID, edit.Feature, edit.Value, meta); err != nil {
+				dirty[wid] = true
+			} else if err := scoped.setLegacyWorkMark(ctx, tx, uid, edit.MangaID, edit.Feature, edit.Value); err != nil {
 				return err
 			}
 			changed = true
