@@ -108,6 +108,9 @@ type Manager struct {
 	// beforeCoverStore, for tests, runs after a cover fetch passes
 	// settingsCurrent and before it writes to the disk cache.
 	beforeCoverStore atomic.Pointer[func()]
+	// sourcePlugin, for tests, overrides m.cfg.DB.SourcePlugin during cover
+	// identity resolution.
+	sourcePlugin atomic.Pointer[func(context.Context, model.SourceID) (model.Source, store.PluginRecord, error)]
 
 	dl            downloads
 	updateSources atomic.Int64

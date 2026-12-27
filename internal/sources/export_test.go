@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/store"
 )
 
 // SetAfterCacheMiss sets a function that runs between a reader's page
@@ -21,6 +22,16 @@ func SetBeforeCoverStore(m *Manager, f func()) {
 		return
 	}
 	m.beforeCoverStore.Store(&f)
+}
+
+// SetCoverSourcePlugin sets a function that overrides DB.SourcePlugin during
+// cover identity resolution.
+func SetCoverSourcePlugin(m *Manager, f func(context.Context, model.SourceID) (model.Source, store.PluginRecord, error)) {
+	if f == nil {
+		m.sourcePlugin.Store(nil)
+		return
+	}
+	m.sourcePlugin.Store(&f)
 }
 
 // SetDownloadDirSync replaces the sync of the downloads directory that

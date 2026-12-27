@@ -1,10 +1,12 @@
 package sources_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -1030,4 +1032,165 @@ func TestCoverAfterUpgradeStartsAfreshAndIgnoresStaleStore(t *testing.T) {
 			t.Fatalf("cover requests after no-plugin restart = %d, want 2", reqs.Load())
 		}
 	})
+
+	t.Run("transient_source_plugin_error_bypasses_cache", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		dir := t.TempDir()
+		db := storetest.OpenAt(t, filepath.Join(dir, "shiki.db"))
+		site := &lifecycleSite{}
+		rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: plugintest.CacheDir(t), SharedCache: true, Transport: plugintest.Site(t, site.handler())})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { rt.Close(ctx) })
+		cache, err := images.Open(filepath.Join(dir, "cache"), 16<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var logMu sync.Mutex
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&lockedWriter{mu: &logMu, w: &logBuf}, &slog.HandlerOptions{Level: slog.LevelWarn}))
+		m, err := sources.New(sources.Config{DB: db, Runtime: rt, Dir: filepath.Join(dir, "plugins"), Images: cache, Log: logger})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(m.Close)
+
+		if _, err := m.InstallFile(ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		src := findSourceID(t, ctx, db, "fiction")
+		manga, _, err := m.Browse(ctx, src, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+		if err != nil || len(manga) == 0 {
+			t.Fatalf("browse = %+v, %v", manga, err)
+		}
+		mangaID := manga[0].ID
+
+		var reqs atomic.Int32
+		handler := func(w http.ResponseWriter, r *http.Request) {
+			n := reqs.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			if r.Header.Get("Referer") == "" {
+				_, _ = w.Write(png("no-plugin-cover.png"))
+				return
+			}
+			if n == 1 {
+				_, _ = w.Write(png("transient-v1-cover.png"))
+				return
+			}
+			_, _ = w.Write(png("v1-cover.png"))
+		}
+		site.onCover.Store(&handler)
+
+		// 1. Inject an unexpected transient DB error during SourcePlugin lookup.
+		// The source has no custom settings (pref.hash == "0"), so a broken
+		// fallback would collide with the real no-plugin identity "0".
+		sources.SetCoverSourcePlugin(m, func(context.Context, model.SourceID) (model.Source, store.PluginRecord, error) {
+			return model.Source{}, store.PluginRecord{}, errors.New("sqlite I/O error")
+		})
+		t.Cleanup(func() { sources.SetCoverSourcePlugin(m, nil) })
+
+		im, err := m.Cover(ctx, mangaID)
+		if err != nil {
+			t.Fatalf("Cover during transient SourcePlugin error = %v", err)
+		}
+		if got := readPageBody(t, im); got != string(png("transient-v1-cover.png")) {
+			t.Fatalf("Cover during transient SourcePlugin error = %q, want %q", got, string(png("transient-v1-cover.png")))
+		}
+		if reqs.Load() != 1 {
+			t.Fatalf("cover requests after transient error = %d, want 1", reqs.Load())
+		}
+		logMu.Lock()
+		warnLogs := logBuf.String()
+		logMu.Unlock()
+		if !strings.Contains(warnLogs, "cover identity lookup failed") || !strings.Contains(warnLogs, "sqlite I/O error") {
+			t.Fatalf("expected Warn log for transient SourcePlugin error, got %q", warnLogs)
+		}
+
+		// 2. Context cancellation during SourcePlugin must return ctx.Err()
+		// directly without fetching or logging an extra Warn.
+		cancelCtx, cancel := context.WithCancel(ctx)
+		sources.SetCoverSourcePlugin(m, func(context.Context, model.SourceID) (model.Source, store.PluginRecord, error) {
+			cancel()
+			return model.Source{}, store.PluginRecord{}, cancelCtx.Err()
+		})
+		if im, err := m.Cover(cancelCtx, mangaID); !errors.Is(err, context.Canceled) {
+			if im != nil {
+				im.Close()
+			}
+			t.Fatalf("Cover with cancelled SourcePlugin = %v, want context.Canceled", err)
+		}
+		if reqs.Load() != 1 {
+			t.Fatalf("cover requests after cancelled SourcePlugin = %d, want 1", reqs.Load())
+		}
+		logMu.Lock()
+		warnLogsAfterCancel := logBuf.String()
+		logMu.Unlock()
+		if warnLogsAfterCancel != warnLogs {
+			t.Fatalf("unexpected extra Warn log on cancelled SourcePlugin: %q", warnLogsAfterCancel[len(warnLogs):])
+		}
+
+		// 3. Recover SourcePlugin: Cover must fetch fresh (not hit a poisoned
+		// cache) and then serve subsequent calls from the plugin's persistent cache.
+		sources.SetCoverSourcePlugin(m, nil)
+		im, err = m.Cover(ctx, mangaID)
+		if err != nil {
+			t.Fatalf("Cover after SourcePlugin recovery = %v", err)
+		}
+		if got := readPageBody(t, im); got != string(png("v1-cover.png")) {
+			t.Fatalf("Cover after SourcePlugin recovery = %q, want %q", got, string(png("v1-cover.png")))
+		}
+		if reqs.Load() != 2 {
+			t.Fatalf("cover requests after recovery = %d, want 2", reqs.Load())
+		}
+		im, err = m.Cover(ctx, mangaID)
+		if err != nil {
+			t.Fatalf("cached plugin Cover after recovery = %v", err)
+		}
+		if got := readPageBody(t, im); got != string(png("v1-cover.png")) {
+			t.Fatalf("cached plugin Cover after recovery = %q, want %q", got, string(png("v1-cover.png")))
+		}
+		if reqs.Load() != 2 {
+			t.Fatalf("cover requests after cached plugin hit = %d, want 2", reqs.Load())
+		}
+
+		// 4. Uninstall plugin so the source's true identity becomes "0".
+		// The no-plugin cache key must NOT have been polluted by step 1.
+		if err := m.Uninstall(ctx, "fiction"); err != nil {
+			t.Fatal(err)
+		}
+		im, err = m.Cover(ctx, mangaID)
+		if err != nil {
+			t.Fatalf("Cover after uninstall = %v", err)
+		}
+		if got := readPageBody(t, im); got != string(png("no-plugin-cover.png")) {
+			t.Fatalf("Cover after uninstall = %q, want %q (no-plugin cache polluted by transient DB error)", got, string(png("no-plugin-cover.png")))
+		}
+		if reqs.Load() != 3 {
+			t.Fatalf("cover requests after uninstall = %d, want 3", reqs.Load())
+		}
+		// Second no-plugin call hits the true "0" cache.
+		im, err = m.Cover(ctx, mangaID)
+		if err != nil {
+			t.Fatalf("cached no-plugin Cover = %v", err)
+		}
+		if got := readPageBody(t, im); got != string(png("no-plugin-cover.png")) {
+			t.Fatalf("cached no-plugin Cover = %q, want %q", got, string(png("no-plugin-cover.png")))
+		}
+		if reqs.Load() != 3 {
+			t.Fatalf("cover requests after cached no-plugin hit = %d, want 3", reqs.Load())
+		}
+	})
+}
+
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }
