@@ -1,11 +1,14 @@
 package httpapi
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +16,7 @@ import (
 	"time"
 
 	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/images"
 	"github.com/MERURUXD/shiki/internal/plugin"
 )
 
@@ -97,6 +101,14 @@ func TestWriteJSONEncodeFailure(t *testing.T) {
 	}
 }
 
+type siteTimeoutPluginError struct {
+	pe *plugin.Error
+}
+
+func (e siteTimeoutPluginError) Error() string        { return e.pe.Error() }
+func (e siteTimeoutPluginError) Unwrap() error        { return e.pe }
+func (e siteTimeoutPluginError) Is(target error) bool { return target == plugin.ErrTimeout }
+
 func TestPluginBadReplyMapsToBadGateway(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -114,6 +126,20 @@ func TestPluginBadReplyMapsToBadGateway(t *testing.T) {
 		{
 			name:       "timeout maps to 504 upstream",
 			err:        &plugin.Error{Plugin: "slow", Code: "timeout", Message: "search did not finish in time"},
+			wantStatus: http.StatusGatewayTimeout,
+			wantCode:   api.CodeUpstream,
+		},
+		{
+			name: "siteTimeout matching plugin.ErrTimeout with non-timeout code maps to 504 upstream",
+			err: siteTimeoutPluginError{
+				pe: &plugin.Error{Plugin: "slowsite", Code: "http", Message: "site did not answer"},
+			},
+			wantStatus: http.StatusGatewayTimeout,
+			wantCode:   api.CodeUpstream,
+		},
+		{
+			name:       "wrapped plugin.ErrTimeout without plugin.Error maps to 504 upstream",
+			err:        fmt.Errorf("fetch: %w", plugin.ErrTimeout),
 			wantStatus: http.StatusGatewayTimeout,
 			wantCode:   api.CodeUpstream,
 		},
@@ -140,6 +166,94 @@ func TestPluginBadReplyMapsToBadGateway(t *testing.T) {
 				t.Fatalf("unexpected internal error log: %q", logs.String())
 			}
 		})
+	}
+}
+
+func TestShutdownErrorsMapToServiceUnavailableInternal(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{name: "plugin.ErrClosed", err: plugin.ErrClosed},
+		{name: "wrapped plugin.ErrClosed", err: fmt.Errorf("call plugin: %w", plugin.ErrClosed)},
+		{name: "images.ErrStopped", err: images.ErrStopped},
+		{name: "wrapped images.ErrStopped", err: fmt.Errorf("fetch image: %w", images.ErrStopped)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			s := &server{log: slog.New(slog.NewTextHandler(&logs, nil))}
+			w := httptest.NewRecorder()
+			s.handle(func(http.ResponseWriter, *http.Request) error {
+				return tc.err
+			})(w, httptest.NewRequest("GET", "/api/v1/manga/1/cover", nil))
+			var e api.Error
+			if w.Code != http.StatusServiceUnavailable || json.Unmarshal(w.Body.Bytes(), &e) != nil {
+				t.Fatalf("got %d %q, want 503 api.Error", w.Code, w.Body.String())
+			}
+			if e.Code != api.CodeInternal {
+				t.Fatalf("code = %q, want %q (not %q)", e.Code, api.CodeInternal, api.CodeUnavailable)
+			}
+			if e.Message != errStopping.msg {
+				t.Fatalf("message = %q, want %q", e.Message, errStopping.msg)
+			}
+			if logs.Len() != 0 {
+				t.Fatalf("unexpected internal error log: %q", logs.String())
+			}
+		})
+	}
+}
+
+func TestDecodeJSONReadDeadlineReturnsRequestTimeout(t *testing.T) {
+	old := jsonBodyTimeout
+	jsonBodyTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { jsonBodyTimeout = old })
+
+	var logs syncBuffer
+	s := &server{log: slog.New(slog.NewTextHandler(&logs, nil))}
+	ts := httptest.NewServer(s.handle(func(w http.ResponseWriter, r *http.Request) error {
+		var req struct {
+			Name string `json:"name"`
+		}
+		return decodeJSON(w, r, &req)
+	}))
+	t.Cleanup(ts.Close)
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(ts.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// Send an incomplete JSON body and hold the connection open until jsonBodyTimeout fires.
+	if _, err := fmt.Fprint(conn, "POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"name\":\"slow"); err != nil {
+		t.Fatal(err)
+	}
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("no response after read deadline: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusRequestTimeout {
+		t.Fatalf("status = %d, want %d; body=%q", resp.StatusCode, http.StatusRequestTimeout, body)
+	}
+	var e api.Error
+	if err := json.Unmarshal(body, &e); err != nil {
+		t.Fatalf("unmarshal error body %q: %v", body, err)
+	}
+	if e.Code != api.CodeInvalid || e.Message != "request body read timed out" {
+		t.Fatalf("error = %+v, want code %q message %q", e, api.CodeInvalid, "request body read timed out")
+	}
+	if strings.Contains(string(body), "read tcp") {
+		t.Fatalf("response body leaked TCP address: %q", body)
+	}
+	if logs.String() != "" {
+		t.Fatalf("unexpected internal error log: %q", logs.String())
 	}
 }
 

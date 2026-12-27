@@ -659,8 +659,11 @@ func upstreamError(err error) (status int, msg string, ok bool) {
 	var ie *sources.ImageError
 	var te *tracking.Error
 	switch {
-	case errors.As(err, &pe) && pe.Code == "timeout":
-		return http.StatusGatewayTimeout, pe.Error(), true
+	case errors.Is(err, plugin.ErrTimeout):
+		if errors.As(err, &pe) {
+			return http.StatusGatewayTimeout, pe.Error(), true
+		}
+		return http.StatusGatewayTimeout, err.Error(), true
 	case errors.As(err, &pe):
 		return http.StatusBadGateway, pe.Error(), true
 	case errors.As(err, &fe):
