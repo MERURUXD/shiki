@@ -961,6 +961,202 @@ func TestLocalBatchChaptersOfVisibility(t *testing.T) {
 	}
 }
 
+func TestNonAdminLocalMetaIsolation(t *testing.T) {
+	ctx := t.Context()
+	fix := newLocalBatchFixture(t, false, 2, 1)
+
+	rm := int64(fix.remoteManga[0])
+	rc := int64(fix.remoteChaps[0])
+	lm := int64(fix.localManga)
+	lc := int64(fix.localChapters[0])
+	const unknownID int64 = 999999
+
+	lmHex := fmt.Sprintf("0x%X", lm)
+	lmOct := fmt.Sprintf("0o%o", lm)
+	lmBin := fmt.Sprintf("0b%b", lm)
+
+	assertGlobalSukimiMetaEmpty := func(t *testing.T, label string) {
+		t.Helper()
+		var meta api.MetaList
+		fix.env.want(http.StatusOK, http.MethodGet, "/api/v1/meta?scope=global&prefix=sukimi.", fix.userToken, nil, &meta)
+		if len(meta.Entries) != 0 {
+			t.Fatalf("%s: expected zero global sukimi.* meta entries, got %+v", label, meta.Entries)
+		}
+	}
+
+	t.Run("setMeta_blocks_legacy_global_local_keys", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			entries []api.MetaEntry
+		}{
+			{
+				name: "decimal_favorite",
+				entries: []api.MetaEntry{
+					{MetaKey: api.MetaKey{Scope: string(model.MetaGlobal), Key: fmt.Sprintf("sukimi.favorite.%d", lm)}, Value: "1001"},
+				},
+			},
+			{
+				name: "hex_favorite",
+				entries: []api.MetaEntry{
+					{MetaKey: api.MetaKey{Scope: string(model.MetaGlobal), Key: "sukimi.favorite." + lmHex}, Value: "1002"},
+				},
+			},
+			{
+				name: "octal_later",
+				entries: []api.MetaEntry{
+					{MetaKey: api.MetaKey{Scope: string(model.MetaGlobal), Key: "sukimi.later." + lmOct}, Value: "1003"},
+				},
+			},
+			{
+				name: "binary_tags",
+				entries: []api.MetaEntry{
+					{MetaKey: api.MetaKey{Scope: string(model.MetaGlobal), Key: "sukimi.tags." + lmBin}, Value: `{"add":["synthetic"]}`},
+				},
+			},
+			{
+				name: "decimal_nsfw_manga",
+				entries: []api.MetaEntry{
+					{MetaKey: api.MetaKey{Scope: string(model.MetaGlobal), Key: fmt.Sprintf("sukimi.nsfw.m.%d", lm)}, Value: "1"},
+				},
+			},
+			{
+				name: "mixed_remote_and_local_hex",
+				entries: []api.MetaEntry{
+					{MetaKey: api.MetaKey{Scope: string(model.MetaGlobal), Key: fmt.Sprintf("sukimi.favorite.%d", rm)}, Value: "1004"},
+					{MetaKey: api.MetaKey{Scope: string(model.MetaGlobal), Key: "sukimi.favorite." + lmHex}, Value: "1005"},
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			var apiErr api.Error
+			fix.env.want(http.StatusNotFound, http.MethodPut, "/api/v1/meta", fix.userToken, api.MetaList{Entries: tc.entries}, &apiErr)
+			if apiErr.Code != api.CodeNotFound {
+				t.Fatalf("%s: code = %q, want %q", tc.name, apiErr.Code, api.CodeNotFound)
+			}
+			assertGlobalSukimiMetaEmpty(t, tc.name)
+		}
+	})
+
+	t.Run("deleteMeta_blocks_local_targets", func(t *testing.T) {
+		// Seed remote entries via HTTP and legacy/local entries directly in DB to verify zero deletions.
+		remoteGlobalKey := api.MetaKey{Scope: string(model.MetaGlobal), Key: fmt.Sprintf("sukimi.tags.%d", rm)}
+		fix.env.want(http.StatusNoContent, http.MethodPut, "/api/v1/meta", fix.userToken, api.MetaList{
+			Entries: []api.MetaEntry{{MetaKey: remoteGlobalKey, Value: `{"add":["remote-keep"]}`}},
+		}, nil)
+
+		localMangaKey := model.MetaKey{Scope: model.MetaManga, TargetID: lm, Key: "synthetic.note"}
+		localChapterKey := model.MetaKey{Scope: model.MetaChapter, TargetID: lc, Key: "synthetic.note"}
+		localGlobalFavKey := model.MetaKey{Scope: model.MetaGlobal, TargetID: 0, Key: fmt.Sprintf("sukimi.favorite.%d", lm)}
+		localGlobalTagsKey := model.MetaKey{Scope: model.MetaGlobal, TargetID: 0, Key: fmt.Sprintf("sukimi.tags.%d", lm)}
+		if err := fix.env.db.SetMeta(ctx, fix.regularUser.ID, map[model.MetaKey]string{
+			localMangaKey:      "keep-manga",
+			localChapterKey:    "keep-chapter",
+			localGlobalFavKey:  "2001",
+			localGlobalTagsKey: `{"add":["keep-local"]}`,
+		}); err != nil {
+			t.Fatalf("seed local meta: %v", err)
+		}
+
+		cases := []struct {
+			name string
+			keys []api.MetaKey
+		}{
+			{
+				name: "local_manga",
+				keys: []api.MetaKey{{Scope: string(model.MetaManga), Target: lm, Key: "synthetic.note"}},
+			},
+			{
+				name: "local_chapter",
+				keys: []api.MetaKey{{Scope: string(model.MetaChapter), Target: lc, Key: "synthetic.note"}},
+			},
+			{
+				name: "local_global_decimal",
+				keys: []api.MetaKey{{Scope: string(model.MetaGlobal), Key: fmt.Sprintf("sukimi.favorite.%d", lm)}},
+			},
+			{
+				name: "local_global_hex",
+				keys: []api.MetaKey{{Scope: string(model.MetaGlobal), Key: "sukimi.tags." + lmHex}},
+			},
+			{
+				name: "mixed_remote_and_local",
+				keys: []api.MetaKey{
+					remoteGlobalKey,
+					{Scope: string(model.MetaManga), Target: lm, Key: "synthetic.note"},
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			var apiErr api.Error
+			fix.env.want(http.StatusNotFound, http.MethodPost, "/api/v1/meta/delete", fix.userToken, api.MetaDelete{Keys: tc.keys}, &apiErr)
+			if apiErr.Code != api.CodeNotFound {
+				t.Fatalf("%s: code = %q, want %q", tc.name, apiErr.Code, api.CodeNotFound)
+			}
+		}
+
+		// Verify none of the seeded remote or local entries were deleted.
+		mangaMeta, err := fix.env.db.ListMeta(ctx, fix.regularUser.ID, store.MetaFilter{Scope: model.MetaManga, Target: &lm})
+		if err != nil || mangaMeta[localMangaKey] != "keep-manga" {
+			t.Fatalf("local manga meta after rejected deletes = %+v, err=%v", mangaMeta, err)
+		}
+		chapMeta, err := fix.env.db.ListMeta(ctx, fix.regularUser.ID, store.MetaFilter{Scope: model.MetaChapter, Target: &lc})
+		if err != nil || chapMeta[localChapterKey] != "keep-chapter" {
+			t.Fatalf("local chapter meta after rejected deletes = %+v, err=%v", chapMeta, err)
+		}
+		globalMeta, err := fix.env.db.ListMeta(ctx, fix.regularUser.ID, store.MetaFilter{Scope: model.MetaGlobal, Prefix: "sukimi."})
+		if err != nil {
+			t.Fatalf("list global meta: %v", err)
+		}
+		if globalMeta[localGlobalFavKey] != "2001" {
+			t.Fatalf("local favorite meta after rejected deletes = %q, want 2001", globalMeta[localGlobalFavKey])
+		}
+		if globalMeta[localGlobalTagsKey] != `{"add":["keep-local"]}` {
+			t.Fatalf("local tags meta after rejected deletes = %q", globalMeta[localGlobalTagsKey])
+		}
+		if globalMeta[fromAPIMetaKey(remoteGlobalKey)] != `{"add":["remote-keep"]}` {
+			t.Fatalf("remote tags meta after mixed rejected delete = %q", globalMeta[fromAPIMetaKey(remoteGlobalKey)])
+		}
+	})
+
+	t.Run("preserves_allowed_contracts", func(t *testing.T) {
+		// Non-admin: remote manga/chapter/global, unknown IDs, category scope, and non-manga nsfw global keys all succeed with 204.
+		allowedEntries := []api.MetaEntry{
+			{MetaKey: api.MetaKey{Scope: string(model.MetaManga), Target: rm, Key: "synthetic.k"}, Value: "v1"},
+			{MetaKey: api.MetaKey{Scope: string(model.MetaChapter), Target: rc, Key: "synthetic.k"}, Value: "v2"},
+			{MetaKey: api.MetaKey{Scope: string(model.MetaGlobal), Key: fmt.Sprintf("sukimi.favorite.%d", rm)}, Value: "3001"},
+			{MetaKey: api.MetaKey{Scope: string(model.MetaGlobal), Key: fmt.Sprintf("sukimi.favorite.%d", unknownID)}, Value: "3002"},
+			{MetaKey: api.MetaKey{Scope: string(model.MetaManga), Target: unknownID, Key: "synthetic.u"}, Value: "v3"},
+			{MetaKey: api.MetaKey{Scope: string(model.MetaChapter), Target: unknownID, Key: "synthetic.u"}, Value: "v4"},
+			{MetaKey: api.MetaKey{Scope: string(model.MetaCategory), Target: 1, Key: "synthetic.cat"}, Value: "v5"},
+			{MetaKey: api.MetaKey{Scope: string(model.MetaGlobal), Key: fmt.Sprintf("sukimi.nsfw.c.%d", lm)}, Value: "1"},
+			{MetaKey: api.MetaKey{Scope: string(model.MetaGlobal), Key: fmt.Sprintf("sukimi.nsfw.s.%d", lm)}, Value: "1"},
+		}
+		fix.env.want(http.StatusNoContent, http.MethodPut, "/api/v1/meta", fix.userToken, api.MetaList{Entries: allowedEntries}, nil)
+
+		allowedKeys := make([]api.MetaKey, len(allowedEntries))
+		for i, e := range allowedEntries {
+			allowedKeys[i] = e.MetaKey
+		}
+		fix.env.want(http.StatusNoContent, http.MethodPost, "/api/v1/meta/delete", fix.userToken, api.MetaDelete{Keys: allowedKeys}, nil)
+
+		// Admin: local manga, local chapter, and local legacy global keys all succeed with 204.
+		adminEntries := []api.MetaEntry{
+			{MetaKey: api.MetaKey{Scope: string(model.MetaManga), Target: lm, Key: "synthetic.admin"}, Value: "a1"},
+			{MetaKey: api.MetaKey{Scope: string(model.MetaChapter), Target: lc, Key: "synthetic.admin"}, Value: "a2"},
+			{MetaKey: api.MetaKey{Scope: string(model.MetaGlobal), Key: fmt.Sprintf("sukimi.favorite.%d", lm)}, Value: "4001"},
+			{MetaKey: api.MetaKey{Scope: string(model.MetaGlobal), Key: "sukimi.tags." + lmHex}, Value: `{"add":["admin-tag"]}`},
+		}
+		fix.env.want(http.StatusNoContent, http.MethodPut, "/api/v1/meta", fix.adminToken, api.MetaList{Entries: adminEntries}, nil)
+
+		adminKeys := make([]api.MetaKey, len(adminEntries))
+		for i, e := range adminEntries {
+			adminKeys[i] = e.MetaKey
+		}
+		fix.env.want(http.StatusNoContent, http.MethodPost, "/api/v1/meta/delete", fix.adminToken, api.MetaDelete{Keys: adminKeys}, nil)
+	})
+}
+
 func BenchmarkCheckLocalState(b *testing.B) {
 	ctx := b.Context()
 	// Seed 2,000 remote manga with 1 chapter each so both chapter and manga

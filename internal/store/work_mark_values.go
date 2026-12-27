@@ -21,6 +21,16 @@ var workMarkFeatures = []string{"favorite", "later", "nsfw", "tags"}
 
 const maxLegacyWorkMarkID = 1<<53 - 1 // JavaScript Number.MAX_SAFE_INTEGER.
 
+// LegacyWorkMarkMangaID reports the manga ID referenced by a global legacy
+// work mark meta key, using the same parsing rules as SetMeta and DeleteMeta.
+func LegacyWorkMarkMangaID(k model.MetaKey) (model.MangaID, bool) {
+	if k.Scope != model.MetaGlobal {
+		return 0, false
+	}
+	_, id, ok := parseLegacyWorkMarkKey(k.Key)
+	return id, ok
+}
+
 func legacyWorkMarkKey(feature string, id model.MangaID) string {
 	switch feature {
 	case "nsfw":

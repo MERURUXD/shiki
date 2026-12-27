@@ -49,6 +49,37 @@ func TestLegacyWorkMarkKeys(t *testing.T) {
 	}
 }
 
+func TestLegacyWorkMarkMangaID(t *testing.T) {
+	t.Parallel()
+	for _, key := range []string{
+		"sukimi.favorite.42",
+		"sukimi.favorite.0x2A",
+		"sukimi.later.0o52",
+		"sukimi.tags.0b101010",
+		"sukimi.tags. 0042 ",
+		"sukimi.favorite.4.2e1",
+		"sukimi.nsfw.m.42",
+	} {
+		id, ok := LegacyWorkMarkMangaID(model.MetaKey{Scope: model.MetaGlobal, Key: key})
+		if !ok || id != 42 {
+			t.Errorf("LegacyWorkMarkMangaID(global, %q) = %d, %t, want 42, true", key, id, ok)
+		}
+	}
+	for _, k := range []model.MetaKey{
+		{Scope: model.MetaGlobal, Key: "sukimi.nsfw.c.42"},
+		{Scope: model.MetaGlobal, Key: "sukimi.nsfw.s.42"},
+		{Scope: model.MetaGlobal, Key: "sukimi.work.42"},
+		{Scope: model.MetaGlobal, Key: "sukimi.favorite.0"},
+		{Scope: model.MetaManga, TargetID: 42, Key: "sukimi.favorite.42"},
+		{Scope: model.MetaChapter, TargetID: 42, Key: "sukimi.favorite.42"},
+		{Scope: model.MetaCategory, TargetID: 42, Key: "sukimi.favorite.42"},
+	} {
+		if id, ok := LegacyWorkMarkMangaID(k); ok {
+			t.Errorf("LegacyWorkMarkMangaID(%+v) = %d, true, want false", k, id)
+		}
+	}
+}
+
 func TestFuseLegacyWorkMarksDeterministic(t *testing.T) {
 	t.Parallel()
 	meta := map[string]string{
