@@ -1516,7 +1516,8 @@ func TestOnSessionDoesNotDeliverStaleSessionOutOfOrder(t *testing.T) {
 		ctx := context.Background()
 
 		// Step 1: Login #1 blocks inside OnSession so we can deterministically
-		// queue both a refresh (gen 1) and Login #2 (gen 2) behind notifyMu.
+		// queue both a refresh (gen 1) and Login #2 (gen 2) as pending
+		// notifications behind the active delivery.
 		inFirstOnSession := make(chan struct{})
 		releaseFirstOnSession := make(chan struct{})
 		var releaseFirstOnce sync.Once
@@ -1572,8 +1573,8 @@ func TestOnSessionDoesNotDeliverStaleSessionOutOfOrder(t *testing.T) {
 		}
 
 		// Force a proactive refresh of gen 1 while Login #1's OnSession is still
-		// holding notifyMu. runRefresh will update c.session (gen 1) and block
-		// waiting on notifyMu.
+		// running. runRefresh will update c.session (gen 1) and record it as the
+		// pending notification.
 		var proactive atomic.Bool
 		client.SetClock(c, func() time.Time {
 			if proactive.Load() {
@@ -1597,7 +1598,7 @@ func TestOnSessionDoesNotDeliverStaleSessionOutOfOrder(t *testing.T) {
 
 		// Now perform Login #2 while Login #1's OnSession is still running.
 		// Login #2 must NOT deadlock acquiring c.mu, will bump sessionGen to 2,
-		// and will block on notifyMu.
+		// and will replace the pending notification with gen 2.
 		login2Done := make(chan api.Session, 1)
 		login2Err := make(chan error, 1)
 		go func() {
@@ -1663,6 +1664,162 @@ func TestOnSessionDoesNotDeliverStaleSessionOutOfOrder(t *testing.T) {
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatal("OnSession calling SetSession deadlocked")
+		}
+	})
+
+	t.Run("callback_api_401_refresh_does_not_deadlock", func(t *testing.T) {
+		h, _ := apiServer(t, time.Hour)
+		ctx := context.Background()
+
+		var me401Injected atomic.Bool
+		var refreshes atomic.Int32
+		spy := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if req.URL.Path == "/api/v1/me" && me401Injected.CompareAndSwap(false, true) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"code":"unauthorized","message":"expired"}`))
+				return
+			}
+			if req.URL.Path == "/api/v1/auth/refresh" {
+				refreshes.Add(1)
+			}
+			h.ServeHTTP(w, req)
+		})
+
+		c := client.NewInProcess(spy)
+		var activeCallbacks atomic.Int32
+		var overlapDetected atomic.Bool
+		var reentered atomic.Bool
+		var mu sync.Mutex
+		var delivered []api.Session
+		var meUser api.User
+		var meErr error
+		c.OnSession = func(s api.Session) {
+			if activeCallbacks.Add(1) > 1 {
+				overlapDetected.Store(true)
+			}
+			defer activeCallbacks.Add(-1)
+
+			mu.Lock()
+			delivered = append(delivered, s)
+			mu.Unlock()
+
+			if reentered.CompareAndSwap(false, true) {
+				// First /api/v1/me returns 401, triggering refresh -> runRefresh -> sessionChanged.
+				meUser, meErr = c.Me(ctx)
+			}
+		}
+
+		type loginRes struct {
+			s   api.Session
+			err error
+		}
+		done := make(chan loginRes, 1)
+		go func() {
+			s, err := c.Login(ctx, "admin", "admin-pass-1")
+			done <- loginRes{s: s, err: err}
+		}()
+
+		var res loginRes
+		select {
+		case res = <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("OnSession calling Me with 401 refresh deadlocked")
+		}
+		if res.err != nil {
+			t.Fatalf("Login failed: %v", res.err)
+		}
+		if meErr != nil || meUser.Name != "admin" {
+			t.Fatalf("Me inside OnSession = %+v, %v; want admin, nil", meUser, meErr)
+		}
+		if n := refreshes.Load(); n != 1 {
+			t.Fatalf("refreshes = %d, want 1", n)
+		}
+		if overlapDetected.Load() {
+			t.Fatal("OnSession callbacks ran concurrently")
+		}
+
+		mu.Lock()
+		got := append([]api.Session(nil), delivered...)
+		mu.Unlock()
+		if len(got) != 2 {
+			t.Fatalf("OnSession deliveries = %d, want 2 (login + refresh)", len(got))
+		}
+		if got[0].RefreshToken != res.s.RefreshToken {
+			t.Fatalf("first OnSession RefreshToken = %q, want %q", got[0].RefreshToken, res.s.RefreshToken)
+		}
+		if got[1].RefreshToken == "" || got[1].RefreshToken == res.s.RefreshToken {
+			t.Fatalf("second OnSession RefreshToken = %q, want rotated token distinct from %q", got[1].RefreshToken, res.s.RefreshToken)
+		}
+	})
+
+	t.Run("callback_reentering_login_does_not_deadlock", func(t *testing.T) {
+		h, _ := apiServer(t, time.Hour)
+		ctx := context.Background()
+
+		c := client.NewInProcess(h)
+		var activeCallbacks atomic.Int32
+		var overlapDetected atomic.Bool
+		var reentered atomic.Bool
+		var mu sync.Mutex
+		var delivered []api.Session
+		var nestedSession api.Session
+		var nestedErr error
+		c.OnSession = func(s api.Session) {
+			if activeCallbacks.Add(1) > 1 {
+				overlapDetected.Store(true)
+			}
+			defer activeCallbacks.Add(-1)
+
+			mu.Lock()
+			delivered = append(delivered, s)
+			mu.Unlock()
+
+			if reentered.CompareAndSwap(false, true) {
+				nestedSession, nestedErr = c.Login(ctx, "admin", "admin-pass-1")
+			}
+		}
+
+		type loginRes struct {
+			s   api.Session
+			err error
+		}
+		done := make(chan loginRes, 1)
+		go func() {
+			s, err := c.Login(ctx, "admin", "admin-pass-1")
+			done <- loginRes{s: s, err: err}
+		}()
+
+		var res loginRes
+		select {
+		case res = <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("OnSession calling Login deadlocked")
+		}
+		if res.err != nil {
+			t.Fatalf("outer Login failed: %v", res.err)
+		}
+		if nestedErr != nil {
+			t.Fatalf("nested Login inside OnSession failed: %v", nestedErr)
+		}
+		if overlapDetected.Load() {
+			t.Fatal("OnSession callbacks ran concurrently")
+		}
+
+		mu.Lock()
+		got := append([]api.Session(nil), delivered...)
+		mu.Unlock()
+		if len(got) != 2 {
+			t.Fatalf("OnSession deliveries = %d, want 2 (outer + nested login)", len(got))
+		}
+		if got[0].RefreshToken != res.s.RefreshToken {
+			t.Fatalf("first OnSession RefreshToken = %q, want %q", got[0].RefreshToken, res.s.RefreshToken)
+		}
+		if got[1].RefreshToken != nestedSession.RefreshToken {
+			t.Fatalf("second OnSession RefreshToken = %q, want %q", got[1].RefreshToken, nestedSession.RefreshToken)
+		}
+		if me, err := c.Me(ctx); err != nil || me.Name != "admin" {
+			t.Fatalf("Me after nested Login = %+v, %v", me, err)
 		}
 	})
 }

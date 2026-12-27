@@ -33,12 +33,14 @@ type Client struct {
 	// the host can store the refresh token. Set it before first use.
 	OnSession func(api.Session)
 
-	mu         sync.Mutex
-	notifyMu   sync.Mutex // serializes OnSession notifications outside mu
-	session    api.Session
-	sessionGen uint64       // incremented when a session is installed or cleared
-	refreshAt  time.Time    // zero: refresh before the next call
-	refreshing *refreshCall // the refresh in flight, if any
+	mu             sync.Mutex
+	session        api.Session
+	sessionGen     uint64         // incremented when a session is installed or cleared
+	refreshAt      time.Time      // zero: refresh before the next call
+	refreshing     *refreshCall   // the refresh in flight, if any
+	notifying      bool           // true while a goroutine is delivering OnSession
+	pendingNotify  bool           // true when a newer session awaits delivery
+	pendingSession pendingSession // latest session snapshot waiting for delivery
 
 	now func() time.Time // time.Now unless a test moves the clock
 }
@@ -232,17 +234,72 @@ func (c *Client) clearSessionIfUser(gen uint64, id int64) {
 	c.mu.Unlock()
 }
 
+type pendingSession struct {
+	gen     uint64
+	session api.Session
+}
+
+func (c *Client) isCurrentSessionLocked(gen uint64, s api.Session) bool {
+	return c.sessionGen == gen &&
+		c.session.RefreshToken == s.RefreshToken &&
+		c.session.AccessToken == s.AccessToken
+}
+
+// sessionChanged delivers s to OnSession without holding any lock across the
+// callback. If another delivery is already running (either concurrently or via
+// callback re-entry), the latest current snapshot is recorded for the active
+// notifier to drain after its callback returns, preserving non-overlapping,
+// monotonic delivery without deadlocking re-entrant callers.
 func (c *Client) sessionChanged(gen uint64, s api.Session) {
-	if c.OnSession == nil {
+	fn := c.OnSession
+	if fn == nil {
 		return
 	}
-	c.notifyMu.Lock()
-	defer c.notifyMu.Unlock()
 	c.mu.Lock()
-	current := c.sessionGen == gen && c.session.RefreshToken == s.RefreshToken && c.session.AccessToken == s.AccessToken
+	if !c.isCurrentSessionLocked(gen, s) {
+		c.mu.Unlock()
+		return
+	}
+	if c.notifying {
+		c.pendingNotify = true
+		c.pendingSession = pendingSession{gen: gen, session: s}
+		c.mu.Unlock()
+		return
+	}
+	c.notifying = true
 	c.mu.Unlock()
-	if current {
-		c.OnSession(s)
+
+	completed := false
+	defer func() {
+		if !completed {
+			c.mu.Lock()
+			c.notifying = false
+			c.pendingNotify = false
+			c.pendingSession = pendingSession{}
+			c.mu.Unlock()
+		}
+	}()
+
+	for {
+		fn(s)
+		c.mu.Lock()
+		if !c.pendingNotify {
+			c.notifying = false
+			completed = true
+			c.mu.Unlock()
+			return
+		}
+		next := c.pendingSession
+		c.pendingNotify = false
+		c.pendingSession = pendingSession{}
+		if !c.isCurrentSessionLocked(next.gen, next.session) {
+			c.notifying = false
+			completed = true
+			c.mu.Unlock()
+			return
+		}
+		c.mu.Unlock()
+		s = next.session
 	}
 }
 
