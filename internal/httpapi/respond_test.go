@@ -111,11 +111,15 @@ func (e siteTimeoutPluginError) Is(target error) bool { return target == plugin.
 
 func TestPluginBadReplyMapsToBadGateway(t *testing.T) {
 	t.Parallel()
+	timeoutPE := &plugin.Error{Plugin: "slow", Code: "timeout", Message: "search did not finish in time"}
+	siteTimeoutPE := &plugin.Error{Plugin: "slowsite", Code: "http", Message: "site did not answer"}
 	cases := []struct {
 		name       string
 		err        error
 		wantStatus int
 		wantCode   string
+		wantMsg    string
+		forbidBody string
 	}{
 		{
 			name:       "bad_reply maps to 502 upstream",
@@ -125,23 +129,27 @@ func TestPluginBadReplyMapsToBadGateway(t *testing.T) {
 		},
 		{
 			name:       "timeout maps to 504 upstream",
-			err:        &plugin.Error{Plugin: "slow", Code: "timeout", Message: "search did not finish in time"},
+			err:        timeoutPE,
 			wantStatus: http.StatusGatewayTimeout,
 			wantCode:   api.CodeUpstream,
+			wantMsg:    timeoutPE.Error(),
 		},
 		{
 			name: "siteTimeout matching plugin.ErrTimeout with non-timeout code maps to 504 upstream",
 			err: siteTimeoutPluginError{
-				pe: &plugin.Error{Plugin: "slowsite", Code: "http", Message: "site did not answer"},
+				pe: siteTimeoutPE,
 			},
 			wantStatus: http.StatusGatewayTimeout,
 			wantCode:   api.CodeUpstream,
+			wantMsg:    siteTimeoutPE.Error(),
 		},
 		{
-			name:       "wrapped plugin.ErrTimeout without plugin.Error maps to 504 upstream",
-			err:        fmt.Errorf("fetch: %w", plugin.ErrTimeout),
+			name:       "wrapped plugin.ErrTimeout without plugin.Error maps to 504 upstream with safe message",
+			err:        fmt.Errorf("fetch https://internal.example/secret/path: %w", plugin.ErrTimeout),
 			wantStatus: http.StatusGatewayTimeout,
 			wantCode:   api.CodeUpstream,
+			wantMsg:    "upstream request timed out",
+			forbidBody: "internal.example",
 		},
 		{
 			name:       "unsupported maps to 400 invalid",
@@ -161,6 +169,12 @@ func TestPluginBadReplyMapsToBadGateway(t *testing.T) {
 			var e api.Error
 			if w.Code != tc.wantStatus || json.Unmarshal(w.Body.Bytes(), &e) != nil || e.Code != tc.wantCode {
 				t.Fatalf("got %d %q, want status %d code %q", w.Code, w.Body.String(), tc.wantStatus, tc.wantCode)
+			}
+			if tc.wantMsg != "" && e.Message != tc.wantMsg {
+				t.Fatalf("message = %q, want %q", e.Message, tc.wantMsg)
+			}
+			if tc.forbidBody != "" && strings.Contains(w.Body.String(), tc.forbidBody) {
+				t.Fatalf("response body leaked raw error detail %q: %q", tc.forbidBody, w.Body.String())
 			}
 			if logs.Len() != 0 {
 				t.Fatalf("unexpected internal error log: %q", logs.String())
