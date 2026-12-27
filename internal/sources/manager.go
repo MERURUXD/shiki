@@ -962,14 +962,7 @@ func (m *Manager) Refresh(ctx context.Context, id model.MangaID) (store.SyncResu
 	if err != nil {
 		return store.SyncResult{}, err
 	}
-	unlock, ok := m.lockSource(ctx, manga.SourceID)
-	if !ok {
-		return store.SyncResult{}, ctx.Err()
-	}
 	res, synced, err := m.refresh(ctx, manga)
-	// What follows only reads and queues; the next manga of the source
-	// need not wait for it.
-	unlock()
 	if !synced {
 		return res, err
 	}
@@ -986,25 +979,87 @@ func (m *Manager) Refresh(ctx context.Context, id model.MangaID) (store.SyncResu
 
 // refresh is Refresh's turn at the source: fetching and storing. synced
 // reports whether it got as far as storing the chapter list, refused or
-// not.
+// not. The source lock follows the manga's authoritative SourceID across
+// sourceKey-renaming upgrades: any held lock is released before acquiring a
+// different source's lock, and the DB mapping is re-verified after acquiring.
 func (m *Manager) refresh(ctx context.Context, manga model.Manga) (res store.SyncResult, synced bool, err error) {
-	var sourceInfo plugin.SourceInfo
-	var d plugin.Manga
-	var chs []plugin.Chapter
-	err = m.withMangaSource(ctx, manga.ID, manga.SourceID, func(src model.Source, p *plugin.Plugin, info plugin.SourceInfo) error {
+	var (
+		lockedID   model.SourceID
+		unlock     func()
+		closed     *plugin.Plugin
+		sourceInfo plugin.SourceInfo
+		d          plugin.Manga
+		chs        []plugin.Chapter
+	)
+	// What follows refresh in Refresh only reads and queues; the next manga
+	// of the source need not wait for it.
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
+
+	for retries := 0; ; retries++ {
+		if unlock == nil || lockedID != manga.SourceID {
+			if unlock != nil {
+				unlock()
+				unlock = nil
+			}
+			targetID := manga.SourceID
+			u, ok := m.lockSource(ctx, targetID)
+			if !ok {
+				return res, false, ctx.Err()
+			}
+			lockedID = targetID
+			unlock = u
+			current, merr := m.cfg.DB.Manga(ctx, manga.ID)
+			if merr != nil {
+				return res, false, merr
+			}
+			manga = current
+			if manga.SourceID != lockedID {
+				if retries >= maxSourceRetries {
+					return res, false, fmt.Errorf("%w: manga %d source changed during refresh", model.ErrUnavailable, manga.ID)
+				}
+				continue
+			}
+		}
+
+		src, p, info, serr := m.source(ctx, lockedID)
+		if serr != nil {
+			if errors.Is(serr, model.ErrNotFound) && retries < maxSourceRetries {
+				current, merr := m.cfg.DB.Manga(ctx, manga.ID)
+				if merr != nil {
+					return res, false, merr
+				}
+				if current.SourceID != lockedID {
+					manga = current
+					continue
+				}
+			}
+			return res, false, serr
+		}
+
 		sourceInfo = info
-		prefs, err := m.cfg.DB.SourceSettings(ctx, src.ID)
-		if err != nil {
-			return err
+		var prefs map[string]string
+		if prefs, err = m.cfg.DB.SourceSettings(ctx, src.ID); err == nil {
+			if d, err = p.Details(ctx, src.Key, prefs, manga.URL); err == nil {
+				chs, err = p.Chapters(ctx, src.Key, prefs, manga.URL)
+			}
 		}
-		if d, err = p.Details(ctx, src.Key, prefs, manga.URL); err != nil {
-			return err
+		if err == nil {
+			break
 		}
-		chs, err = p.Chapters(ctx, src.Key, prefs, manga.URL)
-		return err
-	})
-	if err != nil {
-		return res, false, err
+		// The same plugin again was not replaced: the runtime is closing.
+		if !errors.Is(err, plugin.ErrClosed) || p == closed || retries >= maxSourceRetries {
+			return res, false, err
+		}
+		closed = p
+		current, merr := m.cfg.DB.Manga(ctx, manga.ID)
+		if merr != nil {
+			return res, false, merr
+		}
+		manga = current
 	}
 	info := mangaInfo(d)
 	if err := m.cfg.DB.UpdateMangaDetails(ctx, manga.ID, info); err != nil {
