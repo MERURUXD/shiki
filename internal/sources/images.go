@@ -503,6 +503,13 @@ func coverKey(id model.MangaID, thumbnail string) string {
 	return fmt.Sprintf("cover/%d/%s", id, thumbnail)
 }
 
+// coverFlight names the shared fetch of a cover. A fetch begun before the
+// source's plugin or settings changed may answer for the old state, so later
+// readers must not join it.
+func coverFlight(key string, gen uint64) string {
+	return fmt.Sprintf("%s@%d", key, gen)
+}
+
 // Cover returns a manga's cover. Covers of sources without a plugin are
 // still fetched, without source headers: imported manga keep theirs.
 func (m *Manager) Cover(ctx context.Context, id model.MangaID) (*images.Image, error) {
@@ -517,7 +524,9 @@ func (m *Manager) Cover(ctx context.Context, id model.MangaID) (*images.Image, e
 	if im := m.cached(key); im != nil {
 		return im, nil
 	}
-	f, err := m.fetches.Do(ctx, key, m.cache != nil, func(ctx context.Context) (fetched, error) {
+	snap := m.settingsSnap(ctx, mg.SourceID)
+	flight := coverFlight(key, snap.gen)
+	f, err := m.fetches.Do(ctx, flight, m.cache != nil, func(ctx context.Context) (fetched, error) {
 		ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 		defer cancel()
 		var header map[string]string
@@ -525,7 +534,7 @@ func (m *Manager) Cover(ctx context.Context, id model.MangaID) (*images.Image, e
 			header = info.ImageHeaders
 		}
 		f, err := m.fetchImage(ctx, fmt.Sprintf("cover of manga %d", id), mg.ThumbnailURL, header)
-		if err == nil {
+		if err == nil && m.settingsCurrent(mg.SourceID, snap.gen) {
 			m.store(key, f)
 		}
 		return f, err
