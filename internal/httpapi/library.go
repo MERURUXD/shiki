@@ -610,6 +610,30 @@ func (s *server) listMeta(w http.ResponseWriter, r *http.Request) error {
 	return writeJSON(w, http.StatusOK, out)
 }
 
+func (s *server) checkLocalMetaKeys(r *http.Request, keys []model.MetaKey) error {
+	if len(keys) == 0 || currentUser(r).Role == model.RoleAdmin || s.LocalComics == nil {
+		return nil
+	}
+	var chapterIDs []model.ChapterID
+	var mangaIDs []model.MangaID
+	for _, key := range keys {
+		switch key.Scope {
+		case model.MetaChapter:
+			chapterIDs = append(chapterIDs, model.ChapterID(key.TargetID))
+		case model.MetaManga:
+			mangaIDs = append(mangaIDs, model.MangaID(key.TargetID))
+		case model.MetaGlobal:
+			if id, ok := store.LegacyWorkMarkMangaID(key); ok {
+				mangaIDs = append(mangaIDs, id)
+			}
+		}
+	}
+	if err := s.checkLocalChapters(r, chapterIDs); err != nil {
+		return err
+	}
+	return s.checkLocalManga(r, mangaIDs)
+}
+
 func (s *server) setMeta(w http.ResponseWriter, r *http.Request) error {
 	var req api.MetaList
 	if err := decodeJSON(w, r, &req); err != nil {
@@ -623,26 +647,17 @@ func (s *server) setMeta(w http.ResponseWriter, r *http.Request) error {
 		return nil
 	}
 	m := make(map[model.MetaKey]string, len(req.Entries))
+	keys := make([]model.MetaKey, 0, len(req.Entries))
 	libraryAffected := false
-	var chapterIDs []model.ChapterID
-	var mangaIDs []model.MangaID
 	for _, e := range req.Entries {
 		key := fromAPIMetaKey(e.MetaKey)
-		switch key.Scope {
-		case model.MetaChapter:
-			chapterIDs = append(chapterIDs, model.ChapterID(key.TargetID))
-		case model.MetaManga:
-			mangaIDs = append(mangaIDs, model.MangaID(key.TargetID))
-		}
+		keys = append(keys, key)
 		if store.MetaKeyAffectsLibrary(key, true) {
 			libraryAffected = true
 		}
 		m[key] = e.Value
 	}
-	if err := s.checkLocalChapters(r, chapterIDs); err != nil {
-		return err
-	}
-	if err := s.checkLocalManga(r, mangaIDs); err != nil {
+	if err := s.checkLocalMetaKeys(r, keys); err != nil {
 		return err
 	}
 	uid := currentUser(r).ID
@@ -677,6 +692,9 @@ func (s *server) deleteMeta(w http.ResponseWriter, r *http.Request) error {
 		if store.MetaKeyAffectsLibrary(keys[i], false) {
 			libraryAffected = true
 		}
+	}
+	if err := s.checkLocalMetaKeys(r, keys); err != nil {
+		return err
 	}
 	uid := currentUser(r).ID
 	if err := s.DB.DeleteMeta(r.Context(), uid, keys...); err != nil {
