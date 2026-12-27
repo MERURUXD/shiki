@@ -163,7 +163,12 @@ func (s *server) workMarks(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	out := api.WorkMarks{Works: make([]api.WorkMarkGroup, len(groups)), Values: values, SourceRatings: make(map[string]string, len(sources))}
+	out := api.WorkMarks{
+		Works:         make([]api.WorkMarkGroup, len(groups)),
+		Values:        values,
+		SourceRatings: make(map[string]string, len(sources)),
+		AdultSources:  []int64{},
+	}
 	for _, source := range sources {
 		if s.hiddenSource(r, source.ID) {
 			continue
