@@ -499,13 +499,64 @@ func (m *Manager) prefetch(c model.Chapter, index int) {
 	}
 }
 
-func coverKey(id model.MangaID, thumbnail string) string {
-	return fmt.Sprintf("cover/%d/%s", id, thumbnail)
+// coverSnap returns the source's current generation and a persistent
+// fingerprint of the plugin and settings serving it. Because the fingerprint
+// depends only on persisted plugin and settings state (never on the in-memory
+// prefGen), cached covers survive process restarts while remaining isolated
+// across plugin upgrades, uninstalls, and settings changes even if a stale
+// fetch commits to disk after invalidation.
+func (m *Manager) coverSnap(ctx context.Context, sourceID model.SourceID) settingsSnap {
+	for {
+		m.listMu.Lock()
+		gen := m.prefGen[sourceID]
+		h, ok := m.coverHash[sourceID]
+		m.listMu.Unlock()
+		if ok {
+			return settingsSnap{sourceID: sourceID, gen: gen, hash: h}
+		}
+		pref := m.settingsSnap(ctx, sourceID)
+		if pref.gen != gen {
+			continue
+		}
+		var pluginPart string
+		src, rec, err := m.cfg.DB.SourcePlugin(ctx, sourceID)
+		switch {
+		case err == nil:
+			pluginPart = rec.ID + "\x00" + src.Key + "\x00" + rec.SHA256
+		case errors.Is(err, model.ErrUnavailable), errors.Is(err, model.ErrNotFound):
+			// No plugin serves this source (e.g. imported manga or uninstalled plugin).
+		default:
+			return settingsSnap{sourceID: sourceID, gen: gen, hash: pref.hash}
+		}
+		if pluginPart == "" && pref.hash == "0" {
+			h = "0"
+		} else {
+			sum := sha256.New()
+			sum.Write([]byte(pluginPart))
+			sum.Write([]byte{0})
+			sum.Write([]byte(pref.hash))
+			h = hex.EncodeToString(sum.Sum(nil)[:8])
+		}
+		m.listMu.Lock()
+		if m.prefGen[sourceID] == gen {
+			if _, prefOK := m.prefHash[sourceID]; prefOK {
+				m.coverHash[sourceID] = h
+			}
+			m.listMu.Unlock()
+			return settingsSnap{sourceID: sourceID, gen: gen, hash: h}
+		}
+		m.listMu.Unlock()
+	}
+}
+
+func coverKey(id model.MangaID, identity, thumbnail string) string {
+	return fmt.Sprintf("cover/%d/%s/%s", id, identity, thumbnail)
 }
 
 // coverFlight names the shared fetch of a cover. A fetch begun before the
 // source's plugin or settings changed may answer for the old state, so later
-// readers must not join it.
+// readers must not join it, even when the persistent cover identity ends up
+// the same.
 func coverFlight(key string, gen uint64) string {
 	return fmt.Sprintf("%s@%d", key, gen)
 }
@@ -520,11 +571,11 @@ func (m *Manager) Cover(ctx context.Context, id model.MangaID) (*images.Image, e
 	if mg.ThumbnailURL == "" {
 		return nil, fmt.Errorf("%w: manga %d has no cover", model.ErrNotFound, id)
 	}
-	key := coverKey(id, mg.ThumbnailURL)
+	snap := m.coverSnap(ctx, mg.SourceID)
+	key := coverKey(id, snap.hash, mg.ThumbnailURL)
 	if im := m.cached(key); im != nil {
 		return im, nil
 	}
-	snap := m.settingsSnap(ctx, mg.SourceID)
 	flight := coverFlight(key, snap.gen)
 	f, err := m.fetches.Do(ctx, flight, m.cache != nil, func(ctx context.Context) (fetched, error) {
 		ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
@@ -535,6 +586,9 @@ func (m *Manager) Cover(ctx context.Context, id model.MangaID) (*images.Image, e
 		}
 		f, err := m.fetchImage(ctx, fmt.Sprintf("cover of manga %d", id), mg.ThumbnailURL, header)
 		if err == nil && m.settingsCurrent(mg.SourceID, snap.gen) {
+			if fn := m.beforeCoverStore.Load(); fn != nil && *fn != nil {
+				(*fn)()
+			}
 			m.store(key, f)
 		}
 		return f, err

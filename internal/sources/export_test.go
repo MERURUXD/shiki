@@ -13,6 +13,16 @@ import (
 // cache lookup and its fetch. Set it before the manager reads pages.
 func SetAfterCacheMiss(m *Manager, f func()) { m.afterCacheMiss = f }
 
+// SetBeforeCoverStore sets a function that runs after a cover fetch passes
+// settingsCurrent and before it writes to the disk cache.
+func SetBeforeCoverStore(m *Manager, f func()) {
+	if f == nil {
+		m.beforeCoverStore.Store(nil)
+		return
+	}
+	m.beforeCoverStore.Store(&f)
+}
+
 // SetDownloadDirSync replaces the sync of the downloads directory that
 // makes a finished chapter's file durable. Set it before queueing.
 func SetDownloadDirSync(m *Manager, f func(string) error) { m.dl.syncDir = f }
