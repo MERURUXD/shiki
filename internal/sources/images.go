@@ -189,18 +189,22 @@ func pageKey(c model.Chapter, prefHash string, index int) string {
 	return fmt.Sprintf("page/%d/%s/%s/%d", c.ID, c.URL, prefHash, index)
 }
 
-func (m *Manager) settingsSnap(ctx context.Context, sourceID model.SourceID) settingsSnap {
+func (m *Manager) loadSettingsSnap(
+	ctx context.Context,
+	sourceID model.SourceID,
+	readSettings func(context.Context, model.SourceID) (map[string]string, error),
+) (settingsSnap, error) {
 	for {
 		m.listMu.Lock()
 		gen := m.prefGen[sourceID]
 		h, ok := m.prefHash[sourceID]
 		m.listMu.Unlock()
 		if ok {
-			return settingsSnap{sourceID: sourceID, gen: gen, hash: h}
+			return settingsSnap{sourceID: sourceID, gen: gen, hash: h}, nil
 		}
-		prefs, err := m.cfg.DB.SourceSettings(ctx, sourceID)
+		prefs, err := readSettings(ctx, sourceID)
 		if err != nil {
-			return settingsSnap{sourceID: sourceID, gen: gen, hash: "0"}
+			return settingsSnap{sourceID: sourceID, gen: gen, hash: "0"}, err
 		}
 		if len(prefs) == 0 {
 			h = "0"
@@ -219,10 +223,15 @@ func (m *Manager) settingsSnap(ctx context.Context, sourceID model.SourceID) set
 		if m.prefGen[sourceID] == gen {
 			m.prefHash[sourceID] = h
 			m.listMu.Unlock()
-			return settingsSnap{sourceID: sourceID, gen: gen, hash: h}
+			return settingsSnap{sourceID: sourceID, gen: gen, hash: h}, nil
 		}
 		m.listMu.Unlock()
 	}
+}
+
+func (m *Manager) settingsSnap(ctx context.Context, sourceID model.SourceID) settingsSnap {
+	snap, _ := m.loadSettingsSnap(ctx, sourceID, m.cfg.DB.SourceSettings)
+	return snap
 }
 
 // chapterPageKey returns a page's cache key and the key its fetch is shared
@@ -507,6 +516,13 @@ func (m *Manager) coverSourcePlugin(ctx context.Context, sourceID model.SourceID
 	return m.cfg.DB.SourcePlugin(ctx, sourceID)
 }
 
+func (m *Manager) coverSourceSettings(ctx context.Context, sourceID model.SourceID) (map[string]string, error) {
+	if fn := m.sourceSettings.Load(); fn != nil && *fn != nil {
+		return (*fn)(ctx, sourceID)
+	}
+	return m.cfg.DB.SourceSettings(ctx, sourceID)
+}
+
 // coverSnap returns the source's current generation, a persistent fingerprint
 // of the plugin and settings serving it, and whether the identity is safe to
 // use with the persistent disk cover cache. Because the fingerprint depends
@@ -524,7 +540,14 @@ func (m *Manager) coverSnap(ctx context.Context, sourceID model.SourceID) (setti
 		if ok {
 			return settingsSnap{sourceID: sourceID, gen: gen, hash: h}, true, nil
 		}
-		pref := m.settingsSnap(ctx, sourceID)
+		pref, err := m.loadSettingsSnap(ctx, sourceID, m.coverSourceSettings)
+		if err != nil {
+			if ctx.Err() != nil {
+				return settingsSnap{}, false, ctx.Err()
+			}
+			m.log.Warn("cover settings lookup failed; bypassing cover cache", "source", sourceID, "err", err)
+			return settingsSnap{sourceID: sourceID, gen: pref.gen}, false, nil
+		}
 		if pref.gen != gen {
 			continue
 		}
@@ -553,13 +576,9 @@ func (m *Manager) coverSnap(ctx context.Context, sourceID model.SourceID) (setti
 		}
 		m.listMu.Lock()
 		if m.prefGen[sourceID] == gen {
-			if _, prefOK := m.prefHash[sourceID]; !prefOK {
+			if got, prefOK := m.prefHash[sourceID]; !prefOK || got != pref.hash {
 				m.listMu.Unlock()
-				if ctx.Err() != nil {
-					return settingsSnap{}, false, ctx.Err()
-				}
-				m.log.Warn("cover settings lookup failed; bypassing cover cache", "source", sourceID)
-				return settingsSnap{sourceID: sourceID, gen: gen}, false, nil
+				continue
 			}
 			m.coverHash[sourceID] = h
 			m.listMu.Unlock()

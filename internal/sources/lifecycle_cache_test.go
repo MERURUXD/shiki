@@ -1182,6 +1182,225 @@ func TestCoverAfterUpgradeStartsAfreshAndIgnoresStaleStore(t *testing.T) {
 			t.Fatalf("cover requests after cached no-plugin hit = %d, want 3", reqs.Load())
 		}
 	})
+
+	t.Run("concurrent_settings_error_does_not_pollute_cover_cache", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		dir := t.TempDir()
+		db := storetest.OpenAt(t, filepath.Join(dir, "shiki.db"))
+		site := &lifecycleSite{}
+		rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: plugintest.CacheDir(t), SharedCache: true, Transport: plugintest.Site(t, site.handler())})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { rt.Close(ctx) })
+		cache, err := images.Open(filepath.Join(dir, "cache"), 16<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var logMu sync.Mutex
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&lockedWriter{mu: &logMu, w: &logBuf}, &slog.HandlerOptions{Level: slog.LevelWarn}))
+		m, err := sources.New(sources.Config{DB: db, Runtime: rt, Dir: filepath.Join(dir, "plugins"), Images: cache, Log: logger})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(m.Close)
+
+		if _, err := m.InstallFile(ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		src := findSourceID(t, ctx, db, "fiction")
+		manga, _, err := m.Browse(ctx, src, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+		if err != nil || len(manga) == 0 {
+			t.Fatalf("browse = %+v, %v", manga, err)
+		}
+		mangaID := manga[0].ID
+		if _, err := m.Refresh(ctx, mangaID); err != nil {
+			t.Fatalf("refresh = %v", err)
+		}
+		chapters, err := db.Chapters(ctx, mangaID)
+		if err != nil || len(chapters) == 0 {
+			t.Fatalf("chapters = %+v, %v", chapters, err)
+		}
+		chapterID := chapters[0].ID
+
+		// Set a non-empty custom setting so the real prefHash is non-"0",
+		// invalidating both m.prefHash and m.coverHash for this source.
+		if err := m.SetSettings(ctx, src, map[string]*string{"mirror": ptr("b")}); err != nil {
+			t.Fatal(err)
+		}
+
+		var reqs atomic.Int32
+		handler := func(w http.ResponseWriter, r *http.Request) {
+			n := reqs.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			switch n {
+			case 1:
+				_, _ = w.Write(png("transient-settings-cover.png"))
+			case 2:
+				_, _ = w.Write(png("real-settings-cover.png"))
+			default:
+				_, _ = w.Write(png("empty-settings-cover.png"))
+			}
+		}
+		site.onCover.Store(&handler)
+
+		// 1. Context cancellation during SourceSettings must return ctx.Err()
+		// directly without fetching, logging a warning, or polluting coverHash.
+		cancelCtx, cancel := context.WithCancel(ctx)
+		sources.SetCoverSourceSettings(m, func(context.Context, model.SourceID) (map[string]string, error) {
+			cancel()
+			return nil, cancelCtx.Err()
+		})
+		t.Cleanup(func() { sources.SetCoverSourceSettings(m, nil) })
+		if im, err := m.Cover(cancelCtx, mangaID); !errors.Is(err, context.Canceled) {
+			if im != nil {
+				im.Close()
+			}
+			t.Fatalf("Cover with cancelled SourceSettings = %v, want context.Canceled", err)
+		}
+		if reqs.Load() != 0 {
+			t.Fatalf("cover requests after cancelled SourceSettings = %d, want 0", reqs.Load())
+		}
+		if sources.HasCoverHash(m, src) {
+			t.Fatal("coverHash populated after cancelled SourceSettings")
+		}
+		logMu.Lock()
+		if logBuf.Len() != 0 {
+			t.Fatalf("unexpected Warn log on cancelled SourceSettings: %q", logBuf.String())
+		}
+		logMu.Unlock()
+
+		// 2. Goroutine A fails SourceSettings and pauses at a barrier before
+		// returning the error. Meanwhile goroutine B (chapter page request)
+		// succeeds in reading SourceSettings and populates m.prefHash[src] with
+		// the real non-"0" hash. When A resumes, it must NOT populate coverHash
+		// or write to the persistent disk cache.
+		aEnteredSettings := make(chan struct{})
+		allowAError := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseA := func() { releaseOnce.Do(func() { close(allowAError) }) }
+		t.Cleanup(releaseA)
+
+		var pausedA atomic.Bool
+		sources.SetCoverSourceSettings(m, func(context.Context, model.SourceID) (map[string]string, error) {
+			if pausedA.CompareAndSwap(false, true) {
+				close(aEnteredSettings)
+				<-allowAError
+			}
+			return nil, errors.New("sqlite I/O error")
+		})
+
+		type coverRes struct {
+			body string
+			err  error
+		}
+		aDone := make(chan coverRes, 1)
+		go func() {
+			im, err := m.Cover(ctx, mangaID)
+			if err != nil {
+				aDone <- coverRes{err: err}
+				return
+			}
+			aDone <- coverRes{body: readPageBody(t, im)}
+		}()
+		t.Cleanup(func() {
+			releaseA()
+			select {
+			case <-aDone:
+			case <-time.After(10 * time.Second):
+			}
+		})
+
+		waitCh(t, aEnteredSettings, "goroutine A to enter SourceSettings")
+
+		// Goroutine B: chapter page path populates m.prefHash[src] with the
+		// real non-"0" settings hash while m.coverHash[src] remains empty.
+		if n, err := m.PageCount(ctx, chapterID); err != nil || n == 0 {
+			t.Fatalf("goroutine B PageCount = %d, %v", n, err)
+		}
+
+		// Resume goroutine A with its transient DB error.
+		releaseA()
+		var resA coverRes
+		select {
+		case resA = <-aDone:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for goroutine A Cover to finish")
+		}
+		if resA.err != nil {
+			t.Fatalf("goroutine A Cover during transient SourceSettings error = %v", resA.err)
+		}
+		if resA.body != string(png("transient-settings-cover.png")) {
+			t.Fatalf("goroutine A Cover = %q, want %q", resA.body, string(png("transient-settings-cover.png")))
+		}
+		if reqs.Load() != 1 {
+			t.Fatalf("cover requests after goroutine A = %d, want 1", reqs.Load())
+		}
+		if sources.HasCoverHash(m, src) {
+			t.Fatal("goroutine A polluted m.coverHash after SourceSettings failure")
+		}
+		logMu.Lock()
+		warnLogs := logBuf.String()
+		logMu.Unlock()
+		if !strings.Contains(warnLogs, "cover settings lookup failed") || !strings.Contains(warnLogs, "sqlite I/O error") {
+			t.Fatalf("expected Warn log for transient SourceSettings error, got %q", warnLogs)
+		}
+
+		// 3. Subsequent Cover must fetch fresh under the real non-"0" settings
+		// fingerprint (not polluted by A) and then hit the persistent disk cache.
+		sources.SetCoverSourceSettings(m, nil)
+		im, err := m.Cover(ctx, mangaID)
+		if err != nil {
+			t.Fatalf("Cover after recovery = %v", err)
+		}
+		if got := readPageBody(t, im); got != string(png("real-settings-cover.png")) {
+			t.Fatalf("Cover after recovery = %q, want %q", got, string(png("real-settings-cover.png")))
+		}
+		if reqs.Load() != 2 {
+			t.Fatalf("cover requests after recovery = %d, want 2", reqs.Load())
+		}
+		if !sources.HasCoverHash(m, src) {
+			t.Fatal("coverHash not populated after successful Cover")
+		}
+		im, err = m.Cover(ctx, mangaID)
+		if err != nil {
+			t.Fatalf("cached Cover after recovery = %v", err)
+		}
+		if got := readPageBody(t, im); got != string(png("real-settings-cover.png")) {
+			t.Fatalf("cached Cover after recovery = %q, want %q", got, string(png("real-settings-cover.png")))
+		}
+		if reqs.Load() != 2 {
+			t.Fatalf("cover requests after cached hit = %d, want 2", reqs.Load())
+		}
+
+		// 4. Resetting settings back to normal empty settings ("0") must fetch
+		// fresh and cache normally.
+		if err := m.SetSettings(ctx, src, map[string]*string{"mirror": nil}); err != nil {
+			t.Fatal(err)
+		}
+		im, err = m.Cover(ctx, mangaID)
+		if err != nil {
+			t.Fatalf("Cover with empty settings = %v", err)
+		}
+		if got := readPageBody(t, im); got != string(png("empty-settings-cover.png")) {
+			t.Fatalf("Cover with empty settings = %q, want %q", got, string(png("empty-settings-cover.png")))
+		}
+		if reqs.Load() != 3 {
+			t.Fatalf("cover requests with empty settings = %d, want 3", reqs.Load())
+		}
+		im, err = m.Cover(ctx, mangaID)
+		if err != nil {
+			t.Fatalf("cached Cover with empty settings = %v", err)
+		}
+		if got := readPageBody(t, im); got != string(png("empty-settings-cover.png")) {
+			t.Fatalf("cached Cover with empty settings = %q, want %q", got, string(png("empty-settings-cover.png")))
+		}
+		if reqs.Load() != 3 {
+			t.Fatalf("cover requests after cached empty-settings hit = %d, want 3", reqs.Load())
+		}
+	})
 }
 
 type lockedWriter struct {

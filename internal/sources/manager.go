@@ -111,6 +111,9 @@ type Manager struct {
 	// sourcePlugin, for tests, overrides m.cfg.DB.SourcePlugin during cover
 	// identity resolution.
 	sourcePlugin atomic.Pointer[func(context.Context, model.SourceID) (model.Source, store.PluginRecord, error)]
+	// sourceSettings, for tests, overrides m.cfg.DB.SourceSettings during
+	// cover identity resolution.
+	sourceSettings atomic.Pointer[func(context.Context, model.SourceID) (map[string]string, error)]
 
 	dl            downloads
 	updateSources atomic.Int64

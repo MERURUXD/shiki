@@ -34,6 +34,24 @@ func SetCoverSourcePlugin(m *Manager, f func(context.Context, model.SourceID) (m
 	m.sourcePlugin.Store(&f)
 }
 
+// SetCoverSourceSettings sets a function that overrides DB.SourceSettings
+// during cover identity resolution.
+func SetCoverSourceSettings(m *Manager, f func(context.Context, model.SourceID) (map[string]string, error)) {
+	if f == nil {
+		m.sourceSettings.Store(nil)
+		return
+	}
+	m.sourceSettings.Store(&f)
+}
+
+// HasCoverHash reports whether coverHash currently caches an identity for id.
+func HasCoverHash(m *Manager, id model.SourceID) bool {
+	m.listMu.Lock()
+	defer m.listMu.Unlock()
+	_, ok := m.coverHash[id]
+	return ok
+}
+
 // SetDownloadDirSync replaces the sync of the downloads directory that
 // makes a finished chapter's file durable. Set it before queueing.
 func SetDownloadDirSync(m *Manager, f func(string) error) { m.dl.syncDir = f }
