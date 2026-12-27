@@ -802,22 +802,58 @@ func (m *Manager) source(ctx context.Context, id model.SourceID) (model.Source, 
 	return src, nil, plugin.SourceInfo{}, fmt.Errorf("%w: plugin %s no longer serves %s", model.ErrUnavailable, src.PluginID, src.Key)
 }
 
+const maxSourceRetries = 3
+
 // withSource runs call with the plugin serving a source. An install or
 // uninstall closes the plugin it replaces, and calls into that one from then
 // on return plugin.ErrClosed without having run; call then starts over with
 // what serves the source now.
 func (m *Manager) withSource(ctx context.Context, id model.SourceID, call func(model.Source, *plugin.Plugin, plugin.SourceInfo) error) error {
+	return m.withSourceBy(ctx, id, nil, call)
+}
+
+// withMangaSource is like withSource for manga-scoped operations, re-resolving
+// the manga's authoritative SourceID from the store before retrying so a
+// sourceKey-renaming upgrade that remapped manga.source_id via MihonIDs does
+// not fail with model.ErrNotFound on the deleted source ID.
+func (m *Manager) withMangaSource(ctx context.Context, mangaID model.MangaID, initial model.SourceID, call func(model.Source, *plugin.Plugin, plugin.SourceInfo) error) error {
+	return m.withSourceBy(ctx, initial, func(ctx context.Context) (model.SourceID, error) {
+		mg, err := m.cfg.DB.Manga(ctx, mangaID)
+		if err != nil {
+			return 0, err
+		}
+		return mg.SourceID, nil
+	}, call)
+}
+
+func (m *Manager) withSourceBy(ctx context.Context, id model.SourceID, resolve func(context.Context) (model.SourceID, error), call func(model.Source, *plugin.Plugin, plugin.SourceInfo) error) error {
 	var closed *plugin.Plugin
-	for {
+	for retries := 0; ; retries++ {
 		src, p, info, err := m.source(ctx, id)
 		if err != nil {
+			if errors.Is(err, model.ErrNotFound) && resolve != nil && retries < maxSourceRetries {
+				nextID, rerr := resolve(ctx)
+				if rerr != nil {
+					return rerr
+				}
+				if nextID != id {
+					id = nextID
+					continue
+				}
+			}
 			return err
 		}
 		// The same plugin again was not replaced: the runtime is closing.
-		if err = call(src, p, info); !errors.Is(err, plugin.ErrClosed) || p == closed {
+		if err = call(src, p, info); !errors.Is(err, plugin.ErrClosed) || p == closed || retries >= maxSourceRetries {
 			return err
 		}
 		closed = p
+		if resolve != nil {
+			id, err = resolve(ctx)
+			if err != nil {
+				return err
+			}
+		}
 	}
 }
 
@@ -955,7 +991,7 @@ func (m *Manager) refresh(ctx context.Context, manga model.Manga) (res store.Syn
 	var sourceInfo plugin.SourceInfo
 	var d plugin.Manga
 	var chs []plugin.Chapter
-	err = m.withSource(ctx, manga.SourceID, func(src model.Source, p *plugin.Plugin, info plugin.SourceInfo) error {
+	err = m.withMangaSource(ctx, manga.ID, manga.SourceID, func(src model.Source, p *plugin.Plugin, info plugin.SourceInfo) error {
 		sourceInfo = info
 		prefs, err := m.cfg.DB.SourceSettings(ctx, src.ID)
 		if err != nil {
@@ -1029,8 +1065,10 @@ func (m *Manager) sourcePages(ctx context.Context, c model.Chapter) ([]plugin.Pa
 	}
 	var pages []plugin.Page
 	var served plugin.SourceInfo
-	err = m.withSource(ctx, manga.SourceID, func(src model.Source, p *plugin.Plugin, info plugin.SourceInfo) error {
+	servedID := manga.SourceID
+	err = m.withMangaSource(ctx, c.MangaID, manga.SourceID, func(src model.Source, p *plugin.Plugin, info plugin.SourceInfo) error {
 		served = info
+		servedID = src.ID
 		prefs, err := m.cfg.DB.SourceSettings(ctx, src.ID)
 		if err != nil {
 			return err
@@ -1038,7 +1076,7 @@ func (m *Manager) sourcePages(ctx context.Context, c model.Chapter) ([]plugin.Pa
 		pages, err = p.Pages(ctx, src.Key, prefs, c.URL)
 		return err
 	})
-	return pages, served, manga.SourceID, err
+	return pages, served, servedID, err
 }
 
 // Setting is one preference of a source as an admin sees it. Secret values
