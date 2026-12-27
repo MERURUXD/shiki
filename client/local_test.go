@@ -322,3 +322,133 @@ func TestLocalComicMediaErrorContract(t *testing.T) {
 		})
 	}
 }
+
+func TestLocalMigrateOverAPI(t *testing.T) {
+	t.Parallel()
+	for _, embedded := range []bool{true, false} {
+		name := "server"
+		if embedded {
+			name = "embedded"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			dir, root := t.TempDir(), t.TempDir()
+			var data bytes.Buffer
+			if err := png.Encode(&data, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
+				t.Fatal(err)
+			}
+			for _, book := range []string{"FictionalAlpha", "FictionalBeta"} {
+				for _, ch := range []string{"Ch01", "Ch02"} {
+					folder := filepath.Join(root, book, ch)
+					if err := os.MkdirAll(folder, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(folder, "1.png"), data.Bytes(), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			srv, err := shiki.New(ctx, shiki.Options{DataDir: dir, Embedded: embedded, LocalRoots: []string{root}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer srv.Close()
+
+			c := client.NewInProcess(srv.Handler())
+			var other *client.Client
+			if !embedded {
+				tcp := httptest.NewServer(srv.Handler())
+				defer tcp.Close()
+				c = client.New(tcp.URL, tcp.Client())
+				token := must[[]byte](t)(os.ReadFile(filepath.Join(dir, shiki.SetupTokenFile)))
+				must[api.Session](t)(c.Setup(ctx, "admin", "admin-pass-1", strings.TrimSpace(string(token))))
+				must[api.User](t)(c.CreateUser(ctx, api.CreateUserRequest{Name: "reader", Password: "reader-pass-1", Role: "user"}))
+				other = client.New(tcp.URL, tcp.Client())
+				must[api.Session](t)(other.Login(ctx, "reader", "reader-pass-1"))
+			}
+
+			r := must[api.LocalRoot](t)(c.AddLocalRoot(ctx, root))
+			j := waitJob(t, c, must[api.Job](t)(c.ScanLocalRoot(ctx, r.ID)))
+			if j.State != api.JobSucceeded {
+				t.Fatalf("scan = %+v", j)
+			}
+
+			var localSource int64
+			for _, src := range must[[]api.Source](t)(c.Sources(ctx)) {
+				if src.Kind == "local" && src.Available {
+					localSource = src.ID
+				}
+			}
+			if localSource == 0 {
+				t.Fatal("local source missing")
+			}
+
+			books := must[api.BrowsePage](t)(c.Browse(ctx, localSource, api.BrowseRequest{Listing: api.ListingPopular, Page: 1}))
+			if len(books.Manga) != 2 {
+				t.Fatalf("books = %+v, want 2", books.Manga)
+			}
+			fromID, toID := books.Manga[0].ID, books.Manga[1].ID
+
+			if err := c.AddToLibrary(ctx, fromID); err != nil {
+				t.Fatal(err)
+			}
+			cat := must[api.Category](t)(c.CreateCategory(ctx, "FictionalShelf"))
+			if err := c.SetMangaCategories(ctx, fromID, []int64{cat.ID}); err != nil {
+				t.Fatal(err)
+			}
+
+			fromDetail := must[api.MangaDetail](t)(c.Manga(ctx, fromID))
+			var ch1ID int64
+			for _, ch := range fromDetail.Chapters {
+				if ch.Number == 1 {
+					ch1ID = ch.ID
+				}
+			}
+			if ch1ID == 0 {
+				t.Fatalf("chapter 1 not found in %+v", fromDetail.Chapters)
+			}
+			must[[]api.MangaUnread](t)(c.PatchChapters(ctx, api.PatchChapters{
+				ChapterIDs: []int64{ch1ID},
+				Read:       new(true),
+				Bookmarked: new(true),
+			}))
+
+			if other != nil {
+				if _, err := other.Migrate(ctx, fromID, api.MigrateRequest{TargetID: toID}); !client.IsCode(err, api.CodeNotFound) {
+					t.Fatalf("non-admin migrate local = %v, want %s", err, api.CodeNotFound)
+				}
+			}
+
+			res := must[api.MigrateResult](t)(c.Migrate(ctx, fromID, api.MigrateRequest{
+				TargetID:  toID,
+				RemoveOld: true,
+			}))
+			if res.MangaID != fromID || res.TargetID != toID || res.Matched != 1 {
+				t.Fatalf("migrate result = %+v, want matched=1", res)
+			}
+
+			toDetail := must[api.MangaDetail](t)(c.Manga(ctx, toID))
+			if !toDetail.InLibrary {
+				t.Fatalf("target manga not in library after migrate")
+			}
+			if len(toDetail.Categories) != 1 || toDetail.Categories[0] != cat.ID {
+				t.Fatalf("target categories = %+v, want [%d]", toDetail.Categories, cat.ID)
+			}
+			var foundRead bool
+			for _, ch := range toDetail.Chapters {
+				if ch.Number == 1 && ch.State.Read && ch.State.Bookmarked {
+					foundRead = true
+				}
+			}
+			if !foundRead {
+				t.Fatalf("target chapter 1 state not migrated: %+v", toDetail.Chapters)
+			}
+
+			afterFrom := must[api.MangaDetail](t)(c.Manga(ctx, fromID))
+			if afterFrom.InLibrary {
+				t.Fatalf("source manga still in library despite removeOld=true")
+			}
+		})
+	}
+}

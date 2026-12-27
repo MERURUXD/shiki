@@ -111,10 +111,6 @@ func (s *server) listSources(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *server) browse(w http.ResponseWriter, r *http.Request) error {
-	m, err := s.manager()
-	if err != nil {
-		return err
-	}
 	id, err := pathID(r, "id")
 	if err != nil {
 		return err
@@ -133,12 +129,19 @@ func (s *server) browse(w http.ResponseWriter, r *http.Request) error {
 			return badRequest("unsupported local listing")
 		}
 		list, more, err = s.LocalComics.Browse(r.Context(), req.Query, req.Page)
+		if err != nil {
+			return err
+		}
 	} else {
+		m, err := s.manager()
+		if err != nil {
+			return err
+		}
 		list, more, err = m.Browse(r.Context(), model.SourceID(id), sources.BrowseRequest{
 			Listing: sources.Listing(req.Listing), Page: req.Page, Query: req.Query, Filters: req.Filters})
-	}
-	if err != nil {
-		return err
+		if err != nil {
+			return err
+		}
 	}
 	out := api.BrowsePage{Manga: make([]api.Manga, len(list)), HasNext: more}
 	for i, mg := range list {
@@ -150,10 +153,6 @@ func (s *server) browse(w http.ResponseWriter, r *http.Request) error {
 // refreshManga fetches details and chapters from the source and answers
 // with the refreshed detail view of the caller.
 func (s *server) refreshManga(w http.ResponseWriter, r *http.Request) error {
-	m, err := s.manager()
-	if err != nil {
-		return err
-	}
 	id, err := pathID(r, "id")
 	if err != nil {
 		return err
@@ -162,6 +161,10 @@ func (s *server) refreshManga(w http.ResponseWriter, r *http.Request) error {
 		return err
 	} else if local {
 		return s.writeMangaDetail(w, r, model.MangaID(id))
+	}
+	m, err := s.manager()
+	if err != nil {
+		return err
 	}
 	if _, err := m.Refresh(r.Context(), model.MangaID(id)); err != nil {
 		return err
