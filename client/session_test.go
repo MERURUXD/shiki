@@ -1173,3 +1173,496 @@ func TestPasswordChangeSessionConcurrency(t *testing.T) {
 		}
 	})
 }
+
+// TestLogoutRefreshOnlyDoesNotFireOnSession verifies that logging out with only
+// a RefreshToken silently obtains a temporary access token to revoke the server
+// session without invoking OnSession, clears local state, and revokes the
+// original refresh token on the server.
+func TestLogoutRefreshOnlyDoesNotFireOnSession(t *testing.T) {
+	t.Parallel()
+	h, seed := apiServer(t, time.Hour)
+	ctx := context.Background()
+	s, err := seed.Login(ctx, "admin", "admin-pass-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var refreshes, logouts atomic.Int32
+	spy := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/api/v1/auth/refresh":
+			refreshes.Add(1)
+		case "/api/v1/auth/logout":
+			logouts.Add(1)
+		}
+		h.ServeHTTP(w, req)
+	})
+
+	c := client.NewInProcess(spy)
+	var onSessionCalls atomic.Int32
+	c.OnSession = func(api.Session) { onSessionCalls.Add(1) }
+	c.SetSession(api.Session{RefreshToken: s.RefreshToken})
+
+	if err := c.Logout(ctx); err != nil {
+		t.Fatalf("Logout(refresh-only) failed: %v", err)
+	}
+	if n := onSessionCalls.Load(); n != 0 {
+		t.Fatalf("OnSession calls = %d, want 0", n)
+	}
+	if n, m := refreshes.Load(), logouts.Load(); n != 1 || m != 1 {
+		t.Fatalf("refreshes = %d, logouts = %d; want 1 each", n, m)
+	}
+
+	// Local session must be cleared.
+	if _, err := c.Me(ctx); !client.IsCode(err, api.CodeUnauthorized) {
+		t.Fatalf("Me after Logout got %v, want %s", err, api.CodeUnauthorized)
+	}
+
+	// Original refresh token must be revoked on the server.
+	check := client.NewInProcess(h)
+	check.SetSession(api.Session{RefreshToken: s.RefreshToken})
+	if _, err := check.Me(ctx); !client.IsCode(err, api.CodeUnauthorized) {
+		t.Fatalf("revoked refresh token still worked: %v", err)
+	}
+}
+
+// TestLogoutExpiredAccessTokenSilentlyRevokes verifies that logging out with an
+// invalid/expired or proactively due AccessToken silently refreshes to revoke
+// the server session without firing OnSession, and that an already-revoked
+// RefreshToken returns 401 while still clearing local state.
+func TestLogoutExpiredAccessTokenSilentlyRevokes(t *testing.T) {
+	t.Parallel()
+	t.Run("rejected_access_token_401", func(t *testing.T) {
+		h, seed := apiServer(t, time.Hour)
+		ctx := context.Background()
+		s, err := seed.Login(ctx, "admin", "admin-pass-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var refreshes, logouts atomic.Int32
+		spy := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			switch req.URL.Path {
+			case "/api/v1/auth/refresh":
+				refreshes.Add(1)
+			case "/api/v1/auth/logout":
+				logouts.Add(1)
+			}
+			h.ServeHTTP(w, req)
+		})
+
+		c := client.NewInProcess(spy)
+		var onSessionCalls atomic.Int32
+		c.OnSession = func(api.Session) { onSessionCalls.Add(1) }
+		c.SetSession(api.Session{AccessToken: "shk_a_expired", RefreshToken: s.RefreshToken, ExpiresIn: 3600})
+
+		if err := c.Logout(ctx); err != nil {
+			t.Fatalf("Logout(expired access) failed: %v", err)
+		}
+		if n := onSessionCalls.Load(); n != 0 {
+			t.Fatalf("OnSession calls = %d, want 0", n)
+		}
+		if n, m := refreshes.Load(), logouts.Load(); n != 1 || m != 2 {
+			t.Fatalf("refreshes = %d, logouts = %d; want 1 refresh and 2 logouts (initial 401 + retry)", n, m)
+		}
+
+		check := client.NewInProcess(h)
+		check.SetSession(api.Session{RefreshToken: s.RefreshToken})
+		if _, err := check.Me(ctx); !client.IsCode(err, api.CodeUnauthorized) {
+			t.Fatalf("revoked refresh token still worked: %v", err)
+		}
+	})
+
+	t.Run("proactively_due_access_token", func(t *testing.T) {
+		h, seed := apiServer(t, time.Hour)
+		ctx := context.Background()
+		s, err := seed.Login(ctx, "admin", "admin-pass-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var refreshes, logouts atomic.Int32
+		spy := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			switch req.URL.Path {
+			case "/api/v1/auth/refresh":
+				refreshes.Add(1)
+			case "/api/v1/auth/logout":
+				logouts.Add(1)
+			}
+			h.ServeHTTP(w, req)
+		})
+
+		c := client.NewInProcess(spy)
+		var onSessionCalls atomic.Int32
+		c.OnSession = func(api.Session) { onSessionCalls.Add(1) }
+		c.SetSession(s)
+		client.SetClock(c, func() time.Time { return time.Now().Add(time.Hour - 10*time.Second) })
+
+		if err := c.Logout(ctx); err != nil {
+			t.Fatalf("Logout(due access) failed: %v", err)
+		}
+		if n := onSessionCalls.Load(); n != 0 {
+			t.Fatalf("OnSession calls = %d, want 0", n)
+		}
+		if n, m := refreshes.Load(), logouts.Load(); n != 1 || m != 1 {
+			t.Fatalf("refreshes = %d, logouts = %d; want 1 each", n, m)
+		}
+
+		check := client.NewInProcess(h)
+		check.SetSession(api.Session{RefreshToken: s.RefreshToken})
+		if _, err := check.Me(ctx); !client.IsCode(err, api.CodeUnauthorized) {
+			t.Fatalf("revoked refresh token still worked: %v", err)
+		}
+	})
+
+	t.Run("revoked_refresh_token_returns_401_and_clears_local", func(t *testing.T) {
+		h, _ := apiServer(t, time.Hour)
+		ctx := context.Background()
+		var refreshes atomic.Int32
+		spy := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if req.URL.Path == "/api/v1/auth/refresh" {
+				refreshes.Add(1)
+			}
+			h.ServeHTTP(w, req)
+		})
+		c := client.NewInProcess(spy)
+		var onSessionCalls atomic.Int32
+		c.OnSession = func(api.Session) { onSessionCalls.Add(1) }
+		c.SetSession(api.Session{RefreshToken: "shk_r_revoked"})
+
+		if err := c.Logout(ctx); !client.IsCode(err, api.CodeUnauthorized) {
+			t.Fatalf("Logout(revoked refresh) got %v, want %s", err, api.CodeUnauthorized)
+		}
+		if n := onSessionCalls.Load(); n != 0 {
+			t.Fatalf("OnSession calls = %d, want 0", n)
+		}
+		// Local session must be cleared so subsequent Me does not retry refresh.
+		before := refreshes.Load()
+		if _, err := c.Me(ctx); !client.IsCode(err, api.CodeUnauthorized) {
+			t.Fatalf("Me after failed Logout got %v, want %s", err, api.CodeUnauthorized)
+		}
+		if refreshes.Load() != before {
+			t.Fatalf("Me triggered refresh after failed Logout: before=%d after=%d", before, refreshes.Load())
+		}
+	})
+}
+
+// TestLogoutConcurrentLoginPreservesNewSession verifies that an in-flight
+// Logout does not wipe a newer session installed concurrently by Login or
+// SetSession.
+func TestLogoutConcurrentLoginPreservesNewSession(t *testing.T) {
+	t.Parallel()
+	for _, viaSetSession := range []bool{false, true} {
+		name := "concurrent_login"
+		if viaSetSession {
+			name = "concurrent_set_session"
+		}
+		t.Run(name, func(t *testing.T) {
+			h, _ := apiServer(t, time.Hour)
+			ctx := context.Background()
+
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			t.Cleanup(unblock)
+
+			var logoutCount atomic.Int32
+			delayed := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path == "/api/v1/auth/logout" && logoutCount.Add(1) == 1 {
+					close(entered)
+					<-release
+				}
+				h.ServeHTTP(w, req)
+			})
+
+			c := client.NewInProcess(delayed)
+			if _, err := c.Login(ctx, "admin", "admin-pass-1"); err != nil {
+				t.Fatal(err)
+			}
+
+			logoutDone := make(chan error, 1)
+			go func() {
+				logoutDone <- c.Logout(ctx)
+			}()
+
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Logout request never reached handler")
+			}
+
+			if viaSetSession {
+				fresh, err := client.NewInProcess(h).Login(ctx, "admin", "admin-pass-1")
+				if err != nil {
+					t.Fatalf("fresh Login failed: %v", err)
+				}
+				c.SetSession(fresh)
+			} else {
+				if _, err := c.Login(ctx, "admin", "admin-pass-1"); err != nil {
+					t.Fatalf("concurrent Login failed: %v", err)
+				}
+			}
+			unblock()
+
+			select {
+			case err := <-logoutDone:
+				if err != nil {
+					t.Fatalf("Logout failed: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Logout did not return")
+			}
+
+			if me, err := c.Me(ctx); err != nil || me.Name != "admin" {
+				t.Fatalf("new session wiped by late Logout: %+v, %v", me, err)
+			}
+		})
+	}
+}
+
+// TestLogoutRespectsContextCancel verifies that cancelling ctx during Logout's
+// silent refresh returns context.Canceled promptly, does not fire OnSession,
+// does not leave a background refresh that overwrites local state, and clears
+// only the original generation.
+func TestLogoutRespectsContextCancel(t *testing.T) {
+	t.Parallel()
+	h, seed := apiServer(t, time.Hour)
+	ctx := context.Background()
+	s, err := seed.Login(ctx, "admin", "admin-pass-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	refreshDone := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(func() {
+		unblock()
+		select {
+		case <-entered:
+			<-refreshDone
+		default:
+		}
+	})
+
+	var refreshes atomic.Int32
+	slow := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/api/v1/auth/refresh" && refreshes.Add(1) == 1 {
+			defer close(refreshDone)
+			close(entered)
+			select {
+			case <-release:
+			case <-req.Context().Done():
+				return
+			}
+		}
+		h.ServeHTTP(w, req)
+	})
+
+	c := client.NewInProcess(slow)
+	var onSessionCalls atomic.Int32
+	c.OnSession = func(api.Session) { onSessionCalls.Add(1) }
+	c.SetSession(api.Session{RefreshToken: s.RefreshToken})
+
+	logoutCtx, cancel := context.WithCancel(ctx)
+	logoutDone := make(chan error, 1)
+	go func() {
+		logoutDone <- c.Logout(logoutCtx)
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("silent refresh never started")
+	}
+
+	cancel()
+	select {
+	case err := <-logoutDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled Logout got %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled Logout did not return promptly")
+	}
+
+	// The silent refresh request must inherit logoutCtx and exit on cancel
+	// without needing unblock().
+	select {
+	case <-refreshDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled silent refresh handler did not exit promptly")
+	}
+
+	if n := onSessionCalls.Load(); n != 0 {
+		t.Fatalf("OnSession calls = %d, want 0", n)
+	}
+	if _, err := c.Me(ctx); !client.IsCode(err, api.CodeUnauthorized) {
+		t.Fatalf("Me after cancelled Logout got %v, want %s", err, api.CodeUnauthorized)
+	}
+}
+
+// TestOnSessionDoesNotDeliverStaleSessionOutOfOrder verifies that OnSession
+// notifications are serialized (no concurrent callback invocation, no deadlock
+// when the callback calls back into Client) and that a stale refresh cannot be
+// delivered after a newer Login has already installed a new session generation.
+func TestOnSessionDoesNotDeliverStaleSessionOutOfOrder(t *testing.T) {
+	t.Parallel()
+	t.Run("stale_refresh_dropped_after_login", func(t *testing.T) {
+		h, _ := apiServer(t, time.Hour)
+		ctx := context.Background()
+
+		// Step 1: Login #1 blocks inside OnSession so we can deterministically
+		// queue both a refresh (gen 1) and Login #2 (gen 2) behind notifyMu.
+		inFirstOnSession := make(chan struct{})
+		releaseFirstOnSession := make(chan struct{})
+		var releaseFirstOnce sync.Once
+		unblockFirst := func() { releaseFirstOnce.Do(func() { close(releaseFirstOnSession) }) }
+		t.Cleanup(unblockFirst)
+
+		refreshServed := make(chan struct{})
+		login2Served := make(chan struct{})
+		var refreshCount, loginCount atomic.Int32
+		spy := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			h.ServeHTTP(w, req)
+			if req.URL.Path == "/api/v1/auth/refresh" && refreshCount.Add(1) == 1 {
+				close(refreshServed)
+			}
+			if req.URL.Path == "/api/v1/auth/login" && loginCount.Add(1) == 2 {
+				close(login2Served)
+			}
+		})
+
+		c := client.NewInProcess(spy)
+		var activeCallbacks atomic.Int32
+		var overlapDetected atomic.Bool
+		var mu sync.Mutex
+		var delivered []api.Session
+		var firstEntered sync.Once
+		c.OnSession = func(s api.Session) {
+			if activeCallbacks.Add(1) > 1 {
+				overlapDetected.Store(true)
+			}
+			defer activeCallbacks.Add(-1)
+
+			firstEntered.Do(func() {
+				close(inFirstOnSession)
+				<-releaseFirstOnSession
+			})
+			mu.Lock()
+			delivered = append(delivered, s)
+			mu.Unlock()
+		}
+
+		login1Done := make(chan api.Session, 1)
+		login1Err := make(chan error, 1)
+		go func() {
+			s, err := c.Login(ctx, "admin", "admin-pass-1")
+			login1Done <- s
+			login1Err <- err
+		}()
+
+		select {
+		case <-inFirstOnSession:
+		case <-time.After(5 * time.Second):
+			t.Fatal("initial Login OnSession never started")
+		}
+
+		// Force a proactive refresh of gen 1 while Login #1's OnSession is still
+		// holding notifyMu. runRefresh will update c.session (gen 1) and block
+		// waiting on notifyMu.
+		var proactive atomic.Bool
+		client.SetClock(c, func() time.Time {
+			if proactive.Load() {
+				return time.Now().Add(time.Hour - 10*time.Second)
+			}
+			return time.Now()
+		})
+		proactive.Store(true)
+		meDone := make(chan error, 1)
+		go func() {
+			_, err := c.Me(ctx)
+			meDone <- err
+		}()
+
+		select {
+		case <-refreshServed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("refresh never reached server")
+		}
+		proactive.Store(false)
+
+		// Now perform Login #2 while Login #1's OnSession is still running.
+		// Login #2 must NOT deadlock acquiring c.mu, will bump sessionGen to 2,
+		// and will block on notifyMu.
+		login2Done := make(chan api.Session, 1)
+		login2Err := make(chan error, 1)
+		go func() {
+			s, err := c.Login(ctx, "admin", "admin-pass-1")
+			login2Done <- s
+			login2Err <- err
+		}()
+
+		select {
+		case <-login2Served:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Login #2 never reached server")
+		}
+		unblockFirst()
+
+		if err := <-login1Err; err != nil {
+			t.Fatalf("Login #1 failed: %v", err)
+		}
+		s1 := <-login1Done
+		if err := <-login2Err; err != nil {
+			t.Fatalf("Login #2 failed: %v", err)
+		}
+		s2 := <-login2Done
+		if err := <-meDone; err != nil {
+			t.Fatalf("Me failed: %v", err)
+		}
+
+		if overlapDetected.Load() {
+			t.Fatal("OnSession callbacks ran concurrently")
+		}
+
+		mu.Lock()
+		got := append([]api.Session(nil), delivered...)
+		mu.Unlock()
+		if len(got) == 0 {
+			t.Fatal("no OnSession deliveries recorded")
+		}
+		if last := got[len(got)-1]; last.RefreshToken != s2.RefreshToken {
+			t.Fatalf("last OnSession RefreshToken = %q, want Login #2's %q (s1=%q, count=%d)", last.RefreshToken, s2.RefreshToken, s1.RefreshToken, len(got))
+		}
+	})
+
+	t.Run("callback_reentering_client_does_not_deadlock", func(t *testing.T) {
+		h, _ := apiServer(t, time.Hour)
+		ctx := context.Background()
+		c := client.NewInProcess(h)
+		var called atomic.Bool
+		c.OnSession = func(s api.Session) {
+			if called.CompareAndSwap(false, true) {
+				// Re-entering SetSession acquires c.mu; must not deadlock.
+				c.SetSession(s)
+			}
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := c.Login(ctx, "admin", "admin-pass-1")
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Login failed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("OnSession calling SetSession deadlocked")
+		}
+	})
+}
