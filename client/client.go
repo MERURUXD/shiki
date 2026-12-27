@@ -33,11 +33,14 @@ type Client struct {
 	// the host can store the refresh token. Set it before first use.
 	OnSession func(api.Session)
 
-	mu         sync.Mutex
-	session    api.Session
-	sessionGen uint64       // incremented when a session is installed or cleared
-	refreshAt  time.Time    // zero: refresh before the next call
-	refreshing *refreshCall // the refresh in flight, if any
+	mu             sync.Mutex
+	session        api.Session
+	sessionGen     uint64         // incremented when a session is installed or cleared
+	refreshAt      time.Time      // zero: refresh before the next call
+	refreshing     *refreshCall   // the refresh in flight, if any
+	notifying      bool           // true while a goroutine is delivering OnSession
+	pendingNotify  bool           // true when a newer session awaits delivery
+	pendingSession pendingSession // latest session snapshot waiting for delivery
 
 	now func() time.Time // time.Now unless a test moves the clock
 }
@@ -193,12 +196,14 @@ func (c *Client) runRefresh(ctx context.Context, call *refreshCall) {
 	}
 	// A session set meanwhile, by SetSession or a login, wins.
 	apply := err == nil && c.session.RefreshToken == call.used
+	var gen uint64
 	if apply {
 		c.setSessionLocked(s)
+		gen = c.sessionGen
 	}
 	c.mu.Unlock()
 	if apply {
-		c.sessionChanged(s)
+		c.sessionChanged(gen, s)
 	}
 	call.err = err
 	close(call.done)
@@ -229,9 +234,72 @@ func (c *Client) clearSessionIfUser(gen uint64, id int64) {
 	c.mu.Unlock()
 }
 
-func (c *Client) sessionChanged(s api.Session) {
-	if c.OnSession != nil {
-		c.OnSession(s)
+type pendingSession struct {
+	gen     uint64
+	session api.Session
+}
+
+func (c *Client) isCurrentSessionLocked(gen uint64, s api.Session) bool {
+	return c.sessionGen == gen &&
+		c.session.RefreshToken == s.RefreshToken &&
+		c.session.AccessToken == s.AccessToken
+}
+
+// sessionChanged delivers s to OnSession without holding any lock across the
+// callback. If another delivery is already running (either concurrently or via
+// callback re-entry), the latest current snapshot is recorded for the active
+// notifier to drain after its callback returns, preserving non-overlapping,
+// monotonic delivery without deadlocking re-entrant callers.
+func (c *Client) sessionChanged(gen uint64, s api.Session) {
+	fn := c.OnSession
+	if fn == nil {
+		return
+	}
+	c.mu.Lock()
+	if !c.isCurrentSessionLocked(gen, s) {
+		c.mu.Unlock()
+		return
+	}
+	if c.notifying {
+		c.pendingNotify = true
+		c.pendingSession = pendingSession{gen: gen, session: s}
+		c.mu.Unlock()
+		return
+	}
+	c.notifying = true
+	c.mu.Unlock()
+
+	completed := false
+	defer func() {
+		if !completed {
+			c.mu.Lock()
+			c.notifying = false
+			c.pendingNotify = false
+			c.pendingSession = pendingSession{}
+			c.mu.Unlock()
+		}
+	}()
+
+	for {
+		fn(s)
+		c.mu.Lock()
+		if !c.pendingNotify {
+			c.notifying = false
+			completed = true
+			c.mu.Unlock()
+			return
+		}
+		next := c.pendingSession
+		c.pendingNotify = false
+		c.pendingSession = pendingSession{}
+		if !c.isCurrentSessionLocked(next.gen, next.session) {
+			c.notifying = false
+			completed = true
+			c.mu.Unlock()
+			return
+		}
+		c.mu.Unlock()
+		s = next.session
 	}
 }
 
@@ -463,18 +531,44 @@ func (c *Client) startSession(ctx context.Context, path string, in any) (api.Ses
 	c.mu.Lock()
 	c.setSessionLocked(s)
 	c.sessionGen++
+	gen := c.sessionGen
 	c.mu.Unlock()
-	c.sessionChanged(s)
+	c.sessionChanged(gen, s)
 	return s, nil
 }
 
 // Logout ends the session on the server and forgets it.
 func (c *Client) Logout(ctx context.Context) error {
-	err := c.call(ctx, "POST", "/api/v1/auth/logout", body{}, nil)
 	c.mu.Lock()
-	c.clearSessionLocked()
+	s, gen, due := c.session, c.sessionGen, !c.clock().Before(c.refreshAt)
 	c.mu.Unlock()
-	return err
+	defer c.clearSessionIfGen(gen)
+
+	if s.AccessToken != "" && !due {
+		err := c.send(ctx, "POST", "/api/v1/auth/logout", s.AccessToken, body{}, nil)
+		if !IsCode(err, api.CodeUnauthorized) || s.RefreshToken == "" {
+			return err
+		}
+	}
+	if s.RefreshToken != "" {
+		tok, err := c.refreshForLogout(ctx, s.RefreshToken)
+		if err != nil {
+			return err
+		}
+		return c.send(ctx, "POST", "/api/v1/auth/logout", tok, body{}, nil)
+	}
+	return c.send(ctx, "POST", "/api/v1/auth/logout", s.AccessToken, body{}, nil)
+}
+
+// refreshForLogout exchanges refreshToken for a throwaway access token using
+// the caller's context, without mutating client session state or invoking
+// OnSession.
+func (c *Client) refreshForLogout(ctx context.Context, refreshToken string) (string, error) {
+	var s api.Session
+	if err := c.send(ctx, "POST", "/api/v1/auth/refresh", "", jsonBody(api.RefreshRequest{RefreshToken: refreshToken}), &s); err != nil {
+		return "", err
+	}
+	return s.AccessToken, nil
 }
 
 func (c *Client) Me(ctx context.Context) (api.User, error) {
