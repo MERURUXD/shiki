@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -471,5 +472,110 @@ func TestRefreshOutlivesPluginChange(t *testing.T) {
 	})
 	if err != nil || len(res.IDs) != 1 {
 		t.Fatalf("refresh during update = %+v, %v; want one chapter", res, err)
+	}
+}
+
+// TestUpgradeDuringIdleRecompileRetriesNewVersion checks that when an
+// idle-reaped plugin starts reloading its .wasm file and a concurrent upgrade
+// closes it and deletes the old .wasm file, (*Manager).withSource observes
+// plugin.ErrClosed and transparently retries on the new version.
+func TestUpgradeDuringIdleRecompileRetriesNewVersion(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dir := t.TempDir()
+	db := storetest.OpenAt(t, filepath.Join(dir, "shiki.db"))
+	site := &lifecycleSite{}
+	const idleTimeout = 50 * time.Millisecond
+	rt, err := plugin.NewRuntime(ctx, plugin.Config{
+		CacheDir:    plugintest.CacheDir(t),
+		SharedCache: true,
+		IdleTimeout: idleTimeout,
+		Transport:   plugintest.Site(t, site.handler()),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { rt.Close(ctx) })
+
+	pluginDir := filepath.Join(dir, "plugins")
+	m, err := sources.New(sources.Config{DB: db, Runtime: rt, Dir: pluginDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+
+	v1 := plugintest.Fiction(t, nil)
+	v2 := plugintest.Fiction(t, map[string]string{
+		"version": "1.1.0",
+		"api":     "https://api-v2.fiction.test",
+		"hosts":   "api-v2.fiction.test",
+	})
+	inst1, err := m.InstallFile(ctx, v1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := findSourceID(t, ctx, db, "fiction")
+	manga, _, err := m.Browse(ctx, src, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+	if err != nil || len(manga) == 0 {
+		t.Fatalf("browse = %+v, %v", manga, err)
+	}
+	if _, err := m.Refresh(ctx, manga[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	chs, err := db.Chapters(ctx, manga[0].ID)
+	if err != nil || len(chs) == 0 {
+		t.Fatalf("chapters = %+v, %v", chs, err)
+	}
+	ch := chs[0].ID
+
+	// Wait > 6x IdleTimeout so the reaper drops v1's idle instance and compiled module.
+	time.Sleep(8 * idleTimeout)
+
+	loaderEntered := make(chan struct{})
+	releaseLoader := make(chan struct{})
+	var enterOnce sync.Once
+	if err := sources.WrapPluginLoader(ctx, m, "fiction", func() {
+		enterOnce.Do(func() { close(loaderEntered) })
+		<-releaseLoader
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	v1Before := site.v1Lists.Load()
+	v2Before := site.v2Lists.Load()
+
+	type pageCountRes struct {
+		n   int
+		err error
+	}
+	resCh := make(chan pageCountRes, 1)
+	go func() {
+		n, callErr := m.PageCount(ctx, ch)
+		resCh <- pageCountRes{n: n, err: callErr}
+	}()
+
+	<-loaderEntered
+
+	if _, err := m.InstallFile(ctx, v2); err != nil {
+		close(releaseLoader)
+		t.Fatalf("upgrade to v2: %v", err)
+	}
+	oldPath := filepath.Join(pluginDir, plugin.ModuleFilename(inst1.Record.ID, inst1.Record.SHA256))
+	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
+		close(releaseLoader)
+		t.Fatalf("old v1 module file %s still exists after upgrade: %v", oldPath, err)
+	}
+
+	close(releaseLoader)
+
+	res := <-resCh
+	if res.err != nil || res.n != 4 {
+		t.Fatalf("PageCount during concurrent upgrade = (%d, %v), want (4, nil)", res.n, res.err)
+	}
+	if got := site.v1Lists.Load(); got != v1Before {
+		t.Fatalf("v1 chapter list hits = %d, want %d (v1 must not execute)", got, v1Before)
+	}
+	if got := site.v2Lists.Load(); got != v2Before+1 {
+		t.Fatalf("v2 chapter list hits = %d, want %d", got, v2Before+1)
 	}
 }

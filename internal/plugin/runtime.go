@@ -1100,8 +1100,11 @@ func (p *Plugin) compile(deadline time.Time) *compileCall {
 		}
 		p.mu.Lock()
 		p.compiling = nil
-		if err == nil && p.closed {
-			_ = c.Close(context.Background())
+		if p.closed {
+			if err == nil && c != nil {
+				_ = c.Close(context.Background())
+			}
+			p.wasm = nil
 			err = ErrClosed
 		} else if err == nil {
 			p.compiled = c
@@ -1111,9 +1114,6 @@ func (p *Plugin) compile(deadline time.Time) *compileCall {
 			if p.loader != nil {
 				p.wasm = nil
 			}
-		}
-		if p.closed {
-			p.wasm = nil
 		}
 		call.err = err
 		p.mu.Unlock()
