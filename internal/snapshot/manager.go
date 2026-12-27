@@ -43,9 +43,15 @@ type Config struct {
 // schedule.
 type Manager struct {
 	cfg   Config
-	mu    sync.Mutex // one backup at a time
+	sem   chan struct{} // one backup at a time
 	keep  atomic.Int64
 	sched *schedule.Loop
+
+	ctx     context.Context
+	cancel  context.CancelFunc
+	stateMu sync.Mutex
+	closed  bool
+	wg      sync.WaitGroup
 
 	failure atomic.Pointer[Failure]
 }
@@ -83,7 +89,13 @@ func New(cfg Config) (*Manager, error) {
 			os.RemoveAll(t)
 		}
 	}
-	m := &Manager{cfg: cfg}
+	ctx, cancel := context.WithCancel(context.Background())
+	m := &Manager{
+		cfg:    cfg,
+		sem:    make(chan struct{}, 1),
+		ctx:    ctx,
+		cancel: cancel,
+	}
 	m.keep.Store(int64(cfg.Keep))
 	// The newest scheduled backup times the next, so restarts do not push
 	// backups back.
@@ -103,13 +115,21 @@ func (m *Manager) SetSchedule(every time.Duration, keep int) {
 	m.sched.SetEvery(every)
 }
 
-// Close stops the schedule and waits for a backup it is making.
-func (m *Manager) Close() { m.sched.Close() }
+// Close stops the schedule, cancels any backups in progress or waiting,
+// and waits for them to finish.
+func (m *Manager) Close() {
+	m.stateMu.Lock()
+	m.closed = true
+	m.cancel()
+	m.stateMu.Unlock()
+	m.sched.Close()
+	m.wg.Wait()
+}
 
 func (m *Manager) scheduled(ctx context.Context) error {
 	b, err := m.create(ctx, true)
 	if err != nil {
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && m.ctx.Err() == nil {
 			m.cfg.Log.Error("scheduled backup failed", "err", err)
 		}
 		return err
@@ -158,17 +178,54 @@ func autoBackups(all []Backup) []Backup {
 func (m *Manager) Create(ctx context.Context) (Backup, error) { return m.create(ctx, false) }
 
 func (m *Manager) create(ctx context.Context, auto bool) (Backup, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.stateMu.Lock()
+	if m.closed {
+		m.stateMu.Unlock()
+		return Backup{}, m.ctx.Err()
+	}
+	m.wg.Add(1)
+	m.stateMu.Unlock()
+	defer m.wg.Done()
+
+	runCtx, stop := context.WithCancel(ctx)
+	stopAfter := context.AfterFunc(m.ctx, stop)
+	defer func() {
+		stopAfter()
+		stop()
+	}()
+
+	select {
+	case <-runCtx.Done():
+		return Backup{}, runCtx.Err()
+	default:
+	}
+	if err := m.ctx.Err(); err != nil {
+		return Backup{}, err
+	}
+
+	select {
+	case m.sem <- struct{}{}:
+	case <-runCtx.Done():
+		return Backup{}, runCtx.Err()
+	}
+	defer func() { <-m.sem }()
+
+	if err := runCtx.Err(); err != nil {
+		return Backup{}, err
+	}
+	if err := m.ctx.Err(); err != nil {
+		return Backup{}, err
+	}
+
 	prefix := "shiki-"
 	if auto {
 		prefix += "auto-"
 	}
 	name := prefix + time.Now().UTC().Format(stamp) + ".zip"
-	if _, err := Write(ctx, m.cfg.Source, filepath.Join(m.cfg.Dir, name)); err != nil {
+	if _, err := Write(runCtx, m.cfg.Source, filepath.Join(m.cfg.Dir, name)); err != nil {
 		// One given up, by its caller or a stopping server, says nothing
 		// about the next.
-		if ctx.Err() == nil {
+		if runCtx.Err() == nil && m.ctx.Err() == nil {
 			f := &Failure{At: time.Now().UTC(), Auto: auto}
 			if damaged := (*DamagedPluginsError)(nil); errors.As(err, &damaged) {
 				f.DamagedPlugins = damaged.IDs

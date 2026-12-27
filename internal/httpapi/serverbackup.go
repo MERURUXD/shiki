@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 
@@ -63,8 +64,35 @@ func (s *server) createServerBackup(w http.ResponseWriter, r *http.Request) erro
 	if err != nil {
 		return err
 	}
-	b, err := m.Create(r.Context())
+	select {
+	case <-s.stopping:
+		return errStopping
+	default:
+	}
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-s.stopping:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	b, err := m.Create(ctx)
+	cancel()
+	<-watchDone
 	if err != nil {
+		if r.Context().Err() == nil {
+			select {
+			case <-s.stopping:
+				return errStopping
+			default:
+			}
+		}
 		return err
 	}
 	return writeJSON(w, http.StatusCreated, toAPIServerBackup(b))
