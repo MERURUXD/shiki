@@ -23,13 +23,9 @@ func (s *server) updateRoutes(user route) {
 	user("POST /api/v1/manga/{id}/migrate", s.migrate)
 }
 
-// migrate refreshes the target, outside the write transaction, and then
+// migrate refreshes a non-local target outside the write transaction, and then
 // copies the caller's data over in one.
 func (s *server) migrate(w http.ResponseWriter, r *http.Request) error {
-	m, err := s.manager()
-	if err != nil {
-		return err
-	}
 	id, err := pathID(r, "id")
 	if err != nil {
 		return err
@@ -52,8 +48,18 @@ func (s *server) migrate(w http.ResponseWriter, r *http.Request) error {
 	if err := s.DB.CheckWorkMigration(r.Context(), uid, from, to); err != nil {
 		return err
 	}
-	if _, err := m.Refresh(r.Context(), to); err != nil {
+	toLocal, err := s.localMedia(r, to, 0)
+	if err != nil {
 		return err
+	}
+	if !toLocal {
+		m, err := s.manager()
+		if err != nil {
+			return err
+		}
+		if _, err := m.Refresh(r.Context(), to); err != nil {
+			return err
+		}
 	}
 	res, err := s.DB.MigrateManga(r.Context(), uid, from, to, req.RemoveOld)
 	if err != nil {

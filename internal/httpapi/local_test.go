@@ -18,6 +18,9 @@ import (
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/internal/jobs"
 	"github.com/MERURUXD/shiki/internal/localcomic"
+	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/plugin"
+	"github.com/MERURUXD/shiki/internal/sources"
 )
 
 func testLocalPNG(t *testing.T) []byte {
@@ -383,4 +386,232 @@ func TestLocalScanSSEBroadcast(t *testing.T) {
 			t.Fatalf("want 0 library and 0 manga SSE events for fast-path zero-write cancel, got library=%d manga=%d", len(libEvents), len(mangaEvents))
 		}
 	})
+}
+
+func TestLocalMigrateBrowseRefresh(t *testing.T) {
+	t.Parallel()
+	for _, withSources := range []bool{true, false} {
+		name := "nil_sources"
+		if withSources {
+			name = "with_sources"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			dataDir := t.TempDir()
+			base := t.TempDir()
+			rootPath := filepath.Join(base, "FictionalShelf")
+			imgBytes := testLocalPNG(t)
+			for _, book := range []string{"FictionalLocalA", "FictionalLocalB"} {
+				for _, ch := range []string{"Ch01", "Ch02"} {
+					dir := filepath.Join(rootPath, book, ch)
+					if err := os.MkdirAll(dir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(dir, "1.png"), imgBytes, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			var lc *localcomic.Manager
+			e := newEnv(t, func(cfg *Config) {
+				var err error
+				lc, err = localcomic.Open(cfg.DB, dataDir, true, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(lc.Close)
+				cfg.LocalComics = lc
+				if withSources {
+					rt, err := plugin.NewRuntime(context.Background(), plugin.Config{CacheDir: filepath.Join(t.TempDir(), "wasm-cache")})
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = rt.Close(context.Background()) })
+					mgr, err := sources.New(sources.Config{
+						DB:        cfg.DB,
+						Runtime:   rt,
+						Dir:       filepath.Join(t.TempDir(), "plugins"),
+						Downloads: filepath.Join(t.TempDir(), "downloads"),
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(mgr.Close)
+					cfg.Sources = mgr
+				} else {
+					cfg.Sources = nil
+				}
+			})
+
+			adminTok, userTok := e.twoUsers()
+
+			root, err := lc.Add(rootPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res, err := lc.Rescan(ctx, root.ID, nil); err != nil || res.Books != 2 || res.Failed != 0 {
+				t.Fatalf("rescan: %+v err=%v", res, err)
+			}
+			localBooks, _, err := lc.Browse(ctx, "", 1)
+			if err != nil || len(localBooks) != 2 {
+				t.Fatalf("local browse: %+v err=%v", localBooks, err)
+			}
+			localSrcID := lc.SourceID()
+			localA, localB := localBooks[0].ID, localBooks[1].ID
+
+			// Seed a synthetic remote source and two remote manga with matching chapter numbers.
+			remoteSrcID, err := e.db.UpsertSource(ctx, model.Source{Key: "fictional.remote", Kind: model.SourcePlugin, Name: "FictionalRemote"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			remoteBooks, err := e.db.AddBrowsedManga(ctx, remoteSrcID, []model.MangaInfo{
+				{URL: "/fictional/remote/a", Title: "Fictional Remote A"},
+				{URL: "/fictional/remote/b", Title: "Fictional Remote B"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			remoteA, remoteB := remoteBooks[0].ID, remoteBooks[1].ID
+			remoteChA, err := e.db.SyncChapters(ctx, remoteA, []model.ChapterInfo{
+				{URL: "/fictional/remote/a/2", Name: "Ch 2", Number: 2, SourceOrder: 0},
+				{URL: "/fictional/remote/a/1", Name: "Ch 1", Number: 1, SourceOrder: 1},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.db.SyncChapters(ctx, remoteB, []model.ChapterInfo{
+				{URL: "/fictional/remote/b/1", Name: "Ch 1", Number: 1, SourceOrder: 0},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			// 1. Local browse & refresh succeed for admin even when Sources == nil.
+			var browsePage api.BrowsePage
+			e.want(http.StatusOK, http.MethodPost, fmt.Sprintf("/api/v1/sources/%d/browse", localSrcID), adminTok,
+				api.BrowseRequest{Listing: api.ListingPopular, Page: 1}, &browsePage)
+			if len(browsePage.Manga) != 2 {
+				t.Fatalf("admin local browse = %d books, want 2", len(browsePage.Manga))
+			}
+
+			var detail api.MangaDetail
+			e.want(http.StatusOK, http.MethodPost, fmt.Sprintf("/api/v1/manga/%d/refresh", localA), adminTok, nil, &detail)
+			if detail.Manga.ID != int64(localA) || len(detail.Chapters) != 2 {
+				t.Fatalf("admin local refresh = %+v, want id=%d with 2 chapters", detail, localA)
+			}
+
+			// 2. Non-admin local browse & refresh return 404 not_found (even when Sources == nil).
+			var apiErr api.Error
+			e.want(http.StatusNotFound, http.MethodPost, fmt.Sprintf("/api/v1/sources/%d/browse", localSrcID), userTok,
+				api.BrowseRequest{Listing: api.ListingPopular, Page: 1}, &apiErr)
+			if apiErr.Code != api.CodeNotFound {
+				t.Fatalf("non-admin local browse = %+v, want not_found", apiErr)
+			}
+			apiErr = api.Error{}
+			e.want(http.StatusNotFound, http.MethodPost, fmt.Sprintf("/api/v1/manga/%d/refresh", localA), userTok, nil, &apiErr)
+			if apiErr.Code != api.CodeNotFound {
+				t.Fatalf("non-admin local refresh = %+v, want not_found", apiErr)
+			}
+
+			// 3. Remote browse & refresh still return 503 unavailable.
+			apiErr = api.Error{}
+			e.want(http.StatusServiceUnavailable, http.MethodPost, fmt.Sprintf("/api/v1/sources/%d/browse", remoteSrcID), adminTok,
+				api.BrowseRequest{Listing: api.ListingPopular, Page: 1}, &apiErr)
+			if apiErr.Code != api.CodeUnavailable {
+				t.Fatalf("remote browse = %+v, want unavailable", apiErr)
+			}
+			apiErr = api.Error{}
+			e.want(http.StatusServiceUnavailable, http.MethodPost, fmt.Sprintf("/api/v1/manga/%d/refresh", remoteA), adminTok, nil, &apiErr)
+			if apiErr.Code != api.CodeUnavailable {
+				t.Fatalf("remote refresh = %+v, want unavailable", apiErr)
+			}
+
+			// 4. Self-migration (from == to) returns 400 invalid before local/manager checks.
+			apiErr = api.Error{}
+			e.want(http.StatusBadRequest, http.MethodPost, fmt.Sprintf("/api/v1/manga/%d/migrate", localA), adminTok,
+				api.MigrateRequest{TargetID: int64(localA)}, &apiErr)
+			if apiErr.Code != api.CodeInvalid {
+				t.Fatalf("self-migrate = %+v, want invalid", apiErr)
+			}
+
+			// 5. Non-admin migrating from=local or to=local returns 404 not_found (even when Sources == nil).
+			apiErr = api.Error{}
+			e.want(http.StatusNotFound, http.MethodPost, fmt.Sprintf("/api/v1/manga/%d/migrate", remoteA), userTok,
+				api.MigrateRequest{TargetID: int64(localA)}, &apiErr)
+			if apiErr.Code != api.CodeNotFound {
+				t.Fatalf("non-admin migrate remote->local = %+v, want not_found", apiErr)
+			}
+			apiErr = api.Error{}
+			e.want(http.StatusNotFound, http.MethodPost, fmt.Sprintf("/api/v1/manga/%d/migrate", localA), userTok,
+				api.MigrateRequest{TargetID: int64(remoteA)}, &apiErr)
+			if apiErr.Code != api.CodeNotFound {
+				t.Fatalf("non-admin migrate local->remote = %+v, want not_found", apiErr)
+			}
+
+			// 6. Seed admin library, category, read progress, bookmark, and work marks on remoteA, then migrate remoteA -> localA.
+			e.want(http.StatusNoContent, http.MethodPut, fmt.Sprintf("/api/v1/library/%d", remoteA), adminTok, nil, nil)
+			var cat api.Category
+			e.want(http.StatusCreated, http.MethodPost, "/api/v1/categories", adminTok, api.CategoryRequest{Name: "FictionalCat"}, &cat)
+			e.want(http.StatusNoContent, http.MethodPut, fmt.Sprintf("/api/v1/library/%d/categories", remoteA), adminTok,
+				api.SetCategories{CategoryIDs: []int64{cat.ID}}, nil)
+			e.want(http.StatusOK, http.MethodPatch, "/api/v1/chapters/state", adminTok, api.PatchChapters{
+				ChapterIDs: []int64{int64(remoteChA.IDs[1])}, // Ch 1
+				Read:       new(true),
+				Bookmarked: new(true),
+			}, nil)
+
+			var migRes api.MigrateResult
+			e.want(http.StatusOK, http.MethodPost, fmt.Sprintf("/api/v1/manga/%d/migrate", remoteA), adminTok,
+				api.MigrateRequest{TargetID: int64(localA), RemoveOld: true}, &migRes)
+			if migRes.MangaID != int64(remoteA) || migRes.TargetID != int64(localA) || migRes.Matched != 1 || migRes.Unmatched != 0 {
+				t.Fatalf("migrate remote->local = %+v, want matched=1 unmatched=0", migRes)
+			}
+
+			var localADetail api.MangaDetail
+			e.want(http.StatusOK, http.MethodGet, fmt.Sprintf("/api/v1/manga/%d", localA), adminTok, nil, &localADetail)
+			if !localADetail.InLibrary {
+				t.Fatalf("localA not in library after migrate")
+			}
+			if len(localADetail.Categories) != 1 || localADetail.Categories[0] != cat.ID {
+				t.Fatalf("localA categories = %+v, want [%d]", localADetail.Categories, cat.ID)
+			}
+			var ch1Migrated bool
+			for _, ch := range localADetail.Chapters {
+				if ch.Number == 1 && ch.State.Read && ch.State.Bookmarked {
+					ch1Migrated = true
+				}
+			}
+			if !ch1Migrated {
+				t.Fatalf("localA chapter 1 read/bookmark not migrated: %+v", localADetail.Chapters)
+			}
+			var remoteADetail api.MangaDetail
+			e.want(http.StatusOK, http.MethodGet, fmt.Sprintf("/api/v1/manga/%d", remoteA), adminTok, nil, &remoteADetail)
+			if remoteADetail.InLibrary {
+				t.Fatalf("remoteA still in library despite removeOld=true")
+			}
+
+			// 7. Admin migrating localA -> localB succeeds with 200 OK.
+			migRes = api.MigrateResult{}
+			e.want(http.StatusOK, http.MethodPost, fmt.Sprintf("/api/v1/manga/%d/migrate", localA), adminTok,
+				api.MigrateRequest{TargetID: int64(localB), RemoveOld: false}, &migRes)
+			if migRes.Matched != 1 {
+				t.Fatalf("migrate local->local = %+v, want matched=1", migRes)
+			}
+
+			// 8. Admin migrating local -> remote and remote -> remote still hit plugin manager (503 unavailable).
+			apiErr = api.Error{}
+			e.want(http.StatusServiceUnavailable, http.MethodPost, fmt.Sprintf("/api/v1/manga/%d/migrate", localA), adminTok,
+				api.MigrateRequest{TargetID: int64(remoteB)}, &apiErr)
+			if apiErr.Code != api.CodeUnavailable {
+				t.Fatalf("admin migrate local->remote = %+v, want unavailable", apiErr)
+			}
+			apiErr = api.Error{}
+			e.want(http.StatusServiceUnavailable, http.MethodPost, fmt.Sprintf("/api/v1/manga/%d/migrate", remoteA), adminTok,
+				api.MigrateRequest{TargetID: int64(remoteB)}, &apiErr)
+			if apiErr.Code != api.CodeUnavailable {
+				t.Fatalf("admin migrate remote->remote = %+v, want unavailable", apiErr)
+			}
+		})
+	}
 }
