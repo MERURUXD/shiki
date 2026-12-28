@@ -29,8 +29,13 @@ type lifecycleSite struct {
 	v1Lists  atomic.Int32
 	v2Lists  atomic.Int32
 	imgCount atomic.Int32
-	// onDetail, if set, runs once while v1 waits for a manga's details.
+	// onList, if set, runs once while v1 answers a browse listing.
+	onList atomic.Pointer[func()]
+	// onDetail, if set, runs once while a manga's details are fetched.
 	onDetail atomic.Pointer[func()]
+	// onV2Refresh, if set, runs on every api-v2.fiction.test manga detail or
+	// chapter request.
+	onV2Refresh atomic.Pointer[func(path string)]
 	// onImage, if set, runs once before a page image is answered.
 	onImage atomic.Pointer[func()]
 }
@@ -39,17 +44,30 @@ func (s *lifecycleSite) handler() http.Handler {
 	mux := http.NewServeMux()
 	for _, host := range []string{"api.fiction.test", "api-v2.fiction.test"} {
 		mux.HandleFunc("GET "+host+"/list", func(w http.ResponseWriter, r *http.Request) {
+			if host == "api.fiction.test" {
+				if fn := s.onList.Swap(nil); fn != nil {
+					(*fn)()
+				}
+			}
 			fmt.Fprint(w, `{"items":[{"id":"1","title":"甲","cover":"https://img.fiction.test/cover.png"}]}`)
 		})
 		mux.HandleFunc("GET "+host+"/manga/1", func(w http.ResponseWriter, r *http.Request) {
-			if host == "api.fiction.test" {
-				if fn := s.onDetail.Swap(nil); fn != nil {
-					(*fn)()
+			if host == "api-v2.fiction.test" {
+				if fn := s.onV2Refresh.Load(); fn != nil {
+					(*fn)(r.URL.Path)
 				}
+			}
+			if fn := s.onDetail.Swap(nil); fn != nil {
+				(*fn)()
 			}
 			fmt.Fprint(w, `{"id":"1","title":"甲","cover":"https://img.fiction.test/cover.png"}`)
 		})
 		mux.HandleFunc("GET "+host+"/manga/1/chapters", func(w http.ResponseWriter, r *http.Request) {
+			if host == "api-v2.fiction.test" {
+				if fn := s.onV2Refresh.Load(); fn != nil {
+					(*fn)(r.URL.Path)
+				}
+			}
 			fmt.Fprint(w, `{"chapters":[{"id":"c1","name":"第1话"}]}`)
 		})
 	}
@@ -94,11 +112,21 @@ func (s *lifecycleSite) header(file, key string) string {
 
 func newLifecycleEnv(t *testing.T, withCache bool) (context.Context, *store.DB, *sources.Manager, *lifecycleSite) {
 	t.Helper()
+	return newLifecycleEnvWithInstances(t, withCache, 0)
+}
+
+func newLifecycleEnvWithInstances(t *testing.T, withCache bool, maxInstances int) (context.Context, *store.DB, *sources.Manager, *lifecycleSite) {
+	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
 	db := storetest.OpenAt(t, filepath.Join(dir, "shiki.db"))
 	site := &lifecycleSite{}
-	rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: plugintest.CacheDir(t), SharedCache: true, Transport: plugintest.Site(t, site.handler())})
+	rt, err := plugin.NewRuntime(ctx, plugin.Config{
+		CacheDir:     plugintest.CacheDir(t),
+		SharedCache:  true,
+		MaxInstances: maxInstances,
+		Transport:    plugintest.Site(t, site.handler()),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -578,4 +606,452 @@ func TestUpgradeDuringIdleRecompileRetriesNewVersion(t *testing.T) {
 	if got := site.v2Lists.Load(); got != v2Before+1 {
 		t.Fatalf("v2 chapter list hits = %d, want %d", got, v2Before+1)
 	}
+}
+
+// TestRefreshOutlivesSourceKeyRenameUpgrade: when a plugin upgrade renames a
+// sourceKey while keeping a matching MihonID, store.remapSource migrates
+// manga.source_id and deletes the old source row. An in-flight Refresh must
+// re-resolve the manga's latest SourceID before retrying instead of returning
+// model.ErrNotFound, while a release without a matching MihonID still returns
+// model.ErrUnavailable.
+func TestRefreshOutlivesSourceKeyRenameUpgrade(t *testing.T) {
+	t.Parallel()
+	ctx, db, m, site := newLifecycleEnv(t, false)
+	v1 := plugintest.Fiction(t, map[string]string{
+		"version":   "1.0.0",
+		"sourceKey": "fiction",
+		"mihonIDs":  "42",
+	})
+	v2Rename := plugintest.Fiction(t, map[string]string{
+		"version":   "1.1.0",
+		"sourceKey": "renamed",
+		"mihonIDs":  "42",
+		"api":       "https://api-v2.fiction.test",
+		"hosts":     "api-v2.fiction.test",
+	})
+	v3Release := plugintest.Fiction(t, map[string]string{
+		"version":   "1.2.0",
+		"sourceKey": "other",
+		"api":       "https://api-v2.fiction.test",
+		"hosts":     "api-v2.fiction.test",
+	})
+
+	if _, err := m.InstallFile(ctx, v1); err != nil {
+		t.Fatal(err)
+	}
+	oldSrcID := findSourceID(t, ctx, db, "fiction")
+	manga, _, err := m.Browse(ctx, oldSrcID, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+	if err != nil || len(manga) == 0 {
+		t.Fatalf("browse = %+v, %v", manga, err)
+	}
+
+	during := func(change func() error) (store.SyncResult, error) {
+		t.Helper()
+		var changeErr error
+		changed := false
+		fn := func() { changed, changeErr = true, change() }
+		site.onDetail.Store(&fn)
+		res, err := m.Refresh(ctx, manga[0].ID)
+		if !changed || changeErr != nil {
+			t.Fatalf("plugin change during refresh: ran %v, %v", changed, changeErr)
+		}
+		return res, err
+	}
+
+	res, err := during(func() error {
+		_, err := m.InstallFile(ctx, v2Rename)
+		return err
+	})
+	if err != nil || len(res.IDs) != 1 {
+		t.Fatalf("refresh during sourceKey-renaming upgrade = %+v, %v; want 1 synced chapter", res, err)
+	}
+	newSrcID := findSourceID(t, ctx, db, "renamed")
+	if newSrcID == oldSrcID {
+		t.Fatalf("expected new source ID after rename, still %d", newSrcID)
+	}
+	if _, err := db.Source(ctx, oldSrcID); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("old source %d lookup = %v, want ErrNotFound", oldSrcID, err)
+	}
+	after, err := db.Manga(ctx, manga[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.SourceID != newSrcID {
+		t.Fatalf("manga.SourceID = %d, want %d", after.SourceID, newSrcID)
+	}
+
+	// Releasing the source without a matching MihonID must fail cleanly with ErrUnavailable.
+	if _, err := during(func() error {
+		_, err := m.InstallFile(ctx, v3Release)
+		return err
+	}); !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("refresh during source release = %v, want ErrUnavailable", err)
+	}
+}
+
+// TestPageFetchOutlivesSourceKeyRenameUpgrade verifies that in-flight
+// PageCount and PageImage calls survive a plugin upgrade that renames
+// sourceKey via MihonIDs, return the new plugin's pages, and bind the cached
+// pageList snapshot to the new SourceID.
+func TestPageFetchOutlivesSourceKeyRenameUpgrade(t *testing.T) {
+	t.Parallel()
+	runCase := func(t *testing.T, op string) {
+		t.Helper()
+		ctx, db, m, site := newLifecycleEnvWithInstances(t, true, 1)
+		v1 := plugintest.Fiction(t, map[string]string{
+			"version":   "1.0.0",
+			"sourceKey": "fiction",
+			"mihonIDs":  "42",
+		})
+		v2Rename := plugintest.Fiction(t, map[string]string{
+			"version":   "1.1.0",
+			"sourceKey": "renamed",
+			"mihonIDs":  "42",
+			"api":       "https://api-v2.fiction.test",
+			"hosts":     "api-v2.fiction.test",
+		})
+		if _, err := m.InstallFile(ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		oldSrcID := findSourceID(t, ctx, db, "fiction")
+		manga, _, err := m.Browse(ctx, oldSrcID, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+		if err != nil || len(manga) == 0 {
+			t.Fatalf("browse = %+v, %v", manga, err)
+		}
+		if _, err := m.Refresh(ctx, manga[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		chs, err := db.Chapters(ctx, manga[0].ID)
+		if err != nil || len(chs) == 0 {
+			t.Fatalf("chapters = %+v, %v", chs, err)
+		}
+		ch := chs[0].ID
+
+		// Occupy v1's sole plugin instance slot so the concurrent page fetch
+		// acquires v1 under oldSrcID, blocks on its semaphore, and receives
+		// plugin.ErrClosed once v2Rename closes v1.
+		busy, release := make(chan struct{}), make(chan struct{})
+		hold := func() { close(busy); <-release }
+		site.onList.Store(&hold)
+		browseDone := make(chan struct{})
+		go func() {
+			defer close(browseDone)
+			_, _, _ = m.Browse(ctx, oldSrcID, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+		}()
+		<-busy
+
+		type result struct {
+			count int
+			body  string
+			err   error
+		}
+		resCh := make(chan result, 1)
+		go func() {
+			if op == "PageCount" {
+				n, err := m.PageCount(ctx, ch)
+				resCh <- result{count: n, err: err}
+				return
+			}
+			im, err := m.PageImage(ctx, ch, 0)
+			if err != nil {
+				resCh <- result{err: err}
+				return
+			}
+			resCh <- result{body: readPageBody(t, im)}
+		}()
+
+		// Give the goroutine a moment to enter sourcePages and wait on v1's
+		// instance semaphore before installing v2Rename.
+		time.Sleep(30 * time.Millisecond)
+		if _, err := m.InstallFile(ctx, v2Rename); err != nil {
+			close(release)
+			<-browseDone
+			t.Fatal(err)
+		}
+		close(release)
+		<-browseDone
+
+		res := <-resCh
+		if res.err != nil {
+			t.Fatalf("%s during sourceKey-renaming upgrade = %v", op, res.err)
+		}
+		if op == "PageCount" {
+			if res.count != 4 {
+				t.Fatalf("PageCount during rename upgrade = %d, want 4", res.count)
+			}
+		} else {
+			if res.body != string(png("v2-p0.png")) {
+				t.Fatalf("PageImage during rename upgrade = %q, want %q", res.body, string(png("v2-p0.png")))
+			}
+			if got := site.header("v2-p0.png", "Referer"); got != "https://api-v2.fiction.test/" {
+				t.Fatalf("renamed image Referer = %q, want %q", got, "https://api-v2.fiction.test/")
+			}
+		}
+
+		// Verify the pageList cache snapshot was refreshed to the new SourceID:
+		// a follow-up PageCount must hit the cache without re-querying v2.
+		if got := site.v2Lists.Load(); got != 1 {
+			t.Fatalf("v2 page list calls = %d, want 1", got)
+		}
+		if n, err := m.PageCount(ctx, ch); err != nil || n != 4 {
+			t.Fatalf("cached PageCount after rename upgrade = %d, %v; want 4", n, err)
+		}
+		if got := site.v2Lists.Load(); got != 1 {
+			t.Fatalf("cached PageCount triggered extra v2 page list call: got %d, want 1", got)
+		}
+		if op == "PageCount" {
+			im, err := m.PageImage(ctx, ch, 0)
+			if err != nil {
+				t.Fatalf("PageImage after PageCount rename upgrade = %v", err)
+			}
+			if got := readPageBody(t, im); got != string(png("v2-p0.png")) {
+				t.Fatalf("PageImage after rename upgrade = %q, want %q", got, string(png("v2-p0.png")))
+			}
+			if got := site.header("v2-p0.png", "Referer"); got != "https://api-v2.fiction.test/" {
+				t.Fatalf("renamed image Referer = %q, want %q", got, "https://api-v2.fiction.test/")
+			}
+		}
+	}
+
+	t.Run("PageCount", func(t *testing.T) {
+		t.Parallel()
+		runCase(t, "PageCount")
+	})
+	t.Run("PageImage", func(t *testing.T) {
+		t.Parallel()
+		runCase(t, "PageImage")
+	})
+}
+
+// TestRefreshLockFollowsSourceKeyRenameUpgrade proves deterministically that
+// when an in-flight Refresh retries after a sourceKey-renaming upgrade
+// (matching MihonIDs), it releases the old source lock and acquires the new
+// source lock so two refreshes never execute concurrently on the new site.
+func TestRefreshLockFollowsSourceKeyRenameUpgrade(t *testing.T) {
+	t.Parallel()
+
+	v1 := plugintest.Fiction(t, map[string]string{
+		"version":   "1.0.0",
+		"sourceKey": "fiction",
+		"mihonIDs":  "42",
+	})
+	v2Rename := plugintest.Fiction(t, map[string]string{
+		"version":   "1.1.0",
+		"sourceKey": "renamed",
+		"mihonIDs":  "42",
+		"api":       "https://api-v2.fiction.test",
+		"hosts":     "api-v2.fiction.test",
+	})
+
+	t.Run("SerializesConcurrentRefresh", func(t *testing.T) {
+		t.Parallel()
+		// MaxInstances=2 ensures the plugin runtime itself does not serialize
+		// the two v2 requests, isolating Manager's per-source lock invariant.
+		ctx, db, m, site := newLifecycleEnvWithInstances(t, false, 2)
+		if _, err := m.InstallFile(ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		oldSrcID := findSourceID(t, ctx, db, "fiction")
+		manga, _, err := m.Browse(ctx, oldSrcID, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+		if err != nil || len(manga) == 0 {
+			t.Fatalf("browse = %+v, %v", manga, err)
+		}
+		mangaID := manga[0].ID
+
+		v1Entered := make(chan struct{})
+		releaseV1 := make(chan struct{})
+		v1Hook := func() {
+			close(v1Entered)
+			<-releaseV1
+		}
+		site.onDetail.Store(&v1Hook)
+
+		var v2InFlight, v2MaxInFlight, v2DetailCalls atomic.Int32
+		v2FirstEntered := make(chan struct{})
+		v2SecondEntered := make(chan struct{})
+		releaseV2First := make(chan struct{})
+		v2Hook := func(path string) {
+			cur := v2InFlight.Add(1)
+			defer v2InFlight.Add(-1)
+			for {
+				prev := v2MaxInFlight.Load()
+				if cur <= prev || v2MaxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			if path != "/manga/1" {
+				return
+			}
+			switch v2DetailCalls.Add(1) {
+			case 1:
+				close(v2FirstEntered)
+				<-releaseV2First
+			case 2:
+				close(v2SecondEntered)
+			}
+		}
+		site.onV2Refresh.Store(&v2Hook)
+
+		type refreshResult struct {
+			res store.SyncResult
+			err error
+		}
+		r1Ch := make(chan refreshResult, 1)
+		go func() {
+			res, err := m.Refresh(ctx, mangaID)
+			r1Ch <- refreshResult{res: res, err: err}
+		}()
+		<-v1Entered
+
+		// Upgrade with a renamed sourceKey + matching MihonID while Refresh 1
+		// is in flight on v1.
+		if _, err := m.InstallFile(ctx, v2Rename); err != nil {
+			close(releaseV1)
+			<-r1Ch
+			t.Fatal(err)
+		}
+
+		// Start Refresh 2 targeting the newly remapped source and park it
+		// inside v2 Details while holding newSrcID's lock.
+		r2Ch := make(chan refreshResult, 1)
+		go func() {
+			res, err := m.Refresh(ctx, mangaID)
+			r2Ch <- refreshResult{res: res, err: err}
+		}()
+		<-v2FirstEntered
+
+		// Unblock Refresh 1 from v1; it will hit ErrClosed on v1 Chapters,
+		// re-resolve to newSrcID, release oldSrcID's lock, and block waiting
+		// for Refresh 2 to finish and release newSrcID's lock.
+		close(releaseV1)
+
+		select {
+		case <-v2SecondEntered:
+			close(releaseV2First)
+			<-r1Ch
+			<-r2Ch
+			t.Fatal("Refresh 1 executed on renamed source concurrently while Refresh 2 held the new source lock")
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		close(releaseV2First)
+		<-v2SecondEntered
+
+		r1 := <-r1Ch
+		r2 := <-r2Ch
+		if r1.err != nil {
+			t.Fatalf("Refresh 1 failed: %v", r1.err)
+		}
+		if r2.err != nil {
+			t.Fatalf("Refresh 2 failed: %v", r2.err)
+		}
+		if got := v2DetailCalls.Load(); got != 2 {
+			t.Fatalf("v2 detail calls = %d, want 2", got)
+		}
+		if got := v2MaxInFlight.Load(); got != 1 {
+			t.Fatalf("max concurrent v2 refresh calls = %d, want 1", got)
+		}
+
+		newSrcID := findSourceID(t, ctx, db, "renamed")
+		if newSrcID == oldSrcID {
+			t.Fatalf("expected new source ID after rename, still %d", newSrcID)
+		}
+		if _, err := db.Source(ctx, oldSrcID); !errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("old source %d lookup = %v, want ErrNotFound", oldSrcID, err)
+		}
+		after, err := db.Manga(ctx, mangaID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.SourceID != newSrcID {
+			t.Fatalf("manga.SourceID = %d, want %d", after.SourceID, newSrcID)
+		}
+		chs, err := db.Chapters(ctx, mangaID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(chs) != 1 || chs[0].Name != "第1话" {
+			t.Fatalf("persisted chapters = %+v, want 1 chapter named 第1话", chs)
+		}
+	})
+
+	t.Run("CancelWhileWaitingForNewSourceLock", func(t *testing.T) {
+		t.Parallel()
+		ctx, db, m, site := newLifecycleEnvWithInstances(t, false, 2)
+		if _, err := m.InstallFile(ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		oldSrcID := findSourceID(t, ctx, db, "fiction")
+		manga, _, err := m.Browse(ctx, oldSrcID, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+		if err != nil || len(manga) == 0 {
+			t.Fatalf("browse = %+v, %v", manga, err)
+		}
+		mangaID := manga[0].ID
+
+		v1Entered := make(chan struct{})
+		releaseV1 := make(chan struct{})
+		v1Hook := func() {
+			close(v1Entered)
+			<-releaseV1
+		}
+		site.onDetail.Store(&v1Hook)
+
+		var v2DetailCalls atomic.Int32
+		v2FirstEntered := make(chan struct{})
+		releaseV2First := make(chan struct{})
+		v2Hook := func(path string) {
+			if path != "/manga/1" {
+				return
+			}
+			if v2DetailCalls.Add(1) == 1 {
+				close(v2FirstEntered)
+				<-releaseV2First
+			}
+		}
+		site.onV2Refresh.Store(&v2Hook)
+
+		ctx1, cancel1 := context.WithCancel(ctx)
+		defer cancel1()
+		r1Err := make(chan error, 1)
+		go func() {
+			_, err := m.Refresh(ctx1, mangaID)
+			r1Err <- err
+		}()
+		<-v1Entered
+
+		if _, err := m.InstallFile(ctx, v2Rename); err != nil {
+			close(releaseV1)
+			<-r1Err
+			t.Fatal(err)
+		}
+
+		r2Err := make(chan error, 1)
+		go func() {
+			_, err := m.Refresh(ctx, mangaID)
+			r2Err <- err
+		}()
+		<-v2FirstEntered
+
+		close(releaseV1)
+		time.Sleep(30 * time.Millisecond)
+		cancel1()
+
+		if err := <-r1Err; !errors.Is(err, context.Canceled) {
+			close(releaseV2First)
+			<-r2Err
+			t.Fatalf("cancelled Refresh 1 = %v, want context.Canceled", err)
+		}
+		close(releaseV2First)
+		if err := <-r2Err; err != nil {
+			t.Fatalf("Refresh 2 failed: %v", err)
+		}
+		if got := v2DetailCalls.Load(); got != 1 {
+			t.Fatalf("v2 detail calls = %d, want 1", got)
+		}
+
+		// Verify no source lock was leaked after cancellation.
+		if _, err := m.Refresh(ctx, mangaID); err != nil {
+			t.Fatalf("follow-up Refresh after cancellation failed: %v", err)
+		}
+	})
 }

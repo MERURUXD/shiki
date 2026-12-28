@@ -21,6 +21,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/plugin"
 	"github.com/MERURUXD/shiki/internal/sources"
+	"github.com/MERURUXD/shiki/internal/store/storetest"
 )
 
 func testLocalPNG(t *testing.T) []byte {
@@ -613,5 +614,48 @@ func TestLocalMigrateBrowseRefresh(t *testing.T) {
 				t.Fatalf("admin migrate remote->remote = %+v, want unavailable", apiErr)
 			}
 		})
+	}
+}
+
+func TestAddLocalRootErrorMapping(t *testing.T) {
+	t.Parallel()
+	dataDir := t.TempDir()
+	validDir := filepath.Join(t.TempDir(), "LocalShelf")
+	if err := os.MkdirAll(validDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	missingDir := filepath.Join(t.TempDir(), "DoesNotExist")
+
+	lcDB := storetest.Open(t)
+	lc, err := localcomic.Open(lcDB, dataDir, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newEnv(t, func(cfg *Config) {
+		cfg.LocalComics = lc
+	})
+	adminTok := e.setupAdmin().AccessToken
+
+	// Unavailable or unauthorized directory (localcomic.ErrRoot) -> 400 invalid, no ERROR log.
+	var apiErr api.Error
+	e.want(http.StatusBadRequest, http.MethodPost, "/api/v1/local/roots", adminTok, api.AddLocalRoot{Path: missingDir}, &apiErr)
+	if apiErr.Code != api.CodeInvalid || apiErr.Message != "directory unavailable or not authorized" {
+		t.Fatalf("missing root = %+v, want 400 invalid", apiErr)
+	}
+	if strings.Contains(e.log.String(), "level=ERROR") {
+		t.Fatalf("unexpected ERROR log on ErrRoot: %q", e.log.String())
+	}
+
+	// Internal SQLite failure (closed DB) -> 500 internal and logged at ERROR level.
+	if err := lcDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	apiErr = api.Error{}
+	e.want(http.StatusInternalServerError, http.MethodPost, "/api/v1/local/roots", adminTok, api.AddLocalRoot{Path: validDir}, &apiErr)
+	if apiErr.Code != api.CodeInternal || apiErr.Message != "internal error" {
+		t.Fatalf("closed db add root = %+v, want 500 internal", apiErr)
+	}
+	if !strings.Contains(e.log.String(), "level=ERROR") || !strings.Contains(e.log.String(), "request failed") {
+		t.Fatalf("expected ERROR log for internal failure, got %q", e.log.String())
 	}
 }

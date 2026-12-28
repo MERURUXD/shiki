@@ -38,7 +38,10 @@ func (s *server) addLocalRoot(w http.ResponseWriter, r *http.Request) error {
 	}
 	root, err := s.LocalComics.Add(req.Path)
 	if err != nil {
-		return badRequest("directory unavailable or not authorized")
+		if errors.Is(err, localcomic.ErrRoot) {
+			return badRequest("directory unavailable or not authorized")
+		}
+		return err
 	}
 	return writeJSON(w, http.StatusCreated, toLocalRoot(root))
 }
