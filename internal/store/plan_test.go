@@ -310,9 +310,11 @@ func (c *querySpyConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driv
 	return c.Conn.Begin()
 }
 
-// TestReadingStatsMaterializesCountedEventsOnce: readingStats evaluates
-// counted_read_event in a single query with one MATERIALIZE ev even when
-// StatsQuery.Top > 0, and skips ranking/hydration when StatsQuery.Top <= 0.
+// TestReadingStatsMaterializesCountedEventsOnce: all-time readingStats
+// streams read_event via read_event_chapter without counted_read_event
+// (joining chapter by PK only when Top > 0), while windowed readingStats
+// evaluates counted_read_event once with chapter PK lookup in ranked;
+// both skip manga hydration when StatsQuery.Top <= 0.
 func TestReadingStatsMaterializesCountedEventsOnce(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -327,14 +329,24 @@ func TestReadingStatsMaterializesCountedEventsOnce(t *testing.T) {
 	spyDB := sql.OpenDB(spy)
 	t.Cleanup(func() { _ = spyDB.Close() })
 
+	since := at.Add(-24 * time.Hour)
+	until := at.Add(24 * time.Hour)
 	for _, tc := range []struct {
 		name        string
 		q           StatsQuery
+		wantCounted int
 		wantHydrate bool
+		wantJoinCh  bool
+		wantUntil   bool
 	}{
-		{"top0", StatsQuery{Top: 0}, false},
-		{"top10", StatsQuery{Top: 10}, true},
-		{"top10-work", StatsQuery{Top: 10, GroupByWork: true}, true},
+		{"all-time-top0", StatsQuery{Top: 0}, 0, false, false, false},
+		{"all-time-top10", StatsQuery{Top: 10}, 0, true, true, false},
+		{"all-time-top10-work", StatsQuery{Top: 10, GroupByWork: true}, 0, true, true, false},
+		{"all-time-until-top0", StatsQuery{Until: until, Top: 0}, 0, false, false, true},
+		{"all-time-until-top10", StatsQuery{Until: until, Top: 10}, 0, true, true, true},
+		{"window-top0", StatsQuery{Since: since, Top: 0}, 1, false, false, false},
+		{"window-top10", StatsQuery{Since: since, Top: 10}, 1, true, true, false},
+		{"window-top10-work", StatsQuery{Since: since, Top: 10, GroupByWork: true}, 1, true, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			spy.reset()
@@ -350,6 +362,9 @@ func TestReadingStatsMaterializesCountedEventsOnce(t *testing.T) {
 			queries := spy.reset()
 			counted := 0
 			hydrated := false
+			allTimeStream := false
+			allTimeJoinedChapter := false
+			allTimePushedUntil := false
 			for _, q := range queries {
 				if strings.Contains(q, "counted_read_event") {
 					counted++
@@ -357,12 +372,97 @@ func TestReadingStatsMaterializesCountedEventsOnce(t *testing.T) {
 				if strings.Contains(q, "FROM manga m WHERE m.id IN") {
 					hydrated = true
 				}
+				if strings.Contains(q, "FROM read_event e") && strings.Contains(q, "ORDER BY e.chapter_id, e.read_at, e.imported") {
+					allTimeStream = true
+					if strings.Contains(q, "CROSS JOIN chapter c ON c.id = e.chapter_id") {
+						allTimeJoinedChapter = true
+					}
+					if strings.Contains(q, "e.read_at < ?2") {
+						allTimePushedUntil = true
+					}
+				}
 			}
-			if counted != 1 {
-				t.Fatalf("counted_read_event queries = %d, want 1", counted)
+			if counted != tc.wantCounted {
+				t.Fatalf("counted_read_event queries = %d, want %d", counted, tc.wantCounted)
 			}
 			if hydrated != tc.wantHydrate {
 				t.Fatalf("manga hydration = %v, want %v", hydrated, tc.wantHydrate)
+			}
+			if tc.q.Since.IsZero() {
+				if !allTimeStream {
+					t.Fatalf("all-time query did not use single-pass read_event stream")
+				}
+				if allTimeJoinedChapter != tc.wantJoinCh {
+					t.Fatalf("all-time chapter join = %v, want %v", allTimeJoinedChapter, tc.wantJoinCh)
+				}
+				if allTimePushedUntil != tc.wantUntil {
+					t.Fatalf("all-time until pushdown = %v, want %v", allTimePushedUntil, tc.wantUntil)
+				}
+			}
+		})
+	}
+}
+
+// TestReadingStatsQueryPlans: all-time reading stats walks read_event_chapter
+// as a covering index without correlated subqueries or chapter_manga_fetched
+// scans (joining chapter by PK only when Top > 0), pushes read_at < until down
+// only when Until is set, and windowed readingDaysAndRankQuery pre-aggregates
+// ev by chapter_id before joining chapter by INTEGER PRIMARY KEY.
+func TestReadingStatsQueryPlans(t *testing.T) {
+	t.Parallel()
+	db := openTest(t)
+
+	for _, tc := range []struct {
+		name      string
+		withManga bool
+		hasUntil  bool
+		args      []any
+	}{
+		{"all-time/top0", false, false, []any{1}},
+		{"all-time/top10", true, false, []any{1}},
+		{"all-time-until/top0", false, true, []any{1, 2000}},
+		{"all-time-until/top10", true, true, []any{1, 2000}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := queryPlan(t, db, readingAllTimeQuery("", tc.withManga, tc.hasUntil), tc.args...)
+			if !tc.hasUntil {
+				if !strings.Contains(plan, "SEARCH e USING COVERING INDEX read_event_chapter (user_id=?)") {
+					t.Errorf("plan does not walk read_event_chapter: %s", plan)
+				}
+				if strings.Contains(plan, "TEMP B-TREE") {
+					t.Errorf("plan sorts in temp B-tree: %s", plan)
+				}
+			} else if !strings.Contains(plan, "COVERING INDEX read_event_") {
+				t.Errorf("until plan does not use a read_event covering index: %s", plan)
+			}
+			if strings.Contains(plan, "CORRELATED SCALAR SUBQUERY") {
+				t.Errorf("plan contains correlated scalar subquery: %s", plan)
+			}
+			if strings.Contains(plan, "chapter_manga_fetched") {
+				t.Errorf("plan scans chapter_manga_fetched: %s", plan)
+			}
+			hasChapterPK := strings.Contains(plan, "SEARCH c USING INTEGER PRIMARY KEY (rowid=?)")
+			if hasChapterPK != tc.withManga {
+				t.Errorf("plan chapter PK lookup = %v, want %v: %s", hasChapterPK, tc.withManga, plan)
+			}
+		})
+	}
+
+	for _, groupByWork := range []bool{false, true} {
+		name := "window/manga"
+		if groupByWork {
+			name = "window/work"
+		}
+		t.Run(name, func(t *testing.T) {
+			plan := queryPlan(t, db, readingDaysAndRankQuery("", groupByWork, 5), 1, 1000, 2000, 0, 10)
+			if strings.Contains(plan, "chapter_manga_fetched") {
+				t.Errorf("plan scans chapter_manga_fetched: %s", plan)
+			}
+			if strings.Contains(plan, "AUTOMATIC COVERING INDEX") {
+				t.Errorf("plan builds automatic covering index: %s", plan)
+			}
+			if !strings.Contains(plan, "SEARCH c USING INTEGER PRIMARY KEY (rowid=?)") {
+				t.Errorf("plan does not look up chapter by primary key: %s", plan)
 			}
 		})
 	}

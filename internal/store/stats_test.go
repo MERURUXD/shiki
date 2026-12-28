@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -586,6 +588,628 @@ func BenchmarkReadingStats(b *testing.B) {
 					}
 				}
 			})
+		}
+	})
+}
+
+// benchmarkStatsFixture builds a synthetic library and reading history in a
+// single transaction so large scales (500 and 1,500 manga) initialize quickly.
+func benchmarkStatsFixture(b *testing.B, mangaCount, chaptersPerManga, eventsPerManga int) (*DB, model.UserID, time.Time) {
+	b.Helper()
+	ctx := context.Background()
+	db, err := Open(ctx, filepath.Join(b.TempDir(), "shiki.db"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = db.Close() })
+	u, err := db.CreateUser(ctx, "bench-user", model.RoleUser, "")
+	if err != nil {
+		b.Fatal(err)
+	}
+	endAt := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	if mangaCount == 0 {
+		return db, u.ID, endAt
+	}
+	src, err := db.UpsertSource(ctx, model.Source{Key: "bench-stats-src", Kind: "plugin", Name: "BenchStats"})
+	if err != nil {
+		b.Fatal(err)
+	}
+	const spanDays = 90
+	startMs := endAt.Add(-spanDays * 24 * time.Hour).UnixMilli()
+	spanMs := int64(spanDays * 24 * time.Hour / time.Millisecond)
+
+	err = db.tx(ctx, func(tx *sql.Tx) error {
+		insManga, err := tx.PrepareContext(ctx, `INSERT INTO manga (source_id, url, title, status, created_at, fetched_at) VALUES (?, ?, ?, 0, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer insManga.Close()
+		insLib, err := tx.PrepareContext(ctx, `INSERT INTO library_entry (user_id, manga_id, added_at) VALUES (?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer insLib.Close()
+		insChapter, err := tx.PrepareContext(ctx, `INSERT INTO chapter (manga_id, url, name, number, source_order, uploaded_at, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer insChapter.Close()
+		insState, err := tx.PrepareContext(ctx, `INSERT INTO chapter_state (user_id, chapter_id, read, last_read_at, updated_at) VALUES (?, ?, 1, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer insState.Close()
+		insEvent, err := tx.PrepareContext(ctx, `INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms, imported) VALUES (?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer insEvent.Close()
+		insWork, err := tx.PrepareContext(ctx, `INSERT INTO work (user_id, revision) VALUES (?, 1)`)
+		if err != nil {
+			return err
+		}
+		defer insWork.Close()
+		insMember, err := tx.PrepareContext(ctx, `INSERT INTO work_member (user_id, work_id, manga_id, is_primary) VALUES (?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer insMember.Close()
+
+		mangaIDs := make([]int64, 0, mangaCount)
+		evIdx := int64(0)
+		totalEvents := max(int64(mangaCount*eventsPerManga), 1)
+		for i := range mangaCount {
+			mURL := "/synthetic/manga/" + strconv.Itoa(i)
+			res, err := insManga.ExecContext(ctx, src, mURL, "Synthetic "+strconv.Itoa(i), startMs, startMs)
+			if err != nil {
+				return err
+			}
+			mid, err := res.LastInsertId()
+			if err != nil {
+				return err
+			}
+			mangaIDs = append(mangaIDs, mid)
+			if _, err := insLib.ExecContext(ctx, u.ID, mid, startMs); err != nil {
+				return err
+			}
+			firstChapterID := int64(0)
+			for j := range chaptersPerManga {
+				cres, err := insChapter.ExecContext(ctx, mid, mURL+"/ch/"+strconv.Itoa(j), "Ch "+strconv.Itoa(j), float64(j), chaptersPerManga-1-j, startMs, startMs)
+				if err != nil {
+					return err
+				}
+				if j == 0 {
+					firstChapterID, err = cres.LastInsertId()
+					if err != nil {
+						return err
+					}
+				}
+			}
+			// Generate eventsPerManga events: 60% imported, 40% local (some overlapping imported chapters).
+			importedCount := (eventsPerManga * 3) / 5
+			localCount := eventsPerManga - importedCount
+			for k := range importedCount {
+				cid := firstChapterID + int64(k%chaptersPerManga)
+				readAt := startMs + (evIdx*spanMs)/totalEvents
+				evIdx++
+				durMs := int64(180_000 + (k%5)*60_000)
+				if _, err := insEvent.ExecContext(ctx, u.ID, cid, readAt, durMs, 1); err != nil {
+					return err
+				}
+				if _, err := insState.ExecContext(ctx, u.ID, cid, readAt, readAt); err != nil {
+					return err
+				}
+			}
+			for k := range localCount {
+				// Half overlap imported chapters (earlier read_at), half on distinct chapters.
+				chOffset := k
+				if k >= localCount/2 && importedCount+k < chaptersPerManga {
+					chOffset = importedCount + k
+				}
+				cid := firstChapterID + int64(chOffset%chaptersPerManga)
+				readAt := startMs + (evIdx*spanMs)/totalEvents - 60_000
+				evIdx++
+				durMs := int64(60_000 + (k%4)*30_000)
+				if _, err := insEvent.ExecContext(ctx, u.ID, cid, readAt, durMs, 0); err != nil {
+					return err
+				}
+			}
+		}
+		for i := 0; i+1 < len(mangaIDs); i += 4 {
+			wres, err := insWork.ExecContext(ctx, u.ID)
+			if err != nil {
+				return err
+			}
+			wid, err := wres.LastInsertId()
+			if err != nil {
+				return err
+			}
+			if _, err := insMember.ExecContext(ctx, u.ID, wid, mangaIDs[i], 1); err != nil {
+				return err
+			}
+			if _, err := insMember.ExecContext(ctx, u.ID, wid, mangaIDs[i+1], 0); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	return db, u.ID, endAt
+}
+
+func BenchmarkStats(b *testing.B) {
+	ctx := context.Background()
+	scales := []struct {
+		name             string
+		manga            int
+		chaptersPerManga int
+		eventsPerManga   int
+	}{
+		{"empty", 0, 0, 0},
+		{"tiny-5m-25c-5e", 5, 5, 1},
+		{"typical-500m-50kc-25ke", 500, 100, 50},
+		{"stress-1500m-150kc-75ke", 1500, 100, 50},
+	}
+	for _, sc := range scales {
+		b.Run(sc.name, func(b *testing.B) {
+			db, uid, endAt := benchmarkStatsFixture(b, sc.manga, sc.chaptersPerManga, sc.eventsPerManga)
+			since7d := endAt.Add(-7 * 24 * time.Hour)
+			cases := []struct {
+				name string
+				q    StatsQuery
+			}{
+				{"all-time", StatsQuery{Top: 10}},
+				{"7d", StatsQuery{Since: since7d, Top: 10}},
+			}
+			for _, tc := range cases {
+				b.Run("isolated/"+tc.name, func(b *testing.B) {
+					since, until := int64(0), int64(1<<62)
+					if !tc.q.Since.IsZero() {
+						since = readingBound(tc.q.Since)
+					}
+					if !tc.q.Until.IsZero() {
+						until = readingBound(tc.q.Until)
+					}
+					scope, args := statsChapterScope(tc.q, []any{uid, since, until, tc.q.Offset.Milliseconds()})
+					b.ResetTimer()
+					for range b.N {
+						err := db.readTx(ctx, func(tx *sql.Tx) error {
+							var s Stats
+							days := map[string]*DayStats{}
+							day := func(d string) *DayStats {
+								if days[d] == nil {
+									days[d] = &DayStats{Date: d}
+								}
+								return days[d]
+							}
+							_, err := s.readingDaysAndRank(ctx, tx, uid, tc.q, since, until, scope, args, day)
+							return err
+						})
+						if err != nil {
+							b.Fatal(err)
+						}
+					}
+				})
+				b.Run("e2e/"+tc.name, func(b *testing.B) {
+					b.ResetTimer()
+					for range b.N {
+						if _, err := db.Stats(ctx, uid, tc.q); err != nil {
+							b.Fatal(err)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+// referenceStats computes Stats using the baseline counted_read_event SQL
+// queries for both all-time and windowed paths so TestStatsEquivalence can
+// verify exact reflect.DeepEqual parity.
+func referenceStats(t *testing.T, db *DB, uid model.UserID, q StatsQuery) Stats {
+	t.Helper()
+	ctx := t.Context()
+	var s Stats
+	err := db.readTx(ctx, func(tx *sql.Tx) error {
+		if q.Work != 0 {
+			if err := requireOwnedWork(ctx, tx, uid, q.Work); err != nil {
+				return err
+			}
+		}
+		if err := tx.QueryRowContext(ctx, libraryStatsQuery, uid).Scan(
+			&s.Library.Manga, &s.Library.Finished, &s.Library.Chapters, &s.Library.Read, &s.Library.Downloaded,
+		); err != nil {
+			return err
+		}
+		since, until := int64(0), int64(1<<62)
+		if !q.Since.IsZero() {
+			since = readingBound(q.Since)
+		}
+		if !q.Until.IsZero() {
+			until = readingBound(q.Until)
+		}
+		scope, args := statsChapterScope(q, []any{uid, since, until, q.Offset.Milliseconds()})
+		days := map[string]*DayStats{}
+		day := func(d string) *DayStats {
+			if days[d] == nil {
+				days[d] = &DayStats{Date: d}
+			}
+			return days[d]
+		}
+		var ranked []rankedEntry
+		if q.Top <= 0 {
+			rows, err := tx.QueryContext(ctx, readingDaysQuery(scope), args...)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var d sql.NullString
+				var ms float64
+				var n, reported int
+				if err := rows.Scan(&d, &ms, &n, &reported); err != nil {
+					rows.Close()
+					return err
+				}
+				dur := millisDuration(ms)
+				s.Duration = addDurations(s.Duration, dur)
+				s.Sessions += n
+				s.Reading.ReportedSessions += reported
+				if d.Valid {
+					bucket := day(d.String)
+					bucket.Duration = dur
+					bucket.Reading.ReportedSessions = reported
+				}
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+		} else {
+			byManga := `SELECT c.manga_id, total(e.duration_ms) AS ms FROM ev e JOIN chapter c ON c.id = e.chapter_id GROUP BY c.manga_id`
+			daysSQL := `SELECT 0, date((read_at + ?4) / 1000.0, 'unixepoch') AS day,
+				total(duration_ms), count(*), count(*) FILTER (WHERE imported = 0)
+				FROM ev WHERE imported = 0 OR duration_ms > 0 GROUP BY day`
+			queryArgs := append(slices.Clone(args), q.Top)
+			topParam := len(queryArgs)
+			var sqlStr string
+			if !q.GroupByWork {
+				sqlStr = fmt.Sprintf(`WITH `+countedEvents(scope)+`, ranked AS (
+					`+byManga+` HAVING ms > 0 ORDER BY ms DESC, c.manga_id LIMIT ?%d)
+				`+daysSQL+`
+				UNION ALL
+				SELECT 1, '', ms, manga_id, 0 FROM ranked`, topParam)
+			} else {
+				sqlStr = fmt.Sprintf(`WITH `+countedEvents(scope)+`, ranked AS (
+					SELECT wm.work_id, CASE WHEN wm.work_id IS NULL THEN t.manga_id END AS standalone_id, total(t.ms) AS ms
+					FROM (`+byManga+`) t
+					LEFT JOIN work_member wm ON wm.user_id = ?1 AND wm.manga_id = t.manga_id
+					GROUP BY wm.work_id, standalone_id HAVING total(t.ms) > 0
+					ORDER BY ms DESC, wm.work_id, standalone_id LIMIT ?%d)
+				`+daysSQL+`
+				UNION ALL
+				SELECT 1, '', r.ms, coalesce(p.manga_id, r.standalone_id), coalesce(r.work_id, 0)
+				FROM ranked r
+				LEFT JOIN work_member p ON p.user_id = ?1 AND p.work_id = r.work_id AND p.is_primary = 1
+				WHERE coalesce(p.manga_id, r.standalone_id) IS NOT NULL`, topParam)
+			}
+			rows, err := tx.QueryContext(ctx, sqlStr, queryArgs...)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var kind int
+				var d sql.NullString
+				var ms float64
+				var a, b int64
+				if err := rows.Scan(&kind, &d, &ms, &a, &b); err != nil {
+					rows.Close()
+					return err
+				}
+				if kind == 0 {
+					dur := millisDuration(ms)
+					s.Duration = addDurations(s.Duration, dur)
+					s.Sessions += int(a)
+					s.Reading.ReportedSessions += int(b)
+					if d.Valid {
+						bucket := day(d.String)
+						bucket.Duration = dur
+						bucket.Reading.ReportedSessions = int(b)
+					}
+				} else {
+					ranked = append(ranked, rankedEntry{
+						mangaID: model.MangaID(a),
+						workID:  model.WorkID(b),
+						ms:      ms,
+					})
+				}
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT date((last_read_at + ?4) / 1000.0, 'unixepoch') AS day, count(*)
+			FROM chapter_state WHERE user_id = ?1 AND last_read_at >= ?2 AND last_read_at < ?3`+scope+` GROUP BY day`, args...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var d sql.NullString
+			var n int
+			if err := rows.Scan(&d, &n); err != nil {
+				rows.Close()
+				return err
+			}
+			s.ChaptersRead += n
+			if d.Valid {
+				day(d.String).ChaptersRead = n
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		rows, err = tx.QueryContext(ctx, `SELECT date((completed_at + ?4) / 1000.0, 'unixepoch') AS day, count(*), min(completed_at)
+			FROM read_event WHERE user_id = ?1 AND completed_at >= ?2 AND completed_at < ?3`+scope+` GROUP BY day`, args...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var date sql.NullString
+			var n int
+			var earliest int64
+			if err := rows.Scan(&date, &n, &earliest); err != nil {
+				rows.Close()
+				return err
+			}
+			s.Reading.Completions += n
+			if tm := fromMillis(earliest); s.FirstCompletedAt.IsZero() || tm.Before(s.FirstCompletedAt) {
+				s.FirstCompletedAt = tm
+			}
+			if date.Valid {
+				day(date.String).Reading.Completions = n
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if err := s.countReadingPages(ctx, tx, scope, args, day); err != nil {
+			return err
+		}
+		for _, d := range days {
+			s.Days = append(s.Days, *d)
+		}
+		slices.SortFunc(s.Days, func(a, b DayStats) int { return strings.Compare(a.Date, b.Date) })
+		if q.Top <= 0 {
+			return nil
+		}
+		return s.hydrateRanked(ctx, tx, ranked, q.GroupByWork)
+	})
+	if err != nil {
+		t.Fatalf("referenceStats(%+v) error: %v", q, err)
+	}
+	return s
+}
+
+func TestStatsEquivalence(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	assertEqual := func(t *testing.T, db *DB, uid model.UserID, queries []StatsQuery) {
+		t.Helper()
+		for i, q := range queries {
+			got, err := db.Stats(ctx, uid, q)
+			if err != nil {
+				t.Fatalf("case %d Stats(%+v) error: %v", i, q, err)
+			}
+			want := referenceStats(t, db, uid, q)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("case %d Stats(%+v) mismatch:\ngot:  %+v\nwant: %+v", i, q, got, want)
+			}
+		}
+	}
+
+	t.Run("empty", func(t *testing.T) {
+		t.Parallel()
+		db := openTest(t)
+		u, err := db.CreateUser(ctx, "empty-user", model.RoleUser, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		nowAt := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+		assertEqual(t, db, u.ID, []StatsQuery{
+			{},
+			{Top: 10},
+			{Top: 10, GroupByWork: true},
+			{Since: nowAt.Add(-7 * 24 * time.Hour), Top: 10},
+			{Since: nowAt.Add(-7 * 24 * time.Hour), Top: 10, GroupByWork: true},
+		})
+	})
+
+	t.Run("mixed-edge-cases", func(t *testing.T) {
+		t.Parallel()
+		db := openTest(t)
+		u, err := db.CreateUser(ctx, "edge-user", model.RoleUser, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		src, err := db.UpsertSource(ctx, model.Source{Key: "edge-src", Kind: "plugin", Name: "Edge"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var mangaIDs []model.MangaID
+		var chIDs []model.ChapterID
+		for i := range 4 {
+			mid, err := db.ImportManga(ctx, u.ID, src, ImportManga{
+				Info:      model.MangaInfo{URL: fmt.Sprintf("/edge/%d", i), Title: fmt.Sprintf("Edge %d", i)},
+				InLibrary: true,
+				Chapters: []ImportChapter{
+					{Info: model.ChapterInfo{URL: fmt.Sprintf("/edge/%d/1", i), Name: "1", Number: 1, SourceOrder: 1}},
+					{Info: model.ChapterInfo{URL: fmt.Sprintf("/edge/%d/2", i), Name: "2", Number: 2, SourceOrder: 0}},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mangaIDs = append(mangaIDs, mid)
+			chs, err := db.Chapters(ctx, mid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, ch := range chs {
+				chIDs = append(chIDs, ch.ID)
+			}
+		}
+		// Work where primary manga (mangaIDs[0]) has 0 reading time, while member mangaIDs[1] has reading time.
+		work, _, err := db.SaveWork(ctx, u.ID, 0, 0, mangaIDs[0], []model.MangaID{mangaIDs[0], mangaIDs[1]})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		base := time.Date(2026, 11, 20, 22, 0, 0, 0, time.UTC)
+		// 1. Pre-window local session + in-window imported snapshot (partial subtraction).
+		// 2. Local duration >= imported duration -> net imported = 0 (must not count as session).
+		// 3. Tied duration between work member (mangaIDs[1]) and standalone manga (mangaIDs[2], mangaIDs[3]).
+		// 4. Out-of-range timestamp (253402300800000) and maxMillis boundary.
+		// 5. Local event with read_at < 0 before an imported event with read_at >= 0.
+		if _, err := db.w.ExecContext(ctx, `INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms, imported) VALUES
+			(?, ?, ?, ?, 0),
+			(?, ?, ?, ?, 1),
+			(?, ?, ?, ?, 0),
+			(?, ?, ?, ?, 1),
+			(?, ?, ?, ?, 0),
+			(?, ?, ?, ?, 0),
+			(?, ?, ?, ?, 1),
+			(?, ?, ?, ?, 0),
+			(?, ?, ?, ?, 1)`,
+			// chIDs[2] (manga 1, in work): local 120s before window, imported 300s inside window -> net 180s; total 300s all-time
+			u.ID, chIDs[2], base.Add(-10*24*time.Hour).UnixMilli(), int64(120_000),
+			u.ID, chIDs[2], base.UnixMilli(), int64(300_000),
+			// chIDs[3] (manga 1, in work): local 100s >= imported 80s -> net 0
+			u.ID, chIDs[3], base.Add(-1*time.Hour).UnixMilli(), int64(100_000),
+			u.ID, chIDs[3], base.UnixMilli(), int64(80_000),
+			// chIDs[4] (manga 2, standalone): 400s -> ties with work (300s + 100s = 400s)
+			u.ID, chIDs[4], base.Add(3*time.Hour).UnixMilli(), int64(400_000),
+			// chIDs[6] (manga 3, standalone): 400s -> ties with manga 2 and work
+			u.ID, chIDs[6], base.Add(3*time.Hour).UnixMilli(), int64(400_000),
+			// chIDs[5] (manga 2): out-of-range timestamp
+			u.ID, chIDs[5], int64(253402300800000), int64(60_000),
+			// chIDs[7] (manga 3): negative read_at local + positive read_at imported
+			u.ID, chIDs[7], int64(-10_000), int64(20_000),
+			u.ID, chIDs[7], base.Add(4*time.Hour).UnixMilli(), int64(50_000),
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		var queries []StatsQuery
+		for _, since := range []time.Time{{}, base.Add(-24 * time.Hour)} {
+			for _, until := range []time.Time{{}, base.Add(12 * time.Hour)} {
+				for _, offset := range []time.Duration{-8 * time.Hour, 0, 8 * time.Hour} {
+					for _, top := range []int{0, 2, 10} {
+						for _, byWork := range []bool{false, true} {
+							queries = append(queries, StatsQuery{
+								Since:       since,
+								Until:       until,
+								Offset:      offset,
+								Top:         top,
+								GroupByWork: byWork,
+							})
+						}
+					}
+				}
+			}
+		}
+		// Scoped filters (Work, Manga, Chapter) for both all-time and windowed.
+		for _, since := range []time.Time{{}, base.Add(-24 * time.Hour)} {
+			for _, byWork := range []bool{false, true} {
+				queries = append(queries,
+					StatsQuery{Since: since, Top: 10, Work: work.ID, GroupByWork: byWork},
+					StatsQuery{Since: since, Top: 10, Manga: mangaIDs[1], GroupByWork: byWork},
+					StatsQuery{Since: since, Top: 10, Chapter: chIDs[2], GroupByWork: byWork},
+				)
+			}
+		}
+		assertEqual(t, db, u.ID, queries)
+	})
+
+	t.Run("window-manga-with-zero-net-imported-chapter", func(t *testing.T) {
+		t.Parallel()
+		db := openTest(t)
+		u, err := db.CreateUser(ctx, "zero-net-user", model.RoleUser, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		src, err := db.UpsertSource(ctx, model.Source{Key: "zero-net-src", Kind: "plugin", Name: "ZeroNet"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var mangaIDs []model.MangaID
+		var chIDs [][]model.ChapterID
+		for i := range 3 {
+			mid, err := db.ImportManga(ctx, u.ID, src, ImportManga{
+				Info:      model.MangaInfo{URL: fmt.Sprintf("/zero-net/%d", i), Title: fmt.Sprintf("ZeroNet %d", i)},
+				InLibrary: true,
+				Chapters: []ImportChapter{
+					{Info: model.ChapterInfo{URL: fmt.Sprintf("/zero-net/%d/1", i), Name: "1", Number: 1, SourceOrder: 1}},
+					{Info: model.ChapterInfo{URL: fmt.Sprintf("/zero-net/%d/2", i), Name: "2", Number: 2, SourceOrder: 0}},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mangaIDs = append(mangaIDs, mid)
+			chs, err := db.Chapters(ctx, mid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chIDs = append(chIDs, []model.ChapterID{chs[0].ID, chs[1].ID})
+		}
+
+		base := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+		since := base.Add(-24 * time.Hour)
+		// Manga 0: ch0 has 3s in-window local; ch1 has pre-window local (10s) >= in-window imported (5s) -> 0 net in window.
+		// Manga 1: ch0 has pre-window local (10s) >= in-window imported (5s) -> 0 net in window; ch1 has 4s in-window local.
+		// Manga 2: ch0 has 2s in-window local (control manga that would replace a dropped manga when Top=2).
+		if _, err := db.w.ExecContext(ctx, `INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms, imported) VALUES
+			(?, ?, ?, ?, 0),
+			(?, ?, ?, ?, 0),
+			(?, ?, ?, ?, 1),
+			(?, ?, ?, ?, 0),
+			(?, ?, ?, ?, 1),
+			(?, ?, ?, ?, 0),
+			(?, ?, ?, ?, 0)`,
+			u.ID, chIDs[0][0], base.UnixMilli(), int64(3_000),
+			u.ID, chIDs[0][1], base.Add(-5*24*time.Hour).UnixMilli(), int64(10_000),
+			u.ID, chIDs[0][1], base.Add(time.Minute).UnixMilli(), int64(5_000),
+			u.ID, chIDs[1][0], base.Add(-5*24*time.Hour).UnixMilli(), int64(10_000),
+			u.ID, chIDs[1][0], base.Add(time.Minute).UnixMilli(), int64(5_000),
+			u.ID, chIDs[1][1], base.UnixMilli(), int64(4_000),
+			u.ID, chIDs[2][0], base.UnixMilli(), int64(2_000),
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		assertEqual(t, db, u.ID, []StatsQuery{
+			{Since: since, Top: 2, GroupByWork: false},
+			{Since: since, Top: 3, GroupByWork: false},
+			{Since: since, Top: 10, GroupByWork: false},
+			{Since: since, Top: 3, GroupByWork: true},
+			{Until: base.Add(time.Hour), Top: 3, GroupByWork: false},
+		})
+
+		got, err := db.Stats(ctx, u.ID, StatsQuery{Since: since, Top: 3, GroupByWork: false})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.TopManga) != 3 ||
+			got.TopManga[0].Manga.ID != mangaIDs[1] || got.TopManga[0].Duration != 4*time.Second ||
+			got.TopManga[1].Manga.ID != mangaIDs[0] || got.TopManga[1].Duration != 3*time.Second ||
+			got.TopManga[2].Manga.ID != mangaIDs[2] || got.TopManga[2].Duration != 2*time.Second {
+			t.Fatalf("TopManga = %+v, want [manga %d (4s), manga %d (3s), manga %d (2s)]",
+				got.TopManga, mangaIDs[1], mangaIDs[0], mangaIDs[2])
 		}
 	})
 }
