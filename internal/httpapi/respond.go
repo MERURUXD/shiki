@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"sync"
 	"time"
 
 	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/images"
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/plugin"
 	"github.com/MERURUXD/shiki/internal/sources"
@@ -159,6 +161,8 @@ func (s *server) handle(fn func(http.ResponseWriter, *http.Request) error) http.
 			writeError(w, http.StatusBadRequest, api.CodeInvalid, err.Error())
 		case errors.Is(err, model.ErrUnavailable):
 			writeError(w, http.StatusServiceUnavailable, api.CodeUnavailable, err.Error())
+		case errors.Is(err, plugin.ErrClosed), errors.Is(err, images.ErrStopped):
+			writeError(w, errStopping.status, errStopping.code, errStopping.msg)
 		case r.Context().Err() != nil && errors.Is(err, r.Context().Err()):
 			// Client went away; nothing useful to send.
 		case isUpstream(err):
@@ -187,6 +191,37 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, v any) error {
 	deadline := rc.SetReadDeadline(time.Now().Add(jsonBodyTimeout)) == nil
 	err := dec.Decode(v)
 	if err == nil {
+		_, err = io.Copy(io.Discard, body)
+	}
+	if err == nil && deadline {
+		err = rc.SetReadDeadline(time.Time{})
+	}
+	var mbe *http.MaxBytesError
+	switch {
+	case errors.As(err, &mbe):
+		return err
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		return &httpError{http.StatusRequestTimeout, api.CodeInvalid, "request body read timed out"}
+	case err != nil:
+		return badRequest("bad JSON body: %v", err)
+	}
+	return nil
+}
+
+func decodeOptionalEmptyJSON(w http.ResponseWriter, r *http.Request) error {
+	if r.Body == nil {
+		return nil
+	}
+	var req struct{}
+	body := http.MaxBytesReader(w, r.Body, maxJSONBody)
+	dec := json.NewDecoder(body)
+	dec.DisallowUnknownFields()
+	rc := http.NewResponseController(w)
+	deadline := rc.SetReadDeadline(time.Now().Add(jsonBodyTimeout)) == nil
+	err := dec.Decode(&req)
+	if errors.Is(err, io.EOF) {
+		err = nil
+	} else if err == nil {
 		_, err = io.Copy(io.Discard, body)
 	}
 	if err == nil && deadline {

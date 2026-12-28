@@ -606,13 +606,13 @@ func (m *Manager) dispatch() {
 				}
 				ctx, cancel := context.WithCancel(m.ctx)
 				m.dl.mu.Lock()
-				paused := m.dl.paused
+				stopped := m.dl.paused || m.dl.missing
 				beforeStart := m.dl.beforeStart
-				if !paused {
+				if !stopped {
 					m.dl.running[d.ChapterID] = cancel
 				}
 				m.dl.mu.Unlock()
-				if paused { // since the queue was read
+				if stopped { // since the queue was read
 					cancel()
 					break
 				}
@@ -650,14 +650,14 @@ func (m *Manager) dispatch() {
 					// once for its cancelled ctx, keeps trying.
 					if err == nil || m.ctx.Err() != nil {
 						m.dl.mu.Lock()
-						paused = m.dl.paused
+						stopped = m.dl.paused || m.dl.missing
 						delete(m.dl.running, d.ChapterID)
 						m.dl.mu.Unlock()
 						cancel()
 						if tr == store.DownloadRemoved {
 							m.report(DownloadProgress{})
 						}
-						if paused || m.ctx.Err() != nil {
+						if stopped || m.ctx.Err() != nil {
 							break
 						}
 						skipped = true
@@ -714,36 +714,27 @@ func (m *Manager) dispatch() {
 // any failure no file stays behind.
 func (m *Manager) download(ctx context.Context, d store.Download) {
 	id := d.ChapterID
-	var file string
 	var pages int
-	var size int64
+	var finished bool
 	err := ctx.Err()
 	if err == nil {
 		m.report(DownloadProgress{ChapterID: id, State: store.DownloadDownloading})
-		file, pages, size, err = m.writeChapter(ctx, id)
+		pages, finished, err = m.writeChapter(ctx, id)
 	}
 	if err == nil {
-		ok, ferr := m.cfg.DB.FinishDownload(m.ctx, id, file, pages, size)
-		if ferr == nil && ok {
+		if finished {
 			m.report(DownloadProgress{ChapterID: id, State: store.DownloadDone, Done: pages, Total: pages})
-			return
 		}
-		// No row took the file, so it must go.
-		m.removeFile(store.Download{ChapterID: id, File: file, Size: size})
-		if ferr == nil {
-			// The row was cancelled, or a refresh moved it to a successor
-			// chapter, where it is queued again.
-			return
-		}
-		err = ferr
+		return
 	}
 	switch {
 	case m.ctx.Err() != nil:
 		// Shutting down: the row stays "downloading" and is queued again
 		// at the next start.
-	case ctx.Err() != nil:
-		// Paused, or cancelled. A cancel has deleted the row and reported
-		// it, so only a pause finds it to put back.
+	case ctx.Err() != nil || errors.Is(err, errDownloadsMissing):
+		// Paused, cancelled, or held because the downloads volume went away.
+		// A cancel has deleted the row and reported it, so only a pause or
+		// hold finds it to put back.
 		tr := m.settle(id, func() (store.DownloadTransition, error) { return m.cfg.DB.RequeueDownload(m.ctx, id) })
 		switch tr {
 		case store.DownloadUpdated:
@@ -814,19 +805,22 @@ func (m *Manager) settle(id model.ChapterID, write func() (store.DownloadTransit
 	}
 }
 
-func (m *Manager) writeChapter(ctx context.Context, id model.ChapterID) (file string, pages int, size int64, err error) {
+func (m *Manager) writeChapter(ctx context.Context, id model.ChapterID) (pages int, finished bool, err error) {
 	c, err := m.cfg.DB.Chapter(ctx, id)
 	if err != nil {
-		return "", 0, 0, err
+		return 0, false, err
 	}
 	list, err := m.pageList(ctx, c, false, false)
 	if err != nil {
-		return "", 0, 0, err
+		return 0, false, err
 	}
 	n := len(list.pages)
+	if err := m.checkDownloadsDir(ctx); err != nil {
+		return 0, false, err
+	}
 	tmp, err := m.dl.createTemp(m.dl.dir, ".tmp-*")
 	if err != nil {
-		return "", 0, 0, err
+		return 0, false, err
 	}
 	defer func() {
 		if err != nil {
@@ -865,24 +859,24 @@ func (m *Manager) writeChapter(ctx context.Context, id model.ChapterID) (file st
 		results[i] = nil
 		f, err := r.f, r.err
 		if err != nil {
-			return "", 0, 0, err
+			return 0, false, err
 		}
 		if f.cached || len(f.data) == 0 {
-			return "", 0, 0, fmt.Errorf("page %d of chapter %d is empty", i+1, id)
+			return 0, false, fmt.Errorf("page %d of chapter %d is empty", i+1, id)
 		}
 		ct := imageType(f.data, f.contentType)
 		if ct == "" {
-			return "", 0, 0, fmt.Errorf("page %d of chapter %d is not an image", i+1, id)
+			return 0, false, fmt.Errorf("page %d of chapter %d is not an image", i+1, id)
 		}
 		w, err := zw.CreateHeader(&zip.FileHeader{
 			Name: fmt.Sprintf("%04d%s", i+1, extension(ct)), Comment: ct,
 			Method: zip.Store, Modified: time.Now(), Extra: pageSumExtra(f.data),
 		})
 		if err != nil {
-			return "", 0, 0, err
+			return 0, false, err
 		}
 		if _, err := w.Write(f.data); err != nil {
-			return "", 0, 0, err
+			return 0, false, err
 		}
 		if next := i + pagesAtOnce; next < n {
 			fetch(next)
@@ -899,29 +893,54 @@ func (m *Manager) writeChapter(ctx context.Context, id model.ChapterID) (file st
 	// and the source may list other pages by then: the chapter is not done
 	// with the pages of a list the source no longer has.
 	if list, err = m.pageList(ctx, c, false, false); err != nil {
-		return "", 0, 0, err
+		return 0, false, err
 	}
 	if len(list.pages) != n {
-		return "", 0, 0, fmt.Errorf("the source listed %d pages of chapter %d and now lists %d", n, id, len(list.pages))
+		return 0, false, fmt.Errorf("the source listed %d pages of chapter %d and now lists %d", n, id, len(list.pages))
 	}
 	if err = zw.Close(); err != nil {
-		return "", 0, 0, err
+		return 0, false, err
 	}
 	if err = tmp.Sync(); err != nil {
-		return "", 0, 0, err
+		return 0, false, err
 	}
 	info, err := tmp.Stat()
 	if err != nil {
-		return "", 0, 0, err
+		return 0, false, err
 	}
 	if err = tmp.Close(); err != nil {
-		return "", 0, 0, err
+		return 0, false, err
 	}
+	finished, err = m.commitDownload(ctx, id, tmp.Name(), n, info.Size())
+	if err != nil {
+		return 0, false, err
+	}
+	return n, finished, nil
+}
+
+// commitDownload rechecks the downloads directory claim and cancellation under
+// dl.claim before moving tmpPath into place and recording the download as done.
+func (m *Manager) commitDownload(ctx context.Context, id model.ChapterID, tmpPath string, pages int, size int64) (bool, error) {
 	var r [6]byte
 	rand.Read(r[:])
-	file = fmt.Sprintf("%d-%s.cbz", id, hex.EncodeToString(r[:]))
-	if err = os.Rename(tmp.Name(), filepath.Join(m.dl.dir, file)); err != nil {
-		return "", 0, 0, err
+	file := fmt.Sprintf("%d-%s.cbz", id, hex.EncodeToString(r[:]))
+
+	m.dl.claim.Lock()
+	changed, err := m.checkClaimLocked(ctx)
+	if err != nil {
+		m.dl.claim.Unlock()
+		if changed {
+			m.holdChanged()
+		}
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		m.dl.claim.Unlock()
+		return false, err
+	}
+	if err := os.Rename(tmpPath, filepath.Join(m.dl.dir, file)); err != nil {
+		m.dl.claim.Unlock()
+		return false, err
 	}
 	// The row is marked done next, so the file's name must be durable
 	// first: a power loss would otherwise leave a done row whose file is
@@ -930,7 +949,20 @@ func (m *Manager) writeChapter(ctx context.Context, id model.ChapterID) (file st
 	if err := m.dl.syncDir(m.dl.dir); err != nil {
 		m.log.Warn("syncing the downloads directory failed", "chapter", id, "err", err)
 	}
-	return file, n, info.Size(), nil
+	ok, ferr := m.cfg.DB.FinishDownload(m.ctx, id, file, pages, size)
+	if ferr == nil && ok {
+		m.dl.claim.Unlock()
+		return true, nil
+	}
+	// No row took the file, so it must go before releasing dl.claim.
+	m.removeFile(store.Download{ChapterID: id, File: file, Size: size})
+	m.dl.claim.Unlock()
+	if ferr == nil {
+		// The row was cancelled, or a refresh moved it to a successor
+		// chapter, where it is queued again.
+		return false, nil
+	}
+	return false, ferr
 }
 
 // downloadPage takes a page from the cache when a reader put it there, or

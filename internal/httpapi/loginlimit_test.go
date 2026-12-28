@@ -3,8 +3,10 @@ package httpapi
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -130,9 +132,20 @@ func TestJSONBodyReadUnderDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("no response while the body was withheld: %v", err)
 	}
-	resp.Body.Close()
-	if resp.StatusCode != 400 {
-		t.Fatalf("status %d, want 400", resp.StatusCode)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusRequestTimeout {
+		t.Fatalf("status %d, want %d; body=%q", resp.StatusCode, http.StatusRequestTimeout, body)
+	}
+	var ae api.Error
+	if err := json.Unmarshal(body, &ae); err != nil {
+		t.Fatalf("decode error body %q: %v", body, err)
+	}
+	if ae.Code != api.CodeInvalid || strings.Contains(ae.Message, "read tcp") {
+		t.Fatalf("error = %+v, want code %q without TCP address leak", ae, api.CodeInvalid)
 	}
 }
 
