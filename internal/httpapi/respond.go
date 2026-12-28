@@ -202,6 +202,35 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, v any) error {
 	return nil
 }
 
+func decodeOptionalEmptyJSON(w http.ResponseWriter, r *http.Request) error {
+	if r.Body == nil {
+		return nil
+	}
+	var req struct{}
+	body := http.MaxBytesReader(w, r.Body, maxJSONBody)
+	dec := json.NewDecoder(body)
+	dec.DisallowUnknownFields()
+	rc := http.NewResponseController(w)
+	deadline := rc.SetReadDeadline(time.Now().Add(jsonBodyTimeout)) == nil
+	err := dec.Decode(&req)
+	if errors.Is(err, io.EOF) {
+		err = nil
+	} else if err == nil {
+		_, err = io.Copy(io.Discard, body)
+	}
+	if err == nil && deadline {
+		err = rc.SetReadDeadline(time.Time{})
+	}
+	var mbe *http.MaxBytesError
+	switch {
+	case errors.As(err, &mbe):
+		return err
+	case err != nil:
+		return badRequest("bad JSON body: %v", err)
+	}
+	return nil
+}
+
 func pathID(r *http.Request, name string) (int64, error) {
 	id, err := strconv.ParseInt(r.PathValue(name), 10, 64)
 	if err != nil || id <= 0 {

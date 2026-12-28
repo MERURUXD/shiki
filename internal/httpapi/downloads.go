@@ -38,8 +38,7 @@ func (s *server) verifyDownloads(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	var req struct{}
-	if err := decodeJSON(w, r, &req); err != nil {
+	if err := decodeOptionalEmptyJSON(w, r); err != nil {
 		return err
 	}
 	j, err := s.jobs.Start(jobs.Admins, jobDownloadsVerify, func(ctx context.Context, progress func(int, int)) (any, error) {
@@ -66,8 +65,7 @@ func (s *server) forgetMissingDownloads(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		return err
 	}
-	var req struct{}
-	if err := decodeJSON(w, r, &req); err != nil {
+	if err := decodeOptionalEmptyJSON(w, r); err != nil {
 		return err
 	}
 	n, manga, err := m.ForgetMissingDownloads(r.Context())
