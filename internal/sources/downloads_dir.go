@@ -46,10 +46,17 @@ func (m *Manager) DownloadsMissing() bool {
 	return m.dl.missing
 }
 
-func (m *Manager) setMissing(missing bool) {
+func (m *Manager) setMissing(missing bool) bool {
 	m.dl.mu.Lock()
+	changed := m.dl.missing != missing
 	m.dl.missing = missing
+	if missing {
+		for _, cancel := range m.dl.running {
+			cancel()
+		}
+	}
 	m.dl.mu.Unlock()
+	return changed
 }
 
 // holdChanged tells that a hold began or ended. Call it without dl.claim:
@@ -71,36 +78,42 @@ func (m *Manager) checkDownloadsDir(ctx context.Context) error {
 	if m.DownloadsMissing() {
 		return errDownloadsMissing
 	}
-	err := m.checkClaim(ctx)
-	if errors.Is(err, errDownloadsMissing) {
+	changed, err := m.checkClaim(ctx)
+	if changed {
 		m.holdChanged()
 	}
 	return err
 }
 
-func (m *Manager) checkClaim(ctx context.Context) error {
+func (m *Manager) checkClaim(ctx context.Context) (bool, error) {
 	m.dl.claim.Lock()
 	defer m.dl.claim.Unlock()
+	return m.checkClaimLocked(ctx)
+}
+
+func (m *Manager) checkClaimLocked(ctx context.Context) (bool, error) {
+	if m.DownloadsMissing() {
+		return false, errDownloadsMissing
+	}
 	at, claimed, err := m.cfg.DB.TaskRun(ctx, downloadsClaim)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if claimed {
 		b, err := os.ReadFile(filepath.Join(m.dl.dir, downloadsMarker))
 		if err == nil && strings.TrimSpace(string(b)) == strconv.FormatInt(at.UnixMilli(), 10) {
-			return nil
+			return false, nil
 		}
 	}
 	gone, err := m.allFilesGone(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if gone {
 		m.log.Error("none of the downloaded files are in the downloads directory; is its volume mounted? Keeping the records and holding downloads", "dir", m.dl.dir)
-		m.setMissing(true)
-		return errDownloadsMissing
+		return m.setMissing(true), errDownloadsMissing
 	}
-	return m.claimDownloadsDir(ctx)
+	return false, m.claimDownloadsDir(ctx)
 }
 
 // allFilesGone reports whether there are finished downloads and none of
