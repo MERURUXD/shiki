@@ -1134,4 +1134,82 @@ func TestStatsEquivalence(t *testing.T) {
 		}
 		assertEqual(t, db, u.ID, queries)
 	})
+
+	t.Run("window-manga-with-zero-net-imported-chapter", func(t *testing.T) {
+		t.Parallel()
+		db := openTest(t)
+		u, err := db.CreateUser(ctx, "zero-net-user", model.RoleUser, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		src, err := db.UpsertSource(ctx, model.Source{Key: "zero-net-src", Kind: "plugin", Name: "ZeroNet"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var mangaIDs []model.MangaID
+		var chIDs [][]model.ChapterID
+		for i := range 3 {
+			mid, err := db.ImportManga(ctx, u.ID, src, ImportManga{
+				Info:      model.MangaInfo{URL: fmt.Sprintf("/zero-net/%d", i), Title: fmt.Sprintf("ZeroNet %d", i)},
+				InLibrary: true,
+				Chapters: []ImportChapter{
+					{Info: model.ChapterInfo{URL: fmt.Sprintf("/zero-net/%d/1", i), Name: "1", Number: 1, SourceOrder: 1}},
+					{Info: model.ChapterInfo{URL: fmt.Sprintf("/zero-net/%d/2", i), Name: "2", Number: 2, SourceOrder: 0}},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mangaIDs = append(mangaIDs, mid)
+			chs, err := db.Chapters(ctx, mid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chIDs = append(chIDs, []model.ChapterID{chs[0].ID, chs[1].ID})
+		}
+
+		base := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+		since := base.Add(-24 * time.Hour)
+		// Manga 0: ch0 has 3s in-window local; ch1 has pre-window local (10s) >= in-window imported (5s) -> 0 net in window.
+		// Manga 1: ch0 has pre-window local (10s) >= in-window imported (5s) -> 0 net in window; ch1 has 4s in-window local.
+		// Manga 2: ch0 has 2s in-window local (control manga that would replace a dropped manga when Top=2).
+		if _, err := db.w.ExecContext(ctx, `INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms, imported) VALUES
+			(?, ?, ?, ?, 0),
+			(?, ?, ?, ?, 0),
+			(?, ?, ?, ?, 1),
+			(?, ?, ?, ?, 0),
+			(?, ?, ?, ?, 1),
+			(?, ?, ?, ?, 0),
+			(?, ?, ?, ?, 0)`,
+			u.ID, chIDs[0][0], base.UnixMilli(), int64(3_000),
+			u.ID, chIDs[0][1], base.Add(-5*24*time.Hour).UnixMilli(), int64(10_000),
+			u.ID, chIDs[0][1], base.Add(time.Minute).UnixMilli(), int64(5_000),
+			u.ID, chIDs[1][0], base.Add(-5*24*time.Hour).UnixMilli(), int64(10_000),
+			u.ID, chIDs[1][0], base.Add(time.Minute).UnixMilli(), int64(5_000),
+			u.ID, chIDs[1][1], base.UnixMilli(), int64(4_000),
+			u.ID, chIDs[2][0], base.UnixMilli(), int64(2_000),
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		assertEqual(t, db, u.ID, []StatsQuery{
+			{Since: since, Top: 2, GroupByWork: false},
+			{Since: since, Top: 3, GroupByWork: false},
+			{Since: since, Top: 10, GroupByWork: false},
+			{Since: since, Top: 3, GroupByWork: true},
+			{Until: base.Add(time.Hour), Top: 3, GroupByWork: false},
+		})
+
+		got, err := db.Stats(ctx, u.ID, StatsQuery{Since: since, Top: 3, GroupByWork: false})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.TopManga) != 3 ||
+			got.TopManga[0].Manga.ID != mangaIDs[1] || got.TopManga[0].Duration != 4*time.Second ||
+			got.TopManga[1].Manga.ID != mangaIDs[0] || got.TopManga[1].Duration != 3*time.Second ||
+			got.TopManga[2].Manga.ID != mangaIDs[2] || got.TopManga[2].Duration != 2*time.Second {
+			t.Fatalf("TopManga = %+v, want [manga %d (4s), manga %d (3s), manga %d (2s)]",
+				got.TopManga, mangaIDs[1], mangaIDs[0], mangaIDs[2])
+		}
+	})
 }

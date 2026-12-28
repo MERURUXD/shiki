@@ -298,19 +298,25 @@ func (s *Stats) readingDaysAndRank(
 // readingAllTimeQuery walks a user's reading events in (chapter_id, read_at,
 // imported) order through the read_event_chapter covering index so local
 // sessions at or before an imported snapshot are always seen before that
-// snapshot. When withManga is true, CROSS JOIN forces chapter lookup by
-// INTEGER PRIMARY KEY (rowid=?).
-func readingAllTimeQuery(scope string, withManga bool) string {
+// snapshot. When hasUntil is true, e.read_at < ?2 is pushed down so Until-only
+// queries do not stream trailing events; unbounded queries omit it to keep the
+// ordered covering scan over read_event_chapter. When withManga is true, CROSS
+// JOIN forces chapter lookup by INTEGER PRIMARY KEY (rowid=?).
+func readingAllTimeQuery(scope string, withManga, hasUntil bool) string {
+	where := `WHERE e.user_id = ?1`
+	if hasUntil {
+		where += ` AND e.read_at < ?2`
+	}
 	if !withManga {
 		return `SELECT e.chapter_id, e.read_at, e.imported, e.duration_ms
 			FROM read_event e
-			WHERE e.user_id = ?1` + scope + `
+			` + where + scope + `
 			ORDER BY e.chapter_id, e.read_at, e.imported`
 	}
 	return `SELECT e.chapter_id, e.read_at, e.imported, e.duration_ms, c.manga_id
 		FROM read_event e
 		CROSS JOIN chapter c ON c.id = e.chapter_id
-		WHERE e.user_id = ?1` + scope + `
+		` + where + scope + `
 		ORDER BY e.chapter_id, e.read_at, e.imported`
 }
 
@@ -349,8 +355,13 @@ func (s *Stats) readingDaysAndRankAllTime(
 	day func(string) *DayStats,
 ) ([]rankedEntry, error) {
 	withManga := q.Top > 0
-	scope, args := statsChapterScope(q, []any{uid})
-	rows, err := tx.QueryContext(ctx, readingAllTimeQuery(scope, withManga), args...)
+	hasUntil := !q.Until.IsZero()
+	args := []any{uid}
+	if hasUntil {
+		args = append(args, until)
+	}
+	scope, args := statsChapterScope(q, args)
+	rows, err := tx.QueryContext(ctx, readingAllTimeQuery(scope, withManga, hasUntil), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -538,8 +549,8 @@ func readingDaysQuery(scope string) string {
 // Pre-aggregating ev by chapter_id before CROSS JOIN chapter ensures SQLite
 // looks up chapters by INTEGER PRIMARY KEY rather than scanning chapter_manga_fetched.
 func readingDaysAndRankQuery(scope string, groupByWork bool, topParam int) string {
-	byManga := `SELECT c.manga_id, total(b.ms) AS ms
-		FROM (SELECT chapter_id, total(duration_ms) AS ms FROM ev GROUP BY chapter_id) b
+	byManga := `SELECT c.manga_id, total(b.chapter_ms) AS ms
+		FROM (SELECT chapter_id, total(duration_ms) AS chapter_ms FROM ev GROUP BY chapter_id) b
 		CROSS JOIN chapter c ON c.id = b.chapter_id
 		GROUP BY c.manga_id`
 	days := `SELECT 0, date((read_at + ?4) / 1000.0, 'unixepoch') AS day,
@@ -547,7 +558,7 @@ func readingDaysAndRankQuery(scope string, groupByWork bool, topParam int) strin
 		FROM ev WHERE imported = 0 OR duration_ms > 0 GROUP BY day`
 	if !groupByWork {
 		return fmt.Sprintf(`WITH `+countedEvents(scope)+`, ranked AS (
-			`+byManga+` HAVING ms > 0 ORDER BY ms DESC, c.manga_id LIMIT ?%d)
+			`+byManga+` HAVING total(b.chapter_ms) > 0 ORDER BY ms DESC, c.manga_id LIMIT ?%d)
 		`+days+`
 		UNION ALL
 		SELECT 1, '', ms, manga_id, 0 FROM ranked`, topParam)
