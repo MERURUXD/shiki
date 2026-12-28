@@ -1,12 +1,10 @@
 package sources_test
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -1216,7 +1214,7 @@ func TestCoverAfterUpgradeStartsAfreshAndIgnoresStaleStore(t *testing.T) {
 		}
 	})
 
-	t.Run("stale_store_after_upgrade_barrier", func(t *testing.T) {
+	t.Run("cached_cover_survives_upgrade_and_uninstall", func(t *testing.T) {
 		t.Parallel()
 		ctx, db, m, site := newLifecycleEnv(t, true)
 		if _, err := m.InstallFile(ctx, v1); err != nil {
@@ -1228,411 +1226,48 @@ func TestCoverAfterUpgradeStartsAfreshAndIgnoresStaleStore(t *testing.T) {
 			t.Fatalf("browse = %+v, %v", manga, err)
 		}
 		mangaID := manga[0].ID
-
-		var v1Reqs, v2Reqs atomic.Int32
-		handler := func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "image/png")
-			if r.Header.Get("Referer") == "https://api-v2.fiction.test/" {
-				v2Reqs.Add(1)
-				_, _ = w.Write(png("v2-cover.png"))
-				return
-			}
-			v1Reqs.Add(1)
-			_, _ = w.Write(png("v1-cover.png"))
-		}
-		site.onCover.Store(&handler)
-
-		v1BeforeStore := make(chan struct{})
-		v1AllowStore := make(chan struct{})
-		var allowOnce sync.Once
-		allowV1Store := func() { allowOnce.Do(func() { close(v1AllowStore) }) }
-		t.Cleanup(allowV1Store)
-
-		var pausedFirst atomic.Bool
-		sources.SetBeforeCoverStore(m, func() {
-			if pausedFirst.CompareAndSwap(false, true) {
-				close(v1BeforeStore)
-				<-v1AllowStore
-			}
-		})
-		t.Cleanup(func() { sources.SetBeforeCoverStore(m, nil) })
-
-		v1Done := make(chan struct{})
-		go func() {
-			defer close(v1Done)
-			if im, err := m.Cover(ctx, mangaID); err == nil {
-				im.Close()
-			}
-		}()
-		t.Cleanup(func() {
-			allowV1Store()
-			waitCh(t, v1Done, "v1 cover goroutine to finish")
-		})
-
-		// Wait until v1 has passed settingsCurrent and is paused right before m.store.
-		waitCh(t, v1BeforeStore, "v1 cover to reach pre-store barrier")
-
-		// Upgrade plugin and complete a v2 Cover while v1's disk write is still paused.
-		if _, err := m.InstallFile(ctx, v2); err != nil {
-			t.Fatal(err)
-		}
-		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		im, err := m.Cover(readCtx, mangaID)
-		if err != nil {
-			t.Fatalf("v2 Cover during paused v1 store = %v", err)
-		}
-		if got := readPageBody(t, im); got != string(png("v2-cover.png")) {
-			t.Fatalf("v2 Cover during paused v1 store = %q, want %q", got, string(png("v2-cover.png")))
-		}
-		if v2Reqs.Load() != 1 {
-			t.Fatalf("v2 cover requests = %d, want 1", v2Reqs.Load())
-		}
-
-		// Now let v1 complete its delayed disk write.
-		allowV1Store()
-		waitCh(t, v1Done, "delayed v1 cover store to finish")
-
-		// Subsequent Cover must still hit the v2 cache entry without extra network fetches.
-		im, err = m.Cover(ctx, mangaID)
-		if err != nil {
-			t.Fatalf("cached v2 Cover after delayed v1 store = %v", err)
-		}
-		if got := readPageBody(t, im); got != string(png("v2-cover.png")) {
-			t.Fatalf("cached v2 Cover after delayed v1 store = %q, want %q (overwritten by stale v1 store)", got, string(png("v2-cover.png")))
-		}
-		if v1Reqs.Load() != 1 || v2Reqs.Load() != 1 {
-			t.Fatalf("cover request counts = (v1=%d, v2=%d), want (1, 1)", v1Reqs.Load(), v2Reqs.Load())
-		}
-	})
-
-	t.Run("stale_store_after_settings_change_barrier", func(t *testing.T) {
-		t.Parallel()
-		ctx, db, m, site := newLifecycleEnv(t, true)
-		if _, err := m.InstallFile(ctx, v1); err != nil {
-			t.Fatal(err)
-		}
-		src := findSourceID(t, ctx, db, "fiction")
-		manga, _, err := m.Browse(ctx, src, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
-		if err != nil || len(manga) == 0 {
-			t.Fatalf("browse = %+v, %v", manga, err)
-		}
-		mangaID := manga[0].ID
-
-		var reqs atomic.Int32
-		handler := func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "image/png")
-			if reqs.Add(1) == 1 {
-				_, _ = w.Write(png("settings-gen1-cover.png"))
-				return
-			}
-			_, _ = w.Write(png("settings-gen2-cover.png"))
-		}
-		site.onCover.Store(&handler)
-
-		gen1BeforeStore := make(chan struct{})
-		gen1AllowStore := make(chan struct{})
-		var allowOnce sync.Once
-		allowGen1Store := func() { allowOnce.Do(func() { close(gen1AllowStore) }) }
-		t.Cleanup(allowGen1Store)
-
-		var pausedFirst atomic.Bool
-		sources.SetBeforeCoverStore(m, func() {
-			if pausedFirst.CompareAndSwap(false, true) {
-				close(gen1BeforeStore)
-				<-gen1AllowStore
-			}
-		})
-		t.Cleanup(func() { sources.SetBeforeCoverStore(m, nil) })
-
-		gen1Done := make(chan struct{})
-		go func() {
-			defer close(gen1Done)
-			if im, err := m.Cover(ctx, mangaID); err == nil {
-				im.Close()
-			}
-		}()
-		t.Cleanup(func() {
-			allowGen1Store()
-			waitCh(t, gen1Done, "gen1 cover goroutine to finish")
-		})
-
-		waitCh(t, gen1BeforeStore, "gen1 cover to reach pre-store barrier")
-
-		// Update source settings and complete a new-generation Cover while gen1's store is paused.
-		if err := m.SetSettings(ctx, src, map[string]*string{"mirror": ptr("b")}); err != nil {
-			t.Fatal(err)
-		}
-		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		im, err := m.Cover(readCtx, mangaID)
-		if err != nil {
-			t.Fatalf("gen2 Cover after SetSettings = %v", err)
-		}
-		if got := readPageBody(t, im); got != string(png("settings-gen2-cover.png")) {
-			t.Fatalf("gen2 Cover after SetSettings = %q, want %q", got, string(png("settings-gen2-cover.png")))
-		}
-		if reqs.Load() != 2 {
-			t.Fatalf("cover requests after SetSettings = %d, want 2", reqs.Load())
-		}
-
-		// Let gen1 finish its delayed disk write.
-		allowGen1Store()
-		waitCh(t, gen1Done, "delayed gen1 cover store to finish")
-
-		// Subsequent Cover must hit the gen2 cache entry without extra network fetches.
-		im, err = m.Cover(ctx, mangaID)
-		if err != nil {
-			t.Fatalf("cached gen2 Cover after delayed gen1 store = %v", err)
-		}
-		if got := readPageBody(t, im); got != string(png("settings-gen2-cover.png")) {
-			t.Fatalf("cached gen2 Cover after delayed gen1 store = %q, want %q (overwritten by stale gen1 store)", got, string(png("settings-gen2-cover.png")))
-		}
-		if reqs.Load() != 2 {
-			t.Fatalf("cover requests after cached gen2 hit = %d, want 2", reqs.Load())
-		}
-	})
-
-	t.Run("restart_reuses_persistent_cover_cache", func(t *testing.T) {
-		t.Parallel()
-		ctx := context.Background()
-		dir := t.TempDir()
-		db := storetest.OpenAt(t, filepath.Join(dir, "shiki.db"))
-		site := &lifecycleSite{}
-		rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: plugintest.CacheDir(t), SharedCache: true, Transport: plugintest.Site(t, site.handler())})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { rt.Close(ctx) })
-		cacheDir := filepath.Join(dir, "cache")
-		pluginsDir := filepath.Join(dir, "plugins")
 
 		var reqs atomic.Int32
 		handler := func(w http.ResponseWriter, r *http.Request) {
 			reqs.Add(1)
-			w.Header().Set("Content-Type", "image/png")
-			if r.Header.Get("Referer") == "" {
-				_, _ = w.Write(png("no-plugin-cover.png"))
+			if r.Header.Get("X-Fiction") != "1" {
+				http.Error(w, "hotlink forbidden", http.StatusForbidden)
 				return
 			}
+			w.Header().Set("Content-Type", "image/png")
 			_, _ = w.Write(png("v1-cover.png"))
 		}
 		site.onCover.Store(&handler)
 
-		newMgr := func() *sources.Manager {
-			cache, err := images.Open(cacheDir, 16<<20)
-			if err != nil {
-				t.Fatal(err)
-			}
-			m, err := sources.New(sources.Config{DB: db, Runtime: rt, Dir: pluginsDir, Images: cache})
-			if err != nil {
-				t.Fatal(err)
-			}
-			return m
-		}
-
-		// Process 1: install plugin and warm cover cache.
-		m1 := newMgr()
-		if _, err := m1.InstallFile(ctx, v1); err != nil {
-			m1.Close()
-			t.Fatal(err)
-		}
-		src := findSourceID(t, ctx, db, "fiction")
-		manga, _, err := m1.Browse(ctx, src, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
-		if err != nil || len(manga) == 0 {
-			m1.Close()
-			t.Fatalf("browse = %+v, %v", manga, err)
-		}
-		mangaID := manga[0].ID
-
-		im, err := m1.Cover(ctx, mangaID)
-		if err != nil {
-			m1.Close()
-			t.Fatal(err)
-		}
-		if got := readPageBody(t, im); got != string(png("v1-cover.png")) {
-			m1.Close()
-			t.Fatalf("m1 Cover = %q, want %q", got, string(png("v1-cover.png")))
-		}
-		m1.Close()
-		if reqs.Load() != 1 {
-			t.Fatalf("m1 cover requests = %d, want 1", reqs.Load())
-		}
-
-		// Process 2 (fresh Manager, prefGen reset to 0): must hit persisted disk cache.
-		m2 := newMgr()
-		im, err = m2.Cover(ctx, mangaID)
-		if err != nil {
-			m2.Close()
-			t.Fatal(err)
-		}
-		if got := readPageBody(t, im); got != string(png("v1-cover.png")) {
-			m2.Close()
-			t.Fatalf("m2 Cover after restart = %q, want %q", got, string(png("v1-cover.png")))
-		}
-		if reqs.Load() != 1 {
-			m2.Close()
-			t.Fatalf("cover requests after restart = %d, want 1 (missed persistent cache)", reqs.Load())
-		}
-
-		// Uninstall plugin -> fetches no-plugin cover and persists it across restart too.
-		if err := m2.Uninstall(ctx, "fiction"); err != nil {
-			m2.Close()
-			t.Fatal(err)
-		}
-		im, err = m2.Cover(ctx, mangaID)
-		if err != nil {
-			m2.Close()
-			t.Fatal(err)
-		}
-		if got := readPageBody(t, im); got != string(png("no-plugin-cover.png")) {
-			m2.Close()
-			t.Fatalf("m2 Cover after uninstall = %q, want %q", got, string(png("no-plugin-cover.png")))
-		}
-		m2.Close()
-		if reqs.Load() != 2 {
-			t.Fatalf("cover requests after uninstall = %d, want 2", reqs.Load())
-		}
-
-		// Process 3: no-plugin cover must also hit persisted disk cache across restart.
-		m3 := newMgr()
-		defer m3.Close()
-		im, err = m3.Cover(ctx, mangaID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := readPageBody(t, im); got != string(png("no-plugin-cover.png")) {
-			t.Fatalf("m3 Cover after restart (no plugin) = %q, want %q", got, string(png("no-plugin-cover.png")))
-		}
-		if reqs.Load() != 2 {
-			t.Fatalf("cover requests after no-plugin restart = %d, want 2", reqs.Load())
-		}
-	})
-
-	t.Run("transient_source_plugin_error_bypasses_cache", func(t *testing.T) {
-		t.Parallel()
-		ctx := context.Background()
-		dir := t.TempDir()
-		db := storetest.OpenAt(t, filepath.Join(dir, "shiki.db"))
-		site := &lifecycleSite{}
-		rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: plugintest.CacheDir(t), SharedCache: true, Transport: plugintest.Site(t, site.handler())})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { rt.Close(ctx) })
-		cache, err := images.Open(filepath.Join(dir, "cache"), 16<<20)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var logMu sync.Mutex
-		var logBuf bytes.Buffer
-		logger := slog.New(slog.NewTextHandler(&lockedWriter{mu: &logMu, w: &logBuf}, &slog.HandlerOptions{Level: slog.LevelWarn}))
-		m, err := sources.New(sources.Config{DB: db, Runtime: rt, Dir: filepath.Join(dir, "plugins"), Images: cache, Log: logger})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(m.Close)
-
-		if _, err := m.InstallFile(ctx, v1); err != nil {
-			t.Fatal(err)
-		}
-		src := findSourceID(t, ctx, db, "fiction")
-		manga, _, err := m.Browse(ctx, src, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
-		if err != nil || len(manga) == 0 {
-			t.Fatalf("browse = %+v, %v", manga, err)
-		}
-		mangaID := manga[0].ID
-
-		var reqs atomic.Int32
-		handler := func(w http.ResponseWriter, r *http.Request) {
-			n := reqs.Add(1)
-			w.Header().Set("Content-Type", "image/png")
-			if r.Header.Get("Referer") == "" {
-				_, _ = w.Write(png("no-plugin-cover.png"))
-				return
-			}
-			if n == 1 {
-				_, _ = w.Write(png("transient-v1-cover.png"))
-				return
-			}
-			_, _ = w.Write(png("v1-cover.png"))
-		}
-		site.onCover.Store(&handler)
-
-		// 1. Inject an unexpected transient DB error during SourcePlugin lookup.
-		// The source has no custom settings (pref.hash == "0"), so a broken
-		// fallback would collide with the real no-plugin identity "0".
-		sources.SetCoverSourcePlugin(m, func(context.Context, model.SourceID) (model.Source, store.PluginRecord, error) {
-			return model.Source{}, store.PluginRecord{}, errors.New("sqlite I/O error")
-		})
-		t.Cleanup(func() { sources.SetCoverSourcePlugin(m, nil) })
-
+		// Warm the cover cache under v1.
 		im, err := m.Cover(ctx, mangaID)
 		if err != nil {
-			t.Fatalf("Cover during transient SourcePlugin error = %v", err)
-		}
-		if got := readPageBody(t, im); got != string(png("transient-v1-cover.png")) {
-			t.Fatalf("Cover during transient SourcePlugin error = %q, want %q", got, string(png("transient-v1-cover.png")))
-		}
-		if reqs.Load() != 1 {
-			t.Fatalf("cover requests after transient error = %d, want 1", reqs.Load())
-		}
-		logMu.Lock()
-		warnLogs := logBuf.String()
-		logMu.Unlock()
-		if !strings.Contains(warnLogs, "cover identity lookup failed") || !strings.Contains(warnLogs, "sqlite I/O error") {
-			t.Fatalf("expected Warn log for transient SourcePlugin error, got %q", warnLogs)
-		}
-
-		// 2. Context cancellation during SourcePlugin must return ctx.Err()
-		// directly without fetching or logging an extra Warn.
-		cancelCtx, cancel := context.WithCancel(ctx)
-		sources.SetCoverSourcePlugin(m, func(context.Context, model.SourceID) (model.Source, store.PluginRecord, error) {
-			cancel()
-			return model.Source{}, store.PluginRecord{}, cancelCtx.Err()
-		})
-		if im, err := m.Cover(cancelCtx, mangaID); !errors.Is(err, context.Canceled) {
-			if im != nil {
-				im.Close()
-			}
-			t.Fatalf("Cover with cancelled SourcePlugin = %v, want context.Canceled", err)
-		}
-		if reqs.Load() != 1 {
-			t.Fatalf("cover requests after cancelled SourcePlugin = %d, want 1", reqs.Load())
-		}
-		logMu.Lock()
-		warnLogsAfterCancel := logBuf.String()
-		logMu.Unlock()
-		if warnLogsAfterCancel != warnLogs {
-			t.Fatalf("unexpected extra Warn log on cancelled SourcePlugin: %q", warnLogsAfterCancel[len(warnLogs):])
-		}
-
-		// 3. Recover SourcePlugin: Cover must fetch fresh (not hit a poisoned
-		// cache) and then serve subsequent calls from the plugin's persistent cache.
-		sources.SetCoverSourcePlugin(m, nil)
-		im, err = m.Cover(ctx, mangaID)
-		if err != nil {
-			t.Fatalf("Cover after SourcePlugin recovery = %v", err)
+			t.Fatalf("initial Cover = %v", err)
 		}
 		if got := readPageBody(t, im); got != string(png("v1-cover.png")) {
-			t.Fatalf("Cover after SourcePlugin recovery = %q, want %q", got, string(png("v1-cover.png")))
+			t.Fatalf("initial Cover = %q, want %q", got, string(png("v1-cover.png")))
 		}
-		if reqs.Load() != 2 {
-			t.Fatalf("cover requests after recovery = %d, want 2", reqs.Load())
+		if reqs.Load() != 1 {
+			t.Fatalf("initial cover requests = %d, want 1", reqs.Load())
+		}
+
+		// Upgrade to 1.1.0 (same cover URL): must still hit the cached cover.
+		if _, err := m.InstallFile(ctx, v2); err != nil {
+			t.Fatal(err)
 		}
 		im, err = m.Cover(ctx, mangaID)
 		if err != nil {
-			t.Fatalf("cached plugin Cover after recovery = %v", err)
+			t.Fatalf("Cover after upgrade = %v", err)
 		}
 		if got := readPageBody(t, im); got != string(png("v1-cover.png")) {
-			t.Fatalf("cached plugin Cover after recovery = %q, want %q", got, string(png("v1-cover.png")))
+			t.Fatalf("Cover after upgrade = %q, want %q", got, string(png("v1-cover.png")))
 		}
-		if reqs.Load() != 2 {
-			t.Fatalf("cover requests after cached plugin hit = %d, want 2", reqs.Load())
+		if reqs.Load() != 1 {
+			t.Fatalf("cover requests after upgrade = %d, want 1 (cache invalidated on upgrade)", reqs.Load())
 		}
 
-		// 4. Uninstall plugin so the source's true identity becomes "0".
-		// The no-plugin cache key must NOT have been polluted by step 1.
+		// Uninstall plugin: must still hit the cached cover instead of re-fetching
+		// without source headers (which would fail with 403 on anti-hotlink sites).
 		if err := m.Uninstall(ctx, "fiction"); err != nil {
 			t.Fatal(err)
 		}
@@ -1640,252 +1275,11 @@ func TestCoverAfterUpgradeStartsAfreshAndIgnoresStaleStore(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Cover after uninstall = %v", err)
 		}
-		if got := readPageBody(t, im); got != string(png("no-plugin-cover.png")) {
-			t.Fatalf("Cover after uninstall = %q, want %q (no-plugin cache polluted by transient DB error)", got, string(png("no-plugin-cover.png")))
-		}
-		if reqs.Load() != 3 {
-			t.Fatalf("cover requests after uninstall = %d, want 3", reqs.Load())
-		}
-		// Second no-plugin call hits the true "0" cache.
-		im, err = m.Cover(ctx, mangaID)
-		if err != nil {
-			t.Fatalf("cached no-plugin Cover = %v", err)
-		}
-		if got := readPageBody(t, im); got != string(png("no-plugin-cover.png")) {
-			t.Fatalf("cached no-plugin Cover = %q, want %q", got, string(png("no-plugin-cover.png")))
-		}
-		if reqs.Load() != 3 {
-			t.Fatalf("cover requests after cached no-plugin hit = %d, want 3", reqs.Load())
-		}
-	})
-
-	t.Run("concurrent_settings_error_does_not_pollute_cover_cache", func(t *testing.T) {
-		t.Parallel()
-		ctx := context.Background()
-		dir := t.TempDir()
-		db := storetest.OpenAt(t, filepath.Join(dir, "shiki.db"))
-		site := &lifecycleSite{}
-		rt, err := plugin.NewRuntime(ctx, plugin.Config{CacheDir: plugintest.CacheDir(t), SharedCache: true, Transport: plugintest.Site(t, site.handler())})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { rt.Close(ctx) })
-		cache, err := images.Open(filepath.Join(dir, "cache"), 16<<20)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var logMu sync.Mutex
-		var logBuf bytes.Buffer
-		logger := slog.New(slog.NewTextHandler(&lockedWriter{mu: &logMu, w: &logBuf}, &slog.HandlerOptions{Level: slog.LevelWarn}))
-		m, err := sources.New(sources.Config{DB: db, Runtime: rt, Dir: filepath.Join(dir, "plugins"), Images: cache, Log: logger})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(m.Close)
-
-		if _, err := m.InstallFile(ctx, v1); err != nil {
-			t.Fatal(err)
-		}
-		src := findSourceID(t, ctx, db, "fiction")
-		manga, _, err := m.Browse(ctx, src, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
-		if err != nil || len(manga) == 0 {
-			t.Fatalf("browse = %+v, %v", manga, err)
-		}
-		mangaID := manga[0].ID
-		if _, err := m.Refresh(ctx, mangaID); err != nil {
-			t.Fatalf("refresh = %v", err)
-		}
-		chapters, err := db.Chapters(ctx, mangaID)
-		if err != nil || len(chapters) == 0 {
-			t.Fatalf("chapters = %+v, %v", chapters, err)
-		}
-		chapterID := chapters[0].ID
-
-		// Set a non-empty custom setting so the real prefHash is non-"0",
-		// invalidating both m.prefHash and m.coverHash for this source.
-		if err := m.SetSettings(ctx, src, map[string]*string{"mirror": ptr("b")}); err != nil {
-			t.Fatal(err)
-		}
-
-		var reqs atomic.Int32
-		handler := func(w http.ResponseWriter, r *http.Request) {
-			n := reqs.Add(1)
-			w.Header().Set("Content-Type", "image/png")
-			switch n {
-			case 1:
-				_, _ = w.Write(png("transient-settings-cover.png"))
-			case 2:
-				_, _ = w.Write(png("real-settings-cover.png"))
-			default:
-				_, _ = w.Write(png("empty-settings-cover.png"))
-			}
-		}
-		site.onCover.Store(&handler)
-
-		// 1. Context cancellation during SourceSettings must return ctx.Err()
-		// directly without fetching, logging a warning, or polluting coverHash.
-		cancelCtx, cancel := context.WithCancel(ctx)
-		sources.SetCoverSourceSettings(m, func(context.Context, model.SourceID) (map[string]string, error) {
-			cancel()
-			return nil, cancelCtx.Err()
-		})
-		t.Cleanup(func() { sources.SetCoverSourceSettings(m, nil) })
-		if im, err := m.Cover(cancelCtx, mangaID); !errors.Is(err, context.Canceled) {
-			if im != nil {
-				im.Close()
-			}
-			t.Fatalf("Cover with cancelled SourceSettings = %v, want context.Canceled", err)
-		}
-		if reqs.Load() != 0 {
-			t.Fatalf("cover requests after cancelled SourceSettings = %d, want 0", reqs.Load())
-		}
-		if sources.HasCoverHash(m, src) {
-			t.Fatal("coverHash populated after cancelled SourceSettings")
-		}
-		logMu.Lock()
-		if logBuf.Len() != 0 {
-			t.Fatalf("unexpected Warn log on cancelled SourceSettings: %q", logBuf.String())
-		}
-		logMu.Unlock()
-
-		// 2. Goroutine A fails SourceSettings and pauses at a barrier before
-		// returning the error. Meanwhile goroutine B (chapter page request)
-		// succeeds in reading SourceSettings and populates m.prefHash[src] with
-		// the real non-"0" hash. When A resumes, it must NOT populate coverHash
-		// or write to the persistent disk cache.
-		aEnteredSettings := make(chan struct{})
-		allowAError := make(chan struct{})
-		var releaseOnce sync.Once
-		releaseA := func() { releaseOnce.Do(func() { close(allowAError) }) }
-		t.Cleanup(releaseA)
-
-		var pausedA atomic.Bool
-		sources.SetCoverSourceSettings(m, func(context.Context, model.SourceID) (map[string]string, error) {
-			if pausedA.CompareAndSwap(false, true) {
-				close(aEnteredSettings)
-				<-allowAError
-			}
-			return nil, errors.New("sqlite I/O error")
-		})
-
-		type coverRes struct {
-			body string
-			err  error
-		}
-		aDone := make(chan coverRes, 1)
-		go func() {
-			im, err := m.Cover(ctx, mangaID)
-			if err != nil {
-				aDone <- coverRes{err: err}
-				return
-			}
-			aDone <- coverRes{body: readPageBody(t, im)}
-		}()
-		t.Cleanup(func() {
-			releaseA()
-			select {
-			case <-aDone:
-			case <-time.After(10 * time.Second):
-			}
-		})
-
-		waitCh(t, aEnteredSettings, "goroutine A to enter SourceSettings")
-
-		// Goroutine B: chapter page path populates m.prefHash[src] with the
-		// real non-"0" settings hash while m.coverHash[src] remains empty.
-		if n, err := m.PageCount(ctx, chapterID); err != nil || n == 0 {
-			t.Fatalf("goroutine B PageCount = %d, %v", n, err)
-		}
-
-		// Resume goroutine A with its transient DB error.
-		releaseA()
-		var resA coverRes
-		select {
-		case resA = <-aDone:
-		case <-time.After(10 * time.Second):
-			t.Fatal("timed out waiting for goroutine A Cover to finish")
-		}
-		if resA.err != nil {
-			t.Fatalf("goroutine A Cover during transient SourceSettings error = %v", resA.err)
-		}
-		if resA.body != string(png("transient-settings-cover.png")) {
-			t.Fatalf("goroutine A Cover = %q, want %q", resA.body, string(png("transient-settings-cover.png")))
+		if got := readPageBody(t, im); got != string(png("v1-cover.png")) {
+			t.Fatalf("Cover after uninstall = %q, want %q", got, string(png("v1-cover.png")))
 		}
 		if reqs.Load() != 1 {
-			t.Fatalf("cover requests after goroutine A = %d, want 1", reqs.Load())
-		}
-		if sources.HasCoverHash(m, src) {
-			t.Fatal("goroutine A polluted m.coverHash after SourceSettings failure")
-		}
-		logMu.Lock()
-		warnLogs := logBuf.String()
-		logMu.Unlock()
-		if !strings.Contains(warnLogs, "cover settings lookup failed") || !strings.Contains(warnLogs, "sqlite I/O error") {
-			t.Fatalf("expected Warn log for transient SourceSettings error, got %q", warnLogs)
-		}
-
-		// 3. Subsequent Cover must fetch fresh under the real non-"0" settings
-		// fingerprint (not polluted by A) and then hit the persistent disk cache.
-		sources.SetCoverSourceSettings(m, nil)
-		im, err := m.Cover(ctx, mangaID)
-		if err != nil {
-			t.Fatalf("Cover after recovery = %v", err)
-		}
-		if got := readPageBody(t, im); got != string(png("real-settings-cover.png")) {
-			t.Fatalf("Cover after recovery = %q, want %q", got, string(png("real-settings-cover.png")))
-		}
-		if reqs.Load() != 2 {
-			t.Fatalf("cover requests after recovery = %d, want 2", reqs.Load())
-		}
-		if !sources.HasCoverHash(m, src) {
-			t.Fatal("coverHash not populated after successful Cover")
-		}
-		im, err = m.Cover(ctx, mangaID)
-		if err != nil {
-			t.Fatalf("cached Cover after recovery = %v", err)
-		}
-		if got := readPageBody(t, im); got != string(png("real-settings-cover.png")) {
-			t.Fatalf("cached Cover after recovery = %q, want %q", got, string(png("real-settings-cover.png")))
-		}
-		if reqs.Load() != 2 {
-			t.Fatalf("cover requests after cached hit = %d, want 2", reqs.Load())
-		}
-
-		// 4. Resetting settings back to normal empty settings ("0") must fetch
-		// fresh and cache normally.
-		if err := m.SetSettings(ctx, src, map[string]*string{"mirror": nil}); err != nil {
-			t.Fatal(err)
-		}
-		im, err = m.Cover(ctx, mangaID)
-		if err != nil {
-			t.Fatalf("Cover with empty settings = %v", err)
-		}
-		if got := readPageBody(t, im); got != string(png("empty-settings-cover.png")) {
-			t.Fatalf("Cover with empty settings = %q, want %q", got, string(png("empty-settings-cover.png")))
-		}
-		if reqs.Load() != 3 {
-			t.Fatalf("cover requests with empty settings = %d, want 3", reqs.Load())
-		}
-		im, err = m.Cover(ctx, mangaID)
-		if err != nil {
-			t.Fatalf("cached Cover with empty settings = %v", err)
-		}
-		if got := readPageBody(t, im); got != string(png("empty-settings-cover.png")) {
-			t.Fatalf("cached Cover with empty settings = %q, want %q", got, string(png("empty-settings-cover.png")))
-		}
-		if reqs.Load() != 3 {
-			t.Fatalf("cover requests after cached empty-settings hit = %d, want 3", reqs.Load())
+			t.Fatalf("cover requests after uninstall = %d, want 1 (cache invalidated on uninstall)", reqs.Load())
 		}
 	})
-}
-
-type lockedWriter struct {
-	mu *sync.Mutex
-	w  io.Writer
-}
-
-func (l *lockedWriter) Write(p []byte) (int, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.w.Write(p)
 }

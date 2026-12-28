@@ -99,21 +99,11 @@ type Manager struct {
 	listSeq       atomic.Uint64
 	lists         map[model.ChapterID]pageList
 	prefHash      map[model.SourceID]string
-	coverHash     map[model.SourceID]string
 	prefGen       map[model.SourceID]uint64
 	prefetchSlots chan struct{}
 	// afterCacheMiss, for tests, runs between a reader's cache lookup and
 	// its fetch.
 	afterCacheMiss func()
-	// beforeCoverStore, for tests, runs after a cover fetch passes
-	// settingsCurrent and before it writes to the disk cache.
-	beforeCoverStore atomic.Pointer[func()]
-	// sourcePlugin, for tests, overrides m.cfg.DB.SourcePlugin during cover
-	// identity resolution.
-	sourcePlugin atomic.Pointer[func(context.Context, model.SourceID) (model.Source, store.PluginRecord, error)]
-	// sourceSettings, for tests, overrides m.cfg.DB.SourceSettings during
-	// cover identity resolution.
-	sourceSettings atomic.Pointer[func(context.Context, model.SourceID) (map[string]string, error)]
 
 	dl            downloads
 	updateSources atomic.Int64
@@ -155,7 +145,7 @@ func New(cfg Config) (*Manager, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{cfg: cfg, log: cfg.Log, loaded: map[string]*plugin.Plugin{},
 		ctx: ctx, cancel: cancel, cache: cfg.Images, images: cfg.Runtime.ImageClient(),
-		lists: map[model.ChapterID]pageList{}, prefHash: map[model.SourceID]string{}, coverHash: map[model.SourceID]string{}, prefGen: map[model.SourceID]uint64{}, prefetchSlots: make(chan struct{}, 4), updating: map[model.SourceID]chan struct{}{},
+		lists: map[model.ChapterID]pageList{}, prefHash: map[model.SourceID]string{}, prefGen: map[model.SourceID]uint64{}, prefetchSlots: make(chan struct{}, 4), updating: map[model.SourceID]chan struct{}{},
 		dl: downloads{dir: cfg.Downloads, syncDir: fsutil.SyncDir, createTemp: os.CreateTemp, settleRetry: retryAfter, wake: make(chan struct{}, 1), unremoved: map[string]int64{},
 			running: map[model.ChapterID]context.CancelFunc{}, progress: map[model.ChapterID][2]int{}}}
 	m.fetches.Go, m.listFlight.Go = m.background, m.background
@@ -1213,7 +1203,6 @@ func (m *Manager) invalidatePageLists(sourceIDs ...model.SourceID) {
 			}
 		}
 		delete(m.prefHash, sourceID)
-		delete(m.coverHash, sourceID)
 		m.prefGen[sourceID]++
 	}
 	m.listMu.Unlock()

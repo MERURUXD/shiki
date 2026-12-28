@@ -7,50 +7,11 @@ import (
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
-	"github.com/MERURUXD/shiki/internal/store"
 )
 
 // SetAfterCacheMiss sets a function that runs between a reader's page
 // cache lookup and its fetch. Set it before the manager reads pages.
 func SetAfterCacheMiss(m *Manager, f func()) { m.afterCacheMiss = f }
-
-// SetBeforeCoverStore sets a function that runs after a cover fetch passes
-// settingsCurrent and before it writes to the disk cache.
-func SetBeforeCoverStore(m *Manager, f func()) {
-	if f == nil {
-		m.beforeCoverStore.Store(nil)
-		return
-	}
-	m.beforeCoverStore.Store(&f)
-}
-
-// SetCoverSourcePlugin sets a function that overrides DB.SourcePlugin during
-// cover identity resolution.
-func SetCoverSourcePlugin(m *Manager, f func(context.Context, model.SourceID) (model.Source, store.PluginRecord, error)) {
-	if f == nil {
-		m.sourcePlugin.Store(nil)
-		return
-	}
-	m.sourcePlugin.Store(&f)
-}
-
-// SetCoverSourceSettings sets a function that overrides DB.SourceSettings
-// during cover identity resolution.
-func SetCoverSourceSettings(m *Manager, f func(context.Context, model.SourceID) (map[string]string, error)) {
-	if f == nil {
-		m.sourceSettings.Store(nil)
-		return
-	}
-	m.sourceSettings.Store(&f)
-}
-
-// HasCoverHash reports whether coverHash currently caches an identity for id.
-func HasCoverHash(m *Manager, id model.SourceID) bool {
-	m.listMu.Lock()
-	defer m.listMu.Unlock()
-	_, ok := m.coverHash[id]
-	return ok
-}
 
 // SetDownloadDirSync replaces the sync of the downloads directory that
 // makes a finished chapter's file durable. Set it before queueing.
