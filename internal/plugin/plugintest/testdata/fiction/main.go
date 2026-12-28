@@ -31,6 +31,7 @@ var (
 	chapterPrefix = "/c/"
 	api           = "https://api.fiction.test"
 	hosts         = "api.fiction.test"
+	imageReferer  = "https://fiction.test/"
 	// loginKeeps is the preference Login stores the token as; empty keeps
 	// nothing. Tests point it elsewhere to check what Shiki accepts.
 	loginKeeps = "token"
@@ -99,7 +100,7 @@ func (source) Info() sdk.SourceInfo {
 	return sdk.SourceInfo{
 		ContentRating: contentRating, NSFW: warning == "true",
 		Key: sourceKey, Name: "虚构漫画", Lang: lang, MihonIDs: ids, Hosts: hostList, RateLimit: 50,
-		ImageHeaders: map[string]string{"X-Fiction": "1", "Referer": "https://fiction.test/"},
+		ImageHeaders: map[string]string{"X-Fiction": "1", "Referer": imageReferer},
 		Filters: []sdk.Field{
 			{Key: "sort", Type: sdk.FieldSelect, Name: "排序", Options: []sdk.Option{{Value: "hot", Name: "热度"}, {Value: "new", Name: "更新"}}},
 			{Key: "done", Type: sdk.FieldTriState, Name: "已完结"},

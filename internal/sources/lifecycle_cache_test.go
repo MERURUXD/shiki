@@ -38,6 +38,8 @@ type lifecycleSite struct {
 	onV2Refresh atomic.Pointer[func(path string)]
 	// onImage, if set, runs once before a page image is answered.
 	onImage atomic.Pointer[func()]
+	// onCover, if set, handles cover.png requests instead of the default response.
+	onCover atomic.Pointer[func(w http.ResponseWriter, r *http.Request)]
 }
 
 func (s *lifecycleSite) handler() http.Handler {
@@ -86,6 +88,12 @@ func (s *lifecycleSite) handler() http.Handler {
 	mux.HandleFunc("GET img.fiction.test/{file}", func(w http.ResponseWriter, r *http.Request) {
 		f := r.PathValue("file")
 		s.imgCount.Add(1)
+		if f == "cover.png" {
+			if fn := s.onCover.Load(); fn != nil {
+				(*fn)(w, r)
+				return
+			}
+		}
 		if fn := s.onImage.Swap(nil); fn != nil {
 			(*fn)()
 		}
@@ -1052,6 +1060,332 @@ func TestRefreshLockFollowsSourceKeyRenameUpgrade(t *testing.T) {
 		// Verify no source lock was leaked after cancellation.
 		if _, err := m.Refresh(ctx, mangaID); err != nil {
 			t.Fatalf("follow-up Refresh after cancellation failed: %v", err)
+		}
+	})
+}
+
+// TestCoverAfterUpgradeStartsAfreshAndIgnoresStaleStore verifies that upgrading
+// a plugin isolates new Cover flights by prefGen and prevents late-returning
+// stale-generation cover responses from poisoning or overwriting the disk cache.
+func TestCoverAfterUpgradeStartsAfreshAndIgnoresStaleStore(t *testing.T) {
+	t.Parallel()
+
+	v1 := plugintest.Fiction(t, nil)
+	v2 := plugintest.Fiction(t, map[string]string{
+		"version":      "1.1.0",
+		"api":          "https://api-v2.fiction.test",
+		"hosts":        "api-v2.fiction.test",
+		"imageReferer": "https://api-v2.fiction.test/",
+	})
+
+	waitCh := func(t *testing.T, ch <-chan struct{}, desc string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for %s", desc)
+		}
+	}
+
+	t.Run("in_flight_upgrade", func(t *testing.T) {
+		t.Parallel()
+		ctx, db, m, site := newLifecycleEnv(t, true)
+		if _, err := m.InstallFile(ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		src := findSourceID(t, ctx, db, "fiction")
+		manga, _, err := m.Browse(ctx, src, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+		if err != nil || len(manga) == 0 {
+			t.Fatalf("browse = %+v, %v", manga, err)
+		}
+		mangaID := manga[0].ID
+
+		v1Started := make(chan struct{})
+		v1Release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseV1 := func() { releaseOnce.Do(func() { close(v1Release) }) }
+		t.Cleanup(releaseV1)
+
+		var v1Reqs, v2Reqs atomic.Int32
+		handler := func(w http.ResponseWriter, r *http.Request) {
+			ref := r.Header.Get("Referer")
+			w.Header().Set("Content-Type", "image/png")
+			if ref == "https://api-v2.fiction.test/" {
+				v2Reqs.Add(1)
+				_, _ = w.Write(png("v2-cover.png"))
+				return
+			}
+			if v1Reqs.Add(1) == 1 {
+				close(v1Started)
+				<-v1Release
+			}
+			_, _ = w.Write(png("v1-cover.png"))
+		}
+		site.onCover.Store(&handler)
+
+		oldDone := make(chan struct{})
+		go func() {
+			defer close(oldDone)
+			if im, err := m.Cover(ctx, mangaID); err == nil {
+				im.Close()
+			}
+		}()
+		t.Cleanup(func() {
+			releaseV1()
+			waitCh(t, oldDone, "v1 cover goroutine to exit")
+		})
+
+		waitCh(t, v1Started, "v1 cover request to start")
+
+		// Upgrade plugin while v1 cover request is still in flight.
+		if _, err := m.InstallFile(ctx, v2); err != nil {
+			t.Fatal(err)
+		}
+
+		// New Cover must not block on v1; it must immediately fetch with v2 headers.
+		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		im, err := m.Cover(readCtx, mangaID)
+		if err != nil {
+			t.Fatalf("Cover after upgrade = %v", err)
+		}
+		if got := readPageBody(t, im); got != string(png("v2-cover.png")) {
+			t.Fatalf("Cover after upgrade = %q, want %q", got, string(png("v2-cover.png")))
+		}
+		if v2Reqs.Load() != 1 {
+			t.Fatalf("v2 cover requests = %d, want 1", v2Reqs.Load())
+		}
+
+		// Release stale v1 cover so it finishes late after v2 has cached.
+		releaseV1()
+		waitCh(t, oldDone, "late v1 cover to finish")
+
+		// Subsequent Cover must hit the disk cache and still return v2's cover.
+		im, err = m.Cover(ctx, mangaID)
+		if err != nil {
+			t.Fatalf("cached Cover after late v1 = %v", err)
+		}
+		if got := readPageBody(t, im); got != string(png("v2-cover.png")) {
+			t.Fatalf("cached Cover after late v1 = %q, want %q (cache poisoned by v1)", got, string(png("v2-cover.png")))
+		}
+		if v1Reqs.Load() != 1 || v2Reqs.Load() != 1 {
+			t.Fatalf("cover request counts = (v1=%d, v2=%d), want (1, 1)", v1Reqs.Load(), v2Reqs.Load())
+		}
+	})
+
+	t.Run("detached_late_return_before_v2", func(t *testing.T) {
+		t.Parallel()
+		ctx, db, m, site := newLifecycleEnv(t, true)
+		if _, err := m.InstallFile(ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		src := findSourceID(t, ctx, db, "fiction")
+		manga, _, err := m.Browse(ctx, src, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+		if err != nil || len(manga) == 0 {
+			t.Fatalf("browse = %+v, %v", manga, err)
+		}
+		mangaID := manga[0].ID
+
+		v1Started := make(chan struct{})
+		v1Release := make(chan struct{})
+		v1Written := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseV1 := func() { releaseOnce.Do(func() { close(v1Release) }) }
+		t.Cleanup(releaseV1)
+
+		var v1Reqs, v2Reqs atomic.Int32
+		handler := func(w http.ResponseWriter, r *http.Request) {
+			ref := r.Header.Get("Referer")
+			w.Header().Set("Content-Type", "image/png")
+			if ref == "https://api-v2.fiction.test/" {
+				v2Reqs.Add(1)
+				_, _ = w.Write(png("v2-cover.png"))
+				return
+			}
+			if v1Reqs.Add(1) == 1 {
+				close(v1Started)
+				<-v1Release
+				_, _ = w.Write(png("v1-cover.png"))
+				close(v1Written)
+				return
+			}
+			_, _ = w.Write(png("v1-cover.png"))
+		}
+		site.onCover.Store(&handler)
+
+		// Start v1 Cover and cancel its caller context so the flight becomes detached.
+		v1Ctx, cancelV1 := context.WithCancel(ctx)
+		v1ErrCh := make(chan error, 1)
+		go func() {
+			im, err := m.Cover(v1Ctx, mangaID)
+			if im != nil {
+				im.Close()
+			}
+			v1ErrCh <- err
+		}()
+
+		waitCh(t, v1Started, "detached v1 cover request to start")
+		cancelV1()
+		select {
+		case err := <-v1ErrCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancelled v1 Cover = %v, want context.Canceled", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for cancelled v1 Cover to return")
+		}
+
+		// Upgrade plugin while v1 flight is detached, then let v1 finish late.
+		if _, err := m.InstallFile(ctx, v2); err != nil {
+			t.Fatal(err)
+		}
+		releaseV1()
+		waitCh(t, v1Written, "detached v1 cover response to be written")
+
+		// v2 Cover must not see a v1-poisoned cache and must fetch with v2 headers.
+		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		im, err := m.Cover(readCtx, mangaID)
+		if err != nil {
+			t.Fatalf("Cover after detached v1 + upgrade = %v", err)
+		}
+		if got := readPageBody(t, im); got != string(png("v2-cover.png")) {
+			t.Fatalf("Cover after detached v1 + upgrade = %q, want %q", got, string(png("v2-cover.png")))
+		}
+		if v2Reqs.Load() != 1 {
+			t.Fatalf("v2 cover requests = %d, want 1", v2Reqs.Load())
+		}
+
+		// Subsequent Cover must hit the disk cache and still return v2's cover.
+		im, err = m.Cover(ctx, mangaID)
+		if err != nil {
+			t.Fatalf("cached Cover after v2 = %v", err)
+		}
+		if got := readPageBody(t, im); got != string(png("v2-cover.png")) {
+			t.Fatalf("cached Cover after v2 = %q, want %q", got, string(png("v2-cover.png")))
+		}
+		if v1Reqs.Load() != 1 || v2Reqs.Load() != 1 {
+			t.Fatalf("cover request counts = (v1=%d, v2=%d), want (1, 1)", v1Reqs.Load(), v2Reqs.Load())
+		}
+	})
+
+	t.Run("uninstalled_no_plugin_fallback", func(t *testing.T) {
+		t.Parallel()
+		ctx, db, m, site := newLifecycleEnv(t, true)
+		if _, err := m.InstallFile(ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		src := findSourceID(t, ctx, db, "fiction")
+		manga, _, err := m.Browse(ctx, src, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+		if err != nil || len(manga) == 0 {
+			t.Fatalf("browse = %+v, %v", manga, err)
+		}
+		mangaID := manga[0].ID
+
+		if err := m.Uninstall(ctx, "fiction"); err != nil {
+			t.Fatal(err)
+		}
+
+		var gotReferer atomic.Value
+		var reqs atomic.Int32
+		handler := func(w http.ResponseWriter, r *http.Request) {
+			reqs.Add(1)
+			gotReferer.Store(r.Header.Get("Referer"))
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(png("no-plugin-cover.png"))
+		}
+		site.onCover.Store(&handler)
+
+		im, err := m.Cover(ctx, mangaID)
+		if err != nil {
+			t.Fatalf("Cover without plugin = %v", err)
+		}
+		if got := readPageBody(t, im); got != string(png("no-plugin-cover.png")) {
+			t.Fatalf("Cover without plugin = %q, want %q", got, string(png("no-plugin-cover.png")))
+		}
+		if ref, _ := gotReferer.Load().(string); ref != "" {
+			t.Fatalf("Cover without plugin Referer = %q, want empty", ref)
+		}
+
+		// Second call must hit cache.
+		im, err = m.Cover(ctx, mangaID)
+		if err != nil {
+			t.Fatalf("cached Cover without plugin = %v", err)
+		}
+		if got := readPageBody(t, im); got != string(png("no-plugin-cover.png")) {
+			t.Fatalf("cached Cover without plugin = %q, want %q", got, string(png("no-plugin-cover.png")))
+		}
+		if reqs.Load() != 1 {
+			t.Fatalf("cover requests without plugin = %d, want 1", reqs.Load())
+		}
+	})
+
+	t.Run("cached_cover_survives_upgrade_and_uninstall", func(t *testing.T) {
+		t.Parallel()
+		ctx, db, m, site := newLifecycleEnv(t, true)
+		if _, err := m.InstallFile(ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		src := findSourceID(t, ctx, db, "fiction")
+		manga, _, err := m.Browse(ctx, src, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+		if err != nil || len(manga) == 0 {
+			t.Fatalf("browse = %+v, %v", manga, err)
+		}
+		mangaID := manga[0].ID
+
+		var reqs atomic.Int32
+		handler := func(w http.ResponseWriter, r *http.Request) {
+			reqs.Add(1)
+			if r.Header.Get("X-Fiction") != "1" {
+				http.Error(w, "hotlink forbidden", http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(png("v1-cover.png"))
+		}
+		site.onCover.Store(&handler)
+
+		// Warm the cover cache under v1.
+		im, err := m.Cover(ctx, mangaID)
+		if err != nil {
+			t.Fatalf("initial Cover = %v", err)
+		}
+		if got := readPageBody(t, im); got != string(png("v1-cover.png")) {
+			t.Fatalf("initial Cover = %q, want %q", got, string(png("v1-cover.png")))
+		}
+		if reqs.Load() != 1 {
+			t.Fatalf("initial cover requests = %d, want 1", reqs.Load())
+		}
+
+		// Upgrade to 1.1.0 (same cover URL): must still hit the cached cover.
+		if _, err := m.InstallFile(ctx, v2); err != nil {
+			t.Fatal(err)
+		}
+		im, err = m.Cover(ctx, mangaID)
+		if err != nil {
+			t.Fatalf("Cover after upgrade = %v", err)
+		}
+		if got := readPageBody(t, im); got != string(png("v1-cover.png")) {
+			t.Fatalf("Cover after upgrade = %q, want %q", got, string(png("v1-cover.png")))
+		}
+		if reqs.Load() != 1 {
+			t.Fatalf("cover requests after upgrade = %d, want 1 (cache invalidated on upgrade)", reqs.Load())
+		}
+
+		// Uninstall plugin: must still hit the cached cover instead of re-fetching
+		// without source headers (which would fail with 403 on anti-hotlink sites).
+		if err := m.Uninstall(ctx, "fiction"); err != nil {
+			t.Fatal(err)
+		}
+		im, err = m.Cover(ctx, mangaID)
+		if err != nil {
+			t.Fatalf("Cover after uninstall = %v", err)
+		}
+		if got := readPageBody(t, im); got != string(png("v1-cover.png")) {
+			t.Fatalf("Cover after uninstall = %q, want %q", got, string(png("v1-cover.png")))
+		}
+		if reqs.Load() != 1 {
+			t.Fatalf("cover requests after uninstall = %d, want 1 (cache invalidated on uninstall)", reqs.Load())
 		}
 	})
 }
