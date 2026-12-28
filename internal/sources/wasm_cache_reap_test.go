@@ -4,14 +4,18 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/plugin"
 	"github.com/MERURUXD/shiki/internal/plugin/plugintest"
 	"github.com/MERURUXD/shiki/internal/sources"
@@ -325,5 +329,120 @@ func TestWazeroCachePruneOnUpgradeAndStartup(t *testing.T) {
 	}
 	if gotSum := sha256File(t, cbzPath); gotSum != wantCBZSum {
 		t.Fatalf("downloads/fiction.cbz checksum changed after startup prune: got %s, want %s", gotSum, wantCBZSum)
+	}
+}
+
+// TestIdleRecompileUninstallVsMissingModuleFile verifies that:
+//   - a concurrent Uninstall while an idle-reaped plugin is reloading its .wasm
+//     converges to the uninstalled-source error instead of a misleading
+//     "install the same version again to repair it" message;
+//   - an unclosed plugin whose .wasm file is genuinely missing on disk still
+//     returns model.ErrUnavailable with the repair hint.
+func TestIdleRecompileUninstallVsMissingModuleFile(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	db := storetest.OpenAt(t, filepath.Join(dataDir, "shiki.db"))
+
+	const idleTimeout = 50 * time.Millisecond
+	rt, err := plugin.NewRuntime(ctx, plugin.Config{
+		CacheDir:    plugintest.CacheDir(t),
+		SharedCache: true,
+		IdleTimeout: idleTimeout,
+		Transport:   fictionSite(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { rt.Close(context.Background()) })
+
+	pluginDir := filepath.Join(dataDir, "plugins")
+	m, err := sources.New(sources.Config{
+		DB:      db,
+		Runtime: rt,
+		Dir:     pluginDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+
+	waitReaped := func() {
+		// Wait > 6x IdleTimeout so the reaper drops idle instances and compiled module.
+		time.Sleep(8 * idleTimeout)
+	}
+
+	wasm := plugintest.Fiction(t, nil)
+
+	// 1. Concurrent Uninstall during idle-reaped recompile must not report
+	// the misleading repair hint for the removed module file.
+	inst1, err := m.InstallFile(ctx, wasm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := findSourceID(t, ctx, db, "fiction")
+	waitReaped()
+
+	loaderEntered := make(chan struct{})
+	releaseLoader := make(chan struct{})
+	var enterOnce sync.Once
+	if err := sources.WrapPluginLoader(ctx, m, "fiction", func() {
+		enterOnce.Do(func() { close(loaderEntered) })
+		<-releaseLoader
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, _, callErr := m.Browse(ctx, src, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+		errCh <- callErr
+	}()
+
+	<-loaderEntered
+	if err := m.Uninstall(ctx, "fiction"); err != nil {
+		close(releaseLoader)
+		t.Fatalf("uninstall: %v", err)
+	}
+	oldPath := filepath.Join(pluginDir, plugin.ModuleFilename(inst1.Record.ID, inst1.Record.SHA256))
+	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
+		close(releaseLoader)
+		t.Fatalf("uninstalled module file %s still exists: %v", oldPath, err)
+	}
+	close(releaseLoader)
+
+	err = <-errCh
+	if !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("browse during concurrent uninstall err = %v, want model.ErrUnavailable", err)
+	}
+	if strings.Contains(err.Error(), "install the same version again to repair it") {
+		t.Fatalf("browse during concurrent uninstall leaked repair hint: %v", err)
+	}
+	if !strings.Contains(err.Error(), "no installed plugin serves") {
+		t.Fatalf("browse during concurrent uninstall err = %v, want uninstalled-source message", err)
+	}
+
+	// 2. Unclosed plugin with a genuinely missing .wasm file on disk still
+	// surfaces model.ErrUnavailable with the repair hint (not plugin.ErrClosed).
+	inst2, err := m.InstallFile(ctx, wasm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitReaped()
+
+	missingPath := filepath.Join(pluginDir, plugin.ModuleFilename(inst2.Record.ID, inst2.Record.SHA256))
+	if err := os.Remove(missingPath); err != nil {
+		t.Fatalf("remove module file: %v", err)
+	}
+
+	_, _, err = m.Browse(ctx, src, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+	if !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("browse with missing module file err = %v, want model.ErrUnavailable", err)
+	}
+	if errors.Is(err, plugin.ErrClosed) {
+		t.Fatalf("browse with missing module file misclassified as plugin.ErrClosed: %v", err)
+	}
+	if !strings.Contains(err.Error(), "install the same version again to repair it") {
+		t.Fatalf("browse with missing module file err = %v, want repair hint", err)
 	}
 }

@@ -1597,3 +1597,140 @@ func TestCanceledContextPreservesIdleInstance(t *testing.T) {
 		t.Fatalf("after follow-up Popular PoolCounts = (%d, %d), want (1, 1)", live, idle)
 	}
 }
+
+// TestCompileLoaderFailureAfterCloseAndUnclosed checks that when an idle-reaped
+// plugin's on-demand loader fails during a recompile:
+//   - if the plugin was closed concurrently, every waiter sharing that compile
+//     receives plugin.ErrClosed rather than the underlying loader error, and no
+//     guest call executes;
+//   - if the plugin is still open, the original loader error is preserved and a
+//     later call can recover once the loader succeeds.
+func TestCompileLoaderFailureAfterCloseAndUnclosed(t *testing.T) {
+	t.Parallel()
+
+	waitReaped := func(t *testing.T, p *plugin.Plugin) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			compiled, live := plugin.Resident(p)
+			if !compiled && live == 0 && !plugin.HasRawWasm(p) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("idle plugin not reaped: compiled=%v live=%d rawWasm=%v", compiled, live, plugin.HasRawWasm(p))
+			}
+		}
+	}
+
+	t.Run("closed during failing loader returns ErrClosed to all waiters", func(t *testing.T) {
+		var hits atomic.Int32
+		rt := newRuntime(t, plugin.Config{
+			Transport:    fictionSite(t, &hits),
+			IdleTimeout:  50 * time.Millisecond,
+			MaxInstances: 4,
+		})
+		wasm := plugintest.Fiction(t, nil)
+		p, err := rt.Load(context.Background(), wasm)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		loaderErr := errors.New("module file unreadable; install the same version again to repair it")
+		loaderEntered := make(chan struct{})
+		releaseLoader := make(chan struct{})
+		var enterOnce sync.Once
+		p.SetLoader(func() ([]byte, error) {
+			enterOnce.Do(func() { close(loaderEntered) })
+			<-releaseLoader
+			return nil, loaderErr
+		})
+
+		waitReaped(t, p)
+
+		const waiters = 3
+		errs := make(chan error, waiters)
+		var wg sync.WaitGroup
+		// First caller triggers compile() and blocks inside loader().
+		wg.Go(func() {
+			_, callErr := p.Popular(context.Background(), "fiction", nil, 1)
+			errs <- callErr
+		})
+		<-loaderEntered
+
+		// Additional concurrent callers share the in-flight compileCall.
+		for range waiters - 1 {
+			wg.Go(func() {
+				_, callErr := p.Popular(context.Background(), "fiction", nil, 1)
+				errs <- callErr
+			})
+		}
+		// Give extra waiters a brief moment to attach to p.compiling before Close.
+		time.Sleep(10 * time.Millisecond)
+
+		p.Close()
+		close(releaseLoader)
+
+		wg.Wait()
+		close(errs)
+
+		for callErr := range errs {
+			if !errors.Is(callErr, plugin.ErrClosed) {
+				t.Fatalf("closed recompile err = %v, want plugin.ErrClosed", callErr)
+			}
+			if errors.Is(callErr, loaderErr) {
+				t.Fatalf("closed recompile leaked loader error: %v", callErr)
+			}
+		}
+		if got := hits.Load(); got != 0 {
+			t.Fatalf("site hits during closed recompile = %d, want 0", got)
+		}
+		if compiled, live := plugin.Resident(p); compiled || live != 0 || plugin.HasRawWasm(p) {
+			t.Fatalf("after close: compiled=%v live=%d rawWasm=%v, want false/0/false", compiled, live, plugin.HasRawWasm(p))
+		}
+	})
+
+	t.Run("unclosed failing loader preserves original error", func(t *testing.T) {
+		var hits atomic.Int32
+		rt := newRuntime(t, plugin.Config{
+			Transport:    fictionSite(t, &hits),
+			IdleTimeout:  50 * time.Millisecond,
+			MaxInstances: 2,
+		})
+		wasm := plugintest.Fiction(t, nil)
+		p, err := rt.Load(context.Background(), wasm)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		loaderErr := errors.New("module file unreadable; install the same version again to repair it")
+		var failLoader atomic.Bool
+		failLoader.Store(true)
+		p.SetLoader(func() ([]byte, error) {
+			if failLoader.Load() {
+				return nil, loaderErr
+			}
+			return wasm, nil
+		})
+
+		waitReaped(t, p)
+
+		_, err = p.Popular(context.Background(), "fiction", nil, 1)
+		if !errors.Is(err, loaderErr) {
+			t.Fatalf("unclosed loader failure err = %v, want %v", err, loaderErr)
+		}
+		if errors.Is(err, plugin.ErrClosed) {
+			t.Fatalf("unclosed loader failure misclassified as plugin.ErrClosed: %v", err)
+		}
+		if got := hits.Load(); got != 0 {
+			t.Fatalf("site hits during failed load = %d, want 0", got)
+		}
+
+		// Once the loader succeeds again, the unclosed plugin continues serving.
+		failLoader.Store(false)
+		if _, err := p.Popular(context.Background(), "fiction", nil, 1); err != nil {
+			t.Fatalf("follow-up call after loader recovery: %v", err)
+		}
+		if got := hits.Load(); got != 1 {
+			t.Fatalf("site hits after recovery = %d, want 1", got)
+		}
+	})
+}

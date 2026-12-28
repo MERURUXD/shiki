@@ -2,6 +2,7 @@ package sources
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"os"
 	"time"
@@ -123,3 +124,26 @@ var ErrDiskFull = errDiskFull
 
 // NoSpace reports whether a download that failed with err waits for space.
 var NoSpace = noSpace
+
+// WrapPluginLoader wraps the on-demand bytecode loader of the currently loaded
+// plugin id so tests can synchronize around module reloads.
+func WrapPluginLoader(ctx context.Context, m *Manager, id string, before func()) error {
+	rec, err := m.cfg.DB.Plugin(ctx, id)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	p := m.loaded[id]
+	m.mu.Unlock()
+	if p == nil {
+		return fmt.Errorf("plugin %s not loaded", id)
+	}
+	orig := m.moduleLoader(rec.ID, rec.SHA256)
+	p.SetLoader(func() ([]byte, error) {
+		if before != nil {
+			before()
+		}
+		return orig()
+	})
+	return nil
+}
