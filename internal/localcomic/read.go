@@ -31,7 +31,9 @@ const (
 
 var (
 	errInvalid = errors.New("invalid or unavailable local comic")
-	errRoot    = errors.New("local comic root unavailable")
+	// ErrRoot reports that a local comic root directory is unavailable or not authorized.
+	ErrRoot = errors.New("local comic root unavailable")
+	errRoot = ErrRoot
 )
 
 func validName(name string) bool {
