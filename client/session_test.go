@@ -1823,3 +1823,408 @@ func TestOnSessionDoesNotDeliverStaleSessionOutOfOrder(t *testing.T) {
 		}
 	})
 }
+
+// TestRetryTokenRejectsCrossSessionReplay verifies that a 401 on an in-flight
+// call or stream never replays with a different session's token installed
+// concurrently via Login or SetSession, whether the switch happens before
+// retryToken runs or while a 401-triggered refresh is in flight.
+func TestRetryTokenRejectsCrossSessionReplay(t *testing.T) {
+	t.Parallel()
+	type switchMode struct {
+		name          string
+		viaSetSession bool
+		duringRefresh bool
+	}
+	modes := []switchMode{
+		{name: "before_retry_via_login", viaSetSession: false, duringRefresh: false},
+		{name: "before_retry_via_set_session", viaSetSession: true, duringRefresh: false},
+		{name: "during_refresh_via_login", viaSetSession: false, duringRefresh: true},
+		{name: "during_refresh_via_set_session", viaSetSession: true, duringRefresh: true},
+	}
+
+	for _, stream := range []bool{false, true} {
+		pathName := "callWithGen"
+		if stream {
+			pathName = "streamWith"
+		}
+		for _, mode := range modes {
+			t.Run(pathName+"/"+mode.name, func(t *testing.T) {
+				h, admin := apiServer(t, time.Hour)
+				ctx := context.Background()
+				if _, err := admin.CreateUser(ctx, api.CreateUserRequest{Name: "alice", Password: "alice-pass-1", Role: "user"}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := admin.CreateUser(ctx, api.CreateUserRequest{Name: "bob", Password: "bob-pass-1", Role: "user"}); err != nil {
+					t.Fatal(err)
+				}
+				aliceSeed, err := client.NewInProcess(h).Login(ctx, "alice", "alice-pass-1")
+				if err != nil {
+					t.Fatal(err)
+				}
+				bobSeed, err := client.NewInProcess(h).Login(ctx, "bob", "bob-pass-1")
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				entered := make(chan struct{})
+				release := make(chan struct{})
+				refreshDone := make(chan struct{})
+				var releaseOnce sync.Once
+				unblock := func() { releaseOnce.Do(func() { close(release) }) }
+				t.Cleanup(func() {
+					unblock()
+					if mode.duringRefresh {
+						select {
+						case <-entered:
+							<-refreshDone
+						default:
+						}
+					}
+				})
+
+				var held atomic.Bool
+				var meCalls atomic.Int32
+				handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					if !mode.duringRefresh && req.URL.Path == "/api/v1/me" && req.Header.Get("Authorization") == "Bearer shk_a_alice_dead" && held.CompareAndSwap(false, true) {
+						meCalls.Add(1)
+						close(entered)
+						<-release
+						h.ServeHTTP(w, req)
+						return
+					}
+					if mode.duringRefresh && req.URL.Path == "/api/v1/auth/refresh" && held.CompareAndSwap(false, true) {
+						defer close(refreshDone)
+						rec := httptest.NewRecorder()
+						h.ServeHTTP(rec, req)
+						close(entered)
+						<-release
+						for k, vv := range rec.Header() {
+							w.Header()[k] = vv
+						}
+						w.WriteHeader(rec.Code)
+						_, _ = w.Write(rec.Body.Bytes())
+						return
+					}
+					if req.URL.Path == "/api/v1/me" {
+						meCalls.Add(1)
+					}
+					h.ServeHTTP(w, req)
+				})
+
+				c := client.NewInProcess(handler)
+				c.SetSession(api.Session{AccessToken: "shk_a_alice_dead", RefreshToken: aliceSeed.RefreshToken, ExpiresIn: 3600})
+
+				type callRes struct {
+					user api.User
+					err  error
+				}
+				done := make(chan callRes, 1)
+				go func() {
+					if stream {
+						resp, err := c.Open(ctx, "/api/v1/me", "")
+						if err != nil {
+							done <- callRes{err: err}
+							return
+						}
+						_, _ = io.Copy(io.Discard, resp.Body)
+						_ = resp.Body.Close()
+						done <- callRes{err: nil}
+						return
+					}
+					u, err := c.Me(ctx)
+					done <- callRes{user: u, err: err}
+				}()
+
+				select {
+				case <-entered:
+				case <-time.After(5 * time.Second):
+					t.Fatal("in-flight request never reached interception point")
+				}
+
+				// Switch client to bob while alice's request is paused.
+				if mode.viaSetSession {
+					c.SetSession(bobSeed)
+				} else {
+					if _, err := c.Login(ctx, "bob", "bob-pass-1"); err != nil {
+						t.Fatalf("bob Login failed: %v", err)
+					}
+				}
+				unblock()
+
+				var res callRes
+				select {
+				case res = <-done:
+				case <-time.After(5 * time.Second):
+					t.Fatal("alice request did not complete")
+				}
+				if !client.IsCode(res.err, api.CodeUnauthorized) {
+					t.Fatalf("alice request after switch to bob got user=%+v err=%v, want %s", res.user, res.err, api.CodeUnauthorized)
+				}
+				if n := meCalls.Load(); n != 1 {
+					t.Fatalf("/api/v1/me calls = %d, want 1 (must not replay with bob's token)", n)
+				}
+
+				// Confirm bob's session remains intact and active.
+				if me, err := c.Me(ctx); err != nil || me.Name != "bob" {
+					t.Fatalf("bob session after rejected replay = %+v, %v; want bob", me, err)
+				}
+			})
+		}
+	}
+}
+
+// TestLogoutBlocksInflightRefreshWriteback verifies that an in-flight refresh
+// completing while Logout's network request is still pending cannot write back
+// a revoked session or fire OnSession, because Logout clears local state and
+// bumps sessionGen before sending the logout request.
+func TestLogoutBlocksInflightRefreshWriteback(t *testing.T) {
+	t.Parallel()
+	h, admin := apiServer(t, time.Hour)
+	ctx := context.Background()
+	if _, err := admin.CreateUser(ctx, api.CreateUserRequest{Name: "heidi", Password: "heidi-pass-1", Role: "user"}); err != nil {
+		t.Fatal(err)
+	}
+
+	refreshCommitted := make(chan struct{})
+	releaseRefresh := make(chan struct{})
+	refreshDone := make(chan struct{})
+	logoutEntered := make(chan struct{})
+	releaseLogout := make(chan struct{})
+	var releaseRefreshOnce, releaseLogoutOnce sync.Once
+	unblockRefresh := func() { releaseRefreshOnce.Do(func() { close(releaseRefresh) }) }
+	unblockLogout := func() { releaseLogoutOnce.Do(func() { close(releaseLogout) }) }
+	t.Cleanup(func() {
+		unblockRefresh()
+		unblockLogout()
+		select {
+		case <-refreshCommitted:
+			<-refreshDone
+		default:
+		}
+	})
+
+	var refreshCount, logoutCount atomic.Int32
+	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/api/v1/auth/refresh" && refreshCount.Add(1) == 1 {
+			defer close(refreshDone)
+			// Complete refresh on server before Logout runs, then hold reply.
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			close(refreshCommitted)
+			<-releaseRefresh
+			for k, vv := range rec.Header() {
+				w.Header()[k] = vv
+			}
+			w.WriteHeader(rec.Code)
+			_, _ = w.Write(rec.Body.Bytes())
+			return
+		}
+		if req.URL.Path == "/api/v1/auth/logout" && logoutCount.Add(1) == 1 {
+			// Revoke the session on the server, then pause before returning to Logout().
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			close(logoutEntered)
+			<-releaseLogout
+			for k, vv := range rec.Header() {
+				w.Header()[k] = vv
+			}
+			w.WriteHeader(rec.Code)
+			_, _ = w.Write(rec.Body.Bytes())
+			return
+		}
+		h.ServeHTTP(w, req)
+	})
+
+	c := client.NewInProcess(handler)
+	var onSessionAfterLogin atomic.Int32
+	var loggedIn atomic.Bool
+	c.OnSession = func(api.Session) {
+		if loggedIn.Load() {
+			onSessionAfterLogin.Add(1)
+		}
+	}
+	if _, err := c.Login(ctx, "heidi", "heidi-pass-1"); err != nil {
+		t.Fatal(err)
+	}
+	loggedIn.Store(true)
+
+	// Trigger a proactive refresh while keeping the access token valid for Logout.
+	var proactive atomic.Bool
+	client.SetClock(c, func() time.Time {
+		if proactive.Load() {
+			return time.Now().Add(time.Hour - 20*time.Second)
+		}
+		return time.Now()
+	})
+	proactive.Store(true)
+	meDone := make(chan error, 1)
+	go func() {
+		_, err := c.Me(ctx)
+		meDone <- err
+	}()
+
+	select {
+	case <-refreshCommitted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight refresh never committed on server")
+	}
+
+	// Restore clock so Logout uses the access token directly and enters /api/v1/auth/logout.
+	proactive.Store(false)
+	logoutDone := make(chan error, 1)
+	go func() {
+		logoutDone <- c.Logout(ctx)
+	}()
+
+	select {
+	case <-logoutEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Logout never reached handler")
+	}
+
+	// Release the in-flight refresh reply BEFORE Logout returns!
+	unblockRefresh()
+	select {
+	case <-refreshDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight refresh did not finish")
+	}
+	select {
+	case <-meDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight Me did not finish")
+	}
+
+	// Now allow Logout to finish.
+	unblockLogout()
+	select {
+	case err := <-logoutDone:
+		if err != nil {
+			t.Fatalf("Logout failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Logout did not return")
+	}
+
+	if n := onSessionAfterLogin.Load(); n != 0 {
+		t.Fatalf("OnSession calls during/after Logout = %d, want 0 (revoked refresh must not write back)", n)
+	}
+	if _, err := c.Me(ctx); !client.IsCode(err, api.CodeUnauthorized) {
+		t.Fatalf("Me after Logout got %v, want %s", err, api.CodeUnauthorized)
+	}
+}
+
+// TestCanceledContextDoesNotSpawnRefresh verifies that calling an authenticated
+// endpoint with an already-canceled or expired context when a token refresh is
+// needed returns the context error immediately without issuing a background
+// /api/v1/auth/refresh request or invoking OnSession.
+func TestCanceledContextDoesNotSpawnRefresh(t *testing.T) {
+	t.Parallel()
+	for _, stream := range []bool{false, true} {
+		pathName := "call"
+		if stream {
+			pathName = "streamWith"
+		}
+		t.Run(pathName+"/canceled", func(t *testing.T) {
+			h, seed := apiServer(t, time.Hour)
+			s, err := seed.Login(context.Background(), "admin", "admin-pass-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var refreshes atomic.Int32
+			refreshHit := make(chan struct{}, 1)
+			spy := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path == "/api/v1/auth/refresh" {
+					refreshes.Add(1)
+					select {
+					case refreshHit <- struct{}{}:
+					default:
+					}
+				}
+				h.ServeHTTP(w, req)
+			})
+
+			c := client.NewInProcess(spy)
+			var onSessionCalls atomic.Int32
+			c.OnSession = func(api.Session) { onSessionCalls.Add(1) }
+			c.SetSession(api.Session{RefreshToken: s.RefreshToken})
+
+			canceledCtx, cancel := context.WithCancel(context.Background())
+			cancel()
+
+			err = callAuthPath(canceledCtx, c, stream)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("got %v, want context.Canceled", err)
+			}
+
+			// Give any erroneously spawned background goroutine a brief window to hit the handler.
+			select {
+			case <-refreshHit:
+				t.Fatal("already-canceled context spawned a background /api/v1/auth/refresh request")
+			case <-time.After(100 * time.Millisecond):
+			}
+			if n := refreshes.Load(); n != 0 {
+				t.Fatalf("refresh requests = %d, want 0", n)
+			}
+			if n := onSessionCalls.Load(); n != 0 {
+				t.Fatalf("OnSession calls = %d, want 0", n)
+			}
+
+			// Original refresh token must remain unrotated and usable.
+			if err := callAuthPath(context.Background(), c, stream); err != nil {
+				t.Fatalf("subsequent call with active context failed: %v", err)
+			}
+			if n := refreshes.Load(); n != 1 {
+				t.Fatalf("refresh requests after active call = %d, want 1", n)
+			}
+		})
+
+		t.Run(pathName+"/deadline_exceeded", func(t *testing.T) {
+			h, seed := apiServer(t, time.Hour)
+			s, err := seed.Login(context.Background(), "admin", "admin-pass-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var refreshes atomic.Int32
+			refreshHit := make(chan struct{}, 1)
+			spy := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path == "/api/v1/auth/refresh" {
+					refreshes.Add(1)
+					select {
+					case refreshHit <- struct{}{}:
+					default:
+					}
+				}
+				h.ServeHTTP(w, req)
+			})
+
+			c := client.NewInProcess(spy)
+			var onSessionCalls atomic.Int32
+			c.OnSession = func(api.Session) { onSessionCalls.Add(1) }
+			c.SetSession(s)
+			client.SetClock(c, func() time.Time { return time.Now().Add(time.Hour - 10*time.Second) })
+
+			expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			defer cancel()
+
+			err = callAuthPath(expiredCtx, c, stream)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("got %v, want context.DeadlineExceeded", err)
+			}
+
+			select {
+			case <-refreshHit:
+				t.Fatal("expired context spawned a background /api/v1/auth/refresh request")
+			case <-time.After(100 * time.Millisecond):
+			}
+			if n := refreshes.Load(); n != 0 {
+				t.Fatalf("refresh requests = %d, want 0", n)
+			}
+			if n := onSessionCalls.Load(); n != 0 {
+				t.Fatalf("OnSession calls = %d, want 0", n)
+			}
+		})
+	}
+}

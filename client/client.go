@@ -124,16 +124,22 @@ func (c *Client) token(ctx context.Context) (string, uint64, error) {
 }
 
 // retryToken decides what to do after the server rejected used: retry with a
-// token another caller has meanwhile obtained, or refresh. A nil error with an
-// empty token means there is no refresh token (or no replacement access token)
-// to retry with, so the caller should return the original 401 error; a non-nil
-// error came from refreshing (such as context cancellation, a transient
-// gateway/network failure, or 401 from /api/v1/auth/refresh) and should be
-// returned to the caller.
-func (c *Client) retryToken(ctx context.Context, used string) (tok string, gen uint64, err error) {
+// token another caller has meanwhile obtained, or refresh. If the client's
+// session generation has changed since expectedGen (e.g. due to a concurrent
+// Login, SetSession, or Logout), it returns an empty token and nil error so
+// the caller returns the original 401 instead of replaying across sessions. A
+// nil error with an empty token means there is no refresh token (or no
+// replacement access token) to retry with, so the caller should return the
+// original 401 error; a non-nil error came from refreshing (such as context
+// cancellation, a transient gateway/network failure, or 401 from
+// /api/v1/auth/refresh) and should be returned to the caller.
+func (c *Client) retryToken(ctx context.Context, used string, expectedGen uint64) (tok string, gen uint64, err error) {
 	c.mu.Lock()
 	s, gen := c.session, c.sessionGen
 	c.mu.Unlock()
+	if gen != expectedGen {
+		return "", 0, nil
+	}
 	if s.AccessToken != used && s.AccessToken != "" {
 		return s.AccessToken, gen, nil
 	}
@@ -145,6 +151,9 @@ func (c *Client) retryToken(ctx context.Context, used string) (tok string, gen u
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.sessionGen != expectedGen {
+		return "", 0, nil
+	}
 	return c.session.AccessToken, c.sessionGen, nil
 }
 
@@ -154,6 +163,7 @@ const refreshTimeout = time.Minute
 // refreshCall is one refresh request that concurrent callers share.
 type refreshCall struct {
 	used string
+	gen  uint64
 	done chan struct{}
 	err  error
 }
@@ -161,18 +171,22 @@ type refreshCall struct {
 // refresh rotates the session unless another goroutine already did.
 // Callers with the same token wait for one shared request: a second one
 // would void the first one's reply, and keeping that reply would log the
-// user out. The request does not take a caller's context, so a caller
-// that gives up does not abort the rotation the others wait for, nor
-// lose a reply the server has already acted on.
+// user out. If ctx is already done, refresh returns ctx.Err() without
+// starting a background request; once started, the request does not take a
+// caller's context, so a caller that gives up does not abort the rotation the
+// others wait for, nor lose a reply the server has already acted on.
 func (c *Client) refresh(ctx context.Context, used string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	if c.session.RefreshToken != used {
 		c.mu.Unlock()
 		return nil
 	}
 	call := c.refreshing
-	if call == nil || call.used != used {
-		call = &refreshCall{used: used, done: make(chan struct{})}
+	if call == nil || call.used != used || call.gen != c.sessionGen {
+		call = &refreshCall{used: used, gen: c.sessionGen, done: make(chan struct{})}
 		c.refreshing = call
 		go c.runRefresh(context.WithoutCancel(ctx), call)
 	}
@@ -194,8 +208,8 @@ func (c *Client) runRefresh(ctx context.Context, call *refreshCall) {
 	if c.refreshing == call {
 		c.refreshing = nil
 	}
-	// A session set meanwhile, by SetSession or a login, wins.
-	apply := err == nil && c.session.RefreshToken == call.used
+	// A session set or cleared meanwhile, by SetSession, Login, or Logout, wins.
+	apply := err == nil && c.sessionGen == call.gen && c.session.RefreshToken == call.used
 	var gen uint64
 	if apply {
 		c.setSessionLocked(s)
@@ -339,7 +353,7 @@ func (c *Client) callWithGen(ctx context.Context, method, path string, in body, 
 	if !IsCode(err, api.CodeUnauthorized) || tok == "" {
 		return gen, err
 	}
-	retry, retryGen, refreshErr := c.retryToken(ctx, tok)
+	retry, retryGen, refreshErr := c.retryToken(ctx, tok, gen)
 	if refreshErr != nil {
 		return 0, refreshErr
 	}
@@ -537,12 +551,14 @@ func (c *Client) startSession(ctx context.Context, path string, in any) (api.Ses
 	return s, nil
 }
 
-// Logout ends the session on the server and forgets it.
+// Logout ends the session on the server and forgets it. Local session state is
+// cleared before sending the logout request so an in-flight refresh cannot
+// reinstate a revoked token and a concurrent Login/SetSession is not wiped.
 func (c *Client) Logout(ctx context.Context) error {
 	c.mu.Lock()
-	s, gen, due := c.session, c.sessionGen, !c.clock().Before(c.refreshAt)
+	s, due := c.session, !c.clock().Before(c.refreshAt)
+	c.clearSessionLocked()
 	c.mu.Unlock()
-	defer c.clearSessionIfGen(gen)
 
 	if s.AccessToken != "" && !due {
 		err := c.send(ctx, "POST", "/api/v1/auth/logout", s.AccessToken, body{}, nil)
@@ -894,7 +910,7 @@ func (c *Client) stream(ctx context.Context, path string) (*http.Response, error
 }
 
 func (c *Client) streamWith(ctx context.Context, path string, in body) (*http.Response, error) {
-	tok, _, err := c.token(ctx)
+	tok, gen, err := c.token(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -902,7 +918,7 @@ func (c *Client) streamWith(ctx context.Context, path string, in body) (*http.Re
 	if !IsCode(err, api.CodeUnauthorized) || tok == "" {
 		return resp, err
 	}
-	retry, _, refreshErr := c.retryToken(ctx, tok)
+	retry, _, refreshErr := c.retryToken(ctx, tok, gen)
 	if refreshErr != nil {
 		return nil, refreshErr
 	}
