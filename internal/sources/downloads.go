@@ -100,13 +100,15 @@ type downloads struct {
 	// unremoved holds the files of deleted downloads that could not be
 	// removed yet, with their sizes: they still take space under maxBytes
 	// until a retry removes them.
-	unremoved   map[string]int64
-	changed     func() // told when full or missing changes
-	running     map[model.ChapterID]context.CancelFunc
-	progress    map[model.ChapterID][2]int
-	notify      func(DownloadProgress)
-	beforeStart func(model.ChapterID) // for tests, runs before StartDownload
-	afterStart  func(model.ChapterID) // for tests, runs after StartDownload
+	unremoved     map[string]int64
+	changed       func() // told when full or missing changes
+	running       map[model.ChapterID]context.CancelFunc
+	runningSource map[model.ChapterID]model.SourceID
+	remapGen      uint64
+	progress      map[model.ChapterID][2]int
+	notify        func(DownloadProgress)
+	beforeStart   func(model.ChapterID) // for tests, runs before StartDownload
+	afterStart    func(model.ChapterID) // for tests, runs after StartDownload
 }
 
 // OnDownloaderChange sets the function told when the queue as a whole
@@ -437,6 +439,49 @@ func (m *Manager) cancelRunning(ids []model.ChapterID) {
 	m.dl.mu.Unlock()
 }
 
+func (m *Manager) sourceBusyLocked(src model.SourceID, exclude model.ChapterID) bool {
+	for cid, s := range m.dl.runningSource {
+		if cid != exclude && s == src {
+			return true
+		}
+	}
+	return false
+}
+
+// downloadsAffected reconciles in-memory download workers after a committed
+// chapter merge or source remap. It updates live source slot ownership,
+// cancels affected running workers, broadcasts a queue reload event, and
+// wakes the dispatcher without holding m.dl.mu across callbacks.
+func (m *Manager) downloadsAffected(chapters []model.ChapterID, remaps map[model.SourceID]model.SourceID) {
+	if len(chapters) == 0 && len(remaps) == 0 {
+		return
+	}
+	m.dl.mu.Lock()
+	if len(remaps) > 0 {
+		m.dl.remapGen++
+		for cid, src := range m.dl.runningSource {
+			for range len(remaps) {
+				next, ok := remaps[src]
+				if !ok || next == src {
+					break
+				}
+				src = next
+			}
+			m.dl.runningSource[cid] = src
+		}
+	}
+	for _, id := range chapters {
+		if cancel, ok := m.dl.running[id]; ok {
+			cancel()
+		}
+	}
+	m.dl.mu.Unlock()
+	if len(chapters) > 0 {
+		m.report(DownloadProgress{})
+	}
+	m.wakeDownloads()
+}
+
 func (m *Manager) cleanDownloads(gone []store.Download) {
 	for _, d := range gone {
 		m.dl.mu.Lock()
@@ -550,8 +595,7 @@ func (m *Manager) SetLimits(downloads, updateSources int) {
 // dispatch starts queued downloads, at most atOnce at once and one per
 // source, until the manager closes.
 func (m *Manager) dispatch() {
-	busy := map[model.SourceID]bool{}
-	finished := make(chan model.SourceID)
+	finished := make(chan struct{})
 	running := 0
 	var retry <-chan time.Time  // after a database error
 	var due <-chan time.Time    // when the next failed download may try again
@@ -580,12 +624,15 @@ func (m *Manager) dispatch() {
 		if err == nil && running < maxDownloads && !full && !m.DownloadsPaused() && !m.DownloadsMissing() {
 			now := time.Now()
 			limit := maxDownloads - running
+			m.dl.mu.Lock()
+			gen := m.dl.remapGen
 			var busySources []model.SourceID
-			for src, isBusy := range busy {
-				if isBusy {
+			for _, src := range m.dl.runningSource {
+				if !slices.Contains(busySources, src) {
 					busySources = append(busySources, src)
 				}
 			}
+			m.dl.mu.Unlock()
 			queue, next, err := m.cfg.DB.NextQueuedDownloads(m.ctx, now, busySources, limit)
 			if err != nil && m.ctx.Err() == nil {
 				m.log.Error("reading the download queue failed", "err", err)
@@ -607,14 +654,27 @@ func (m *Manager) dispatch() {
 				ctx, cancel := context.WithCancel(m.ctx)
 				m.dl.mu.Lock()
 				stopped := m.dl.paused || m.dl.missing
+				remapped := m.dl.remapGen != gen
+				sourceBusy := !stopped && !remapped && m.sourceBusyLocked(d.SourceID, 0)
 				beforeStart := m.dl.beforeStart
-				if !stopped {
+				if !stopped && !remapped && !sourceBusy {
 					m.dl.running[d.ChapterID] = cancel
+					m.dl.runningSource[d.ChapterID] = d.SourceID
 				}
 				m.dl.mu.Unlock()
 				if stopped { // since the queue was read
 					cancel()
 					break
+				}
+				if remapped {
+					cancel()
+					skipped = true
+					break
+				}
+				if sourceBusy {
+					cancel()
+					skipped = true
+					continue
 				}
 				if beforeStart != nil {
 					beforeStart(d.ChapterID)
@@ -627,6 +687,7 @@ func (m *Manager) dispatch() {
 				if !ok {
 					m.dl.mu.Lock()
 					delete(m.dl.running, d.ChapterID)
+					delete(m.dl.runningSource, d.ChapterID)
 					m.dl.mu.Unlock()
 					cancel()
 					if err == nil {
@@ -636,7 +697,11 @@ func (m *Manager) dispatch() {
 				}
 				m.dl.mu.Lock()
 				afterStart := m.dl.afterStart
+				collision := m.dl.remapGen != gen && m.sourceBusyLocked(m.dl.runningSource[d.ChapterID], d.ChapterID)
 				m.dl.mu.Unlock()
+				if collision {
+					cancel()
+				}
 				if afterStart != nil {
 					afterStart(d.ChapterID)
 				}
@@ -652,6 +717,7 @@ func (m *Manager) dispatch() {
 						m.dl.mu.Lock()
 						stopped = m.dl.paused || m.dl.missing
 						delete(m.dl.running, d.ChapterID)
+						delete(m.dl.runningSource, d.ChapterID)
 						m.dl.mu.Unlock()
 						cancel()
 						if tr == store.DownloadRemoved {
@@ -664,23 +730,24 @@ func (m *Manager) dispatch() {
 						continue
 					}
 				}
-				busy[d.SourceID] = true
 				running++
 				started := m.background(func() {
 					m.download(ctx, d)
 					m.dl.mu.Lock()
 					delete(m.dl.running, d.ChapterID)
+					delete(m.dl.runningSource, d.ChapterID)
 					delete(m.dl.progress, d.ChapterID)
 					m.dl.mu.Unlock()
 					cancel()
 					select {
-					case finished <- d.SourceID:
+					case finished <- struct{}{}:
 					case <-m.ctx.Done():
 					}
 				})
 				if !started {
 					m.dl.mu.Lock()
 					delete(m.dl.running, d.ChapterID)
+					delete(m.dl.runningSource, d.ChapterID)
 					m.dl.mu.Unlock()
 					cancel()
 					return
@@ -696,8 +763,7 @@ func (m *Manager) dispatch() {
 		select {
 		case <-m.ctx.Done():
 			return
-		case src := <-finished:
-			busy[src] = false
+		case <-finished:
 			running--
 		case <-m.dl.wake:
 		case <-retry:
@@ -724,6 +790,8 @@ func (m *Manager) download(ctx context.Context, d store.Download) {
 	if err == nil {
 		if finished {
 			m.report(DownloadProgress{ChapterID: id, State: store.DownloadDone, Done: pages, Total: pages})
+		} else if m.ctx.Err() == nil {
+			m.report(DownloadProgress{})
 		}
 		return
 	}
@@ -741,6 +809,10 @@ func (m *Manager) download(ctx context.Context, d store.Download) {
 			m.report(DownloadProgress{ChapterID: id, State: store.DownloadQueued})
 		case store.DownloadRemoved:
 			m.report(DownloadProgress{})
+		default:
+			if m.ctx.Err() == nil {
+				m.report(DownloadProgress{})
+			}
 		}
 	case noSpace(err):
 		// Not the chapter's fault, and every chapter would fail alike:
@@ -758,6 +830,10 @@ func (m *Manager) download(ctx context.Context, d store.Download) {
 			m.report(DownloadProgress{ChapterID: id, State: store.DownloadQueued, Error: msg, RetryAt: again})
 		case store.DownloadRemoved:
 			m.report(DownloadProgress{})
+		default:
+			if m.ctx.Err() == nil {
+				m.report(DownloadProgress{})
+			}
 		}
 	default:
 		// d was read before this try started.
@@ -772,7 +848,7 @@ func (m *Manager) download(ctx context.Context, d store.Download) {
 		m.log.Warn("download failed", "chapter", id, "err", err, "retry", !again.IsZero())
 		tr := m.settle(id, func() (store.DownloadTransition, error) { return m.cfg.DB.FailDownload(m.ctx, id, err.Error(), again) })
 		switch {
-		case tr == store.DownloadRemoved:
+		case tr == store.DownloadRemoved || (tr == store.DownloadUnchanged && m.ctx.Err() == nil):
 			m.report(DownloadProgress{})
 		case tr != store.DownloadUpdated:
 		case again.IsZero():

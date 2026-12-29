@@ -24,12 +24,12 @@ func (db *DB) ResolveMihonBackupSource(ctx context.Context, mihonID int64, name 
 	return id, rule, err
 }
 
-func normalizeLegacyChapterURLs(ctx context.Context, tx *sql.Tx, sourceID int64, rule string) error {
+func normalizeLegacyChapterURLs(ctx context.Context, tx *sql.Tx, sourceID int64, rule string) ([]model.ChapterID, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT c.id, m.id, m.url, c.url, c.missing_since IS NULL
 		FROM manga m JOIN chapter c ON c.manga_id = m.id
 		WHERE m.source_id = ? AND c.url LIKE '/comic/%' ORDER BY c.id`, sourceID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	type rewrite struct {
 		chapter, manga int64
@@ -42,15 +42,16 @@ func normalizeLegacyChapterURLs(ctx context.Context, tx *sql.Tx, sourceID int64,
 		var mangaURL, chapterURL string
 		if err := rows.Scan(&r.chapter, &r.manga, &mangaURL, &chapterURL, &r.active); err != nil {
 			rows.Close()
-			return err
+			return nil, err
 		}
 		if r.url = chapteralias.Canonical(rule, mangaURL, chapterURL); r.url != chapterURL {
 			rewrites = append(rewrites, r)
 		}
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return err
+		return nil, err
 	}
+	var affected []model.ChapterID
 	for _, r := range rewrites {
 		var dest int64
 		err := tx.QueryRowContext(ctx, `SELECT id FROM chapter WHERE manga_id = ? AND url = ?`, r.manga, r.url).Scan(&dest)
@@ -58,19 +59,19 @@ func normalizeLegacyChapterURLs(ctx context.Context, tx *sql.Tx, sourceID int64,
 		case errors.Is(err, sql.ErrNoRows):
 			_, err = tx.ExecContext(ctx, `UPDATE chapter SET url = ? WHERE id = ?`, r.url, r.chapter)
 		case err == nil:
-			if err = mergeChapter(ctx, tx, r.chapter, dest); err != nil {
-				return err
+			if err = mergeChapterCollect(ctx, tx, r.chapter, dest, &affected); err != nil {
+				return nil, err
 			}
 			if r.active {
 				if _, err = tx.ExecContext(ctx, `UPDATE chapter SET missing_since = NULL WHERE id = ?`, dest); err != nil {
-					return err
+					return nil, err
 				}
 			}
 			_, err = tx.ExecContext(ctx, `DELETE FROM chapter WHERE id = ?`, r.chapter)
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return uniqueChapterIDs(affected), nil
 }
