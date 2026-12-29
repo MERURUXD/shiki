@@ -19,11 +19,18 @@ import (
 
 func inheritChapterMetadata(ctx context.Context, tx *sql.Tx, from, to int64) error {
 	// The successor chapter was known since the earlier of the two, so a
-	// changed URL does not show as a new chapter.
+	// changed URL does not show as a new chapter. An active source chapter
+	// clears a stale missing_since on the destination; when both are missing
+	// the earlier timestamp is kept.
 	_, err := tx.ExecContext(ctx, `UPDATE chapter SET
-			fetched_at = min(fetched_at, (SELECT fetched_at FROM chapter WHERE id = ?1)),
-			page_count = coalesce(nullif(page_count, 0), (SELECT page_count FROM chapter WHERE id = ?1))
-			WHERE id = ?2`, from, to)
+			fetched_at = min(chapter.fetched_at, f.fetched_at),
+			page_count = coalesce(nullif(chapter.page_count, 0), f.page_count),
+			missing_since = CASE
+				WHEN chapter.missing_since IS NULL OR f.missing_since IS NULL THEN NULL
+				ELSE min(chapter.missing_since, f.missing_since)
+			END
+			FROM (SELECT fetched_at, page_count, missing_since FROM chapter WHERE id = ?1) AS f
+			WHERE chapter.id = ?2`, from, to)
 	return err
 }
 
@@ -203,7 +210,9 @@ func mergeManga(ctx context.Context, tx *sql.Tx, from, to int64) error {
 			genres = CASE WHEN manga.genres = '[]' THEN f.genres ELSE manga.genres END,
 			status = CASE WHEN manga.status = 0 THEN f.status ELSE manga.status END,
 			thumbnail_url = CASE WHEN manga.thumbnail_url = '' THEN f.thumbnail_url ELSE manga.thumbnail_url END,
-			web_url = CASE WHEN manga.web_url = '' THEN f.web_url ELSE manga.web_url END
+			web_url = CASE WHEN manga.web_url = '' THEN f.web_url ELSE manga.web_url END,
+			initialized = max(manga.initialized, f.initialized),
+			fetched_at = coalesce(max(manga.fetched_at, f.fetched_at), manga.fetched_at, f.fetched_at)
 			FROM (SELECT * FROM manga WHERE id = ?1) AS f WHERE manga.id = ?2`,
 		`DELETE FROM manga WHERE id = ?1`,
 	} {
