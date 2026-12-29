@@ -106,11 +106,13 @@ type MihonImportAlias struct {
 
 // InstallResult reports what an install or update did to existing data.
 type InstallResult struct {
-	Record          PluginRecord
-	MovedManga      int              // manga moved with their original ids
-	MergedManga     int              // manga merged into one the source already had
-	Released        []string         // source keys the plugin no longer serves
-	AffectedSources []model.SourceID // source ids created, updated, released or remapped
+	Record            PluginRecord
+	MovedManga        int                               // manga moved with their original ids
+	MergedManga       int                               // manga merged into one the source already had
+	Released          []string                          // source keys the plugin no longer serves
+	AffectedSources   []model.SourceID                  // source ids created, updated, released or remapped
+	AffectedDownloads []model.ChapterID                 // chapter ids whose active downloads were merged or remapped
+	SourceRemaps      map[model.SourceID]model.SourceID // remapped source ids (old -> new)
 }
 
 // maxStoredManifestSize bounds the JSON that source listings repeatedly read.
@@ -140,6 +142,7 @@ func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []Plu
 	}
 	var res InstallResult
 	err := db.tx(ctx, func(tx *sql.Tx) error {
+		res = InstallResult{}
 		var repo sql.NullInt64
 		err := tx.QueryRowContext(ctx, `SELECT repo_id FROM plugin WHERE id = ?`, rec.ID).Scan(&repo)
 		switch {
@@ -197,8 +200,11 @@ func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []Plu
 		// In the order of the ids, not of the manifest: when a dropped
 		// source's ids go to several sources, the first to claim one takes
 		// its manga, and that must not depend on how the plugin lists them.
+		remaps := map[model.SourceID]model.SourceID{}
+		var affectedDownloads []model.ChapterID
 		for _, mihon := range slices.Sorted(maps.Keys(claimed)) {
-			moved, merged, remappedFrom, err := claimMihonID(ctx, tx, rec.ID, keep, ids[claimed[mihon]], mihon)
+			target := ids[claimed[mihon]]
+			moved, merged, remappedFrom, dlAffected, err := claimMihonID(ctx, tx, rec.ID, keep, target, mihon)
 			if err != nil {
 				return err
 			}
@@ -206,7 +212,9 @@ func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []Plu
 			res.MergedManga += merged
 			if remappedFrom != 0 {
 				affected[remappedFrom] = struct{}{}
+				remaps[remappedFrom] = model.SourceID(target)
 			}
+			affectedDownloads = append(affectedDownloads, dlAffected...)
 			if _, err := tx.ExecContext(ctx, `UPDATE source_alias SET chapter_url_rule = ? WHERE mihon_id = ? AND chapter_url_rule != ?`, rules[mihon], mihon, rules[mihon]); err != nil {
 				return err
 			}
@@ -214,9 +222,11 @@ func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []Plu
 		for _, s := range sources {
 			// Normalize after all source moves (including export aliases).
 			for _, alias := range s.MihonImportAliases {
-				if err := normalizeLegacyChapterURLs(ctx, tx, ids[s.Key], alias.ChapterURLRule); err != nil {
+				dlAffected, err := normalizeLegacyChapterURLs(ctx, tx, ids[s.Key], alias.ChapterURLRule)
+				if err != nil {
 					return err
 				}
+				affectedDownloads = append(affectedDownloads, dlAffected...)
 				break // declarations currently support one layout only
 			}
 		}
@@ -243,10 +253,17 @@ func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []Plu
 			}
 		}
 		res.AffectedSources = slices.Sorted(maps.Keys(affected))
+		res.AffectedDownloads = uniqueChapterIDs(affectedDownloads)
+		if len(remaps) > 0 {
+			res.SourceRemaps = remaps
+		}
 		res.Record, err = getPlugin(ctx, tx, rec.ID)
 		return err
 	})
-	return res, err
+	if err != nil {
+		return InstallResult{}, err
+	}
+	return res, nil
 }
 
 // pruneSourceSettings deletes stored settings of source whose key is no
@@ -341,8 +358,9 @@ func claimSource(ctx context.Context, tx *sql.Tx, plugin string, s PluginSource)
 
 // claimMihonID points mihon at source. keep holds the source keys the
 // plugin serves after this install. When a prior source is remapped into
-// source, remappedFrom reports that source's id.
-func claimMihonID(ctx context.Context, tx *sql.Tx, plugin string, keep map[string]bool, source, mihon int64) (moved, merged int, remappedFrom model.SourceID, err error) {
+// source, remappedFrom reports that source's id and affectedDownloads lists
+// any active download chapters merged or remapped out of it.
+func claimMihonID(ctx context.Context, tx *sql.Tx, plugin string, keep map[string]bool, source, mihon int64) (moved, merged int, remappedFrom model.SourceID, affectedDownloads []model.ChapterID, err error) {
 	var cur int64
 	var key string
 	var owner sql.NullString
@@ -351,24 +369,24 @@ func claimMihonID(ctx context.Context, tx *sql.Tx, plugin string, keep map[strin
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		_, err = tx.ExecContext(ctx, `INSERT INTO source_alias (mihon_id, source_id) VALUES (?, ?)`, mihon, source)
-		return 0, 0, 0, err
+		return 0, 0, 0, nil, err
 	case err != nil:
-		return 0, 0, 0, err
+		return 0, 0, 0, nil, err
 	case cur == source:
-		return 0, 0, 0, nil
+		return 0, 0, 0, nil, nil
 	case owner.Valid && owner.String != plugin:
-		return 0, 0, 0, fmt.Errorf("%w: Mihon source %d is taken by plugin %s", model.ErrConflict, mihon, owner.String)
+		return 0, 0, 0, nil, fmt.Errorf("%w: Mihon source %d is taken by plugin %s", model.ErrConflict, mihon, owner.String)
 	case owner.Valid && keep[key]:
 		// The plugin moves the id between two sources it keeps. Their
 		// manga stay put: nothing tells which Mihon id brought them.
 		_, err = tx.ExecContext(ctx, `UPDATE source_alias SET source_id = ? WHERE mihon_id = ?`, source, mihon)
-		return 0, 0, 0, err
+		return 0, 0, 0, nil, err
 	}
 	// A foreign source, a plugin source left behind by an uninstalled
 	// plugin, or one this plugin renamed: its manga carry the Mihon
 	// extension's URLs, which a claiming source promises to understand.
-	moved, merged, err = remapSource(ctx, tx, cur, source)
-	return moved, merged, model.SourceID(cur), err
+	moved, merged, affectedDownloads, err = remapSource(ctx, tx, cur, source)
+	return moved, merged, model.SourceID(cur), affectedDownloads, err
 }
 
 // releaseSource detaches a source from its plugin. Its manga stay readable.

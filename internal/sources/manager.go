@@ -147,7 +147,7 @@ func New(cfg Config) (*Manager, error) {
 		ctx: ctx, cancel: cancel, cache: cfg.Images, images: cfg.Runtime.ImageClient(),
 		lists: map[model.ChapterID]pageList{}, prefHash: map[model.SourceID]string{}, prefGen: map[model.SourceID]uint64{}, prefetchSlots: make(chan struct{}, 4), updating: map[model.SourceID]chan struct{}{},
 		dl: downloads{dir: cfg.Downloads, syncDir: fsutil.SyncDir, createTemp: os.CreateTemp, settleRetry: retryAfter, wake: make(chan struct{}, 1), unremoved: map[string]int64{},
-			running: map[model.ChapterID]context.CancelFunc{}, progress: map[model.ChapterID][2]int{}}}
+			running: map[model.ChapterID]context.CancelFunc{}, runningSource: map[model.ChapterID]model.SourceID{}, progress: map[model.ChapterID][2]int{}}}
 	m.fetches.Go, m.listFlight.Go = m.background, m.background
 	m.fetches.Context, m.listFlight.Context = ctx, ctx
 	m.fetches.MaxDetached, m.listFlight.MaxDetached = detachedFetches, detachedFetches
@@ -567,6 +567,7 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 	m.loaded[man.ID] = p
 	m.mu.Unlock()
 	m.invalidatePageLists(res.AffectedSources...)
+	m.downloadsAffected(res.AffectedDownloads, res.SourceRemaps)
 	if prev != nil {
 		prev.Close()
 	}
@@ -967,6 +968,7 @@ func (m *Manager) Refresh(ctx context.Context, id model.MangaID) (store.SyncResu
 		return res, err
 	}
 	if err == nil {
+		m.downloadsAffected(res.AffectedDownloads, nil)
 		m.downloadNew(ctx, id, res)
 	}
 	// The details are stored even when the chapter list is refused.

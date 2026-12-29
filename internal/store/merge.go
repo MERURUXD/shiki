@@ -28,11 +28,47 @@ func inheritChapterMetadata(ctx context.Context, tx *sql.Tx, from, to int64) err
 }
 
 func mergeChapter(ctx context.Context, tx *sql.Tx, from, to int64) error {
+	return mergeChapterCollect(ctx, tx, from, to, nil)
+}
+
+func mergeChapterCollect(ctx context.Context, tx *sql.Tx, from, to int64, affected *[]model.ChapterID) error {
 	if err := inheritChapterMetadata(ctx, tx, from, to); err != nil {
 		return err
 	}
 	if err := copyBookmarkPages(ctx, tx, nil, from, to); err != nil {
 		return err
+	}
+	if affected != nil {
+		rows, err := tx.QueryContext(ctx, `SELECT chapter_id, state FROM download WHERE chapter_id IN (?1, ?2)`, from, to)
+		if err != nil {
+			return err
+		}
+		var fromState, toState DownloadState
+		for rows.Next() {
+			var cid int64
+			var st DownloadState
+			if err := rows.Scan(&cid, &st); err != nil {
+				rows.Close()
+				return err
+			}
+			switch cid {
+			case from:
+				fromState = st
+			case to:
+				toState = st
+			}
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+		// Any non-done download on from is either moved/reset to queued or deleted.
+		if fromState != "" && fromState != DownloadDone {
+			*affected = append(*affected, model.ChapterID(from))
+		}
+		// A done download on from overwrites and deletes a non-done download on to.
+		if fromState == DownloadDone && toState != "" && toState != DownloadDone {
+			*affected = append(*affected, model.ChapterID(to))
+		}
 	}
 	for _, q := range []string{
 		`INSERT INTO chapter_state (user_id, chapter_id, read, bookmarked, last_page, last_read_at, updated_at, residue, history_residue)
@@ -113,6 +149,10 @@ const mergedJoinTime = `CASE WHEN EXISTS (SELECT 1 FROM category k WHERE k.id = 
 // mergeManga moves everything of manga from onto manga to and deletes from.
 // Chapters with the same URL are merged; the rest move over with their ids.
 func mergeManga(ctx context.Context, tx *sql.Tx, from, to int64) error {
+	return mergeMangaCollect(ctx, tx, from, to, nil)
+}
+
+func mergeMangaCollect(ctx context.Context, tx *sql.Tx, from, to int64, affected *[]model.ChapterID) error {
 	rows, err := tx.QueryContext(ctx, `SELECT f.id, t.id FROM chapter f
 		LEFT JOIN chapter t ON t.manga_id = ?2 AND t.url = f.url WHERE f.manga_id = ?1`, from, to)
 	if err != nil {
@@ -141,7 +181,7 @@ func mergeManga(ctx context.Context, tx *sql.Tx, from, to int64) error {
 			}
 			continue
 		}
-		if err := mergeChapter(ctx, tx, p.from, p.to.Int64); err != nil {
+		if err := mergeChapterCollect(ctx, tx, p.from, p.to.Int64, affected); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM chapter WHERE id = ?`, p.from); err != nil {
@@ -288,11 +328,32 @@ func mergeWorkMembers(ctx context.Context, tx *sql.Tx, from, to int64) error {
 // source to, merging manga whose URL to already has and keeping the
 // settings to has, then deletes from. Only a source of the claiming plugin
 // has settings to move: a released or foreign source has none.
-func remapSource(ctx context.Context, tx *sql.Tx, from, to int64) (moved, merged int, err error) {
+// affected reports every active download chapter affected by chapter merges
+// or whose in-flight download moved from source from to source to.
+func remapSource(ctx context.Context, tx *sql.Tx, from, to int64) (moved, merged int, affected []model.ChapterID, err error) {
+	inflightRows, err := tx.QueryContext(ctx, `SELECT d.chapter_id FROM download d
+		JOIN chapter c ON c.id = d.chapter_id
+		JOIN manga m ON m.id = c.manga_id
+		WHERE m.source_id = ? AND d.state = 'downloading'`, from)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	for inflightRows.Next() {
+		var cid model.ChapterID
+		if err := inflightRows.Scan(&cid); err != nil {
+			inflightRows.Close()
+			return 0, 0, nil, err
+		}
+		affected = append(affected, cid)
+	}
+	if err := errors.Join(inflightRows.Err(), inflightRows.Close()); err != nil {
+		return 0, 0, nil, err
+	}
+
 	rows, err := tx.QueryContext(ctx, `SELECT f.id, t.id FROM manga f
 		LEFT JOIN manga t ON t.source_id = ?2 AND t.url = f.url WHERE f.source_id = ?1`, from, to)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
 	type pair struct {
 		from int64
@@ -303,23 +364,23 @@ func remapSource(ctx context.Context, tx *sql.Tx, from, to int64) (moved, merged
 		var p pair
 		if err := rows.Scan(&p.from, &p.to); err != nil {
 			rows.Close()
-			return 0, 0, err
+			return 0, 0, nil, err
 		}
 		pairs = append(pairs, p)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
 	for _, p := range pairs {
 		if p.to.Valid {
-			if err := mergeManga(ctx, tx, p.from, p.to.Int64); err != nil {
-				return 0, 0, err
+			if err := mergeMangaCollect(ctx, tx, p.from, p.to.Int64, &affected); err != nil {
+				return 0, 0, nil, err
 			}
 			merged++
 			continue
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE manga SET source_id = ? WHERE id = ?`, to, p.from); err != nil {
-			return 0, 0, err
+			return 0, 0, nil, err
 		}
 		moved++
 	}
@@ -330,10 +391,18 @@ func remapSource(ctx context.Context, tx *sql.Tx, from, to int64) (moved, merged
 		`DELETE FROM source WHERE id = ?1`,
 	} {
 		if _, err := tx.ExecContext(ctx, q, from, to); err != nil {
-			return 0, 0, err
+			return 0, 0, nil, err
 		}
 	}
-	return moved, merged, nil
+	return moved, merged, uniqueChapterIDs(affected), nil
+}
+
+func uniqueChapterIDs(ids []model.ChapterID) []model.ChapterID {
+	if len(ids) == 0 {
+		return nil
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
 }
 
 func preserveCatalogMergeWorkMarks(ctx context.Context, tx *sql.Tx, uid model.UserID, manga model.MangaID, from, to model.WorkID) error {

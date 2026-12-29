@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -21,9 +22,12 @@ import (
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/plugin"
+	"github.com/MERURUXD/shiki/internal/plugin/plugintest"
 	"github.com/MERURUXD/shiki/internal/settings"
 	"github.com/MERURUXD/shiki/internal/sources"
 	"github.com/MERURUXD/shiki/internal/store"
+	"github.com/MERURUXD/shiki/internal/store/storetest"
 )
 
 // restart closes the manager and opens a new one on the same data, as a
@@ -2400,5 +2404,386 @@ func TestStartDownloadErrorRespectsRetryBackoff(t *testing.T) {
 	e.m.SetLimits(3, 0)
 	if d := e.waitState(t, store.DownloadDone); d.Tries != 1 {
 		t.Fatalf("download after recovery = %+v, want done with tries=1", d)
+	}
+}
+
+// TestRefreshMergeCancelsInflightDownload verifies that when Refresh triggers
+// a chapter URL merge while the old chapter is downloading, the old download
+// goroutine is cancelled immediately (no further pages fetched), a queue reload
+// event (ChapterID: 0) is broadcast, and the successor chapter is dispatched
+// and completes in done state.
+func TestRefreshMergeCancelsInflightDownload(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dir := t.TempDir()
+	db := storetest.OpenAt(t, filepath.Join(dir, "shiki.db"))
+
+	var (
+		mu         sync.Mutex
+		chapterID  = "c1"
+		hits       = map[string]int{}
+		dropped    atomic.Int32
+		p0Entered  = make(chan struct{})
+		p0Once     sync.Once
+		p0Gate     = make(chan struct{})
+		gateClosed atomic.Bool
+	)
+	closeGate := func() {
+		if gateClosed.CompareAndSwap(false, true) {
+			close(p0Gate)
+		}
+	}
+	t.Cleanup(closeGate)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET api.fiction.test/list", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"items":[{"id":"1","title":"Merged Series","cover":"https://img.fiction.test/cover.png"}]}`)
+	})
+	mux.HandleFunc("GET api.fiction.test/manga/1", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"id":"1","title":"Merged Series","cover":"https://img.fiction.test/cover.png"}`)
+	})
+	mux.HandleFunc("GET api.fiction.test/manga/1/chapters", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		cid := chapterID
+		mu.Unlock()
+		fmt.Fprintf(w, `{"chapters":[{"id":%q,"name":"Chapter 1"}]}`, cid)
+	})
+	mux.HandleFunc("GET api.fiction.test/chapter/{id}", func(w http.ResponseWriter, r *http.Request) {
+		cid := r.PathValue("id")
+		fmt.Fprintf(w, `{"images":["https://img.fiction.test/%s-p0.png","https://img.fiction.test/%s-p1.png","https://img.fiction.test/%s-p2.png","https://img.fiction.test/%s-p3.png"]}`,
+			cid, cid, cid, cid)
+	})
+	mux.HandleFunc("GET img.fiction.test/{file}", func(w http.ResponseWriter, r *http.Request) {
+		file := r.PathValue("file")
+		mu.Lock()
+		hits[file]++
+		mu.Unlock()
+		if file == "c1-p0.png" || file == "c1-p1.png" {
+			if file == "c1-p0.png" {
+				p0Once.Do(func() { close(p0Entered) })
+			}
+			select {
+			case <-p0Gate:
+			case <-r.Context().Done():
+				dropped.Add(1)
+				return
+			}
+		}
+		w.Write(png(file))
+	})
+
+	rt, err := plugin.NewRuntime(ctx, plugin.Config{
+		CacheDir:    plugintest.CacheDir(t),
+		SharedCache: true,
+		Transport:   plugintest.Site(t, mux),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { rt.Close(ctx) })
+
+	m, err := sources.New(sources.Config{
+		DB:        db,
+		Runtime:   rt,
+		Dir:       filepath.Join(dir, "plugins"),
+		Downloads: filepath.Join(dir, "downloads"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+
+	var rep reports
+	m.OnDownload(rep.add)
+
+	if _, err := m.InstallFile(ctx, plugintest.Fiction(t, nil)); err != nil {
+		t.Fatal(err)
+	}
+	srcs, err := db.Sources(ctx)
+	if err != nil || len(srcs) != 1 {
+		t.Fatalf("sources = %+v, %v", srcs, err)
+	}
+	list, _, err := m.Browse(ctx, srcs[0].ID, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+	if err != nil || len(list) == 0 {
+		t.Fatalf("browse = %+v, %v", list, err)
+	}
+	mangaID := list[0].ID
+	if _, err := m.Refresh(ctx, mangaID); err != nil {
+		t.Fatal(err)
+	}
+	chs, err := db.Chapters(ctx, mangaID)
+	if err != nil || len(chs) != 1 {
+		t.Fatalf("chapters = %+v, %v", chs, err)
+	}
+	oldCh := chs[0].ID
+
+	if n, err := m.EnqueueDownloads(ctx, []model.ChapterID{oldCh}); err != nil || n != 1 {
+		t.Fatalf("enqueue = %d, %v", n, err)
+	}
+	select {
+	case <-p0Entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("c1-p0.png was never requested")
+	}
+
+	rep.mu.Lock()
+	mark := len(rep.all)
+	rep.mu.Unlock()
+
+	// Change chapter 1's URL and refresh while oldCh is mid-download.
+	mu.Lock()
+	chapterID = "c1-new"
+	mu.Unlock()
+	res, err := m.Refresh(ctx, mangaID)
+	if err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	if res.Transferred != 1 {
+		t.Fatalf("Refresh Transferred = %d, want 1", res.Transferred)
+	}
+	newCh := res.IDs[0]
+	if newCh == oldCh {
+		t.Fatalf("expected new chapter id, still %d", oldCh)
+	}
+
+	// Without releasing p0Gate, the old download goroutine must be cancelled
+	// immediately and never fetch c1-p2.png or c1-p3.png.
+	waitFor(t, "old download request cancelled", func() bool {
+		return dropped.Load() > 0 && !sources.IsRunningDownload(m, oldCh)
+	})
+
+	// Queue reload event (ChapterID == 0) must be broadcast after Refresh.
+	waitFor(t, "queue reload event broadcast", func() bool {
+		rep.mu.Lock()
+		defer rep.mu.Unlock()
+		for _, p := range rep.all[mark:] {
+			if p.ChapterID == 0 {
+				return true
+			}
+		}
+		return false
+	})
+
+	// New chapter must be automatically scheduled and reach done.
+	waitFor(t, "successor chapter download done", func() bool {
+		d, err := db.Download(ctx, newCh)
+		return err == nil && d.State == store.DownloadDone
+	})
+
+	mu.Lock()
+	wastedP2 := hits["c1-p2.png"]
+	wastedP3 := hits["c1-p3.png"]
+	mu.Unlock()
+	if wastedP2 != 0 || wastedP3 != 0 {
+		t.Fatalf("wasted page fetches after merge cancel: c1-p2=%d, c1-p3=%d", wastedP2, wastedP3)
+	}
+	if _, err := db.Download(ctx, oldCh); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("old chapter download = %v, want ErrNotFound", err)
+	}
+}
+
+// TestInstallPluginRemapCancelsAndCapsConcurrency verifies that when
+// InstallPlugin remaps a source via MihonID while a chapter is downloading
+// and another chapter is queued, the in-flight download is cancelled, a queue
+// reload event is emitted, single-source concurrency never exceeds 1, and all
+// chapters finish cleanly under the new source.
+func TestInstallPluginRemapCancelsAndCapsConcurrency(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dir := t.TempDir()
+	db := storetest.OpenAt(t, filepath.Join(dir, "shiki.db"))
+
+	var (
+		mu              sync.Mutex
+		activeByChapter = map[string]int{}
+		maxConcurrent   int
+		c2WhileC1Active atomic.Bool
+		dropped         atomic.Int32
+		c1Entered       = make(chan struct{})
+		c1Once          sync.Once
+		c1Gate          = make(chan struct{})
+		c1GateClosed    atomic.Bool
+		gateC1          atomic.Bool
+		c1ID            atomic.Int64
+	)
+	gateC1.Store(true)
+	closeGate := func() {
+		if c1GateClosed.CompareAndSwap(false, true) {
+			close(c1Gate)
+		}
+	}
+	t.Cleanup(closeGate)
+
+	var m *sources.Manager
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET api.fiction.test/list", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"items":[{"id":"1","title":"Remap Series","cover":"https://img.fiction.test/cover.png"}]}`)
+	})
+	mux.HandleFunc("GET api.fiction.test/manga/1", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"id":"1","title":"Remap Series","cover":"https://img.fiction.test/cover.png"}`)
+	})
+	mux.HandleFunc("GET api.fiction.test/manga/1/chapters", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"chapters":[{"id":"c1","name":"Chapter 1"},{"id":"c2","name":"Chapter 2"}]}`)
+	})
+	mux.HandleFunc("GET api.fiction.test/chapter/{id}", func(w http.ResponseWriter, r *http.Request) {
+		cid := r.PathValue("id")
+		fmt.Fprintf(w, `{"images":["https://img.fiction.test/%s-p0.png","https://img.fiction.test/%s-p1.png"]}`, cid, cid)
+	})
+	mux.HandleFunc("GET img.fiction.test/{file}", func(w http.ResponseWriter, r *http.Request) {
+		file := r.PathValue("file")
+		chPrefix, _, _ := strings.Cut(file, "-")
+
+		if chPrefix == "c2" && m != nil {
+			if cid := model.ChapterID(c1ID.Load()); cid != 0 && sources.IsRunningDownload(m, cid) {
+				c2WhileC1Active.Store(true)
+			}
+		}
+
+		mu.Lock()
+		activeByChapter[chPrefix]++
+		if n := len(activeByChapter); n > maxConcurrent {
+			maxConcurrent = n
+		}
+		mu.Unlock()
+		released := false
+		release := func() {
+			if released {
+				return
+			}
+			released = true
+			mu.Lock()
+			activeByChapter[chPrefix]--
+			if activeByChapter[chPrefix] == 0 {
+				delete(activeByChapter, chPrefix)
+			}
+			mu.Unlock()
+		}
+		defer release()
+
+		if file == "c1-p0.png" && gateC1.Load() {
+			c1Once.Do(func() { close(c1Entered) })
+			select {
+			case <-c1Gate:
+			case <-r.Context().Done():
+				dropped.Add(1)
+				release()
+				return
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+		w.Write(png(file))
+	})
+
+	rt, err := plugin.NewRuntime(ctx, plugin.Config{
+		CacheDir:    plugintest.CacheDir(t),
+		SharedCache: true,
+		Transport:   plugintest.Site(t, mux),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { rt.Close(ctx) })
+
+	m, err = sources.New(sources.Config{
+		DB:        db,
+		Runtime:   rt,
+		Dir:       filepath.Join(dir, "plugins"),
+		Downloads: filepath.Join(dir, "downloads"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	m.SetLimits(2, 2)
+
+	var rep reports
+	m.OnDownload(rep.add)
+
+	v1 := plugintest.Fiction(t, map[string]string{
+		"version":   "1.0.0",
+		"sourceKey": "fiction-v1",
+		"mihonIDs":  "777",
+	})
+	v2 := plugintest.Fiction(t, map[string]string{
+		"version":   "2.0.0",
+		"sourceKey": "fiction-v2",
+		"mihonIDs":  "777",
+	})
+
+	if _, err := m.InstallFile(ctx, v1); err != nil {
+		t.Fatal(err)
+	}
+	srcs, err := db.Sources(ctx)
+	if err != nil || len(srcs) != 1 {
+		t.Fatalf("sources = %+v, %v", srcs, err)
+	}
+	list, _, err := m.Browse(ctx, srcs[0].ID, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+	if err != nil || len(list) == 0 {
+		t.Fatalf("browse = %+v, %v", list, err)
+	}
+	mangaID := list[0].ID
+	if _, err := m.Refresh(ctx, mangaID); err != nil {
+		t.Fatal(err)
+	}
+	chs, err := db.Chapters(ctx, mangaID)
+	if err != nil || len(chs) != 2 {
+		t.Fatalf("chapters = %+v, %v", chs, err)
+	}
+	c1, c2 := chs[0].ID, chs[1].ID
+	c1ID.Store(int64(c1))
+
+	if n, err := m.EnqueueDownloads(ctx, []model.ChapterID{c1, c2}); err != nil || n != 2 {
+		t.Fatalf("enqueue = %d, %v", n, err)
+	}
+	select {
+	case <-c1Entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("c1-p0.png was never requested")
+	}
+
+	rep.mu.Lock()
+	mark := len(rep.all)
+	rep.mu.Unlock()
+
+	// Disable gating for retries after cancellation, then install v2 which
+	// remaps fiction-v1 -> fiction-v2.
+	gateC1.Store(false)
+	if _, err := m.InstallFile(ctx, v2); err != nil {
+		t.Fatalf("InstallFile(v2): %v", err)
+	}
+
+	// In-flight c1 must be cancelled without releasing c1Gate.
+	waitFor(t, "c1 cancelled on source remap", func() bool {
+		return dropped.Load() > 0
+	})
+
+	// Queue reload event (ChapterID == 0) must be broadcast.
+	waitFor(t, "queue reload event broadcast after install", func() bool {
+		rep.mu.Lock()
+		defer rep.mu.Unlock()
+		for _, p := range rep.all[mark:] {
+			if p.ChapterID == 0 {
+				return true
+			}
+		}
+		return false
+	})
+
+	// Both chapters must complete cleanly under the remapped source.
+	waitFor(t, "both chapters done", func() bool {
+		d1, err1 := db.Download(ctx, c1)
+		d2, err2 := db.Download(ctx, c2)
+		return err1 == nil && d1.State == store.DownloadDone && err2 == nil && d2.State == store.DownloadDone
+	})
+
+	mu.Lock()
+	gotMax := maxConcurrent
+	mu.Unlock()
+	if gotMax > 1 {
+		t.Fatalf("max concurrent chapters on remapped source = %d, want <= 1", gotMax)
+	}
+	if c2WhileC1Active.Load() {
+		t.Fatal("c2 fetched images while c1 was still running in the download manager")
 	}
 }

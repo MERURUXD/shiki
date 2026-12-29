@@ -295,6 +295,9 @@ type SyncResult struct {
 	// LatestBefore is the highest chapter number the source listed before
 	// this sync, -1 if it listed none with a number.
 	LatestBefore float64
+	// AffectedDownloads lists chapter ids whose non-done download rows were
+	// migrated, reset to queued, or deleted during chapter merges.
+	AffectedDownloads []model.ChapterID
 }
 
 // Changed reports whether the sync changed the stored chapter list or moved
@@ -577,7 +580,7 @@ func reconcile(ctx context.Context, tx *sql.Tx, listed []syncListing, gone, unus
 				return nil, err
 			}
 			if used {
-				if err := mergeChapter(ctx, tx, predecessor.id, c.id); err != nil {
+				if err := mergeChapterCollect(ctx, tx, predecessor.id, c.id, &res.AffectedDownloads); err != nil {
 					return nil, err
 				}
 				res.Transferred++
@@ -590,6 +593,7 @@ func reconcile(ctx context.Context, tx *sql.Tx, listed []syncListing, gone, unus
 			fresh = append(fresh, c.syncChapter)
 		}
 	}
+	res.AffectedDownloads = uniqueChapterIDs(res.AffectedDownloads)
 	return fresh, nil
 }
 
