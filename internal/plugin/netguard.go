@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -198,8 +199,23 @@ type limiter struct {
 	next     time.Time
 }
 
+const maxLimiterInterval = 24 * time.Hour
+
 func newLimiter(perSecond float64) *limiter {
-	return &limiter{interval: time.Duration(float64(time.Second) / perSecond)}
+	if math.IsNaN(perSecond) || math.IsInf(perSecond, 0) || perSecond <= 0 {
+		perSecond = defaultRateLimit
+	}
+	ns := float64(time.Second) / perSecond
+	var interval time.Duration
+	switch {
+	case math.IsNaN(ns) || math.IsInf(ns, 0) || ns >= float64(maxLimiterInterval):
+		interval = maxLimiterInterval
+	case ns < float64(time.Nanosecond):
+		interval = time.Nanosecond
+	default:
+		interval = time.Duration(ns)
+	}
+	return &limiter{interval: interval}
 }
 
 func (l *limiter) wait(ctx context.Context) error {

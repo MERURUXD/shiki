@@ -15,6 +15,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
@@ -875,7 +876,7 @@ type sourceState struct {
 func newSourceState(info SourceInfo, transport http.RoundTripper) *sourceState {
 	jar, _ := cookiejar.New(nil)
 	rate := info.RateLimit
-	if rate == 0 {
+	if rate <= 0 || math.IsNaN(rate) || math.IsInf(rate, 0) {
 		rate = defaultRateLimit
 	}
 	st := &sourceState{

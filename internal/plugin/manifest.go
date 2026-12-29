@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -265,7 +266,8 @@ func (m *Manifest) validate(log *slog.Logger) error {
 			}
 			mihon[alias.ID] = true
 		}
-		if s.RateLimit < 0 || s.RateLimit > 100 {
+		if math.IsNaN(s.RateLimit) || math.IsInf(s.RateLimit, 0) ||
+			s.RateLimit < 0 || (s.RateLimit > 0 && s.RateLimit < minRateLimit) || s.RateLimit > maxRateLimit {
 			return fmt.Errorf("source %s: rate limit %v out of range", s.Key, s.RateLimit)
 		}
 		if len(s.Hosts) > 0 {
@@ -330,7 +332,9 @@ func validateLogin(s SourceInfo) error {
 // size when it is read.
 const (
 	maxSources    = 1000
-	maxSourceName = 100 // characters
+	maxSourceName = 100  // characters
+	minRateLimit  = 0.01 // requests per second
+	maxRateLimit  = 100  // requests per second
 )
 
 // maxGroupDepth is how deep groups of filters nest.

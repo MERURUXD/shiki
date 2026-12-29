@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -212,4 +213,65 @@ func TestLimiterCancelReturnsSlot(t *testing.T) {
 			t.Fatalf("next request waited %v after a cancelled one; want 1s", d)
 		}
 	})
+}
+
+func TestLimiterBoundaryRates(t *testing.T) {
+	t.Parallel()
+	defaultInterval := time.Duration(float64(time.Second) / defaultRateLimit)
+	for _, tc := range []struct {
+		name         string
+		perSecond    float64
+		wantInterval time.Duration // 0 means only require > 0 and blocking
+	}{
+		{name: "tiny 1e-10", perSecond: 1e-10},
+		{name: "tiny 1e-300", perSecond: 1e-300},
+		{name: "zero", perSecond: 0, wantInterval: defaultInterval},
+		{name: "negative", perSecond: -1, wantInterval: defaultInterval},
+		{name: "nan", perSecond: math.NaN(), wantInterval: defaultInterval},
+		{name: "+inf", perSecond: math.Inf(1), wantInterval: defaultInterval},
+		{name: "-inf", perSecond: math.Inf(-1), wantInterval: defaultInterval},
+		{name: "huge", perSecond: math.MaxFloat64, wantInterval: time.Nanosecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			l := newLimiter(tc.perSecond)
+			if l.interval <= 0 {
+				t.Fatalf("newLimiter(%v).interval = %v; want > 0", tc.perSecond, l.interval)
+			}
+			if tc.wantInterval > 0 && l.interval != tc.wantInterval {
+				t.Fatalf("newLimiter(%v).interval = %v; want %v", tc.perSecond, l.interval, tc.wantInterval)
+			}
+		})
+	}
+
+	// Verify tiny rates actually block subsequent requests and respect context cancellation
+	// instead of overflowing into a negative interval that allows immediate pass-through.
+	for _, rate := range []float64{1e-10, 1e-300} {
+		t.Run(fmt.Sprintf("blocks_%g", rate), func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				l := newLimiter(rate)
+				if err := l.wait(t.Context()); err != nil {
+					t.Fatalf("first wait failed: %v", err)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+				defer cancel()
+				start := time.Now()
+				if err := l.wait(ctx); err == nil {
+					t.Fatalf("second wait for rate %g returned immediately without blocking", rate)
+				}
+				if d := time.Since(start); d < 50*time.Millisecond {
+					t.Fatalf("second wait returned after %v; want >= 50ms", d)
+				}
+			})
+		})
+	}
+
+	// Verify newSourceState falls back to defaultRateLimit on non-positive or non-finite rates.
+	for _, rate := range []float64{0, -1, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		st := newSourceState(SourceInfo{Key: "src", RateLimit: rate}, http.DefaultTransport)
+		if st.limit.interval != defaultInterval {
+			t.Errorf("newSourceState(RateLimit=%v).limit.interval = %v; want %v", rate, st.limit.interval, defaultInterval)
+		}
+	}
 }
