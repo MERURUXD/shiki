@@ -372,7 +372,16 @@ func TestStatsQueriesMatchReference(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, uid := range users {
-				if got, want := all(db, libraryStatsQuery, uid), all(db, refLibrary, uid); got != want {
+				var gotLib LibraryStats
+				if err := db.readTx(ctx, func(tx *sql.Tx) error {
+					var err error
+					gotLib, err = libraryStats(ctx, tx, uid)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				got := fmt.Sprint(gotLib.Manga, gotLib.Finished, gotLib.Chapters, gotLib.Read, gotLib.Downloaded)
+				if want := all(db, refLibrary, uid); got != want {
 					t.Errorf("seed %d user %d library = %s, want %s", seed, uid, got, want)
 				}
 				for _, q := range []StatsQuery{
@@ -818,7 +827,7 @@ func referenceStats(t *testing.T, db *DB, uid model.UserID, q StatsQuery) Stats 
 				return err
 			}
 		}
-		if err := tx.QueryRowContext(ctx, libraryStatsQuery, uid).Scan(
+		if err := tx.QueryRowContext(ctx, referenceLibraryStatsQuery, uid).Scan(
 			&s.Library.Manga, &s.Library.Finished, &s.Library.Chapters, &s.Library.Read, &s.Library.Downloaded,
 		); err != nil {
 			return err
@@ -1212,4 +1221,454 @@ func TestStatsEquivalence(t *testing.T) {
 				got.TopManga, mangaIDs[1], mangaIDs[0], mangaIDs[2])
 		}
 	})
+}
+
+// referenceLibraryStatsQuery is the original single-pass libraryStatsQuery kept
+// as the ground-truth SQL baseline for equivalence tests.
+const referenceLibraryStatsQuery = `SELECT count(*), coalesce(sum(lowest = 1), 0), coalesce(sum(n), 0),
+		coalesce(sum(read), 0), coalesce(sum(downloaded), 0)
+	FROM (SELECT count(c.id) AS n, sum(coalesce(st.read, 0)) AS read,
+			min(coalesce(st.read, 0)) AS lowest,
+			sum(EXISTS (SELECT 1 FROM download d WHERE d.chapter_id = c.id AND d.state = 'done')) AS downloaded
+		FROM library_entry e
+		LEFT JOIN chapter c ON c.manga_id = e.manga_id AND c.missing_since IS NULL
+		LEFT JOIN chapter_state st ON st.user_id = e.user_id AND st.chapter_id = c.id
+		WHERE e.user_id = ?1 GROUP BY e.manga_id)`
+
+func referenceLibraryStats(t *testing.T, db *DB, uid model.UserID) LibraryStats {
+	t.Helper()
+	var lib LibraryStats
+	err := db.readTx(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), referenceLibraryStatsQuery, uid).Scan(
+			&lib.Manga, &lib.Finished, &lib.Chapters, &lib.Read, &lib.Downloaded,
+		)
+	})
+	if err != nil {
+		t.Fatalf("referenceLibraryStats(%d) error: %v", uid, err)
+	}
+	return lib
+}
+
+func TestLibraryStatsEquivalence(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	assertLibEqual := func(t *testing.T, db *DB, uid model.UserID, wantExpected *LibraryStats) {
+		t.Helper()
+		stats, err := db.Stats(ctx, uid, StatsQuery{})
+		if err != nil {
+			t.Fatalf("Stats(%d) error: %v", uid, err)
+		}
+		wantRef := referenceLibraryStats(t, db, uid)
+		if !reflect.DeepEqual(stats.Library, wantRef) {
+			t.Fatalf("LibraryStats(%d) mismatch vs reference:\ngot:  %+v\nwant: %+v", uid, stats.Library, wantRef)
+		}
+		if wantExpected != nil && !reflect.DeepEqual(stats.Library, *wantExpected) {
+			t.Fatalf("LibraryStats(%d) mismatch vs expected:\ngot:  %+v\nwant: %+v", uid, stats.Library, *wantExpected)
+		}
+	}
+
+	setupBase := func(t *testing.T) (*DB, model.UserID, model.UserID, model.SourceID) {
+		t.Helper()
+		db := openTest(t)
+		u1, err := db.CreateUser(ctx, "lib-u1", model.RoleUser, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		u2, err := db.CreateUser(ctx, "lib-u2", model.RoleUser, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		src, err := db.UpsertSource(ctx, model.Source{Key: "lib-edge-src", Kind: "plugin", Name: "LibEdge"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db, u1.ID, u2.ID, src
+	}
+
+	insertDownload := func(t *testing.T, db *DB, cid model.ChapterID, state string, pos int) {
+		t.Helper()
+		nowMs := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+		if _, err := db.w.ExecContext(ctx,
+			`INSERT INTO download (chapter_id, state, position, queued_at) VALUES (?, ?, ?, ?)`,
+			cid, state, pos, nowMs,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	markMissing := func(t *testing.T, db *DB, cid model.ChapterID) {
+		t.Helper()
+		nowMs := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+		if _, err := db.w.ExecContext(ctx, `UPDATE chapter SET missing_since = ? WHERE id = ?`, nowMs, cid); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("empty-library-with-other-user-data", func(t *testing.T) {
+		t.Parallel()
+		db, u1, u2, src := setupBase(t)
+		mid, err := db.ImportManga(ctx, u2, src, ImportManga{
+			Info:      model.MangaInfo{URL: "/other/1", Title: "Other 1"},
+			InLibrary: true,
+			Chapters: []ImportChapter{
+				{Info: model.ChapterInfo{URL: "/other/1/1", Name: "1", Number: 1}, Read: true},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chs, err := db.Chapters(ctx, mid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		insertDownload(t, db, chs[0].ID, "done", 1)
+
+		assertLibEqual(t, db, u1, &LibraryStats{})
+		assertLibEqual(t, db, u2, &LibraryStats{Manga: 1, Finished: 1, Chapters: 1, Read: 1, Downloaded: 1})
+	})
+
+	t.Run("zero-chapter-manga", func(t *testing.T) {
+		t.Parallel()
+		db, u1, _, src := setupBase(t)
+		if _, err := db.ImportManga(ctx, u1, src, ImportManga{
+			Info:      model.MangaInfo{URL: "/zero/1", Title: "Zero 1"},
+			InLibrary: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		assertLibEqual(t, db, u1, &LibraryStats{Manga: 1, Finished: 0, Chapters: 0, Read: 0, Downloaded: 0})
+	})
+
+	t.Run("missing-only-manga-read-and-downloaded", func(t *testing.T) {
+		t.Parallel()
+		db, u1, _, src := setupBase(t)
+		mid, err := db.ImportManga(ctx, u1, src, ImportManga{
+			Info:      model.MangaInfo{URL: "/missing/1", Title: "Missing 1"},
+			InLibrary: true,
+			Chapters: []ImportChapter{
+				{Info: model.ChapterInfo{URL: "/missing/1/1", Name: "1", Number: 1}, Read: true},
+				{Info: model.ChapterInfo{URL: "/missing/1/2", Name: "2", Number: 2}, Read: true},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chs, err := db.Chapters(ctx, mid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, ch := range chs {
+			markMissing(t, db, ch.ID)
+			insertDownload(t, db, ch.ID, "done", i+1)
+		}
+		assertLibEqual(t, db, u1, &LibraryStats{Manga: 1, Finished: 0, Chapters: 0, Read: 0, Downloaded: 0})
+	})
+
+	t.Run("all-listed-read-plus-unread-missing-is-finished", func(t *testing.T) {
+		t.Parallel()
+		db, u1, _, src := setupBase(t)
+		mid, err := db.ImportManga(ctx, u1, src, ImportManga{
+			Info:      model.MangaInfo{URL: "/fin/1", Title: "Fin 1"},
+			InLibrary: true,
+			Chapters: []ImportChapter{
+				{Info: model.ChapterInfo{URL: "/fin/1/1", Name: "1", Number: 1}, Read: true},
+				{Info: model.ChapterInfo{URL: "/fin/1/2", Name: "2", Number: 2}, Read: true},
+				{Info: model.ChapterInfo{URL: "/fin/1/3", Name: "3", Number: 3}, Read: false},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chs, err := db.Chapters(ctx, mid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ch := range chs {
+			if ch.URL == "/fin/1/3" {
+				markMissing(t, db, ch.ID)
+				insertDownload(t, db, ch.ID, "done", 1)
+			}
+		}
+		assertLibEqual(t, db, u1, &LibraryStats{Manga: 1, Finished: 1, Chapters: 2, Read: 2, Downloaded: 0})
+	})
+
+	t.Run("bookmarked-unread-and-non-done-downloads", func(t *testing.T) {
+		t.Parallel()
+		db, u1, _, src := setupBase(t)
+		mid, err := db.ImportManga(ctx, u1, src, ImportManga{
+			Info:      model.MangaInfo{URL: "/bm/1", Title: "BM 1"},
+			InLibrary: true,
+			Chapters: []ImportChapter{
+				{Info: model.ChapterInfo{URL: "/bm/1/1", Name: "1", Number: 1}, Bookmarked: true, LastPage: 5},
+				{Info: model.ChapterInfo{URL: "/bm/1/2", Name: "2", Number: 2}, Read: false},
+				{Info: model.ChapterInfo{URL: "/bm/1/3", Name: "3", Number: 3}, Read: false},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chs, err := db.Chapters(ctx, mid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		insertDownload(t, db, chs[0].ID, "queued", 1)
+		insertDownload(t, db, chs[1].ID, "downloading", 2)
+		insertDownload(t, db, chs[2].ID, "failed", 3)
+
+		assertLibEqual(t, db, u1, &LibraryStats{Manga: 1, Finished: 0, Chapters: 3, Read: 0, Downloaded: 0})
+	})
+
+	t.Run("non-library-read-and-downloaded", func(t *testing.T) {
+		t.Parallel()
+		db, u1, _, src := setupBase(t)
+		// Non-library manga with read and downloaded chapters.
+		nonLibID, err := db.ImportManga(ctx, u1, src, ImportManga{
+			Info:      model.MangaInfo{URL: "/nonlib/1", Title: "NonLib 1"},
+			InLibrary: false,
+			Chapters: []ImportChapter{
+				{Info: model.ChapterInfo{URL: "/nonlib/1/1", Name: "1", Number: 1}, Read: true},
+				{Info: model.ChapterInfo{URL: "/nonlib/1/2", Name: "2", Number: 2}, Read: true},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nonLibChs, err := db.Chapters(ctx, nonLibID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		insertDownload(t, db, nonLibChs[0].ID, "done", 1)
+		insertDownload(t, db, nonLibChs[1].ID, "done", 2)
+
+		// Also verify when user has NO library entries vs 1 library entry.
+		assertLibEqual(t, db, u1, &LibraryStats{})
+
+		libID, err := db.ImportManga(ctx, u1, src, ImportManga{
+			Info:      model.MangaInfo{URL: "/inlib/1", Title: "InLib 1"},
+			InLibrary: true,
+			Chapters: []ImportChapter{
+				{Info: model.ChapterInfo{URL: "/inlib/1/1", Name: "1", Number: 1}, Read: false},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = libID
+		assertLibEqual(t, db, u1, &LibraryStats{Manga: 1, Finished: 0, Chapters: 1, Read: 0, Downloaded: 0})
+	})
+
+	t.Run("multi-user-isolation-combined", func(t *testing.T) {
+		t.Parallel()
+		db, u1, u2, src := setupBase(t)
+		// Shared manga: in both u1 and u2's library. u1 read all 2, u2 read 1.
+		sharedID, err := db.ImportManga(ctx, u1, src, ImportManga{
+			Info:      model.MangaInfo{URL: "/multi/shared", Title: "Shared"},
+			InLibrary: true,
+			Chapters: []ImportChapter{
+				{Info: model.ChapterInfo{URL: "/multi/shared/1", Name: "1", Number: 1}, Read: true},
+				{Info: model.ChapterInfo{URL: "/multi/shared/2", Name: "2", Number: 2}, Read: true},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.AddToLibrary(ctx, u2, sharedID); err != nil {
+			t.Fatal(err)
+		}
+		sharedChs, err := db.Chapters(ctx, sharedID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.PatchChapterStates(ctx, u2, []model.ChapterID{sharedChs[0].ID}, StatePatch{Read: ptr(true)}); err != nil {
+			t.Fatal(err)
+		}
+		insertDownload(t, db, sharedChs[0].ID, "done", 1)
+
+		// u2-only library manga, read by u2, downloaded.
+		u2OnlyID, err := db.ImportManga(ctx, u2, src, ImportManga{
+			Info:      model.MangaInfo{URL: "/multi/u2only", Title: "U2Only"},
+			InLibrary: true,
+			Chapters: []ImportChapter{
+				{Info: model.ChapterInfo{URL: "/multi/u2only/1", Name: "1", Number: 1}, Read: true},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		u2OnlyChs, err := db.Chapters(ctx, u2OnlyID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		insertDownload(t, db, u2OnlyChs[0].ID, "done", 2)
+
+		assertLibEqual(t, db, u1, &LibraryStats{Manga: 1, Finished: 1, Chapters: 2, Read: 2, Downloaded: 1})
+		assertLibEqual(t, db, u2, &LibraryStats{Manga: 2, Finished: 1, Chapters: 3, Read: 2, Downloaded: 2})
+	})
+}
+
+func benchmarkLibraryStatsFixture(b *testing.B, mangaCount, chaptersPerManga, downloadedPerManga int) (*DB, model.UserID, time.Time) {
+	b.Helper()
+	ctx := context.Background()
+	db, err := Open(ctx, filepath.Join(b.TempDir(), "shiki.db"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = db.Close() })
+	u, err := db.CreateUser(ctx, "bench-lib-user", model.RoleUser, "")
+	if err != nil {
+		b.Fatal(err)
+	}
+	endAt := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	if mangaCount == 0 {
+		return db, u.ID, endAt
+	}
+	src, err := db.UpsertSource(ctx, model.Source{Key: "bench-lib-src", Kind: "plugin", Name: "BenchLib"})
+	if err != nil {
+		b.Fatal(err)
+	}
+	const spanDays = 90
+	startMs := endAt.Add(-spanDays * 24 * time.Hour).UnixMilli()
+	spanMs := int64(spanDays * 24 * time.Hour / time.Millisecond)
+
+	err = db.tx(ctx, func(tx *sql.Tx) error {
+		insManga, err := tx.PrepareContext(ctx, `INSERT INTO manga (source_id, url, title, status, created_at, fetched_at) VALUES (?, ?, ?, 0, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer insManga.Close()
+		insLib, err := tx.PrepareContext(ctx, `INSERT INTO library_entry (user_id, manga_id, added_at) VALUES (?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer insLib.Close()
+		insChapter, err := tx.PrepareContext(ctx, `INSERT INTO chapter (manga_id, url, name, number, source_order, uploaded_at, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer insChapter.Close()
+		insState, err := tx.PrepareContext(ctx, `INSERT INTO chapter_state (user_id, chapter_id, read, last_read_at, updated_at) VALUES (?, ?, 1, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer insState.Close()
+		insDownload, err := tx.PrepareContext(ctx, `INSERT INTO download (chapter_id, state, position, queued_at) VALUES (?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer insDownload.Close()
+		insEvent, err := tx.PrepareContext(ctx, `INSERT INTO read_event (user_id, chapter_id, read_at, duration_ms, imported) VALUES (?, ?, ?, ?, 0)`)
+		if err != nil {
+			return err
+		}
+		defer insEvent.Close()
+
+		dlPos := 1
+		readPerManga := chaptersPerManga / 2
+		for i := range mangaCount {
+			mURL := "/benchlib/manga/" + strconv.Itoa(i)
+			res, err := insManga.ExecContext(ctx, src, mURL, "BenchLib "+strconv.Itoa(i), startMs, startMs)
+			if err != nil {
+				return err
+			}
+			mid, err := res.LastInsertId()
+			if err != nil {
+				return err
+			}
+			if _, err := insLib.ExecContext(ctx, u.ID, mid, startMs); err != nil {
+				return err
+			}
+			firstChapterID := int64(0)
+			for j := range chaptersPerManga {
+				cres, err := insChapter.ExecContext(ctx, mid, mURL+"/ch/"+strconv.Itoa(j), "Ch "+strconv.Itoa(j), float64(j), chaptersPerManga-1-j, startMs, startMs)
+				if err != nil {
+					return err
+				}
+				if j == 0 {
+					firstChapterID, err = cres.LastInsertId()
+					if err != nil {
+						return err
+					}
+				}
+			}
+			// Mark 50% of chapters read (and every 10th manga fully finished).
+			nRead := readPerManga
+			if i%10 == 0 {
+				nRead = chaptersPerManga
+			}
+			for j := range nRead {
+				cid := firstChapterID + int64(j)
+				readAt := startMs + (int64(i*chaptersPerManga+j)*spanMs)/int64(max(mangaCount*chaptersPerManga, 1))
+				if _, err := insState.ExecContext(ctx, u.ID, cid, readAt, readAt); err != nil {
+					return err
+				}
+				if j < 5 {
+					if _, err := insEvent.ExecContext(ctx, u.ID, cid, readAt, int64(120_000)); err != nil {
+						return err
+					}
+				}
+			}
+			for j := range min(downloadedPerManga, chaptersPerManga) {
+				cid := firstChapterID + int64(j)
+				if _, err := insDownload.ExecContext(ctx, cid, "done", dlPos, startMs); err != nil {
+					return err
+				}
+				dlPos++
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	return db, u.ID, endAt
+}
+
+func BenchmarkLibraryStats(b *testing.B) {
+	ctx := context.Background()
+	scales := []struct {
+		name               string
+		manga              int
+		chaptersPerManga   int
+		downloadedPerManga int
+	}{
+		{"empty", 0, 0, 0},
+		{"tiny-5m-10c", 5, 10, 2},
+		{"typical-100m-100c", 100, 100, 2},
+		{"stress-500m-100c", 500, 100, 2},
+	}
+	for _, sc := range scales {
+		b.Run(sc.name, func(b *testing.B) {
+			db, uid, endAt := benchmarkLibraryStatsFixture(b, sc.manga, sc.chaptersPerManga, sc.downloadedPerManga)
+			since7d := endAt.Add(-7 * 24 * time.Hour)
+			b.Run("isolated", func(b *testing.B) {
+				b.ResetTimer()
+				for range b.N {
+					err := db.readTx(ctx, func(tx *sql.Tx) error {
+						_, err := libraryStats(ctx, tx, uid)
+						return err
+					})
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+			for _, tc := range []struct {
+				name string
+				q    StatsQuery
+			}{
+				{"e2e/all-time", StatsQuery{Top: 10}},
+				{"e2e/7d", StatsQuery{Since: since7d, Top: 10}},
+			} {
+				b.Run(tc.name, func(b *testing.B) {
+					b.ResetTimer()
+					for range b.N {
+						if _, err := db.Stats(ctx, uid, tc.q); err != nil {
+							b.Fatal(err)
+						}
+					}
+				})
+			}
+		})
+	}
 }
