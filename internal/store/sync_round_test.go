@@ -1512,3 +1512,262 @@ func TestSyncRemoteClearCategoriesRoundTrip(t *testing.T) {
 		t.Fatalf("Favorite=false left category_manga rows: %+v", got)
 	}
 }
+
+func TestSyncMergeMangaSuppressesSpuriousUnfavorite(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+	scope := []byte("fiction-merge")
+	if _, err := f.db.SyncDevice(ctx, f.alice, scope, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Install a plugin with MihonID=100 and add /manga/foo under it (not favorited).
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "fiction-merge", Version: "1.0.0"}, []PluginSource{{
+		Key:      "fiction-site",
+		Name:     "Fiction Site",
+		MihonIDs: []int64{100},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	pluginSource, err := f.db.ResolveMihonSource(ctx, 100, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pluginManga, err := f.db.AddBrowsedManga(ctx, pluginSource, []model.MangaInfo{{URL: "/manga/foo", Title: "Foo Plugin"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a foreign source with higher MihonID=200 having the same URL /manga/foo, and favorite it.
+	foreignSource, err := f.db.ResolveMihonSource(ctx, 200, "Foreign Site")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreignManga, err := f.db.AddBrowsedManga(ctx, foreignSource, []model.MangaInfo{{URL: "/manga/foo", Title: "Foo Foreign"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.AddToLibrary(ctx, f.alice, foreignManga[0].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 1 sync acknowledges 200|/manga/foo as Favorite=true.
+	r1, err := f.db.PrepareSync(ctx, f.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 1, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Upgrade the plugin to claim MihonID=200 alongside 100, triggering remapSource -> mergeManga.
+	res, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "fiction-merge", Version: "1.1.0"}, []PluginSource{{
+		Key:      "fiction-site",
+		Name:     "Fiction Site",
+		MihonIDs: []int64{100, 200},
+	}})
+	if err != nil || res.MergedManga != 1 {
+		t.Fatalf("InstallPlugin = %+v, %v; want MergedManga=1", res, err)
+	}
+
+	// Library entry must remain on the merged target manga.
+	lib, err := f.db.LibraryItems(ctx, f.alice)
+	if err != nil || !containsManga(lib, pluginManga[0].ID) {
+		t.Fatalf("merged library entry missing: lib=%v err=%v", lib, err)
+	}
+
+	// No spurious syncyomi_removal row for the old alias 200|/manga/foo.
+	var spurious int
+	if err := f.db.r.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM syncyomi_removal WHERE user_id=? AND kind='manga' AND key='200|/manga/foo'",
+		f.alice).Scan(&spurious); err != nil {
+		t.Fatal(err)
+	}
+	if spurious != 0 {
+		t.Fatalf("syncyomi_removal recorded %d spurious unfavorite rows for 200|/manga/foo", spurious)
+	}
+
+	// Round 2 PrepareSync must emit only the canonical alias (100, Favorite=true)
+	// and never emit a spurious Favorite=false for the old alias (200).
+	r2, err := f.db.PrepareSync(ctx, f.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawCanonicalFav, sawSpuriousUnfav bool
+	for _, m := range r2.Request.Backup.Manga {
+		if m.URL != "/manga/foo" {
+			continue
+		}
+		if m.Source == 100 && m.Favorite {
+			sawCanonicalFav = true
+		}
+		if m.Source == 200 && !m.Favorite {
+			sawSpuriousUnfav = true
+		}
+	}
+	if sawSpuriousUnfav {
+		t.Fatalf("Round 2 PrepareSync emitted spurious Favorite=false for old alias 200: %+v", r2.Request.Backup.Manga)
+	}
+	if !sawCanonicalFav {
+		t.Fatalf("Round 2 PrepareSync missing canonical Favorite=true for source 100: %+v", r2.Request.Backup.Manga)
+	}
+	if err := f.db.CommitSync(ctx, r2, syncyomi.Response{Cursor: 2, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify normal unfavorite path still records syncyomi_removal after mergeManga restores active=1.
+	if err := f.db.RemoveFromLibrary(ctx, f.alice, pluginManga[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	var legit int
+	if err := f.db.r.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM syncyomi_removal WHERE user_id=? AND kind='manga' AND key='100|/manga/foo'",
+		f.alice).Scan(&legit); err != nil {
+		t.Fatal(err)
+	}
+	if legit != 1 {
+		t.Fatalf("explicit RemoveFromLibrary after merge recorded %d rows for 100|/manga/foo, want 1", legit)
+	}
+}
+
+func TestSyncMergeMangaInFlightCommitAndMultiUser(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+
+	aliceScopeOld := []byte("alice-old")
+	aliceScopeActive := []byte("alice-active")
+	bobScopeInactive := []byte("bob-inactive")
+
+	// Alice has an inactive legacy scope and an active scope.
+	if _, err := f.db.SyncDevice(ctx, f.alice, aliceScopeOld, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.SyncDevice(ctx, f.alice, aliceScopeActive, true); err != nil {
+		t.Fatal(err)
+	}
+	// Bob has a SyncYomi row that is currently inactive (active = 0).
+	if _, err := f.db.SyncDevice(ctx, f.bob, bobScopeInactive, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.w.ExecContext(ctx, "UPDATE syncyomi SET active = 0 WHERE user_id = ?", f.bob); err != nil {
+		t.Fatal(err)
+	}
+	// Charlie has no SyncYomi row at all.
+	charlie, err := f.db.CreateUser(ctx, "charlie", model.RoleUser, "password-hash")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Install plugin with MihonID=100 and seed /manga/shared and /manga/other.
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "fiction-merge-multi", Version: "1.0.0"}, []PluginSource{{
+		Key:      "fiction-site",
+		Name:     "Fiction Site",
+		MihonIDs: []int64{100},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	pluginSource, err := f.db.ResolveMihonSource(ctx, 100, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pluginManga, err := f.db.AddBrowsedManga(ctx, pluginSource, []model.MangaInfo{
+		{URL: "/manga/shared", Title: "Shared Plugin"},
+		{URL: "/manga/other", Title: "Other Plugin"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreignSource, err := f.db.ResolveMihonSource(ctx, 200, "Foreign Site")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreignManga, err := f.db.AddBrowsedManga(ctx, foreignSource, []model.MangaInfo{{URL: "/manga/shared", Title: "Shared Foreign"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// All three users favorite the foreign manga; Alice also favorites /manga/other so we can create a real tombstone.
+	for _, uid := range []model.UserID{f.alice, f.bob, charlie.ID} {
+		if err := f.db.AddToLibrary(ctx, uid, foreignManga[0].ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.db.AddToLibrary(ctx, f.alice, pluginManga[1].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 1 sync establishes baseline for Alice.
+	r1, err := f.db.PrepareSync(ctx, f.alice, aliceScopeActive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 1, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Alice explicitly unfavorites /manga/other before the merge, creating a legitimate tombstone.
+	if err := f.db.RemoveFromLibrary(ctx, f.alice, pluginManga[1].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start an in-flight sync round for Alice (captures r2.high including the legitimate tombstone).
+	r2, err := f.db.PrepareSync(ctx, f.alice, aliceScopeActive)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// While r2 is in flight, plugin upgrade claims MihonID=200 and merges /manga/shared for all 3 users.
+	res, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "fiction-merge-multi", Version: "1.1.0"}, []PluginSource{{
+		Key:      "fiction-site",
+		Name:     "Fiction Site",
+		MihonIDs: []int64{100, 200},
+	}})
+	if err != nil || res.MergedManga != 1 {
+		t.Fatalf("InstallPlugin = %+v, %v; want MergedManga=1", res, err)
+	}
+
+	// Verify legitimate pre-existing tombstone was NOT deleted by mergeManga.
+	var legitBeforeCommit int
+	if err := f.db.r.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM syncyomi_removal WHERE user_id=? AND scope=? AND kind='manga' AND key='100|/manga/other'",
+		f.alice, aliceScopeActive).Scan(&legitBeforeCommit); err != nil {
+		t.Fatal(err)
+	}
+	if legitBeforeCommit != 1 {
+		t.Fatalf("pre-existing legitimate tombstone count = %d, want 1", legitBeforeCommit)
+	}
+
+	// CommitSync for the in-flight round must NOT fail with errSyncConflict.
+	if err := f.db.CommitSync(ctx, r2, syncyomi.Response{Cursor: 2, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatalf("in-flight CommitSync failed (expected nil, not errSyncConflict): %v", err)
+	}
+
+	// Verify exact syncyomi.active states across all users and scopes.
+	var aliceOldActive, aliceCurActive, bobActive, charlieRows int
+	if err := f.db.r.QueryRowContext(ctx, "SELECT active FROM syncyomi WHERE user_id=? AND scope=?", f.alice, aliceScopeOld).Scan(&aliceOldActive); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.r.QueryRowContext(ctx, "SELECT active FROM syncyomi WHERE user_id=? AND scope=?", f.alice, aliceScopeActive).Scan(&aliceCurActive); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.r.QueryRowContext(ctx, "SELECT active FROM syncyomi WHERE user_id=? AND scope=?", f.bob, bobScopeInactive).Scan(&bobActive); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.r.QueryRowContext(ctx, "SELECT COUNT(*) FROM syncyomi WHERE user_id=?", charlie.ID).Scan(&charlieRows); err != nil {
+		t.Fatal(err)
+	}
+	if aliceOldActive != 0 || aliceCurActive != 1 || bobActive != 0 || charlieRows != 0 {
+		t.Fatalf("unexpected syncyomi active states: aliceOld=%d aliceCur=%d bob=%d charlieRows=%d; want 0,1,0,0",
+			aliceOldActive, aliceCurActive, bobActive, charlieRows)
+	}
+
+	// All three users must still have the merged manga in their library.
+	for _, uid := range []model.UserID{f.alice, f.bob, charlie.ID} {
+		lib, err := f.db.LibraryItems(ctx, uid)
+		if err != nil || !containsManga(lib, pluginManga[0].ID) {
+			t.Fatalf("user %d missing merged manga in library: lib=%v err=%v", uid, lib, err)
+		}
+	}
+}

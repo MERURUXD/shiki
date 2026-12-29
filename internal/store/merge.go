@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -183,7 +184,15 @@ func mergeManga(ctx context.Context, tx *sql.Tx, from, to int64) error {
 			ON CONFLICT (user_id, shelf_id, manga_id) DO UPDATE SET
 				mode = CASE WHEN 'exclude' IN (mode, excluded.mode) THEN 'exclude' ELSE mode END`,
 		`DELETE FROM smart_shelf_override WHERE manga_id = ?1`,
-		`DELETE FROM library_entry WHERE manga_id = ?1`,
+	} {
+		if _, err := tx.ExecContext(ctx, q, from, to); err != nil {
+			return err
+		}
+	}
+	if err := deleteMergedLibraryEntries(ctx, tx, from); err != nil {
+		return err
+	}
+	for _, q := range []string{
 		`INSERT OR IGNORE INTO manga_residue (user_id, manga_id, data)
 			SELECT user_id, ?2, data FROM manga_residue WHERE manga_id = ?1`,
 		`DELETE FROM manga_residue WHERE manga_id = ?1`,
@@ -208,6 +217,45 @@ func mergeManga(ctx context.Context, tx *sql.Tx, from, to int64) error {
 		`DELETE FROM manga WHERE id = ?1`,
 	} {
 		if _, err := tx.ExecContext(ctx, q, from, to); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deleteMergedLibraryEntries removes the merged source manga's library_entry
+// rows without firing the syncyomi_unfavorite trigger. Temporarily clearing
+// syncyomi.active for affected users inside the caller's writer transaction
+// matches CommitSync and rolls back atomically on any error.
+func deleteMergedLibraryEntries(ctx context.Context, tx *sql.Tx, mangaID int64) error {
+	rows, err := tx.QueryContext(ctx, `UPDATE syncyomi SET active = 0
+		WHERE active = 1 AND user_id IN (SELECT user_id FROM library_entry WHERE manga_id = ?)
+		RETURNING user_id, scope`, mangaID)
+	if err != nil {
+		return err
+	}
+	type activeSync struct {
+		userID int64
+		scope  []byte
+	}
+	var suppressed []activeSync
+	for rows.Next() {
+		var s activeSync
+		if err := rows.Scan(&s.userID, &s.scope); err != nil {
+			rows.Close()
+			return err
+		}
+		s.scope = bytes.Clone(s.scope)
+		suppressed = append(suppressed, s)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM library_entry WHERE manga_id = ?`, mangaID); err != nil {
+		return err
+	}
+	for _, s := range suppressed {
+		if _, err := tx.ExecContext(ctx, `UPDATE syncyomi SET active = 1 WHERE user_id = ? AND scope = ?`, s.userID, s.scope); err != nil {
 			return err
 		}
 	}
