@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -14,6 +15,10 @@ import (
 
 	"github.com/MERURUXD/shiki/internal/model"
 )
+
+// ErrCancelled is returned by StartGuarded when a job is cancelled before
+// admission completes.
+var ErrCancelled = errors.New("jobs: cancelled")
 
 type State string
 
@@ -51,6 +56,11 @@ type Job struct {
 // goroutine, and should stop when ctx is cancelled.
 type Func func(ctx context.Context, progress func(done, total int)) (result any, err error)
 
+type notifyLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // Manager owns all jobs of a server.
 type Manager struct {
 	// OnChange receives a snapshot whenever a job starts, progresses or ends.
@@ -60,13 +70,14 @@ type Manager struct {
 	// Keep is how long finished jobs stay queryable.
 	Keep time.Duration
 
-	ctx     context.Context
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
-	mu      sync.Mutex
-	jobs    map[string]*Job
-	cancels map[string]context.CancelFunc
-	ended   uint64
+	ctx      context.Context
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
+	mu       sync.Mutex
+	jobs     map[string]*Job
+	cancels  map[string]context.CancelFunc
+	notifyMu map[model.UserID]*notifyLock
+	ended    uint64
 }
 
 func NewManager() *Manager {
@@ -76,6 +87,7 @@ func NewManager() *Manager {
 		cancel:           cancel,
 		jobs:             map[string]*Job{},
 		cancels:          map[string]context.CancelFunc{},
+		notifyMu:         map[model.UserID]*notifyLock{},
 		ProgressInterval: 250 * time.Millisecond,
 		Keep:             time.Hour,
 	}
@@ -88,6 +100,50 @@ func (m *Manager) Start(owner model.UserID, kind string, fn Func) (Job, error) {
 	if err != nil {
 		return Job{}, err
 	}
+	go m.run(jobCtx, jobCancel, j, fn)
+	return snap, nil
+}
+
+// StartGuarded registers a running job so concurrent CancelOwner calls can
+// observe and cancel it, runs check before emitting the start notification or
+// launching fn, and aborts the registration without notifying if check fails
+// or the job was cancelled while check ran.
+func (m *Manager) StartGuarded(owner model.UserID, kind string, check func(context.Context) error, fn Func) (Job, error) {
+	j, snap, jobCtx, jobCancel, err := m.reserve(m.ctx, owner, kind)
+	if err != nil {
+		return Job{}, err
+	}
+	if check != nil {
+		if err := check(jobCtx); err != nil {
+			m.abort(j, jobCancel)
+			if m.ctx.Err() != nil {
+				return Job{}, fmt.Errorf("jobs: manager closed")
+			}
+			if jobCtx.Err() != nil && errors.Is(err, context.Canceled) {
+				return Job{}, ErrCancelled
+			}
+			return Job{}, err
+		}
+	}
+	m.mu.Lock()
+	closed := m.ctx.Err() != nil
+	alive := !closed && m.jobs[j.ID] == j && jobCtx.Err() == nil
+	if !alive {
+		if m.jobs[j.ID] == j {
+			delete(m.jobs, j.ID)
+		}
+		delete(m.cancels, j.ID)
+	}
+	m.mu.Unlock()
+	if !alive {
+		jobCancel()
+		m.wg.Done()
+		if closed {
+			return Job{}, fmt.Errorf("jobs: manager closed")
+		}
+		return Job{}, ErrCancelled
+	}
+	m.notifyIfAlive(j, snap)
 	go m.run(jobCtx, jobCancel, j, fn)
 	return snap, nil
 }
@@ -105,6 +161,15 @@ func (m *Manager) Run(ctx context.Context, owner model.UserID, kind string, fn F
 }
 
 func (m *Manager) begin(parent context.Context, owner model.UserID, kind string) (*Job, Job, context.Context, context.CancelFunc, error) {
+	j, snap, jobCtx, jobCancel, err := m.reserve(parent, owner, kind)
+	if err != nil {
+		return nil, Job{}, nil, nil, err
+	}
+	m.notifyIfAlive(j, snap)
+	return j, snap, jobCtx, jobCancel, nil
+}
+
+func (m *Manager) reserve(parent context.Context, owner model.UserID, kind string) (*Job, Job, context.Context, context.CancelFunc, error) {
 	m.mu.Lock()
 	if m.ctx.Err() != nil {
 		m.mu.Unlock()
@@ -126,9 +191,18 @@ func (m *Manager) begin(parent context.Context, owner model.UserID, kind string)
 	snap := *j
 	m.wg.Add(1)
 	m.mu.Unlock()
-
-	m.notify(snap)
 	return j, snap, jobCtx, jobCancel, nil
+}
+
+func (m *Manager) abort(j *Job, cancel context.CancelFunc) {
+	m.mu.Lock()
+	if m.jobs[j.ID] == j {
+		delete(m.jobs, j.ID)
+	}
+	delete(m.cancels, j.ID)
+	m.mu.Unlock()
+	cancel()
+	m.wg.Done()
 }
 
 func (m *Manager) run(ctx context.Context, cancel context.CancelFunc, j *Job, fn Func) Job {
@@ -146,7 +220,7 @@ func (m *Manager) run(ctx context.Context, cancel context.CancelFunc, j *Job, fn
 		}
 		if now := time.Now(); now.Sub(last) >= m.ProgressInterval {
 			last = now
-			m.notify(snap)
+			m.notifyIfAlive(j, snap)
 		}
 	}
 	result, err := call(ctx, fn, progress)
@@ -168,7 +242,7 @@ func (m *Manager) run(ctx context.Context, cancel context.CancelFunc, j *Job, fn
 	snap := *j
 	m.mu.Unlock()
 	if alive {
-		m.notify(snap)
+		m.notifyIfAlive(j, snap)
 	}
 	return snap
 }
@@ -183,10 +257,49 @@ func call(ctx context.Context, fn Func, progress func(done, total int)) (result 
 	return fn(ctx, progress)
 }
 
-func (m *Manager) notify(j Job) {
-	if m.OnChange != nil {
-		m.OnChange(j)
+func (m *Manager) acquireNotifyLock(owner model.UserID) *notifyLock {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.notifyMu == nil {
+		m.notifyMu = map[model.UserID]*notifyLock{}
 	}
+	nl := m.notifyMu[owner]
+	if nl == nil {
+		nl = &notifyLock{}
+		m.notifyMu[owner] = nl
+	}
+	nl.refs++
+	return nl
+}
+
+func (m *Manager) releaseNotifyLock(owner model.UserID, nl *notifyLock) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	nl.refs--
+	if nl.refs == 0 && m.notifyMu[owner] == nl {
+		delete(m.notifyMu, owner)
+	}
+}
+
+// notifyIfAlive serializes OnChange delivery per owner and re-checks job
+// liveness under m.mu before invoking OnChange without holding m.mu.
+// Lock order is strictly nl.mu -> m.mu.
+func (m *Manager) notifyIfAlive(j *Job, snap Job) {
+	fn := m.OnChange
+	if fn == nil {
+		return
+	}
+	nl := m.acquireNotifyLock(j.Owner)
+	defer m.releaseNotifyLock(j.Owner, nl)
+	nl.mu.Lock()
+	defer nl.mu.Unlock()
+	m.mu.Lock()
+	alive := m.jobs[j.ID] == j
+	m.mu.Unlock()
+	if !alive {
+		return
+	}
+	fn(snap)
 }
 
 // keepFinished is how many finished jobs of a kind an owner keeps, so one
@@ -270,7 +383,8 @@ func (m *Manager) ListFor(owner model.UserID, isAdmin bool) []Job {
 
 // CancelOwner cancels running jobs owned by owner and removes all of owner's
 // job records. Calling it with Everyone or Admins is a no-op so shared jobs
-// are left untouched. It does not wait for cancelled jobs to exit.
+// are left untouched. It waits for any in-flight OnChange callback for owner
+// to return, but does not wait for cancelled job functions to exit.
 func (m *Manager) CancelOwner(owner model.UserID) {
 	if owner == Everyone || owner == Admins {
 		return
@@ -287,9 +401,18 @@ func (m *Manager) CancelOwner(owner model.UserID) {
 			cancels = append(cancels, cancel)
 		}
 	}
+	nl := m.notifyMu[owner]
+	if nl != nil {
+		nl.refs++
+	}
 	m.mu.Unlock()
 	for _, cancel := range cancels {
 		cancel()
+	}
+	if nl != nil {
+		nl.mu.Lock()
+		nl.mu.Unlock()
+		m.releaseNotifyLock(owner, nl)
 	}
 }
 

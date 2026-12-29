@@ -88,7 +88,7 @@ func (s *server) updateLibrary(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	j, err := s.jobs.Start(uid, jobLibraryUpdate, func(ctx context.Context, progress func(int, int)) (any, error) {
+	j, err := s.startUserJob(r, jobLibraryUpdate, func(ctx context.Context, progress func(int, int)) (any, error) {
 		rep, err := s.updateManga(ctx, m, ids, progress, req.CategoryID == nil, uid)
 		if err != nil {
 			return nil, err

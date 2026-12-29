@@ -12,6 +12,7 @@ import (
 
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/internal/auth"
+	"github.com/MERURUXD/shiki/internal/jobs"
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/store"
 )
@@ -344,6 +345,42 @@ func (s *server) deleteUser(w http.ResponseWriter, r *http.Request) error {
 	s.jobs.CancelOwner(uid)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
+}
+
+// startUserJob registers a personal background job first so a concurrent
+// deleteUser's CancelOwner sees and cancels it, then re-checks in the database
+// that the caller's session or account is still active before launching fn.
+func (s *server) startUserJob(r *http.Request, kind string, fn jobs.Func) (jobs.Job, error) {
+	uid := currentUser(r).ID
+	session, _ := r.Context().Value(sessionKey{}).(string)
+	j, err := s.jobs.StartGuarded(uid, kind, func(jobCtx context.Context) error {
+		checkCtx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		stop := context.AfterFunc(jobCtx, cancel)
+		defer stop()
+
+		if session != "" {
+			exists, err := s.DB.SessionExists(checkCtx, uid, session)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				return errInactiveAccessToken
+			}
+			return nil
+		}
+		if _, err := s.DB.User(checkCtx, uid); err != nil {
+			if errors.Is(err, model.ErrNotFound) {
+				return errInactiveAccessToken
+			}
+			return err
+		}
+		return nil
+	}, fn)
+	if errors.Is(err, jobs.ErrCancelled) {
+		return jobs.Job{}, errInactiveAccessToken
+	}
+	return j, err
 }
 
 func toAPIUser(u model.User) api.User {

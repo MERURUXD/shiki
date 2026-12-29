@@ -3,7 +3,9 @@ package jobs
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -534,4 +536,167 @@ func TestAdminsScopeBoundedPrunedAndClosed(t *testing.T) {
 	if _, err := m2.Start(Admins, "maint", nil); err == nil {
 		t.Fatal("closed manager started an Admins job")
 	}
+}
+
+func TestCancelOwnerNoGhostNotifications(t *testing.T) {
+	const rounds = 200
+	m := NewManager()
+	m.ProgressInterval = 0
+	t.Cleanup(m.Close)
+
+	var (
+		cancelled atomic.Bool
+		ghostMu   sync.Mutex
+		ghosts    []Job
+	)
+	m.OnChange = func(j Job) {
+		if j.Owner != 1 {
+			return
+		}
+		if cancelled.Load() {
+			ghostMu.Lock()
+			ghosts = append(ghosts, j)
+			ghostMu.Unlock()
+		}
+		runtime.Gosched()
+		if cancelled.Load() {
+			ghostMu.Lock()
+			ghosts = append(ghosts, j)
+			ghostMu.Unlock()
+		}
+	}
+
+	for round := range rounds {
+		cancelled.Store(false)
+		started := make(chan struct{})
+		releaseExit := make(chan struct{})
+		exited := make(chan struct{})
+
+		_, err := m.Start(1, "stress", func(ctx context.Context, progress func(int, int)) (any, error) {
+			close(started)
+			for i := 1; ctx.Err() == nil; i++ {
+				progress(i, 1000)
+				if i%4 == 0 {
+					runtime.Gosched()
+				}
+			}
+			<-releaseExit
+			close(exited)
+			return nil, ctx.Err()
+		})
+		if err != nil {
+			t.Fatalf("round %d: Start failed: %v", round, err)
+		}
+		<-started
+
+		cancelDone := make(chan struct{})
+		go func() {
+			m.CancelOwner(1)
+			cancelled.Store(true)
+			close(cancelDone)
+		}()
+
+		select {
+		case <-cancelDone:
+		case <-time.After(2 * time.Second):
+			close(releaseExit)
+			t.Fatalf("round %d: CancelOwner blocked on unexited job func", round)
+		}
+
+		// Allow any racing notification goroutine to run before releasing exit.
+		close(releaseExit)
+		select {
+		case <-exited:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("round %d: cancelled job did not exit", round)
+		}
+	}
+
+	ghostMu.Lock()
+	defer ghostMu.Unlock()
+	if len(ghosts) != 0 {
+		t.Fatalf("received %d ghost OnChange notifications after CancelOwner returned (first=%+v)", len(ghosts), ghosts[0])
+	}
+
+	m.mu.Lock()
+	remainingLocks := len(m.notifyMu)
+	m.mu.Unlock()
+	if remainingLocks != 0 {
+		t.Fatalf("notifyMu still has %d entries after all notifications and cancellations finished", remainingLocks)
+	}
+}
+
+func TestStartGuarded(t *testing.T) {
+	t.Run("check_error_aborts_without_notifying", func(t *testing.T) {
+		m, rec := newManager(t)
+		sentinel := errors.New("revoked")
+		var fnCalled atomic.Bool
+		_, err := m.StartGuarded(1, "import", func(context.Context) error {
+			return sentinel
+		}, func(context.Context, func(int, int)) (any, error) {
+			fnCalled.Store(true)
+			return nil, nil
+		})
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("StartGuarded err = %v, want %v", err, sentinel)
+		}
+		if fnCalled.Load() {
+			t.Fatal("job func ran despite failed check")
+		}
+		if got := m.List(1); len(got) != 0 {
+			t.Fatalf("aborted job still listed: %+v", got)
+		}
+		rec.mu.Lock()
+		seen := len(rec.seen)
+		rec.mu.Unlock()
+		if seen != 0 {
+			t.Fatalf("aborted job emitted %d OnChange notifications, want 0", seen)
+		}
+	})
+
+	t.Run("cancel_owner_during_check_returns_err_cancelled", func(t *testing.T) {
+		m, rec := newManager(t)
+		inCheck := make(chan struct{})
+		releaseCheck := make(chan struct{})
+		var fnCalled atomic.Bool
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := m.StartGuarded(1, "import", func(ctx context.Context) error {
+				close(inCheck)
+				<-releaseCheck
+				// Simulate a check that completed just as CancelOwner ran.
+				return nil
+			}, func(context.Context, func(int, int)) (any, error) {
+				fnCalled.Store(true)
+				return nil, nil
+			})
+			errCh <- err
+		}()
+
+		<-inCheck
+		m.CancelOwner(1)
+		close(releaseCheck)
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, ErrCancelled) {
+				t.Fatalf("StartGuarded err = %v, want ErrCancelled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for StartGuarded")
+		}
+		if fnCalled.Load() {
+			t.Fatal("job func ran after CancelOwner during check")
+		}
+		if got := m.List(1); len(got) != 0 {
+			t.Fatalf("cancelled job still listed: %+v", got)
+		}
+		rec.mu.Lock()
+		seen := len(rec.seen)
+		rec.mu.Unlock()
+		if seen != 0 {
+			t.Fatalf("cancelled job emitted %d OnChange notifications, want 0", seen)
+		}
+	})
 }
