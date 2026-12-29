@@ -3,11 +3,14 @@ package httpapi
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/localcomic"
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/settings"
 	"github.com/MERURUXD/shiki/internal/store"
@@ -776,4 +779,324 @@ func TestCategoryPatchConflictAndEmptyPolicy(t *testing.T) {
 	if cat.Revision != prevRev+1 || !cat.AllowOutsideLibrary || !cat.ShelfPolicy["allowOutsideLibrary"] {
 		t.Fatalf("legacy allowOutsideLibrary=true = %+v", cat)
 	}
+}
+
+func TestHiddenLocalSourcePagination(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	var lc *localcomic.Manager
+	e := newEnv(t, func(cfg *Config) {
+		var err error
+		lc, err = localcomic.Open(cfg.DB, t.TempDir(), true, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(lc.Close)
+		cfg.LocalComics = lc
+	})
+
+	adminAuth := e.setupAdmin()
+	adminTok := adminAuth.AccessToken
+	e.want(201, "POST", "/api/v1/users", adminTok, api.CreateUserRequest{
+		Name: "reader", Password: "reader-pass", Role: "user",
+	}, nil)
+	readerAuth := e.login("reader", "reader-pass")
+	readerTok := readerAuth.AccessToken
+	e.want(201, "POST", "/api/v1/users", adminTok, api.CreateUserRequest{
+		Name: "localonly", Password: "localonly-pass", Role: "user",
+	}, nil)
+	localOnlyAuth := e.login("localonly", "localonly-pass")
+	localOnlyTok := localOnlyAuth.AccessToken
+
+	adminUser := model.User{ID: model.UserID(adminAuth.User.ID)}
+	readerUser := model.User{ID: model.UserID(readerAuth.User.ID)}
+	localOnlyUser := model.User{ID: model.UserID(localOnlyAuth.User.ID)}
+
+	// Initialize local source via a root scan so lc.SourceID() is populated.
+	rootPath := filepath.Join(t.TempDir(), "LocalShelf")
+	if err := os.MkdirAll(rootPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := lc.Add(rootPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lc.Rescan(ctx, root.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed 1 remote manga and 3 local manga.
+	remoteMid, remoteChs := e.seedManga("FictionalRemote", 1)
+	localSrc := lc.SourceID()
+	if localSrc == 0 {
+		t.Fatal("expected non-zero local source ID")
+	}
+	var localMids []model.MangaID
+	var localChs []model.ChapterID
+	for i := range 3 {
+		ms, err := e.db.AddBrowsedManga(ctx, localSrc, []model.MangaInfo{{
+			URL:   fmt.Sprintf("/local/fictional-%d", i+1),
+			Title: fmt.Sprintf("FictionalLocal%d", i+1),
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mid := ms[0].ID
+		sync, err := e.db.SyncChapters(ctx, mid, []model.ChapterInfo{{
+			URL: fmt.Sprintf("/local/fictional-%d/1", i+1), Name: "Ch 1", Number: 1, SourceOrder: 0,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		localMids = append(localMids, mid)
+		localChs = append(localChs, sync.IDs[0])
+	}
+
+	// Add manga to libraries before creating update chapters.
+	for _, uid := range []model.UserID{adminUser.ID, readerUser.ID} {
+		if err := e.db.AddToLibrary(ctx, uid, model.MangaID(remoteMid)); err != nil {
+			t.Fatal(err)
+		}
+		for _, mid := range localMids {
+			if err := e.db.AddToLibrary(ctx, uid, mid); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, mid := range localMids {
+		if err := e.db.AddToLibrary(ctx, localOnlyUser.ID, mid); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Sync an older remote update chapter, then 3 newer local update chapters.
+	time.Sleep(15 * time.Millisecond)
+	remSync, err := e.db.SyncChapters(ctx, model.MangaID(remoteMid), []model.ChapterInfo{
+		{URL: "/comic/FictionalRemote/1", Name: "第1话", Number: 1, SourceOrder: 0},
+		{URL: "/comic/FictionalRemote/2", Name: "第2话", Number: 2, SourceOrder: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteUpdateCh := remSync.IDs[1]
+
+	var localUpdateChs []model.ChapterID
+	for i, mid := range localMids {
+		time.Sleep(15 * time.Millisecond)
+		s, err := e.db.SyncChapters(ctx, mid, []model.ChapterInfo{
+			{URL: fmt.Sprintf("/local/fictional-%d/1", i+1), Name: "Ch 1", Number: 1, SourceOrder: 0},
+			{URL: fmt.Sprintf("/local/fictional-%d/2", i+1), Name: "Ch 2", Number: 2, SourceOrder: 1},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		localUpdateChs = append(localUpdateChs, s.IDs[1])
+	}
+
+	// Seed history: 1 older remote chapter + 3 newer local chapters.
+	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	for _, uid := range []model.UserID{adminUser.ID, readerUser.ID} {
+		if err := e.db.PatchChapterStates(ctx, uid, []model.ChapterID{model.ChapterID(remoteChs[0])}, store.StatePatch{
+			Read: ptr(true), ReadAt: base,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for i, cid := range localChs {
+			if err := e.db.PatchChapterStates(ctx, uid, []model.ChapterID{cid}, store.StatePatch{
+				Read: ptr(true), ReadAt: base.Add(time.Duration(i+1) * time.Minute),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for i, cid := range localChs {
+		if err := e.db.PatchChapterStates(ctx, localOnlyUser.ID, []model.ChapterID{cid}, store.StatePatch{
+			Read: ptr(true), ReadAt: base.Add(time.Duration(i+1) * time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Seed page bookmarks: 1 older remote bookmark + 3 newer local bookmarks.
+	const bmKey = "sukimi.pageBookmarks"
+	for _, uid := range []model.UserID{adminUser.ID, readerUser.ID} {
+		if err := e.db.SetMeta(ctx, uid, map[model.MetaKey]string{
+			{Scope: model.MetaChapter, TargetID: remoteChs[0], Key: bmKey}: "1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, cid := range localChs {
+			time.Sleep(5 * time.Millisecond)
+			if err := e.db.SetMeta(ctx, uid, map[model.MetaKey]string{
+				{Scope: model.MetaChapter, TargetID: int64(cid), Key: bmKey}: "2",
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, cid := range localChs {
+		time.Sleep(5 * time.Millisecond)
+		if err := e.db.SetMeta(ctx, localOnlyUser.ID, map[model.MetaKey]string{
+			{Scope: model.MetaChapter, TargetID: int64(cid), Key: bmKey}: "2",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Non-admin history (group=chapter and group=manga): must return the 1 remote entry and empty next.
+	for _, group := range []string{"chapter", "manga"} {
+		var page api.HistoryPage
+		e.want(200, "GET", "/api/v1/history?group="+group+"&limit=2", readerTok, nil, &page)
+		if len(page.Entries) != 1 || page.Next != "" || page.Entries[0].Chapter.ID != remoteChs[0] {
+			t.Fatalf("non-admin history group=%s: got %d entries (next=%q), want 1 remote entry and empty next", group, len(page.Entries), page.Next)
+		}
+	}
+
+	// 2. Non-admin page-bookmarks: must return the 1 remote bookmark and empty next.
+	var bmPage api.PageBookmarkPage
+	e.want(200, "GET", "/api/v1/page-bookmarks?limit=2", readerTok, nil, &bmPage)
+	if len(bmPage.Entries) != 1 || bmPage.Next != "" || bmPage.Entries[0].ChapterID != remoteChs[0] {
+		t.Fatalf("non-admin page-bookmarks: got %d entries (next=%q), want 1 remote entry and empty next", len(bmPage.Entries), bmPage.Next)
+	}
+
+	// 3. Non-admin updates: must return the 1 remote update and empty next.
+	var updPage api.UpdatesPage
+	e.want(200, "GET", "/api/v1/updates?limit=2", readerTok, nil, &updPage)
+	if len(updPage.Entries) != 1 || updPage.Next != "" || updPage.Entries[0].Chapter.ID != int64(remoteUpdateCh) {
+		t.Fatalf("non-admin updates: got %d entries (next=%q), want 1 remote entry and empty next", len(updPage.Entries), updPage.Next)
+	}
+
+	// 4. Non-admin with ONLY local-source records: all three endpoints must return empty entries and empty next.
+	for _, group := range []string{"chapter", "manga"} {
+		var page api.HistoryPage
+		e.want(200, "GET", "/api/v1/history?group="+group+"&limit=2", localOnlyTok, nil, &page)
+		if len(page.Entries) != 0 || page.Next != "" {
+			t.Fatalf("local-only non-admin history group=%s: got %d entries (next=%q), want 0 and empty next", group, len(page.Entries), page.Next)
+		}
+	}
+	bmPage = api.PageBookmarkPage{}
+	e.want(200, "GET", "/api/v1/page-bookmarks?limit=2", localOnlyTok, nil, &bmPage)
+	if len(bmPage.Entries) != 0 || bmPage.Next != "" {
+		t.Fatalf("local-only non-admin page-bookmarks: got %d entries (next=%q), want 0 and empty next", len(bmPage.Entries), bmPage.Next)
+	}
+	updPage = api.UpdatesPage{}
+	e.want(200, "GET", "/api/v1/updates?limit=2", localOnlyTok, nil, &updPage)
+	if len(updPage.Entries) != 0 || updPage.Next != "" {
+		t.Fatalf("local-only non-admin updates: got %d entries (next=%q), want 0 and empty next", len(updPage.Entries), updPage.Next)
+	}
+
+	// 5. Admin retains full visibility across all pages (3 local + 1 remote = 4 entries).
+	var adminHistChs []int64
+	for next := ""; ; {
+		path := "/api/v1/history?group=chapter&limit=2"
+		if next != "" {
+			path += "&cursor=" + next
+		}
+		var page api.HistoryPage
+		e.want(200, "GET", path, adminTok, nil, &page)
+		for _, entry := range page.Entries {
+			adminHistChs = append(adminHistChs, entry.Chapter.ID)
+		}
+		if page.Next == "" {
+			break
+		}
+		if len(page.Entries) != 2 {
+			t.Fatalf("admin history non-final page len = %d, want 2", len(page.Entries))
+		}
+		next = page.Next
+	}
+	wantHist := []int64{int64(localChs[2]), int64(localChs[1]), int64(localChs[0]), remoteChs[0]}
+	if !slices.Equal(adminHistChs, wantHist) {
+		t.Fatalf("admin history = %v, want %v", adminHistChs, wantHist)
+	}
+
+	var adminBmChs []int64
+	for next := ""; ; {
+		path := "/api/v1/page-bookmarks?limit=2"
+		if next != "" {
+			path += "&cursor=" + next
+		}
+		var page api.PageBookmarkPage
+		e.want(200, "GET", path, adminTok, nil, &page)
+		for _, entry := range page.Entries {
+			adminBmChs = append(adminBmChs, entry.ChapterID)
+		}
+		if page.Next == "" {
+			break
+		}
+		if len(page.Entries) != 2 {
+			t.Fatalf("admin page-bookmarks non-final page len = %d, want 2", len(page.Entries))
+		}
+		next = page.Next
+	}
+	if !slices.Equal(adminBmChs, wantHist) {
+		t.Fatalf("admin page-bookmarks = %v, want %v", adminBmChs, wantHist)
+	}
+
+	var adminUpdChs []int64
+	for next := ""; ; {
+		path := "/api/v1/updates?limit=2"
+		if next != "" {
+			path += "&cursor=" + next
+		}
+		var page api.UpdatesPage
+		e.want(200, "GET", path, adminTok, nil, &page)
+		for _, entry := range page.Entries {
+			adminUpdChs = append(adminUpdChs, entry.Chapter.ID)
+		}
+		if page.Next == "" {
+			break
+		}
+		if len(page.Entries) != 2 {
+			t.Fatalf("admin updates non-final page len = %d, want 2", len(page.Entries))
+		}
+		next = page.Next
+	}
+	wantUpd := []int64{int64(localUpdateChs[2]), int64(localUpdateChs[1]), int64(localUpdateChs[0]), int64(remoteUpdateCh)}
+	if !slices.Equal(adminUpdChs, wantUpd) {
+		t.Fatalf("admin updates = %v, want %v", adminUpdChs, wantUpd)
+	}
+
+	// 6. When LocalComics is nil, non-admin receives all records without source exclusion.
+	t.Run("nil_local_comics", func(t *testing.T) {
+		t.Parallel()
+		e2 := newEnv(t, func(cfg *Config) {
+			cfg.LocalComics = nil
+		})
+		_, userTok := e2.twoUsers()
+		mid, chs := e2.seedManga("NilLocalRemote", 2)
+		e2.want(204, "PUT", fmt.Sprintf("/api/v1/library/%d", mid), userTok, nil, nil)
+		time.Sleep(15 * time.Millisecond)
+		if _, err := e2.db.SyncChapters(ctx, model.MangaID(mid), []model.ChapterInfo{
+			{URL: "/comic/NilLocalRemote/1", Name: "第1话", Number: 1, SourceOrder: 0},
+			{URL: "/comic/NilLocalRemote/2", Name: "第2话", Number: 2, SourceOrder: 1},
+			{URL: "/comic/NilLocalRemote/3", Name: "第3话", Number: 3, SourceOrder: 2},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		readAt := time.Date(2026, 6, 2, 10, 0, 0, 0, time.UTC)
+		e2.want(200, "PATCH", "/api/v1/chapters/state", userTok, api.PatchChapters{
+			ChapterIDs: chs[:1], Read: ptr(true), ReadAt: &readAt,
+		}, nil)
+		e2.want(204, "PUT", "/api/v1/meta", userTok, api.MetaList{
+			Entries: []api.MetaEntry{{MetaKey: api.MetaKey{Scope: "chapter", Target: chs[0], Key: "sukimi.pageBookmarks"}, Value: "1"}},
+		}, nil)
+
+		var hp api.HistoryPage
+		e2.want(200, "GET", "/api/v1/history?group=chapter&limit=2", userTok, nil, &hp)
+		if len(hp.Entries) != 1 || hp.Next != "" {
+			t.Fatalf("nil LocalComics history = %+v", hp)
+		}
+		var bp api.PageBookmarkPage
+		e2.want(200, "GET", "/api/v1/page-bookmarks?limit=2", userTok, nil, &bp)
+		if len(bp.Entries) != 1 || bp.Next != "" {
+			t.Fatalf("nil LocalComics page-bookmarks = %+v", bp)
+		}
+		var up api.UpdatesPage
+		e2.want(200, "GET", "/api/v1/updates?limit=2", userTok, nil, &up)
+		if len(up.Entries) != 1 || up.Next != "" {
+			t.Fatalf("nil LocalComics updates = %+v", up)
+		}
+	})
 }

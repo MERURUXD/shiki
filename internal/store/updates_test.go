@@ -262,3 +262,109 @@ func TestUpdatesPagesMatchFullScan(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdatesExcludingSource(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+
+	hiddenSrc, err := f.db.UpsertSource(ctx, model.Source{Key: "local:upd-hidden", Kind: model.SourcePlugin, Name: "HiddenLocal", Lang: "zh"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	visManga2, err := f.db.AddBrowsedManga(ctx, f.source, []model.MangaInfo{{URL: "/comic/vis-upd-2", Title: "VisUpd2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.SyncChapters(ctx, visManga2[0].ID, []model.ChapterInfo{{URL: "vis2/1", Name: "1", Number: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.AddToLibrary(ctx, f.alice, visManga2[0].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create 4 distinct hidden-source manga so they exceed limit=2 and would raise oldest CTE if not filtered in followed.
+	var hidMids []model.MangaID
+	for i := range 4 {
+		ms, err := f.db.AddBrowsedManga(ctx, hiddenSrc, []model.MangaInfo{{
+			URL: fmt.Sprintf("/local/upd-%d", i+1), Title: fmt.Sprintf("HidUpd%d", i+1),
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.SyncChapters(ctx, ms[0].ID, []model.ChapterInfo{{URL: fmt.Sprintf("hid%d/1", i+1), Name: "1", Number: 1}}); err != nil {
+			t.Fatal(err)
+		}
+		for _, uid := range []model.UserID{f.alice, f.bob} {
+			if err := f.db.AddToLibrary(ctx, uid, ms[0].ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		hidMids = append(hidMids, ms[0].ID)
+	}
+	// Remove f.manga from bob so bob only has hidden-source manga.
+	if err := f.db.RemoveFromLibrary(ctx, f.bob, f.manga); err != nil {
+		t.Fatal(err)
+	}
+
+	// Older visible updates first (2 chapters across 2 visible manga).
+	tick()
+	v1, err := f.db.SyncChapters(ctx, f.manga, []model.ChapterInfo{
+		{URL: "fiction/1", Name: "第1话", Number: 1},
+		{URL: "fiction/2", Name: "第2话", Number: 2},
+		{URL: "fiction/3", Name: "第3话", Number: 3},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tick()
+	v2, err := f.db.SyncChapters(ctx, visManga2[0].ID, []model.ChapterInfo{
+		{URL: "vis2/1", Name: "1", Number: 1},
+		{URL: "vis2/2", Name: "2", Number: 2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Newer hidden updates across 4 distinct hidden manga.
+	for i, mid := range hidMids {
+		tick()
+		if _, err := f.db.SyncChapters(ctx, mid, []model.ChapterInfo{
+			{URL: fmt.Sprintf("hid%d/1", i+1), Name: "1", Number: 1},
+			{URL: fmt.Sprintf("hid%d/2", i+1), Name: "2", Number: 2},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Limit=1 tests both after.IsZero() (?2) and !after.IsZero() (?4) placeholder alignment.
+	p1, next, err := f.db.UpdatesExcludingSource(ctx, f.alice, UpdateCursor{}, 1, hiddenSrc)
+	if err != nil || len(p1) != 1 || next.FetchedAt.IsZero() || p1[0].Chapter.ID != v2.IDs[1] {
+		t.Fatalf("limit=1 page 1 = %+v, next=%+v, err=%v", p1, next, err)
+	}
+	p2, next, err := f.db.UpdatesExcludingSource(ctx, f.alice, next, 1, hiddenSrc)
+	if err != nil || len(p2) != 1 || !next.FetchedAt.IsZero() || p2[0].Chapter.ID != v1.IDs[2] {
+		t.Fatalf("limit=1 page 2 = %+v, next=%+v, err=%v", p2, next, err)
+	}
+
+	// Limit=2 returns both older visible updates despite 4 newer hidden manga.
+	both, next, err := f.db.UpdatesExcludingSource(ctx, f.alice, UpdateCursor{}, 2, hiddenSrc)
+	if err != nil || len(both) != 2 || !next.FetchedAt.IsZero() {
+		t.Fatalf("limit=2 = %d entries, next=%+v, err=%v", len(both), next, err)
+	}
+	if both[0].Chapter.ID != v2.IDs[1] || both[1].Chapter.ID != v1.IDs[2] {
+		t.Fatalf("limit=2 chapters = [%d, %d]", both[0].Chapter.ID, both[1].Chapter.ID)
+	}
+
+	// All-hidden user returns empty entries and zero next.
+	empty, next, err := f.db.UpdatesExcludingSource(ctx, f.bob, UpdateCursor{}, 2, hiddenSrc)
+	if err != nil || len(empty) != 0 || !next.FetchedAt.IsZero() {
+		t.Fatalf("all-hidden = %d entries, next=%+v, err=%v", len(empty), next, err)
+	}
+
+	// excludeSource=0 (Updates) still returns all 6 updates.
+	all, _, err := f.db.Updates(ctx, f.alice, UpdateCursor{}, 10)
+	if err != nil || len(all) != 6 {
+		t.Fatalf("exclude=0 updates = %d, err=%v (want 6)", len(all), err)
+	}
+}

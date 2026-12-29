@@ -15,10 +15,11 @@ type BookmarkCursor struct {
 }
 
 type BookmarkQuery struct {
-	Work   model.WorkID
-	Manga  model.MangaID
-	Before BookmarkCursor
-	Limit  int
+	Work          model.WorkID
+	Manga         model.MangaID
+	Before        BookmarkCursor
+	Limit         int
+	ExcludeSource model.SourceID
 }
 
 type BookmarkEntry struct {
@@ -62,6 +63,10 @@ func (db *DB) PageBookmarks(ctx context.Context, uid model.UserID, q BookmarkQue
 		if q.Manga != 0 {
 			stmt += " AND m.id=?"
 			args = append(args, q.Manga)
+		}
+		if q.ExcludeSource != 0 {
+			stmt += " AND m.source_id<>?"
+			args = append(args, q.ExcludeSource)
 		}
 		if q.Before.ID != 0 {
 			stmt += " AND (b.created_at,b.id)<(?,?)"

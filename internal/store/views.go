@@ -380,7 +380,8 @@ type HistoryQuery struct {
 	Work  model.WorkID
 	// PerChapter lists every read chapter; otherwise only the last read
 	// chapter of each manga.
-	PerChapter bool
+	PerChapter    bool
+	ExcludeSource model.SourceID
 }
 
 // History lists, newest first, what the user has read, whether or not it
@@ -480,6 +481,10 @@ func historyQuery(uid model.UserID, hq HistoryQuery) (string, []any) {
 	q := `SELECT ` + mangaColumns + `, ` + chapterColumns + `, h.read, h.bookmarked, h.last_page, h.last_read_at, h.updated_at
 		FROM ` + from + ` JOIN chapter c ON c.id = h.chapter_id JOIN manga m ON m.id = c.manga_id
 		WHERE h.user_id = ?1 AND h.last_read_at IS NOT NULL` + scope
+	if hq.ExcludeSource != 0 {
+		args = append(args, hq.ExcludeSource)
+		q += fmt.Sprintf(` AND m.source_id <> ?%d`, len(args))
+	}
 	if !hq.After.ReadAt.IsZero() {
 		args = append(args, hq.After.ReadAt.UnixMilli(), hq.After.Chapter)
 		at, ch := len(args)-1, len(args)

@@ -266,11 +266,7 @@ func (s *server) chaptersOf(w http.ResponseWriter, r *http.Request) error {
 	if len(req.IDs) > maxChaptersOf {
 		return badRequest("ids must list at most %d manga", maxChaptersOf)
 	}
-	var excludeSource model.SourceID
-	if currentUser(r).Role != model.RoleAdmin && s.LocalComics != nil {
-		excludeSource = s.LocalComics.SourceID()
-	}
-	chs, states, err := s.DB.ChaptersOfExcludingSource(r.Context(), currentUser(r).ID, typed[model.MangaID](req.IDs), excludeSource)
+	chs, states, err := s.DB.ChaptersOfExcludingSource(r.Context(), currentUser(r).ID, typed[model.MangaID](req.IDs), s.excludedSource(r))
 	if err != nil {
 		return err
 	}
@@ -505,7 +501,10 @@ func (s *server) history(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	hq := store.HistoryQuery{
-		After: store.HistoryCursor{ReadAt: at, Chapter: model.ChapterID(ch)}, Limit: limit, Work: model.WorkID(work),
+		After:         store.HistoryCursor{ReadAt: at, Chapter: model.ChapterID(ch)},
+		Limit:         limit,
+		Work:          model.WorkID(work),
+		ExcludeSource: s.excludedSource(r),
 	}
 	switch q.Get("group") {
 	case "", "manga":
@@ -726,7 +725,7 @@ func (s *server) pageBookmarks(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	entries, next, err := s.DB.PageBookmarks(r.Context(), currentUser(r).ID, store.BookmarkQuery{
-		Work: model.WorkID(work), Manga: model.MangaID(manga), Limit: limit, Before: store.BookmarkCursor{At: at, ID: id},
+		Work: model.WorkID(work), Manga: model.MangaID(manga), Limit: limit, Before: store.BookmarkCursor{At: at, ID: id}, ExcludeSource: s.excludedSource(r),
 	})
 	if err != nil {
 		return err

@@ -111,6 +111,13 @@ func (s *server) hiddenSource(r *http.Request, id model.SourceID) bool {
 	return currentUser(r).Role != model.RoleAdmin && s.localSource(id)
 }
 
+func (s *server) excludedSource(r *http.Request) model.SourceID {
+	if currentUser(r).Role != model.RoleAdmin && s.LocalComics != nil {
+		return s.LocalComics.SourceID()
+	}
+	return 0
+}
+
 // Preserve each endpoint's handling of unknown IDs (for example skipped
 // reading reports), but never create state for a hidden catalog entry.
 func (s *server) checkLocalState(r *http.Request, mid model.MangaID, cid model.ChapterID) error {

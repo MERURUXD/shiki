@@ -176,6 +176,9 @@ func TestHistoryWalksIndex(t *testing.T) {
 		{Limit: 50}, {Limit: 50, After: after},
 		{Limit: 50, PerChapter: true}, {Limit: 50, PerChapter: true, After: after},
 		{Limit: 50, PerChapter: true, Work: 2, After: after},
+		{Limit: 50, ExcludeSource: 7}, {Limit: 50, After: after, ExcludeSource: 7},
+		{Limit: 50, PerChapter: true, ExcludeSource: 7}, {Limit: 50, PerChapter: true, After: after, ExcludeSource: 7},
+		{Limit: 50, PerChapter: true, Work: 2, After: after, ExcludeSource: 7},
 	} {
 		q, args := historyQuery(1, hq)
 		plan := queryPlan(t, db, q, args...)
@@ -592,15 +595,17 @@ func TestUpdatesReadOnlyThePage(t *testing.T) {
 		"first page": {UpdateCursor{}, "SEARCH c USING INDEX chapter_manga_fetched (manga_id=? AND fetched_at>?)"},
 		"next page":  {UpdateCursor{FetchedAt: time.UnixMilli(1000), Chapter: 1}, "SEARCH c USING INDEX chapter_manga_fetched (manga_id=? AND fetched_at>? AND fetched_at<?)"},
 	} {
-		q, args := updatesQuery(1, tc.after, 50)
-		plan := queryPlan(t, db, q, args...)
-		// Once for the latest update of each manga, once for the page.
-		if strings.Count(plan, tc.index) != 2 || strings.Contains(plan, "SCAN c") {
-			t.Errorf("%s: %s", name, plan)
-		}
-		latest, _, ok := strings.Cut(plan, "MATERIALIZE oldest")
-		if !ok || strings.Contains(latest, "TEMP B-TREE") {
-			t.Errorf("%s sorts to find the latest updates: %s", name, plan)
+		for _, excludeSource := range []model.SourceID{0, 7} {
+			q, args := updatesQuery(1, tc.after, 50, excludeSource)
+			plan := queryPlan(t, db, q, args...)
+			// Once for the latest update of each manga, once for the page.
+			if strings.Count(plan, tc.index) != 2 || strings.Contains(plan, "SCAN c") {
+				t.Errorf("%s (exclude=%d): %s", name, excludeSource, plan)
+			}
+			latest, _, ok := strings.Cut(plan, "MATERIALIZE oldest")
+			if !ok || strings.Contains(latest, "TEMP B-TREE") {
+				t.Errorf("%s (exclude=%d) sorts to find the latest updates: %s", name, excludeSource, plan)
+			}
 		}
 	}
 }
