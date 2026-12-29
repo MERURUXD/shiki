@@ -198,7 +198,7 @@ func (s *server) importBackup(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	uid := currentUser(r).ID
-	j, err := s.jobs.Start(uid, jobBackupImport, func(ctx context.Context, progress func(int, int)) (any, error) {
+	j, err := s.startUserJob(r, jobBackupImport, func(ctx context.Context, progress func(int, int)) (any, error) {
 		defer release()
 		rep, err := backup.Import(ctx, s.DB, uid, b, opts, progress)
 		// Even a failed import may have merged some manga.

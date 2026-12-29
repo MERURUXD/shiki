@@ -21,7 +21,9 @@ import (
 	"github.com/MERURUXD/shiki/internal/auth"
 	"github.com/MERURUXD/shiki/internal/jobs"
 	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/plugin"
 	"github.com/MERURUXD/shiki/internal/settings"
+	"github.com/MERURUXD/shiki/internal/sources"
 	"github.com/MERURUXD/shiki/internal/store"
 	"github.com/MERURUXD/shiki/internal/store/storetest"
 )
@@ -743,3 +745,166 @@ func TestDeleteUserCancelsAndClearsJobs(t *testing.T) {
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+func TestDeleteUserBlocksInFlightUserJobs(t *testing.T) {
+	t.Parallel()
+	rt, err := plugin.NewRuntime(context.Background(), plugin.Config{CacheDir: filepath.Join(t.TempDir(), "wasm-cache")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close(context.Background()) })
+
+	e := newEnv(t, func(cfg *Config) {
+		mgr, err := sources.New(sources.Config{
+			DB:        cfg.DB,
+			Runtime:   rt,
+			Dir:       filepath.Join(t.TempDir(), "plugins"),
+			Downloads: filepath.Join(t.TempDir(), "downloads"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(mgr.Close)
+		cfg.Sources = mgr
+	})
+	admin := e.setupAdmin().AccessToken
+
+	var bystander api.User
+	e.want(201, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "bystander", Password: "bystander-pass-1", Role: "user"}, &bystander)
+	bystanderToken := e.login("bystander", "bystander-pass-1").AccessToken
+
+	t.Run("backup_import", func(t *testing.T) {
+		var victim api.User
+		e.want(201, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "victim-import", Password: "victim-pass-1", Role: "user"}, &victim)
+		victimToken := e.login("victim-import", "victim-pass-1").AccessToken
+		victimUID := model.UserID(victim.ID)
+
+		payload := fictionalBackup()
+		pr, pw := io.Pipe()
+		req, err := http.NewRequest("POST", e.url+"/api/v1/backup/import", pr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+victimToken)
+
+		type result struct {
+			status int
+			err    error
+		}
+		resCh := make(chan result, 1)
+		go func() {
+			resp, err := e.hc.Do(req)
+			if err != nil {
+				resCh <- result{err: err}
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			resCh <- result{status: resp.StatusCode}
+		}()
+
+		// Writing the first byte succeeds only after authenticate passed and readBackup acquired backupSlot.
+		if _, err := pw.Write(payload[:1]); err != nil {
+			t.Fatalf("write first byte: %v", err)
+		}
+
+		// Admin deletes the user while importBackup is in flight.
+		e.want(204, "DELETE", "/api/v1/users/"+itoa(victim.ID), admin, nil, nil)
+
+		// Finish streaming the backup body so importBackup proceeds past readBackup.
+		if _, err := pw.Write(payload[1:]); err != nil {
+			t.Fatalf("write remaining backup: %v", err)
+		}
+		_ = pw.Close()
+
+		var res result
+		select {
+		case res = <-resCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for in-flight backup import response")
+		}
+		if res.err != nil {
+			t.Fatalf("backup import request error: %v", res.err)
+		}
+		if res.status != http.StatusUnauthorized {
+			t.Fatalf("in-flight backup import status = %d, want 401", res.status)
+		}
+
+		// backupSlot must be immediately free for other users.
+		valResp := e.post("/api/v1/backup/validate", bystanderToken, payload)
+		if valResp.StatusCode != http.StatusOK {
+			t.Fatalf("bystander backup validate status = %d, want 200", valResp.StatusCode)
+		}
+
+		// Deleted user must have no job records left in s.jobs.
+		for _, j := range e.s.jobs.List(victimUID) {
+			if j.Owner == victimUID {
+				t.Fatalf("deleted user still has job after rejected import: %+v", j)
+			}
+		}
+	})
+
+	t.Run("library_update", func(t *testing.T) {
+		var victim api.User
+		e.want(201, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "victim-update", Password: "victim-pass-1", Role: "user"}, &victim)
+		victimToken := e.login("victim-update", "victim-pass-1").AccessToken
+		victimUID := model.UserID(victim.ID)
+
+		pr, pw := io.Pipe()
+		req, err := http.NewRequest("POST", e.url+"/api/v1/library/update", pr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+victimToken)
+		req.Header.Set("Content-Type", "application/json")
+
+		type result struct {
+			status int
+			err    error
+		}
+		resCh := make(chan result, 1)
+		go func() {
+			resp, err := e.hc.Do(req)
+			if err != nil {
+				resCh <- result{err: err}
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			resCh <- result{status: resp.StatusCode}
+		}()
+
+		// Writing '{' succeeds only after authenticate passed and decodeJSON began reading the body.
+		if _, err := pw.Write([]byte("{")); err != nil {
+			t.Fatalf("write opening brace: %v", err)
+		}
+
+		// Admin deletes the user while updateLibrary is in flight.
+		e.want(204, "DELETE", "/api/v1/users/"+itoa(victim.ID), admin, nil, nil)
+
+		// Finish the JSON body so updateLibrary proceeds to start the job.
+		if _, err := pw.Write([]byte("}")); err != nil {
+			t.Fatalf("write closing brace: %v", err)
+		}
+		_ = pw.Close()
+
+		var res result
+		select {
+		case res = <-resCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for in-flight library update response")
+		}
+		if res.err != nil {
+			t.Fatalf("library update request error: %v", res.err)
+		}
+		if res.status != http.StatusUnauthorized {
+			t.Fatalf("in-flight library update status = %d, want 401", res.status)
+		}
+
+		for _, j := range e.s.jobs.List(victimUID) {
+			if j.Owner == victimUID {
+				t.Fatalf("deleted user still has job after rejected library update: %+v", j)
+			}
+		}
+	})
+}
