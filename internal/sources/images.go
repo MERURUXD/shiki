@@ -239,7 +239,7 @@ func (m *Manager) chapterPageKey(ctx context.Context, c model.Chapter, index int
 // so later readers must not join it, even when the settings end up the same
 // and the cache key with them.
 func pageFlight(c model.Chapter, snap settingsSnap, index int) string {
-	return fmt.Sprintf("%s@%d", pageKey(c, snap.hash, index), snap.gen)
+	return fmt.Sprintf("%s@%d/%d", pageKey(c, snap.hash, index), snap.sourceID, snap.gen)
 }
 
 // PageCount returns how many pages a chapter has, from its download or
@@ -389,7 +389,7 @@ func (m *Manager) pageList(ctx context.Context, c model.Chapter, fresh, keep boo
 	if !fresh && ok && l.url == c.URL && l.snap == snap && time.Since(l.at) < pageListTTL {
 		return l, nil
 	}
-	flightKey := fmt.Sprintf("%d/%s/%d", c.ID, c.URL, snap.gen)
+	flightKey := fmt.Sprintf("%d/%d/%d/%s", c.ID, snap.sourceID, snap.gen, c.URL)
 	return m.listFlight.Do(ctx, flightKey, keep, func(ctx context.Context) (pageList, error) {
 		ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 		defer cancel()
@@ -512,8 +512,8 @@ func coverKey(id model.MangaID, thumbnail string) string {
 // coverFlight names the shared fetch of a cover. A fetch begun before the
 // source's plugin or settings changed may answer for the old state, so later
 // readers must not join it.
-func coverFlight(key string, gen uint64) string {
-	return fmt.Sprintf("%s@%d", key, gen)
+func coverFlight(key string, sourceID model.SourceID, gen uint64) string {
+	return fmt.Sprintf("%s@%d/%d", key, sourceID, gen)
 }
 
 // Cover returns a manga's cover. Covers of sources without a plugin are
@@ -531,7 +531,7 @@ func (m *Manager) Cover(ctx context.Context, id model.MangaID) (*images.Image, e
 		return im, nil
 	}
 	gen := m.settingsGen(mg.SourceID)
-	flight := coverFlight(key, gen)
+	flight := coverFlight(key, mg.SourceID, gen)
 	f, err := m.fetches.Do(ctx, flight, m.cache != nil, func(ctx context.Context) (fetched, error) {
 		ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 		defer cancel()

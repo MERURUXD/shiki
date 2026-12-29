@@ -38,6 +38,8 @@ type lifecycleSite struct {
 	onV2Refresh atomic.Pointer[func(path string)]
 	// onImage, if set, runs once before a page image is answered.
 	onImage atomic.Pointer[func()]
+	// onV1Chapter, if set, runs once before v1 answers a chapter page list.
+	onV1Chapter atomic.Pointer[func()]
 	// onCover, if set, handles cover.png requests instead of the default response.
 	onCover atomic.Pointer[func(w http.ResponseWriter, r *http.Request)]
 }
@@ -75,6 +77,9 @@ func (s *lifecycleSite) handler() http.Handler {
 	}
 	mux.HandleFunc("GET api.fiction.test/chapter/{id}", func(w http.ResponseWriter, r *http.Request) {
 		s.v1Lists.Add(1)
+		if fn := s.onV1Chapter.Swap(nil); fn != nil {
+			(*fn)()
+		}
 		if r.Header.Get("Mirror") == "b" {
 			fmt.Fprint(w, `{"images":["https://img.fiction.test/v1-b-p0.png","https://img.fiction.test/v1-b-p1.png","https://img.fiction.test/v1-b-p2.png"]}`)
 			return
@@ -1386,6 +1391,300 @@ func TestCoverAfterUpgradeStartsAfreshAndIgnoresStaleStore(t *testing.T) {
 		}
 		if reqs.Load() != 1 {
 			t.Fatalf("cover requests after uninstall = %d, want 1 (cache invalidated on uninstall)", reqs.Load())
+		}
+	})
+}
+
+// TestSourceKeyRenameUpgradeIsolatesFlightsBySourceID verifies that when a
+// plugin upgrade renames sourceKey via MihonIDs (creating a new SourceID whose
+// prefGen starts at 1, colliding with the old SourceID's in-flight prefGen=1),
+// post-upgrade Cover, PageImage, and PageCount calls do not join the blocked
+// v1 flights, independently fetch from v2, and are not poisoned when v1
+// finishes late.
+func TestSourceKeyRenameUpgradeIsolatesFlightsBySourceID(t *testing.T) {
+	t.Parallel()
+
+	v1 := plugintest.Fiction(t, map[string]string{
+		"version":   "1.0.0",
+		"sourceKey": "fiction",
+		"mihonIDs":  "42",
+	})
+	v2Rename := plugintest.Fiction(t, map[string]string{
+		"version":      "1.1.0",
+		"sourceKey":    "renamed",
+		"mihonIDs":     "42",
+		"api":          "https://api-v2.fiction.test",
+		"hosts":        "api-v2.fiction.test",
+		"imageReferer": "https://api-v2.fiction.test/",
+	})
+
+	waitCh := func(t *testing.T, ch <-chan struct{}, desc string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for %s", desc)
+		}
+	}
+
+	t.Run("cover", func(t *testing.T) {
+		t.Parallel()
+		ctx, db, m, site := newLifecycleEnv(t, true)
+		if _, err := m.InstallFile(ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		oldSrcID := findSourceID(t, ctx, db, "fiction")
+		manga, _, err := m.Browse(ctx, oldSrcID, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+		if err != nil || len(manga) == 0 {
+			t.Fatalf("browse = %+v, %v", manga, err)
+		}
+		mangaID := manga[0].ID
+
+		v1Started := make(chan struct{})
+		v1Release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseV1 := func() { releaseOnce.Do(func() { close(v1Release) }) }
+		t.Cleanup(releaseV1)
+
+		var v1Reqs, v2Reqs atomic.Int32
+		handler := func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "image/png")
+			if r.Header.Get("Referer") == "https://api-v2.fiction.test/" {
+				v2Reqs.Add(1)
+				_, _ = w.Write(png("v2-cover.png"))
+				return
+			}
+			if v1Reqs.Add(1) == 1 {
+				close(v1Started)
+				<-v1Release
+			}
+			_, _ = w.Write(png("v1-cover.png"))
+		}
+		site.onCover.Store(&handler)
+
+		oldDone := make(chan struct{})
+		go func() {
+			defer close(oldDone)
+			if im, err := m.Cover(ctx, mangaID); err == nil {
+				im.Close()
+			}
+		}()
+		t.Cleanup(func() {
+			releaseV1()
+			waitCh(t, oldDone, "v1 cover goroutine to exit")
+		})
+
+		waitCh(t, v1Started, "v1 cover request to start")
+
+		// Rename-upgrade while v1 cover is still blocked: new SourceID gets
+		// prefGen=1, matching v1's in-flight prefGen=1.
+		if _, err := m.InstallFile(ctx, v2Rename); err != nil {
+			t.Fatal(err)
+		}
+		newSrcID := findSourceID(t, ctx, db, "renamed")
+		if newSrcID == oldSrcID {
+			t.Fatalf("expected remapSource to allocate a new SourceID, got %d == %d", newSrcID, oldSrcID)
+		}
+
+		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		im, err := m.Cover(readCtx, mangaID)
+		if err != nil {
+			t.Fatalf("Cover after sourceKey rename upgrade = %v", err)
+		}
+		if got := readPageBody(t, im); got != string(png("v2-cover.png")) {
+			t.Fatalf("Cover after sourceKey rename upgrade = %q, want %q", got, string(png("v2-cover.png")))
+		}
+		if v2Reqs.Load() != 1 {
+			t.Fatalf("v2 cover requests = %d, want 1", v2Reqs.Load())
+		}
+
+		// Release stale v1 cover so it finishes late after v2 has cached.
+		releaseV1()
+		waitCh(t, oldDone, "late v1 cover to finish")
+
+		// Subsequent Cover must hit the disk cache and still return v2's cover.
+		im, err = m.Cover(ctx, mangaID)
+		if err != nil {
+			t.Fatalf("cached Cover after late v1 = %v", err)
+		}
+		if got := readPageBody(t, im); got != string(png("v2-cover.png")) {
+			t.Fatalf("cached Cover after late v1 = %q, want %q (cache poisoned by v1)", got, string(png("v2-cover.png")))
+		}
+		if v1Reqs.Load() != 1 || v2Reqs.Load() != 1 {
+			t.Fatalf("cover request counts = (v1=%d, v2=%d), want (1, 1)", v1Reqs.Load(), v2Reqs.Load())
+		}
+	})
+
+	t.Run("page_image", func(t *testing.T) {
+		t.Parallel()
+		ctx, db, m, site := newLifecycleEnv(t, true)
+		if _, err := m.InstallFile(ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		oldSrcID := findSourceID(t, ctx, db, "fiction")
+		manga, _, err := m.Browse(ctx, oldSrcID, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+		if err != nil || len(manga) == 0 {
+			t.Fatalf("browse = %+v, %v", manga, err)
+		}
+		if _, err := m.Refresh(ctx, manga[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		chs, err := db.Chapters(ctx, manga[0].ID)
+		if err != nil || len(chs) == 0 {
+			t.Fatalf("chapters = %+v, %v", chs, err)
+		}
+		ch := chs[0].ID
+
+		v1Started := make(chan struct{})
+		v1Release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseV1 := func() { releaseOnce.Do(func() { close(v1Release) }) }
+		t.Cleanup(releaseV1)
+
+		hold := func() {
+			close(v1Started)
+			<-v1Release
+		}
+		site.onImage.Store(&hold)
+
+		oldDone := make(chan struct{})
+		go func() {
+			defer close(oldDone)
+			if im, err := m.PageImage(ctx, ch, 0); err == nil {
+				im.Close()
+			}
+		}()
+		t.Cleanup(func() {
+			releaseV1()
+			waitCh(t, oldDone, "v1 page image goroutine to exit")
+		})
+
+		waitCh(t, v1Started, "v1 page image request to start")
+
+		if _, err := m.InstallFile(ctx, v2Rename); err != nil {
+			t.Fatal(err)
+		}
+		newSrcID := findSourceID(t, ctx, db, "renamed")
+		if newSrcID == oldSrcID {
+			t.Fatalf("expected remapSource to allocate a new SourceID, got %d == %d", newSrcID, oldSrcID)
+		}
+
+		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		im, err := m.PageImage(readCtx, ch, 0)
+		if err != nil {
+			t.Fatalf("PageImage after sourceKey rename upgrade = %v", err)
+		}
+		if got := readPageBody(t, im); got != string(png("v2-p0.png")) {
+			t.Fatalf("PageImage after sourceKey rename upgrade = %q, want %q", got, string(png("v2-p0.png")))
+		}
+		if got := site.v2Lists.Load(); got != 1 {
+			t.Fatalf("v2 page list calls = %d, want 1", got)
+		}
+		if got := site.header("v2-p0.png", "Referer"); got != "https://api-v2.fiction.test/" {
+			t.Fatalf("v2 page Referer = %q, want %q", got, "https://api-v2.fiction.test/")
+		}
+
+		// Release stale v1 page image so it finishes late after v2 has cached.
+		releaseV1()
+		waitCh(t, oldDone, "late v1 page image to finish")
+
+		// Subsequent PageImage must hit the disk cache and still return v2's page.
+		im, err = m.PageImage(ctx, ch, 0)
+		if err != nil {
+			t.Fatalf("cached PageImage after late v1 = %v", err)
+		}
+		if got := readPageBody(t, im); got != string(png("v2-p0.png")) {
+			t.Fatalf("cached PageImage after late v1 = %q, want %q (cache poisoned by v1)", got, string(png("v2-p0.png")))
+		}
+		if got := site.v2Lists.Load(); got != 1 {
+			t.Fatalf("cached PageImage triggered extra v2 page list call: got %d, want 1", got)
+		}
+	})
+
+	t.Run("page_count", func(t *testing.T) {
+		t.Parallel()
+		ctx, db, m, site := newLifecycleEnv(t, true)
+		if _, err := m.InstallFile(ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		oldSrcID := findSourceID(t, ctx, db, "fiction")
+		manga, _, err := m.Browse(ctx, oldSrcID, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+		if err != nil || len(manga) == 0 {
+			t.Fatalf("browse = %+v, %v", manga, err)
+		}
+		if _, err := m.Refresh(ctx, manga[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		chs, err := db.Chapters(ctx, manga[0].ID)
+		if err != nil || len(chs) == 0 {
+			t.Fatalf("chapters = %+v, %v", chs, err)
+		}
+		ch := chs[0].ID
+
+		v1Started := make(chan struct{})
+		v1Release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseV1 := func() { releaseOnce.Do(func() { close(v1Release) }) }
+		t.Cleanup(releaseV1)
+
+		hold := func() {
+			close(v1Started)
+			<-v1Release
+		}
+		site.onV1Chapter.Store(&hold)
+
+		oldDone := make(chan struct{})
+		go func() {
+			defer close(oldDone)
+			_, _ = m.PageCount(ctx, ch)
+		}()
+		t.Cleanup(func() {
+			releaseV1()
+			waitCh(t, oldDone, "v1 page count goroutine to exit")
+		})
+
+		waitCh(t, v1Started, "v1 chapter page list request to start")
+
+		if _, err := m.InstallFile(ctx, v2Rename); err != nil {
+			t.Fatal(err)
+		}
+		newSrcID := findSourceID(t, ctx, db, "renamed")
+		if newSrcID == oldSrcID {
+			t.Fatalf("expected remapSource to allocate a new SourceID, got %d == %d", newSrcID, oldSrcID)
+		}
+
+		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		n, err := m.PageCount(readCtx, ch)
+		if err != nil {
+			t.Fatalf("PageCount after sourceKey rename upgrade = %v", err)
+		}
+		if n != 4 {
+			t.Fatalf("PageCount after sourceKey rename upgrade = %d, want 4", n)
+		}
+		if got := site.v2Lists.Load(); got != 1 {
+			t.Fatalf("v2 page list calls = %d, want 1", got)
+		}
+
+		// Release stale v1 page list so it finishes late after v2 has cached.
+		releaseV1()
+		waitCh(t, oldDone, "late v1 page count to finish")
+
+		// Subsequent PageCount and PageImage must keep v2's list and pages.
+		if n, err := m.PageCount(ctx, ch); err != nil || n != 4 {
+			t.Fatalf("cached PageCount after late v1 = %d, %v; want 4", n, err)
+		}
+		if got := site.v2Lists.Load(); got != 1 {
+			t.Fatalf("cached PageCount triggered extra v2 page list call: got %d, want 1", got)
+		}
+		im, err := m.PageImage(ctx, ch, 0)
+		if err != nil {
+			t.Fatalf("PageImage after late v1 page list = %v", err)
+		}
+		if got := readPageBody(t, im); got != string(png("v2-p0.png")) {
+			t.Fatalf("PageImage after late v1 page list = %q, want %q", got, string(png("v2-p0.png")))
 		}
 	})
 }
