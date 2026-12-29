@@ -204,18 +204,21 @@ func (e *Error) Is(target error) bool {
 }
 
 type Runtime struct {
-	cfg            Config
-	log            *slog.Logger
-	rt             wazero.Runtime
-	cache          wazero.CompilationCache
-	cacheDir       string
-	cacheSubdir    string
-	sharedCacheDir string
-	cacheMu        sync.Mutex
-	cacheKeys      map[string][]string
-	cacheCompiling int
-	transport      http.RoundTripper
-	guard          netGuard
+	cfg                Config
+	log                *slog.Logger
+	rt                 wazero.Runtime
+	cache              wazero.CompilationCache
+	cacheDir           string
+	cacheSubdir        string
+	sharedCacheDir     string
+	cacheMu            sync.Mutex
+	cacheKeys          map[string][]string
+	cacheCompiling     int
+	pendingPrune       bool
+	pendingPruneActive map[string]struct{}
+	pendingPruneKeep   map[string]struct{}
+	transport          http.RoundTripper
+	guard              netGuard
 
 	mu      sync.Mutex
 	plugins map[*Plugin]struct{}
@@ -540,14 +543,8 @@ func (r *Runtime) beginCacheCompile(wasmSHA string) (before map[string]struct{},
 	return snap, true
 }
 
-func (r *Runtime) finishCacheCompile(wasmSHA string, before map[string]struct{}, tracked, ok bool) {
-	if !tracked {
-		return
-	}
-	r.cacheMu.Lock()
-	defer r.cacheMu.Unlock()
-	defer func() { r.cacheCompiling-- }()
-	if !ok || before == nil || r.cacheSubdir == "" || wasmSHA == "" {
+func (r *Runtime) recordCacheCompileLocked(wasmSHA string, before map[string]struct{}) {
+	if before == nil || r.cacheSubdir == "" || wasmSHA == "" {
 		return
 	}
 	entries, err := os.ReadDir(r.cacheSubdir)
@@ -597,6 +594,46 @@ func (r *Runtime) finishCacheCompile(wasmSHA string, before map[string]struct{},
 	r.cacheKeys[wasmSHA] = added
 	if err := saveCacheIndex(filepath.Join(r.cacheDir, cacheIndexFile), r.cacheKeys); err != nil {
 		r.log.Warn("could not save the plugin cache index", "err", err)
+	}
+}
+
+func (r *Runtime) finishCacheCompile(wasmSHA string, before map[string]struct{}, tracked, ok bool) {
+	if !tracked {
+		return
+	}
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+	if ok {
+		r.recordCacheCompileLocked(wasmSHA, before)
+		if r.pendingPrune && wasmSHA != "" {
+			if r.pendingPruneKeep == nil {
+				r.pendingPruneKeep = map[string]struct{}{}
+			}
+			r.pendingPruneKeep[wasmSHA] = struct{}{}
+		}
+	}
+	r.cacheCompiling--
+	if r.cacheCompiling == 0 && r.pendingPrune {
+		active := r.pendingPruneActive
+		keep := r.pendingPruneKeep
+		r.pendingPrune = false
+		r.pendingPruneActive = nil
+		r.pendingPruneKeep = nil
+
+		r.mu.Lock()
+		closed := r.closed
+		r.mu.Unlock()
+		if !closed {
+			if active == nil && len(keep) > 0 {
+				active = make(map[string]struct{}, len(keep))
+			}
+			for sha := range keep {
+				active[sha] = struct{}{}
+			}
+			if err := r.pruneCacheSubdirLocked(active); err != nil {
+				r.log.Warn("could not prune plugin compilation cache", "err", err)
+			}
+		}
 	}
 }
 
@@ -675,13 +712,32 @@ func (r *Runtime) PruneCache(activeSHA256 map[string]struct{}) error {
 		errs = errors.Join(errs, err)
 	}
 
-	// Skip pruning the active cache subdir while any compile is in flight so
+	// Defer pruning the active cache subdir while any compile is in flight so
 	// artifacts written between beginCacheCompile and finishCacheCompile are
-	// never deleted out from under an active compile.
+	// never deleted out from under an active compile. The latest active snapshot
+	// is applied once the last in-flight compile exits finishCacheCompile.
 	if r.cacheCompiling > 0 {
+		activeCopy := make(map[string]struct{}, len(activeSHA256))
+		for sha := range activeSHA256 {
+			activeCopy[sha] = struct{}{}
+		}
+		r.pendingPrune = true
+		r.pendingPruneActive = activeCopy
+		r.pendingPruneKeep = nil
 		return errs
 	}
 
+	r.pendingPrune = false
+	r.pendingPruneActive = nil
+	r.pendingPruneKeep = nil
+	if err := r.pruneCacheSubdirLocked(activeSHA256); err != nil {
+		errs = errors.Join(errs, err)
+	}
+	return errs
+}
+
+func (r *Runtime) pruneCacheSubdirLocked(activeSHA256 map[string]struct{}) error {
+	var errs error
 	keepFiles := make(map[string]struct{}, len(activeSHA256))
 	for sha, fnames := range r.cacheKeys {
 		if _, ok := activeSHA256[sha]; ok {

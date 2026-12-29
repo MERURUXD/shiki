@@ -1734,3 +1734,424 @@ func TestCompileLoaderFailureAfterCloseAndUnclosed(t *testing.T) {
 		}
 	})
 }
+
+func activeCacheSubdir(t *testing.T, cacheDir string) string {
+	t.Helper()
+	topEntries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		t.Fatalf("read cache dir: %v", err)
+	}
+	for _, e := range topEntries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), "wazero-") {
+			return filepath.Join(cacheDir, e.Name())
+		}
+	}
+	t.Fatal("active wazero cache subdir not found")
+	return ""
+}
+
+func cacheSnapshot(t *testing.T, cacheDir, activeSubdir string) (files int, totalBytes int64, indexKeys map[string][]string, indexExists bool) {
+	t.Helper()
+	entries, err := os.ReadDir(activeSubdir)
+	if err != nil {
+		t.Fatalf("read active cache subdir: %v", err)
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			t.Fatalf("stat cache entry %s: %v", e.Name(), err)
+		}
+		files++
+		totalBytes += info.Size()
+	}
+	b, err := os.ReadFile(filepath.Join(cacheDir, "index.json"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return files, totalBytes, nil, false
+		}
+		t.Fatalf("read index.json: %v", err)
+	}
+	if err := json.Unmarshal(b, &indexKeys); err != nil {
+		t.Fatalf("unmarshal index.json: %v", err)
+	}
+	return files, totalBytes, indexKeys, true
+}
+
+func wasmSHA256Hex(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+func TestDeferredPruneCacheMultiRoundOverlap(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	rt, err := plugin.NewRuntime(ctx, plugin.Config{
+		CacheDir:  dir,
+		Transport: fictionSite(t, nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { rt.Close(context.Background()) })
+
+	stubVersion := func(v int) ([]byte, string) {
+		w := plugintest.ManifestStub(fmt.Sprintf(`{"abi":1,"id":"overlap","version":"1.0.%d","sources":[{"key":"overlap","name":"O%d","lang":"zh"}]}`, v, v))
+		return w, wasmSHA256Hex(w)
+	}
+
+	// Load initial version v0 so cacheDir/wazero-* and index.json exist.
+	wasm0, _ := stubVersion(0)
+	if _, err := rt.Load(ctx, wasm0); err != nil {
+		t.Fatalf("Load(v0): %v", err)
+	}
+	activeSubdir := activeCacheSubdir(t, dir)
+
+	const rounds = 5
+	var latestSHA string
+	for i := 1; i <= rounds; i++ {
+		wasm, sha := stubVersion(i)
+		latestSHA = sha
+
+		wrote := make(chan struct{})
+		release := make(chan struct{})
+		restore := plugin.HookCompiles(nil, func() {
+			close(wrote)
+			<-release
+		})
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := rt.Load(ctx, wasm)
+			errCh <- err
+		}()
+
+		<-wrote
+		if err := rt.PruneCache(map[string]struct{}{sha: {}}); err != nil {
+			close(release)
+			restore()
+			t.Fatalf("round %d PruneCache: %v", i, err)
+		}
+		close(release)
+		restore()
+		if err := <-errCh; err != nil {
+			t.Fatalf("round %d Load: %v", i, err)
+		}
+	}
+
+	files, totalBytes, indexKeys, indexExists := cacheSnapshot(t, dir, activeSubdir)
+	leaked := files - 1
+	stale := len(indexKeys) - 1
+	t.Logf("after %d overlapping rounds: cache_files=%d leaked=%d cache_bytes=%d index_keys=%d stale=%d index_exists=%v",
+		rounds, files, leaked, totalBytes, len(indexKeys), stale, indexExists)
+
+	if !indexExists {
+		t.Fatal("index.json missing when active plugin exists")
+	}
+	if files != 1 {
+		t.Fatalf("cache_files = %d (leaked=%d), want 1", files, leaked)
+	}
+	if len(indexKeys) != 1 {
+		t.Fatalf("index_keys = %d (stale=%d), want 1", len(indexKeys), stale)
+	}
+	if _, ok := indexKeys[latestSHA]; !ok {
+		t.Fatalf("index.json missing latest active sha %s", latestSHA)
+	}
+}
+
+func TestDeferredPruneCacheMultipleCompilesAndLatestSnapshot(t *testing.T) {
+	ctx := context.Background()
+
+	stub := func(id string) ([]byte, string) {
+		w := plugintest.ManifestStub(fmt.Sprintf(`{"abi":1,"id":%q,"version":"1.0.0","sources":[{"key":%q,"name":%q,"lang":"zh"}]}`, id, id, id))
+		return w, wasmSHA256Hex(w)
+	}
+
+	t.Run("latest snapshot wins across concurrent compiles", func(t *testing.T) {
+		dir := t.TempDir()
+		rt, err := plugin.NewRuntime(ctx, plugin.Config{
+			CacheDir:  dir,
+			Transport: fictionSite(t, nil),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { rt.Close(context.Background()) })
+
+		wasmA, shaA := stub("multi-a")
+		wasmB, shaB := stub("multi-b")
+		wasmOld, _ := stub("multi-old")
+		wasmC, shaC := stub("multi-c")
+		wasmD, shaD := stub("multi-d")
+
+		for _, w := range [][]byte{wasmA, wasmB, wasmOld} {
+			if _, err := rt.Load(ctx, w); err != nil {
+				t.Fatalf("preload: %v", err)
+			}
+		}
+		activeSubdir := activeCacheSubdir(t, dir)
+
+		entered := make(chan struct{}, 2)
+		releaseOne := make(chan struct{})
+		releaseTwo := make(chan struct{})
+		var seq atomic.Int32
+		restore := plugin.HookCompiles(nil, func() {
+			n := seq.Add(1)
+			entered <- struct{}{}
+			if n == 1 {
+				<-releaseOne
+			} else {
+				<-releaseTwo
+			}
+		})
+
+		errC := make(chan error, 1)
+		errD := make(chan error, 1)
+		go func() { _, err := rt.Load(ctx, wasmC); errC <- err }()
+		go func() { _, err := rt.Load(ctx, wasmD); errD <- err }()
+
+		<-entered
+		<-entered
+		// First PruneCache keeps A and B; second PruneCache drops B too.
+		if err := rt.PruneCache(map[string]struct{}{shaA: {}, shaB: {}}); err != nil {
+			t.Fatalf("PruneCache(A, B): %v", err)
+		}
+		if err := rt.PruneCache(map[string]struct{}{shaA: {}}); err != nil {
+			t.Fatalf("PruneCache(A): %v", err)
+		}
+
+		close(releaseOne)
+		close(releaseTwo)
+		restore()
+		if err := <-errC; err != nil {
+			t.Fatalf("Load(C): %v", err)
+		}
+		if err := <-errD; err != nil {
+			t.Fatalf("Load(D): %v", err)
+		}
+
+		files, _, indexKeys, indexExists := cacheSnapshot(t, dir, activeSubdir)
+		if !indexExists {
+			t.Fatal("index.json missing")
+		}
+		// Must keep A (from latest snapshot) + C and D (finished while pending),
+		// and prune both B and Old.
+		if files != 3 {
+			t.Fatalf("cache_files = %d, want 3", files)
+		}
+		if len(indexKeys) != 3 {
+			t.Fatalf("index_keys = %d, want 3", len(indexKeys))
+		}
+		for _, want := range []string{shaA, shaC, shaD} {
+			if _, ok := indexKeys[want]; !ok {
+				t.Fatalf("index.json missing expected sha %s", want)
+			}
+		}
+		if _, ok := indexKeys[shaB]; ok {
+			t.Fatalf("stale shaB was not pruned when superseded by latest PruneCache snapshot")
+		}
+	})
+
+	t.Run("later PruneCache after first compile finishes drops superseded artifact", func(t *testing.T) {
+		dir := t.TempDir()
+		rt, err := plugin.NewRuntime(ctx, plugin.Config{
+			CacheDir:  dir,
+			Transport: fictionSite(t, nil),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { rt.Close(context.Background()) })
+
+		wasmA, shaA := stub("reset-a")
+		wasmC, shaC := stub("reset-c")
+		wasmD, shaD := stub("reset-d")
+
+		if _, err := rt.Load(ctx, wasmA); err != nil {
+			t.Fatalf("preload A: %v", err)
+		}
+		activeSubdir := activeCacheSubdir(t, dir)
+
+		cWrote := make(chan struct{})
+		releaseC := make(chan struct{})
+		dEntered := make(chan struct{})
+		releaseD := make(chan struct{})
+		var phase atomic.Int32
+		restore := plugin.HookCompiles(func() {
+			if phase.Load() == 1 {
+				close(dEntered)
+				<-releaseD
+			}
+		}, func() {
+			if phase.CompareAndSwap(0, 1) {
+				close(cWrote)
+				<-releaseC
+			}
+		})
+
+		errC := make(chan error, 1)
+		errD := make(chan error, 1)
+		go func() {
+			_, err := rt.Load(ctx, wasmC)
+			errC <- err
+		}()
+		<-cWrote
+
+		// Start D after C has written its artifact so D's before-snapshot
+		// includes C's file and D only claims its own artifact.
+		go func() {
+			_, err := rt.Load(ctx, wasmD)
+			errD <- err
+		}()
+		<-dEntered
+
+		// Initial PruneCache while both C and D are compiling.
+		if err := rt.PruneCache(map[string]struct{}{shaA: {}}); err != nil {
+			t.Fatalf("first PruneCache: %v", err)
+		}
+		// Let C finish so shaC is recorded in pendingPruneKeep.
+		close(releaseC)
+		if err := <-errC; err != nil {
+			t.Fatalf("Load(C) failed: %v", err)
+		}
+
+		// A fresh PruneCache after C completed excludes shaC, so
+		// pendingPruneKeep must be reset while D is still compiling.
+		if err := rt.PruneCache(map[string]struct{}{shaA: {}}); err != nil {
+			t.Fatalf("second PruneCache: %v", err)
+		}
+		close(releaseD)
+		restore()
+		if err := <-errD; err != nil {
+			t.Fatalf("Load(D) failed: %v", err)
+		}
+
+		files, _, indexKeys, indexExists := cacheSnapshot(t, dir, activeSubdir)
+		if !indexExists {
+			t.Fatal("index.json missing")
+		}
+		if files != 2 || len(indexKeys) != 2 {
+			t.Fatalf("cache_files=%d index_keys=%d, want 2 and 2", files, len(indexKeys))
+		}
+		if _, ok := indexKeys[shaC]; ok {
+			t.Fatalf("already-finished shaC %s should have been pruned by later PruneCache", shaC)
+		}
+		for _, want := range []string{shaA, shaD} {
+			if _, ok := indexKeys[want]; !ok {
+				t.Fatalf("index.json missing expected sha %s", want)
+			}
+		}
+	})
+}
+
+func TestDeferredPruneCacheEmptyActiveAndCompileFailure(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	rt, err := plugin.NewRuntime(ctx, plugin.Config{
+		CacheDir:  dir,
+		Transport: fictionSite(t, nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { rt.Close(context.Background()) })
+
+	wasmA := plugintest.ManifestStub(`{"abi":1,"id":"empty-a","version":"1.0.0","sources":[{"key":"empty-a","name":"A","lang":"zh"}]}`)
+	if _, err := rt.Load(ctx, wasmA); err != nil {
+		t.Fatalf("Load(A): %v", err)
+	}
+	activeSubdir := activeCacheSubdir(t, dir)
+
+	// Trigger a compile that will fail inside wazero (invalid wasm bytes)
+	// while PruneCache is called with an empty active set.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	restore := plugin.HookCompiles(func() {
+		close(entered)
+		<-release
+	}, nil)
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := rt.Load(ctx, []byte("not-a-valid-wasm-module"))
+		errCh <- err
+	}()
+
+	<-entered
+	if err := rt.PruneCache(map[string]struct{}{}); err != nil {
+		close(release)
+		restore()
+		t.Fatalf("PruneCache(empty): %v", err)
+	}
+	close(release)
+	restore()
+	if err := <-errCh; err == nil {
+		t.Fatal("Load(invalid wasm) unexpectedly succeeded")
+	}
+
+	files, _, _, indexExists := cacheSnapshot(t, dir, activeSubdir)
+	if files != 0 {
+		t.Fatalf("cache_files after empty deferred prune = %d, want 0", files)
+	}
+	if indexExists {
+		t.Fatal("index.json still exists after empty deferred prune")
+	}
+}
+
+func TestDeferredPruneCacheConcurrentClose(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	rt, err := plugin.NewRuntime(ctx, plugin.Config{
+		CacheDir:  dir,
+		Transport: fictionSite(t, nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wasmA := plugintest.ManifestStub(`{"abi":1,"id":"close-a","version":"1.0.0","sources":[{"key":"close-a","name":"A","lang":"zh"}]}`)
+	wasmB := plugintest.ManifestStub(`{"abi":1,"id":"close-b","version":"1.0.0","sources":[{"key":"close-b","name":"B","lang":"zh"}]}`)
+	shaA := wasmSHA256Hex(wasmA)
+
+	if _, err := rt.Load(ctx, wasmA); err != nil {
+		t.Fatalf("Load(A): %v", err)
+	}
+
+	wrote := make(chan struct{})
+	release := make(chan struct{})
+	restore := plugin.HookCompiles(nil, func() {
+		close(wrote)
+		<-release
+	})
+
+	loadErr := make(chan error, 1)
+	go func() {
+		_, err := rt.Load(ctx, wasmB)
+		loadErr <- err
+	}()
+
+	<-wrote
+	if err := rt.PruneCache(map[string]struct{}{shaA: {}}); err != nil {
+		close(release)
+		restore()
+		t.Fatalf("PruneCache during compile: %v", err)
+	}
+
+	closeErr := make(chan error, 1)
+	go func() {
+		closeErr <- rt.Close(ctx)
+	}()
+
+	close(release)
+	restore()
+
+	if err := <-closeErr; err != nil {
+		t.Fatalf("Runtime.Close: %v", err)
+	}
+	// Load(B) may either succeed before Close noticed it or return ErrClosed;
+	// either outcome is valid as long as there is no panic, deadlock, or race.
+	if err := <-loadErr; err != nil && !errors.Is(err, plugin.ErrClosed) {
+		t.Fatalf("Load(B) during concurrent Close = %v, want nil or ErrClosed", err)
+	}
+}
