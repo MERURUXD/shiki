@@ -415,6 +415,115 @@ func TestHistoryPagesOneEntryPerManga(t *testing.T) {
 	}
 }
 
+func TestHistoryExcludeSource(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+
+	hiddenSrc, err := f.db.UpsertSource(ctx, model.Source{Key: "local:hidden", Kind: model.SourcePlugin, Name: "HiddenLocal", Lang: "zh"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	visManga, err := f.db.AddBrowsedManga(ctx, f.source, []model.MangaInfo{
+		{URL: "/comic/vis-a", Title: "VisA"},
+		{URL: "/comic/vis-b", Title: "VisB"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hidManga, err := f.db.AddBrowsedManga(ctx, hiddenSrc, []model.MangaInfo{
+		{URL: "/local/hid-1", Title: "Hid1"},
+		{URL: "/local/hid-2", Title: "Hid2"},
+		{URL: "/local/hid-3", Title: "Hid3"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	syncCh := func(mid model.MangaID, prefix string, n int) []model.ChapterID {
+		t.Helper()
+		var list []model.ChapterInfo
+		for i := range n {
+			list = append(list, model.ChapterInfo{URL: fmt.Sprintf("%s/%d", prefix, i+1), Name: fmt.Sprintf("Ch %d", i+1), Number: float64(i + 1), SourceOrder: i})
+		}
+		res, err := f.db.SyncChapters(ctx, mid, list)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.IDs
+	}
+
+	visAChs := syncCh(visManga[0].ID, "vis-a", 2)
+	visBChs := syncCh(visManga[1].ID, "vis-b", 1)
+	hid1Chs := syncCh(hidManga[0].ID, "hid-1", 1)
+	hid2Chs := syncCh(hidManga[1].ID, "hid-2", 1)
+	hid3Chs := syncCh(hidManga[2].ID, "hid-3", 1)
+
+	base := time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC)
+	read := func(uid model.UserID, cid model.ChapterID, min int) {
+		t.Helper()
+		if err := f.db.PatchChapterStates(ctx, uid, []model.ChapterID{cid}, StatePatch{
+			Read: ptr(true), ReadAt: base.Add(time.Duration(min) * time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Alice has older visible reads and 3 newer hidden reads.
+	read(f.alice, visAChs[0], 1)
+	read(f.alice, visBChs[0], 2)
+	read(f.alice, visAChs[1], 3)
+	read(f.alice, hid1Chs[0], 10)
+	read(f.alice, hid2Chs[0], 11)
+	read(f.alice, hid3Chs[0], 12)
+
+	// Bob has only hidden reads.
+	read(f.bob, hid1Chs[0], 20)
+	read(f.bob, hid2Chs[0], 21)
+
+	work, _, err := f.db.SaveWork(ctx, f.alice, 0, 0, visManga[0].ID, []model.MangaID{visManga[0].ID, hidManga[0].ID, hidManga[1].ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// PerChapter=true, Work=0, Limit=2 -> page 1: [visAChs[1], visBChs[0]], next != 0; page 2: [visAChs[0]], next == 0.
+	p1, next, err := f.db.History(ctx, f.alice, HistoryQuery{Limit: 2, PerChapter: true, ExcludeSource: hiddenSrc})
+	if err != nil || len(p1) != 2 || next.ReadAt.IsZero() {
+		t.Fatalf("per-chapter page 1 = %d entries, next=%+v, err=%v", len(p1), next, err)
+	}
+	if p1[0].Chapter.ID != visAChs[1] || p1[1].Chapter.ID != visBChs[0] {
+		t.Fatalf("per-chapter page 1 chapters = [%d, %d]", p1[0].Chapter.ID, p1[1].Chapter.ID)
+	}
+	p2, next, err := f.db.History(ctx, f.alice, HistoryQuery{Limit: 2, PerChapter: true, After: next, ExcludeSource: hiddenSrc})
+	if err != nil || len(p2) != 1 || !next.ReadAt.IsZero() || p2[0].Chapter.ID != visAChs[0] {
+		t.Fatalf("per-chapter page 2 = %+v, next=%+v, err=%v", p2, next, err)
+	}
+
+	// PerChapter=false, Work=0, Limit=1 -> page 1: [visAChs[1]], next != 0; page 2: [visBChs[0]], next == 0.
+	m1, next, err := f.db.History(ctx, f.alice, HistoryQuery{Limit: 1, ExcludeSource: hiddenSrc})
+	if err != nil || len(m1) != 1 || next.ReadAt.IsZero() || m1[0].Chapter.ID != visAChs[1] {
+		t.Fatalf("per-manga page 1 = %+v, next=%+v, err=%v", m1, next, err)
+	}
+	m2, next, err := f.db.History(ctx, f.alice, HistoryQuery{Limit: 1, After: next, ExcludeSource: hiddenSrc})
+	if err != nil || len(m2) != 1 || !next.ReadAt.IsZero() || m2[0].Chapter.ID != visBChs[0] {
+		t.Fatalf("per-manga page 2 = %+v, next=%+v, err=%v", m2, next, err)
+	}
+
+	// byWork (PerChapter=false, Work!=0) with hidden members ranked newer than visible member.
+	w1, next, err := f.db.History(ctx, f.alice, HistoryQuery{Limit: 1, Work: work.ID, ExcludeSource: hiddenSrc})
+	if err != nil || len(w1) != 1 || !next.ReadAt.IsZero() || w1[0].Chapter.ID != visAChs[1] {
+		t.Fatalf("byWork = %+v, next=%+v, err=%v", w1, next, err)
+	}
+
+	// All-hidden user returns empty page and zero next cursor.
+	for _, perChapter := range []bool{false, true} {
+		empty, next, err := f.db.History(ctx, f.bob, HistoryQuery{Limit: 1, PerChapter: perChapter, ExcludeSource: hiddenSrc})
+		if err != nil || len(empty) != 0 || !next.ReadAt.IsZero() {
+			t.Fatalf("all-hidden perChapter=%v: got %d entries, next=%+v, err=%v", perChapter, len(empty), next, err)
+		}
+	}
+}
+
 func TestLibraryItemsByIDs(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()

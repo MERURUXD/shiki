@@ -177,7 +177,7 @@ func (s *server) updates(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	entries, next, err := s.DB.Updates(r.Context(), currentUser(r).ID, store.UpdateCursor{FetchedAt: at, Chapter: model.ChapterID(ch)}, limit)
+	entries, next, err := s.DB.UpdatesExcludingSource(r.Context(), currentUser(r).ID, store.UpdateCursor{FetchedAt: at, Chapter: model.ChapterID(ch)}, limit, s.excludedSource(r))
 	if err != nil {
 		return err
 	}
