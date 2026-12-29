@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"net/netip"
 	"strings"
 	"testing"
@@ -30,14 +31,21 @@ func TestManifestValidate(t *testing.T) {
 		return Manifest{ABI: 1, ID: "p", Version: "1.0.0", Sources: []SourceInfo{{Key: "s", Name: "S", Lang: "zh"}}}
 	}
 	for name, mut := range map[string]func(*Manifest){
-		"abi":           func(m *Manifest) { m.ABI = 2 },
-		"no sources":    func(m *Manifest) { m.Sources = nil },
-		"dup key":       func(m *Manifest) { m.Sources = append(m.Sources, m.Sources[0]) },
-		"no name":       func(m *Manifest) { m.Sources[0].Name = " " },
-		"dup mihon":     func(m *Manifest) { m.Sources[0].MihonIDs = []int64{1, 1} },
-		"rate":          func(m *Manifest) { m.Sources[0].RateLimit = 1000 },
-		"secret filter": func(m *Manifest) { m.Sources[0].Filters = []Field{{Key: "k", Type: FieldSecret}} },
-		"empty select":  func(m *Manifest) { m.Sources[0].Filters = []Field{{Key: "k", Type: FieldSelect}} },
+		"abi":            func(m *Manifest) { m.ABI = 2 },
+		"no sources":     func(m *Manifest) { m.Sources = nil },
+		"dup key":        func(m *Manifest) { m.Sources = append(m.Sources, m.Sources[0]) },
+		"no name":        func(m *Manifest) { m.Sources[0].Name = " " },
+		"dup mihon":      func(m *Manifest) { m.Sources[0].MihonIDs = []int64{1, 1} },
+		"rate":           func(m *Manifest) { m.Sources[0].RateLimit = 1000 },
+		"rate negative":  func(m *Manifest) { m.Sources[0].RateLimit = -1 },
+		"rate tiny":      func(m *Manifest) { m.Sources[0].RateLimit = 1e-10 },
+		"rate tinier":    func(m *Manifest) { m.Sources[0].RateLimit = 1e-12 },
+		"rate below min": func(m *Manifest) { m.Sources[0].RateLimit = 0.009 },
+		"rate nan":       func(m *Manifest) { m.Sources[0].RateLimit = math.NaN() },
+		"rate +inf":      func(m *Manifest) { m.Sources[0].RateLimit = math.Inf(1) },
+		"rate -inf":      func(m *Manifest) { m.Sources[0].RateLimit = math.Inf(-1) },
+		"secret filter":  func(m *Manifest) { m.Sources[0].Filters = []Field{{Key: "k", Type: FieldSecret}} },
+		"empty select":   func(m *Manifest) { m.Sources[0].Filters = []Field{{Key: "k", Type: FieldSelect}} },
 		"bad default": func(m *Manifest) {
 			m.Sources[0].Preferences = []Field{{Key: "k", Type: FieldSelect, Default: "x", Options: []Option{{Value: "a"}}}}
 		},
@@ -109,6 +117,13 @@ func TestManifestValidate(t *testing.T) {
 	m := good()
 	if err := m.Validate(); err != nil {
 		t.Fatal(err)
+	}
+	for _, rate := range []float64{0, 0.01, 1, 100} {
+		v := good()
+		v.Sources[0].RateLimit = rate
+		if err := v.Validate(); err != nil {
+			t.Errorf("valid rate limit %v rejected: %v", rate, err)
+		}
 	}
 	opts := []Option{{Value: "a:b"}, {Value: "c"}}
 	m.Sources[0].Filters = []Field{
