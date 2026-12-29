@@ -82,11 +82,95 @@ const unreadCount = `(SELECT count(*) FROM chapter c
 const downloadedCount = `(SELECT count(*) FROM chapter c CROSS JOIN download d ON d.chapter_id = c.id
 	WHERE c.manga_id = m.id AND c.missing_since IS NULL AND d.state = 'done')`
 
-// summaryQuery builds a single-pass summary query for user ?1. If with is
+// summaryNarrowThreshold is the maximum explicit-ID batch size for which
+// LibraryItemsByIDs and MangaSummaries use the narrow chapter-driven query
+// instead of scanning the user's chapter_state and completed downloads globally.
+const summaryNarrowThreshold = 32
+
+// summaryQuery builds a split-aggregate summary query for user ?1. If with is
 // non-empty it provides leading CTE definitions (without the WITH keyword).
 // targetSQL defines the materialized targets CTE and must select manga_id
 // along with any extra columns referenced by cols or orderBy via alias t.
 func summaryQuery(with, targetSQL, cols, orderBy string) string {
+	cte := `WITH `
+	if with != "" {
+		cte += with + `, `
+	}
+	return cte + `targets AS MATERIALIZED (` + targetSQL + `),
+		ch_agg AS (
+			SELECT c.manga_id,
+				count(*) AS chapter_count,
+				max(c.fetched_at) AS latest_fetched_at,
+				max(c.uploaded_at) AS latest_uploaded_at
+			FROM chapter c
+			WHERE c.missing_since IS NULL
+				AND c.manga_id IN (SELECT manga_id FROM targets)
+			GROUP BY c.manga_id
+		),
+		st_agg AS MATERIALIZED (
+			SELECT c.manga_id,
+				count(*) FILTER (WHERE c.missing_since IS NULL AND s.read != 0) AS read_count,
+				max(s.last_read_at) AS last_read_at,
+				max(s.last_read_at) FILTER (WHERE c.missing_since IS NULL) AS lc_read_at
+			FROM chapter_state s
+			JOIN chapter c ON c.id = s.chapter_id
+			WHERE s.user_id = ?1
+			GROUP BY c.manga_id
+		),
+		dl_agg AS (
+			SELECT c.manga_id,
+				count(*) AS downloaded_count
+			FROM download d
+			JOIN chapter c ON c.id = d.chapter_id
+			WHERE d.state = 'done' AND c.missing_since IS NULL
+			GROUP BY c.manga_id
+		),
+		lc_pick AS (
+			SELECT c.manga_id,
+				max(c.id) AS lc_id
+			FROM (SELECT DISTINCT lc_read_at FROM st_agg WHERE lc_read_at IS NOT NULL) tr
+			JOIN chapter_state s ON s.user_id = ?1 AND s.last_read_at = tr.lc_read_at AND s.last_read_at IS NOT NULL
+			JOIN chapter c ON c.id = s.chapter_id
+			JOIN st_agg sa ON sa.manga_id = c.manga_id AND sa.lc_read_at = s.last_read_at
+			WHERE c.missing_since IS NULL
+			GROUP BY c.manga_id
+		)
+		SELECT ` + mangaColumns + `,
+			EXISTS (SELECT 1 FROM library_entry le WHERE le.user_id = ?1 AND le.manga_id = m.id),
+			coalesce(ca.chapter_count, 0),
+			coalesce(ca.chapter_count, 0) - coalesce(sa.read_count, 0),
+			coalesce(da.downloaded_count, 0),
+			sa.last_read_at,
+			lc.id, lc.name, lc.number,
+			fu.id, fu.name, fu.number, coalesce(fu.page_count, 0), coalesce(fs.bookmarked, 0), coalesce(fs.last_page, 0), fs.last_read_at,
+			ca.latest_fetched_at,
+			ca.latest_uploaded_at` + cols + `
+		FROM targets t
+		JOIN manga m ON m.id = t.manga_id
+		LEFT JOIN ch_agg ca ON ca.manga_id = m.id
+		LEFT JOIN st_agg sa ON sa.manga_id = m.id
+		LEFT JOIN dl_agg da ON da.manga_id = m.id
+		LEFT JOIN lc_pick lp ON lp.manga_id = m.id
+		LEFT JOIN chapter lc ON lc.id = lp.lc_id
+		LEFT JOIN chapter fu ON fu.id = CASE WHEN coalesce(ca.chapter_count, 0) > coalesce(sa.read_count, 0) THEN (
+			SELECT c3.id
+			FROM chapter c3
+			WHERE c3.manga_id = m.id
+				AND c3.missing_since IS NULL
+				AND NOT EXISTS (
+					SELECT 1 FROM chapter_state s3
+					WHERE s3.user_id = ?1 AND s3.chapter_id = c3.id AND s3.read != 0
+				)
+			ORDER BY c3.source_order DESC, c3.id DESC
+			LIMIT 1
+		) END
+		LEFT JOIN chapter_state fs ON fs.user_id = ?1 AND fs.chapter_id = fu.id` + orderBy
+}
+
+// narrowSummaryQuery builds a chapter-driven summary query for small explicit
+// target batches so they avoid scanning all of the user's chapter_state or
+// completed downloads.
+func narrowSummaryQuery(with, targetSQL, cols, orderBy string) string {
 	cte := `WITH `
 	if with != "" {
 		cte += with + `, `
@@ -105,13 +189,7 @@ func summaryQuery(with, targetSQL, cols, orderBy string) string {
 						THEN '1' || printf('%019d:%020d', s.last_read_at, c.id)
 						ELSE '0' || printf('%019d:%020d', s.last_read_at + 9223372036854775807, c.id)
 					END
-				END) AS lc_key,
-				max(CASE WHEN c.id IS NOT NULL AND c.missing_since IS NULL AND coalesce(s.read, 0) = 0 THEN
-					CASE WHEN c.source_order >= 0
-						THEN '1' || printf('%019d:%020d', c.source_order, c.id)
-						ELSE '0' || printf('%019d:%020d', c.source_order + 9223372036854775807, c.id)
-					END
-				END) AS fu_key
+				END) AS lc_key
 			FROM manga m
 			LEFT JOIN chapter c ON c.manga_id = m.id
 			LEFT JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
@@ -133,7 +211,18 @@ func summaryQuery(with, targetSQL, cols, orderBy string) string {
 		JOIN manga m ON m.id = t.manga_id
 		LEFT JOIN chapter_agg agg ON agg.manga_id = m.id
 		LEFT JOIN chapter lc ON lc.id = CAST(substr(agg.lc_key, 22) AS INTEGER)
-		LEFT JOIN chapter fu ON fu.id = CAST(substr(agg.fu_key, 22) AS INTEGER)
+		LEFT JOIN chapter fu ON fu.id = CASE WHEN coalesce(agg.unread_count, 0) > 0 THEN (
+			SELECT c3.id
+			FROM chapter c3
+			WHERE c3.manga_id = m.id
+				AND c3.missing_since IS NULL
+				AND NOT EXISTS (
+					SELECT 1 FROM chapter_state s3
+					WHERE s3.user_id = ?1 AND s3.chapter_id = c3.id AND s3.read != 0
+				)
+			ORDER BY c3.source_order DESC, c3.id DESC
+			LIMIT 1
+		) END
 		LEFT JOIN chapter_state fs ON fs.user_id = ?1 AND fs.chapter_id = fu.id` + orderBy
 }
 
@@ -142,15 +231,23 @@ var libraryItemsQuery = summaryQuery(``,
 	`, t.added_at, m.source_id IN (SELECT id FROM source WHERE key=?2)`,
 	` ORDER BY t.added_at DESC, t.manga_id`)
 
-var libraryItemsByIDsQuery = summaryQuery(``,
-	`SELECT e.manga_id, e.added_at FROM json_each(?3) w JOIN library_entry e ON e.user_id = ?1 AND e.manga_id = w.value`,
-	`, t.added_at, m.source_id IN (SELECT id FROM source WHERE key=?2)`,
-	` ORDER BY t.added_at DESC, t.manga_id`)
+const (
+	libraryItemsByIDsTargetSQL = `SELECT e.manga_id, e.added_at FROM json_each(?3) w JOIN library_entry e ON e.user_id = ?1 AND e.manga_id = w.value`
+	libraryItemsByIDsCols      = `, t.added_at, m.source_id IN (SELECT id FROM source WHERE key=?2)`
+	libraryItemsByIDsOrderBy   = ` ORDER BY t.added_at DESC, t.manga_id`
 
-var mangaSummariesQuery = summaryQuery(``,
-	`SELECT m.id AS manga_id, w.key AS pos FROM json_each(?2) w JOIN manga m ON m.id = w.value`,
-	`, t.pos`,
-	` ORDER BY t.pos`)
+	mangaSummariesTargetSQL = `SELECT m.id AS manga_id, w.key AS pos FROM json_each(?2) w JOIN manga m ON m.id = w.value`
+	mangaSummariesCols      = `, t.pos`
+	mangaSummariesOrderBy   = ` ORDER BY t.pos`
+)
+
+var (
+	libraryItemsByIDsQuery       = summaryQuery(``, libraryItemsByIDsTargetSQL, libraryItemsByIDsCols, libraryItemsByIDsOrderBy)
+	libraryItemsByIDsNarrowQuery = narrowSummaryQuery(``, libraryItemsByIDsTargetSQL, libraryItemsByIDsCols, libraryItemsByIDsOrderBy)
+
+	mangaSummariesQuery       = summaryQuery(``, mangaSummariesTargetSQL, mangaSummariesCols, mangaSummariesOrderBy)
+	mangaSummariesNarrowQuery = narrowSummaryQuery(``, mangaSummariesTargetSQL, mangaSummariesCols, mangaSummariesOrderBy)
+)
 
 func scanSummary(row interface{ Scan(...any) error }, sum *MangaSummary, extra ...any) error {
 	var lastRead, fetched, uploaded, lastID, firstID, firstReadAt sql.NullInt64
@@ -225,6 +322,13 @@ func queryLibraryItems(ctx context.Context, tx *sql.Tx, itemQuery string, itemAr
 func (db *DB) LibraryItems(ctx context.Context, uid model.UserID) ([]LibraryItem, error) {
 	var out []LibraryItem
 	err := db.readTx(ctx, func(tx *sql.Tx) error {
+		var hasEntry bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM library_entry WHERE user_id = ?1)`, uid).Scan(&hasEntry); err != nil {
+			return err
+		}
+		if !hasEntry {
+			return nil
+		}
 		var err error
 		out, err = queryLibraryItems(ctx, tx,
 			libraryItemsQuery, []any{uid, model.LocalSourceKey},
@@ -246,11 +350,15 @@ func (db *DB) LibraryItemsByIDs(ctx context.Context, uid model.UserID, ids []mod
 		return nil, err
 	}
 	raw := string(list)
+	q := libraryItemsByIDsQuery
+	if len(ids) <= summaryNarrowThreshold {
+		q = libraryItemsByIDsNarrowQuery
+	}
 	var out []LibraryItem
 	err = db.readTx(ctx, func(tx *sql.Tx) error {
 		var err error
 		out, err = queryLibraryItems(ctx, tx,
-			libraryItemsByIDsQuery, []any{uid, model.LocalSourceKey, raw},
+			q, []any{uid, model.LocalSourceKey, raw},
 			`SELECT cm.manga_id, cm.category_id
 				FROM category_manga cm JOIN category c ON c.id = cm.category_id
 				WHERE cm.user_id = ?1 AND cm.manga_id IN (SELECT value FROM json_each(?2))
@@ -270,7 +378,11 @@ func (db *DB) MangaSummaries(ctx context.Context, uid model.UserID, ids []model.
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.r.QueryContext(ctx, mangaSummariesQuery, uid, string(list))
+	q := mangaSummariesQuery
+	if len(ids) <= summaryNarrowThreshold {
+		q = mangaSummariesNarrowQuery
+	}
+	rows, err := db.r.QueryContext(ctx, q, uid, string(list))
 	if err != nil {
 		return nil, err
 	}

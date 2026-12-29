@@ -49,15 +49,15 @@ func TestChapterReferencesUseIndexes(t *testing.T) {
 }
 
 // TestDownloadedCountWalksChapters: a manga's finished downloads are counted
-// from its chapters. Driven by download_queue instead, a library listing
-// visits every finished download of the server for each manga, which took
-// seconds once a few thousand chapters were downloaded.
+// from its chapters in narrow per-manga queries. Driven by download_queue
+// instead, a per-manga lookup visits every finished download of the server for
+// each manga, which took seconds once a few thousand chapters were downloaded.
 func TestDownloadedCountWalksChapters(t *testing.T) {
 	t.Parallel()
 	db := openTest(t)
 	for name, q := range map[string]string{
-		"summary":   summaryQuery(``, `SELECT m.id AS manga_id FROM manga m WHERE m.id = 1`, ``, ``),
-		"downloads": `SELECT ` + downloadedCount + ` FROM manga m WHERE m.id = 1`,
+		"narrowSummary": narrowSummaryQuery(``, `SELECT m.id AS manga_id FROM manga m WHERE m.id = 1`, ``, ``),
+		"downloads":     `SELECT ` + downloadedCount + ` FROM manga m WHERE m.id = 1`,
 	} {
 		plan := queryPlan(t, db, q, 1)
 		if strings.Contains(plan, "download_queue") || !strings.Contains(plan, "SEARCH d USING INTEGER PRIMARY KEY") {
@@ -530,53 +530,87 @@ func TestReadingPagesQueryPlans(t *testing.T) {
 	}
 }
 
-// TestSummaryQueryPlans: library and batch summary queries aggregate a manga's
-// chapters in one pass per target manga, look up downloads and winner chapters
-// by INTEGER PRIMARY KEY (never scanning download_queue), and avoid per-manga
-// TEMP B-TREE sorts for lc or fu.
+// TestSummaryQueryPlans: wide summary queries split chapter, state, download,
+// and last-read-chapter aggregations into independent CTEs (using covering
+// indexes chapter_manga_live, download_queue, and chapter_state_history, plus
+// a guarded chapter_manga_live lookup for first-unread without temp B-tree
+// sorting), while narrow explicit-ID queries walk target chapters and look up
+// downloads by INTEGER PRIMARY KEY.
 func TestSummaryQueryPlans(t *testing.T) {
 	t.Parallel()
 	db := openTest(t)
-	cases := []struct {
+	wideCases := []struct {
 		name string
 		q    string
 		args []any
 	}{
 		{"LibraryItems", libraryItemsQuery, []any{1, model.LocalSourceKey}},
 		{"LibraryWorks", libraryWorksQuery, []any{1}},
+		{"LibraryItemsByIDs", libraryItemsByIDsQuery, []any{1, model.LocalSourceKey, `[1,2]`}},
 		{"MangaSummaries", mangaSummariesQuery, []any{1, `[1,2]`}},
 	}
-	for _, tc := range cases {
+	for _, tc := range wideCases {
 		plan := queryPlan(t, db, tc.q, tc.args...)
 		t.Logf("%s: %s", tc.name, plan)
-		if strings.Count(plan, "SEARCH c ") != 1 {
-			t.Errorf("%s: expected 1 chapter scan per target manga, got plan: %s", tc.name, plan)
-		}
-		if strings.Contains(plan, "download_queue") || !strings.Contains(plan, "SEARCH d USING INTEGER PRIMARY KEY") {
-			t.Errorf("%s: downloads are not looked up by chapter primary key: %s", tc.name, plan)
-		}
-		if !strings.Contains(plan, "SEARCH lc USING INTEGER PRIMARY KEY") || !strings.Contains(plan, "SEARCH fu USING INTEGER PRIMARY KEY") {
-			t.Errorf("%s: lc/fu winner chapters are not looked up by INTEGER PRIMARY KEY: %s", tc.name, plan)
-		}
-		if strings.Count(plan, "SEARCH s USING PRIMARY KEY (user_id=? AND chapter_id=?)") != 1 {
-			t.Errorf("%s: expected 1 chapter_state lookup in aggregation pass, got plan: %s", tc.name, plan)
-		}
-		// Only the per-manga library_entry EXISTS check should be a correlated scalar subquery.
-		if strings.Count(plan, "CORRELATED SCALAR SUBQUERY") != 1 {
-			t.Errorf("%s: unexpected correlated scalar subqueries: %s", tc.name, plan)
-		}
-		// Verify chapter_agg streams in manga_id order with no TEMP B-TREE for GROUP BY, DISTINCT, or lc/fu ORDER BY.
-		aggStart := strings.Index(plan, "MATERIALIZE chapter_agg")
-		if aggStart == -1 {
-			t.Errorf("%s: expected MATERIALIZE chapter_agg in plan: %s", tc.name, plan)
-			continue
-		}
-		rest := plan[aggStart:]
-		if end := strings.Index(rest, "SCAN t"); end != -1 {
-			aggPlan := rest[:end]
-			if strings.Contains(aggPlan, "TEMP B-TREE") {
-				t.Errorf("%s: chapter_agg uses TEMP B-TREE: %s", tc.name, aggPlan)
+		for _, want := range []string{
+			"MATERIALIZE ch_agg",
+			"SEARCH c USING COVERING INDEX chapter_manga_live (manga_id=?)",
+			"MATERIALIZE st_agg",
+			"SEARCH s USING PRIMARY KEY (user_id=?)",
+			"MATERIALIZE dl_agg",
+			"SEARCH d USING COVERING INDEX download_queue (state=?)",
+			"MATERIALIZE lc_pick",
+			"SEARCH s USING COVERING INDEX chapter_state_history (user_id=? AND last_read_at=?)",
+			"SEARCH lc USING INTEGER PRIMARY KEY",
+			"SEARCH fu USING INTEGER PRIMARY KEY",
+			"SEARCH c3 USING COVERING INDEX chapter_manga_live (manga_id=?)",
+		} {
+			if !strings.Contains(plan, want) {
+				t.Errorf("%s: plan missing %q: %s", tc.name, want, plan)
 			}
+		}
+		if strings.Contains(plan, "MATERIALIZE chapter_agg") {
+			t.Errorf("%s: wide query still uses monolithic chapter_agg: %s", tc.name, plan)
+		}
+		// ch_agg must stream in manga_id order without a TEMP B-TREE.
+		if chStart := strings.Index(plan, "MATERIALIZE ch_agg"); chStart != -1 {
+			if stStart := strings.Index(plan[chStart:], "MATERIALIZE st_agg"); stStart != -1 {
+				chPlan := plan[chStart : chStart+stStart]
+				if strings.Contains(chPlan, "TEMP B-TREE") {
+					t.Errorf("%s: ch_agg uses TEMP B-TREE: %s", tc.name, chPlan)
+				}
+			}
+		}
+		// Guarded fu subquery must read chapter_manga_live in order without a TEMP B-TREE.
+		if fuStart := strings.Index(plan, "SEARCH c3 USING COVERING INDEX chapter_manga_live"); fuStart != -1 {
+			if fsStart := strings.Index(plan[fuStart:], "SEARCH fs USING PRIMARY KEY"); fsStart != -1 {
+				fuPlan := plan[fuStart : fuStart+fsStart]
+				if strings.Contains(fuPlan, "TEMP B-TREE") {
+					t.Errorf("%s: fu subquery uses TEMP B-TREE: %s", tc.name, fuPlan)
+				}
+			}
+		}
+	}
+
+	narrowCases := []struct {
+		name string
+		q    string
+		args []any
+	}{
+		{"LibraryItemsByIDsNarrow", libraryItemsByIDsNarrowQuery, []any{1, model.LocalSourceKey, `[1,2]`}},
+		{"MangaSummariesNarrow", mangaSummariesNarrowQuery, []any{1, `[1,2]`}},
+	}
+	for _, tc := range narrowCases {
+		plan := queryPlan(t, db, tc.q, tc.args...)
+		t.Logf("%s: %s", tc.name, plan)
+		if strings.Contains(plan, "download_queue") || !strings.Contains(plan, "SEARCH d USING INTEGER PRIMARY KEY") {
+			t.Errorf("%s: narrow query does not look up downloads by chapter primary key: %s", tc.name, plan)
+		}
+		if !strings.Contains(plan, "MATERIALIZE chapter_agg") ||
+			!strings.Contains(plan, "SEARCH lc USING INTEGER PRIMARY KEY") ||
+			!strings.Contains(plan, "SEARCH fu USING INTEGER PRIMARY KEY") ||
+			!strings.Contains(plan, "SEARCH c3 USING COVERING INDEX chapter_manga_live (manga_id=?)") {
+			t.Errorf("%s: unexpected narrow query plan: %s", tc.name, plan)
 		}
 	}
 }
@@ -665,7 +699,8 @@ func TestLocalComicBatchQueryPlans(t *testing.T) {
 	plan = queryPlan(t, db, sourceActiveChapterURLsQuery, 1)
 	t.Logf("sourceActiveChapterURLsQuery: %s", plan)
 	usesChapterMangaIndex := strings.Contains(plan, "SEARCH c USING INDEX sqlite_autoindex_chapter_1 (manga_id=?)") ||
-		strings.Contains(plan, "SEARCH c USING INDEX chapter_manga_fetched (manga_id=?)")
+		strings.Contains(plan, "SEARCH c USING INDEX chapter_manga_fetched (manga_id=?)") ||
+		strings.Contains(plan, "SEARCH c USING INDEX chapter_manga_live (manga_id=?)")
 	if !strings.Contains(plan, "SEARCH m USING COVERING INDEX sqlite_autoindex_manga_1 (source_id=?)") ||
 		!usesChapterMangaIndex ||
 		strings.Contains(plan, "SCAN c") || strings.Contains(plan, "download") || strings.Contains(plan, "json_each") || strings.Contains(plan, "TEMP B-TREE") {
