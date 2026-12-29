@@ -84,18 +84,91 @@ func (db *DB) Stats(ctx context.Context, uid model.UserID, q StatsQuery) (Stats,
 	return s, err
 }
 
-// libraryStatsQuery counts the library in one pass over its chapters, a
-// manga at a time. A manga without listed chapters joins one row without a
-// chapter, so it counts as a manga but not as finished.
-const libraryStatsQuery = `SELECT count(*), coalesce(sum(lowest = 1), 0), coalesce(sum(n), 0),
-		coalesce(sum(read), 0), coalesce(sum(downloaded), 0)
-	FROM (SELECT count(c.id) AS n, sum(coalesce(st.read, 0)) AS read,
-			min(coalesce(st.read, 0)) AS lowest,
-			sum(EXISTS (SELECT 1 FROM download d WHERE d.chapter_id = c.id AND d.state = 'done')) AS downloaded
-		FROM library_entry e
-		LEFT JOIN chapter c ON c.manga_id = e.manga_id AND c.missing_since IS NULL
-		LEFT JOIN chapter_state st ON st.user_id = e.user_id AND st.chapter_id = c.id
-		WHERE e.user_id = ?1 GROUP BY e.manga_id)`
+// libraryChaptersQuery counts listed (non-missing) chapters per library manga
+// by walking the user's library_entry primary key in order.
+const libraryChaptersQuery = `SELECT e.manga_id, count(c.id)
+	FROM library_entry e
+	LEFT JOIN chapter c ON c.manga_id = e.manga_id AND c.missing_since IS NULL
+	WHERE e.user_id = ?1
+	GROUP BY e.manga_id`
+
+// libraryReadQuery counts read, listed chapters per library manga, driven by
+// chapter_state's clustered primary key (user_id, chapter_id) so unread
+// chapters are never probed.
+const libraryReadQuery = `SELECT c.manga_id, count(*)
+	FROM chapter_state st
+	CROSS JOIN chapter c ON c.id = st.chapter_id AND c.missing_since IS NULL
+	CROSS JOIN library_entry e ON e.user_id = st.user_id AND e.manga_id = c.manga_id
+	WHERE st.user_id = ?1 AND st.read = 1
+	GROUP BY c.manga_id`
+
+// libraryDownloadedQuery counts downloaded, listed chapters in the user's
+// library, driven by the download_queue (state, position) covering index so
+// non-downloaded chapters are never probed.
+const libraryDownloadedQuery = `SELECT count(*)
+	FROM download d
+	CROSS JOIN chapter c ON c.id = d.chapter_id AND c.missing_since IS NULL
+	CROSS JOIN library_entry e ON e.user_id = ?1 AND e.manga_id = c.manga_id
+	WHERE d.state = 'done'`
+
+func libraryStats(ctx context.Context, tx *sql.Tx, uid model.UserID) (LibraryStats, error) {
+	var lib LibraryStats
+	var chaptersByManga map[model.MangaID]int
+
+	rows, err := tx.QueryContext(ctx, libraryChaptersQuery, uid)
+	if err != nil {
+		return lib, err
+	}
+	for rows.Next() {
+		var mid model.MangaID
+		var n int
+		if err := rows.Scan(&mid, &n); err != nil {
+			rows.Close()
+			return lib, err
+		}
+		lib.Manga++
+		lib.Chapters += n
+		if n > 0 {
+			if chaptersByManga == nil {
+				chaptersByManga = make(map[model.MangaID]int)
+			}
+			chaptersByManga[mid] = n
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return lib, err
+	}
+	if lib.Chapters == 0 {
+		return lib, nil
+	}
+
+	rows, err = tx.QueryContext(ctx, libraryReadQuery, uid)
+	if err != nil {
+		return lib, err
+	}
+	for rows.Next() {
+		var mid model.MangaID
+		var n int
+		if err := rows.Scan(&mid, &n); err != nil {
+			rows.Close()
+			return lib, err
+		}
+		lib.Read += n
+		if total := chaptersByManga[mid]; total > 0 && n == total {
+			lib.Finished++
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return lib, err
+	}
+
+	if err := tx.QueryRowContext(ctx, libraryDownloadedQuery, uid).Scan(&lib.Downloaded); err != nil {
+		return lib, err
+	}
+	return lib, nil
+}
 
 func readingStats(ctx context.Context, tx *sql.Tx, uid model.UserID, q StatsQuery) (Stats, error) {
 	var s Stats
@@ -104,7 +177,8 @@ func readingStats(ctx context.Context, tx *sql.Tx, uid model.UserID, q StatsQuer
 			return s, err
 		}
 	}
-	err := tx.QueryRowContext(ctx, libraryStatsQuery, uid).Scan(&s.Library.Manga, &s.Library.Finished, &s.Library.Chapters, &s.Library.Read, &s.Library.Downloaded)
+	var err error
+	s.Library, err = libraryStats(ctx, tx, uid)
 	if err != nil {
 		return s, err
 	}

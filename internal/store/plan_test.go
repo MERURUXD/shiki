@@ -216,11 +216,29 @@ func TestReadDownloadsFindWorkFollowersByIndex(t *testing.T) {
 func TestStatsQueryPlans(t *testing.T) {
 	t.Parallel()
 	db := openTest(t)
-	plan := queryPlan(t, db, libraryStatsQuery, 1)
-	if strings.Count(plan, "library_entry") != 0 || strings.Count(plan, "SEARCH e USING PRIMARY KEY (user_id=?)") != 1 ||
-		strings.Count(plan, "SEARCH c ") != 1 || strings.Contains(plan, "TEMP B-TREE") ||
-		!strings.Contains(plan, "SEARCH d USING INTEGER PRIMARY KEY") {
-		t.Errorf("library: %s", plan)
+	chaptersPlan := queryPlan(t, db, libraryChaptersQuery, 1)
+	if strings.Count(chaptersPlan, "SEARCH e USING PRIMARY KEY (user_id=?)") != 1 ||
+		strings.Count(chaptersPlan, "SEARCH c ") != 1 ||
+		strings.Contains(chaptersPlan, "TEMP B-TREE") ||
+		strings.Contains(chaptersPlan, "CORRELATED SCALAR SUBQUERY") {
+		t.Errorf("library chapters: %s", chaptersPlan)
+	}
+	readPlan := queryPlan(t, db, libraryReadQuery, 1)
+	if !strings.Contains(readPlan, "SEARCH st USING PRIMARY KEY (user_id=?)") ||
+		!strings.Contains(readPlan, "SEARCH c USING INTEGER PRIMARY KEY") ||
+		(!strings.Contains(readPlan, "SEARCH e USING PRIMARY KEY (user_id=? AND manga_id=?)") &&
+			!strings.Contains(readPlan, "SEARCH e USING COVERING INDEX library_entry_manga")) ||
+		strings.Contains(readPlan, "CORRELATED SCALAR SUBQUERY") {
+		t.Errorf("library read: %s", readPlan)
+	}
+	dlPlan := queryPlan(t, db, libraryDownloadedQuery, 1)
+	if !strings.Contains(dlPlan, "SEARCH d USING COVERING INDEX download_queue (state=?)") ||
+		!strings.Contains(dlPlan, "SEARCH c USING INTEGER PRIMARY KEY") ||
+		(!strings.Contains(dlPlan, "SEARCH e USING PRIMARY KEY (user_id=? AND manga_id=?)") &&
+			!strings.Contains(dlPlan, "SEARCH e USING COVERING INDEX library_entry_manga")) ||
+		strings.Contains(dlPlan, "TEMP B-TREE") ||
+		strings.Contains(dlPlan, "CORRELATED SCALAR SUBQUERY") {
+		t.Errorf("library downloaded: %s", dlPlan)
 	}
 	for name, tc := range map[string]struct {
 		q    string
