@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -70,26 +71,42 @@ func (db *DB) ExportUser(ctx context.Context, uid model.UserID) (*UserExport, er
 // ErrExportTooLarge means the user's export would exceed its memory budget.
 var ErrExportTooLarge = errors.New("backup export exceeds its memory budget")
 
-// ExportUserWithin checks a positive budget in the same read transaction
-// that loads the backup, before allocating the export object graph.
+const exportRowOverhead = 1024
+
+// exportBudget tracks the estimated memory footprint of an export while
+// streaming rows. Each row pays for the Go objects, slice growth, maps and
+// protobuf framing; strings and blobs are counted in bytes with room for
+// decoding and encoding copies. Records are counted even when eventually
+// skipped by the encoder, since the export snapshot still loads them.
+type exportBudget struct {
+	limit int64
+	used  int64
+}
+
+func (b *exportBudget) add(bytes int) error {
+	if b == nil || b.limit <= 0 {
+		return nil
+	}
+	b.used += exportRowOverhead + 8*int64(bytes)
+	if b.used > b.limit {
+		return ErrExportTooLarge
+	}
+	return nil
+}
+
+// ExportUserWithin enforces a positive budget while streaming the backup from
+// a single read transaction, aborting immediately if the estimated footprint
+// exceeds budget.
 func (db *DB) ExportUserWithin(ctx context.Context, uid model.UserID, budget int64) (*UserExport, error) {
 	tx, err := db.r.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	if budget > 0 {
-		var size int64
-		if err := tx.QueryRowContext(ctx, exportSizeQuery, uid).Scan(&size); err != nil {
-			return nil, err
-		}
-		if size > budget {
-			return nil, ErrExportTooLarge
-		}
-	}
 
+	b := &exportBudget{limit: budget}
 	out := &UserExport{}
-	meta, err := userMeta(ctx, tx, uid)
+	meta, err := userMetaWithin(ctx, tx, uid, b)
 	if err != nil {
 		return nil, err
 	}
@@ -108,13 +125,17 @@ func (db *DB) ExportUserWithin(ctx context.Context, uid model.UserID, budget int
 	}
 
 	err = tx.QueryRowContext(ctx, `SELECT data FROM backup_residue WHERE user_id = ?`, uid).Scan(&out.BackupResidue)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err == nil {
+		if err := b.add(len(out.BackupResidue)); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	if out.SourceResidue, err = exportMihonSourceResidue(ctx, tx, uid); err != nil {
+	if out.SourceResidue, err = exportMihonSourceResidueWithin(ctx, tx, uid, b); err != nil {
 		return nil, err
 	}
-	orphanHistory, err := exportMihonOrphanHistory(ctx, tx, uid)
+	orphanHistory, err := exportMihonOrphanHistoryWithin(ctx, tx, uid, b)
 	if err != nil {
 		return nil, err
 	}
@@ -126,6 +147,10 @@ func (db *DB) ExportUserWithin(ctx context.Context, uid model.UserID, budget int
 	for rows.Next() {
 		var c ExportCategory
 		if err := rows.Scan(&c.ID, &c.Name, &c.Sort, &c.Flags, &c.Residue, &c.Preset); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if err := b.add(len(c.Name) + len(c.Residue)); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -145,7 +170,7 @@ func (db *DB) ExportUserWithin(ctx context.Context, uid model.UserID, budget int
 		return nil, err
 	}
 
-	if out.Manga, err = exportLibrary(ctx, tx, uid, meta, orphanHistory); err != nil {
+	if out.Manga, err = exportLibrary(ctx, tx, uid, meta, orphanHistory, b); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -254,35 +279,17 @@ func countOmittedWorkMarks(ctx context.Context, tx *sql.Tx, uid model.UserID) (i
 	return n, nil
 }
 
-// Each row pays for the Go objects, slice growth, maps and protobuf framing.
-// Strings and blobs are counted in bytes with room for decoding and encoding
-// copies. Count records even when they are eventually skipped by the encoder,
-// since the export snapshot still loads them.
-const exportSizeQuery = `WITH manga_ids(id) AS MATERIALIZED (` + exportedMangaQuery + `), payload(bytes) AS (
-	SELECT length(CAST(m.url AS BLOB)) + length(CAST(m.title AS BLOB)) + length(CAST(m.author AS BLOB)) +
-		length(CAST(m.artist AS BLOB)) + length(CAST(m.description AS BLOB)) + length(CAST(m.genres AS BLOB)) +
-		length(CAST(m.thumbnail_url AS BLOB)) + length(CAST(m.web_url AS BLOB)) + length(CAST(s.name AS BLOB))
-		FROM manga m JOIN manga_ids x ON x.id = m.id JOIN source s ON s.id = m.source_id
-	UNION ALL SELECT length(CAST(c.url AS BLOB)) + length(CAST(c.name AS BLOB)) + length(CAST(c.scanlator AS BLOB))
-		FROM chapter c JOIN manga_ids x ON x.id = c.manga_id
-	UNION ALL SELECT coalesce(length(residue), 0) + coalesce(length(history_residue), 0) FROM chapter_state WHERE user_id = ?1
-	UNION ALL SELECT length(CAST(name AS BLOB)) + coalesce(length(residue), 0) FROM category WHERE user_id = ?1
-	UNION ALL SELECT 0 FROM category_manga WHERE user_id = ?1
-	UNION ALL SELECT length(CAST(key AS BLOB)) + length(CAST(value AS BLOB)) FROM user_meta WHERE user_id = ?1
-	UNION ALL SELECT length(CAST(title AS BLOB)) + length(CAST(url AS BLOB)) + coalesce(length(backup), 0) FROM track WHERE user_id = ?1
-	UNION ALL SELECT length(data) FROM manga_residue WHERE user_id = ?1
-	UNION ALL SELECT length(data) FROM backup_residue WHERE user_id = ?1
-	UNION ALL SELECT length(CAST(name AS BLOB)) + length(data) FROM mihon_source_residue WHERE user_id = ?1
-	UNION ALL SELECT length(CAST(url AS BLOB)) + length(data) FROM mihon_orphan_history WHERE user_id = ?1
-) SELECT coalesce(sum(1024 + 8 * bytes), 0) FROM payload`
-
 // The export reads each table once for the whole library, in manga id
 // order, instead of running a set of queries for every manga.
-const exportMangaQuery = `WITH manga_ids(id) AS MATERIALIZED (` + exportedMangaQuery + `)
+const exportMangaQuery = `WITH manga_ids(id) AS MATERIALIZED (` + exportedMangaQuery + `),
+	mihon_sources(source_id, mihon_id) AS (
+		SELECT source_id, min(mihon_id) FROM source_alias WHERE chapter_url_rule = '' GROUP BY source_id
+	)
 	SELECT ` + mangaColumns + `, s.name,
-		(SELECT min(mihon_id) FROM source_alias WHERE source_id = s.id AND chapter_url_rule = ''),
-		l.added_at, r.data, (SELECT count(*) FROM chapter WHERE manga_id = m.id)
+		ms.mihon_id,
+		l.added_at, r.manga_id IS NOT NULL, r.data, (SELECT count(*) FROM chapter WHERE manga_id = m.id)
 	FROM manga_ids x JOIN manga m ON m.id = x.id JOIN source s ON s.id = m.source_id
+	LEFT JOIN mihon_sources ms ON ms.source_id = s.id
 	LEFT JOIN library_entry l ON l.user_id = ?1 AND l.manga_id = m.id
 	LEFT JOIN manga_residue r ON r.user_id = ?1 AND r.manga_id = m.id
 	ORDER BY m.id`
@@ -360,31 +367,90 @@ func userReadEvents(ctx context.Context, q querier, uid model.UserID) (map[model
 	return out, nil
 }
 
-// exportChaptersQuery lists the chapters of every exported manga with the
-// user's state of each. Reading event timestamps and durations are joined in
-// Go from userReadEvents, and each manga's chapters are sorted in Go.
-const exportChaptersQuery = `WITH manga_ids(id) AS MATERIALIZED (` + exportedMangaQuery + `)
-	SELECT ` + chapterColumns + `, s.chapter_id IS NOT NULL, coalesce(s.read, 0), coalesce(s.bookmarked, 0), coalesce(s.last_page, 0),
+// exportChapterColumns omits the correlated download lookup from
+// chapterColumns; completed downloads are loaded once via download_queue.
+const exportChapterColumns = `c.id, c.manga_id, c.url, c.name, c.scanlator, c.number, c.source_order,
+	c.uploaded_at, c.fetched_at, c.missing_since, coalesce(c.page_count, 0)`
+
+const exportDownloadedChaptersQuery = `SELECT chapter_id FROM download WHERE state = 'done'`
+
+// exportChaptersQuery lists the chapters of every exported manga (passed as a
+// JSON array of manga IDs in ?2) with the user's state of each. Reading event
+// timestamps/durations and downloaded flags are joined in Go, and each manga's
+// chapters are sorted in Go.
+const exportChaptersQuery = `SELECT ` + exportChapterColumns + `, s.chapter_id IS NOT NULL, coalesce(s.read, 0), coalesce(s.bookmarked, 0), coalesce(s.last_page, 0),
 		s.last_read_at, coalesce(s.updated_at, 0), s.residue, s.history_residue
-	FROM chapter c LEFT JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id
-	WHERE c.manga_id IN (SELECT id FROM manga_ids)`
+	FROM json_each(?2) x
+	JOIN chapter c ON c.manga_id = x.value
+	LEFT JOIN chapter_state s ON s.user_id = ?1 AND s.chapter_id = c.id`
+
+func exportDownloadedChapters(ctx context.Context, q querier) (map[model.ChapterID]struct{}, error) {
+	rows, err := q.QueryContext(ctx, exportDownloadedChaptersQuery)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out map[model.ChapterID]struct{}
+	var id int64
+	for rows.Next() {
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		if out == nil {
+			out = map[model.ChapterID]struct{}{}
+		}
+		out[model.ChapterID(id)] = struct{}{}
+	}
+	return out, rows.Err()
+}
+
+func encodeMangaIDsJSON(manga []ExportManga) string {
+	buf := make([]byte, 0, 2+len(manga)*8)
+	buf = append(buf, '[')
+	for i := range manga {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = strconv.AppendInt(buf, int64(manga[i].ID), 10)
+	}
+	buf = append(buf, ']')
+	return string(buf)
+}
 
 // exportLibrary loads every manga the export covers, sorted by id.
 func exportLibrary(ctx context.Context, tx *sql.Tx, uid model.UserID, meta map[metaTarget]map[string]string,
-	orphanHistory map[model.MangaID]map[string][]byte) ([]ExportManga, error) {
+	orphanHistory map[model.MangaID]map[string][]byte, b *exportBudget) ([]ExportManga, error) {
 	rows, err := tx.QueryContext(ctx, exportMangaQuery, uid)
 	if err != nil {
 		return nil, err
 	}
 	var out []ExportManga
+	var ms mangaScan
+	var mihon, added sql.NullInt64
+	var hasResidue bool
+	var chapters int
 	for rows.Next() {
 		out = append(out, ExportManga{})
 		m := &out[len(out)-1]
-		var mihon, added sql.NullInt64
-		var chapters int
-		if err := scanManga(rows, &m.Manga, &m.SourceName, &mihon, &added, &m.Residue, &chapters); err != nil {
+		ms.m = &m.Manga
+		if err := rows.Scan(append(ms.dest(), &m.SourceName, &mihon, &added, &hasResidue, &m.Residue, &chapters)...); err != nil {
 			rows.Close()
 			return nil, err
+		}
+		if err := ms.finish(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if err := b.add(len(m.URL) + len(m.Title) + len(m.Author) + len(m.Artist) +
+			len(m.Description) + len(ms.genres) + len(m.ThumbnailURL) + len(m.WebURL) + len(m.SourceName)); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if hasResidue {
+			if err := b.add(len(m.Residue)); err != nil {
+				rows.Close()
+				return nil, err
+			}
 		}
 		m.MihonSource, m.HasMihonSource = mihon.Int64, mihon.Valid
 		m.InLibrary, m.AddedAt = added.Valid, fromNullMillis(added)
@@ -398,6 +464,9 @@ func exportLibrary(ctx context.Context, tx *sql.Tx, uid model.UserID, meta map[m
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	if len(out) == 0 {
+		return out, nil
+	}
 
 	cur := exportCursor{manga: out}
 	rows, err = tx.QueryContext(ctx, exportCategoriesQuery, uid)
@@ -408,6 +477,10 @@ func exportLibrary(ctx context.Context, tx *sql.Tx, uid model.UserID, meta map[m
 		var id model.MangaID
 		var c model.CategoryID
 		if err := rows.Scan(&id, &c); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if err := b.add(0); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -436,6 +509,10 @@ func exportLibrary(ctx context.Context, tx *sql.Tx, uid model.UserID, meta map[m
 			rows.Close()
 			return nil, err
 		}
+		if err := b.add(len(t.Title) + len(t.URL) + len(t.Backup)); err != nil {
+			rows.Close()
+			return nil, err
+		}
 		t.StartedAt, t.FinishedAt = fromNullMillis(started), fromNullMillis(finished)
 		m, err := cur.find(t.MangaID)
 		if err != nil {
@@ -449,11 +526,11 @@ func exportLibrary(ctx context.Context, tx *sql.Tx, uid model.UserID, meta map[m
 		return nil, err
 	}
 
-	if len(out) == 0 {
-		return out, nil
-	}
-
 	readEvents, err := userReadEvents(ctx, tx, uid)
+	if err != nil {
+		return nil, err
+	}
+	downloaded, err := exportDownloadedChapters(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
@@ -462,20 +539,44 @@ func exportLibrary(ctx context.Context, tx *sql.Tx, uid model.UserID, meta map[m
 		mangaByID[out[i].ID] = &out[i]
 	}
 
-	rows, err = tx.QueryContext(ctx, exportChaptersQuery, uid)
+	rows, err = tx.QueryContext(ctx, exportChaptersQuery, uid, encodeMangaIDsJSON(out))
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var readAt sql.NullInt64
-	var updated int64
+	var (
+		c        ExportChapter
+		cid, mid int64
+		uploaded sql.NullInt64
+		fetched  int64
+		missing  sql.NullInt64
+		readAt   sql.NullInt64
+		updated  int64
+	)
+	dest := []any{
+		&cid, &mid, &c.URL, &c.Name, &c.Scanlator, &c.Number, &c.SourceOrder,
+		&uploaded, &fetched, &missing, &c.PageCount,
+		&c.HasState, &c.State.Read, &c.State.Bookmarked, &c.State.LastPage,
+		&readAt, &updated, &c.Residue, &c.HistoryResidue,
+	}
 	for rows.Next() {
-		var c ExportChapter
-		if err := scanChapter(rows, &c.Chapter, &c.HasState, &c.State.Read, &c.State.Bookmarked, &c.State.LastPage,
-			&readAt, &updated, &c.Residue, &c.HistoryResidue); err != nil {
+		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
+		if err := b.add(len(c.URL) + len(c.Name) + len(c.Scanlator)); err != nil {
+			return nil, err
+		}
+		c.ID, c.MangaID = model.ChapterID(cid), model.MangaID(mid)
+		c.UploadedAt, c.FetchedAt, c.MissingSince = fromNullMillis(uploaded), fromMillis(fetched), fromNullMillis(missing)
+		_, c.Downloaded = downloaded[c.ID]
+		c.State.ChapterID = 0
+		c.State.LastReadAt = time.Time{}
+		c.State.UpdatedAt = time.Time{}
+		c.ReadDuration = 0
 		if c.HasState {
+			if err := b.add(len(c.Residue) + len(c.HistoryResidue)); err != nil {
+				return nil, err
+			}
 			c.State.ChapterID, c.State.UpdatedAt = c.ID, fromMillis(updated)
 			// Gate history export on chapter_state.last_read_at IS NOT NULL so
 			// SyncYomi history tombstones (which preserve read_event for local
@@ -491,7 +592,7 @@ func exportLibrary(ctx context.Context, tx *sql.Tx, uid model.UserID, meta map[m
 				}
 			}
 		}
-		c.Meta = meta[metaTarget{model.MetaChapter, int64(c.ID)}]
+		c.Meta = meta[metaTarget{model.MetaChapter, cid}]
 		m, ok := mangaByID[c.MangaID]
 		if !ok {
 			return nil, fmt.Errorf("export: manga %d is not in the exported set", c.MangaID)
@@ -531,6 +632,10 @@ type metaTarget struct {
 }
 
 func userMeta(ctx context.Context, q querier, uid model.UserID) (map[metaTarget]map[string]string, error) {
+	return userMetaWithin(ctx, q, uid, nil)
+}
+
+func userMetaWithin(ctx context.Context, q querier, uid model.UserID, b *exportBudget) (map[metaTarget]map[string]string, error) {
 	rows, err := q.QueryContext(ctx, `SELECT scope, target_id, key, value FROM user_meta WHERE user_id = ?`, uid)
 	if err != nil {
 		return nil, err
@@ -543,10 +648,58 @@ func userMeta(ctx context.Context, q querier, uid model.UserID) (map[metaTarget]
 		if err := rows.Scan(&t.scope, &t.target, &k, &v); err != nil {
 			return nil, err
 		}
+		if err := b.add(len(k) + len(v)); err != nil {
+			return nil, err
+		}
 		if out[t] == nil {
 			out[t] = map[string]string{}
 		}
 		out[t][k] = v
+	}
+	return out, rows.Err()
+}
+
+func exportMihonSourceResidueWithin(ctx context.Context, q querier, uid model.UserID, b *exportBudget) ([]MihonSourceResidue, error) {
+	rows, err := q.QueryContext(ctx, `SELECT mihon_id, name, data FROM mihon_source_residue WHERE user_id = ? ORDER BY mihon_id`, uid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MihonSourceResidue
+	for rows.Next() {
+		var source MihonSourceResidue
+		if err := rows.Scan(&source.ID, &source.Name, &source.Data); err != nil {
+			return nil, err
+		}
+		if err := b.add(len(source.Name) + len(source.Data)); err != nil {
+			return nil, err
+		}
+		out = append(out, source)
+	}
+	return out, rows.Err()
+}
+
+func exportMihonOrphanHistoryWithin(ctx context.Context, q querier, uid model.UserID, b *exportBudget) (map[model.MangaID]map[string][]byte, error) {
+	rows, err := q.QueryContext(ctx, `SELECT manga_id, url, data FROM mihon_orphan_history WHERE user_id = ?`, uid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[model.MangaID]map[string][]byte{}
+	for rows.Next() {
+		var mid model.MangaID
+		var url string
+		var data []byte
+		if err := rows.Scan(&mid, &url, &data); err != nil {
+			return nil, err
+		}
+		if err := b.add(len(url) + len(data)); err != nil {
+			return nil, err
+		}
+		if out[mid] == nil {
+			out[mid] = map[string][]byte{}
+		}
+		out[mid][url] = data
 	}
 	return out, rows.Err()
 }
