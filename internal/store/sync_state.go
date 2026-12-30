@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -33,13 +34,14 @@ type syncStamp struct {
 type syncIndex map[string]syncStamp
 
 type SyncRound struct {
-	Request syncyomi.Request
-	user    model.UserID
-	scope   []byte
-	sent    syncIndex
-	evict   []string
-	high    int64
-	ids     map[int64]string
+	Request  syncyomi.Request
+	user     model.UserID
+	scope    []byte
+	sent     syncIndex
+	prepared []byte
+	evict    []string
+	high     int64
+	ids      map[int64]string
 }
 
 func (db *DB) SyncCoverage(ctx context.Context, user model.UserID) (mapped, skipped, categories int, err error) {
@@ -275,12 +277,14 @@ func validSyncKey(key string) bool {
 // we re-send a full projection with the same versions from cursor zero.
 func (db *DB) PrepareSync(ctx context.Context, user model.UserID, scope []byte) (*SyncRound, error) {
 	r := &SyncRound{user: user, scope: scope, sent: syncIndex{}}
+	var origState []byte
 	err := db.readTx(ctx, func(tx *sql.Tx) error {
 		var data []byte
 		var pending bool
 		if err := tx.QueryRowContext(ctx, `SELECT cursor,pending,state FROM syncyomi WHERE user_id=? AND scope=? AND active`, user, scope).Scan(&r.Request.Cursor, &pending, &data); err != nil {
 			return err
 		}
+		origState = bytes.Clone(data)
 		if len(data) > 0 {
 			if err := json.Unmarshal(data, &r.sent); err != nil {
 				return err
@@ -325,6 +329,17 @@ func (db *DB) PrepareSync(ctx context.Context, user model.UserID, scope []byte) 
 	if err != nil {
 		return nil, err
 	}
-	_, err = db.w.ExecContext(ctx, "UPDATE syncyomi SET state=?,pending=1 WHERE user_id=? AND scope=? AND active", data, user, scope)
-	return r, err
+	res, err := db.w.ExecContext(ctx, "UPDATE syncyomi SET state=?,pending=1 WHERE user_id=? AND scope=? AND active AND state IS ?", data, user, scope, origState)
+	if err != nil {
+		return nil, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, errSyncConflict
+	}
+	r.prepared = data
+	return r, nil
 }

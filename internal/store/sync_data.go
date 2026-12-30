@@ -493,17 +493,6 @@ func (s SyncTx) canonicalSyncKeys(ctx context.Context, b *mihon.SyncBackup) erro
 	return nil
 }
 
-func cmpSyncVersion(v1, t1, v2, t2 int64) int {
-	return cmp.Or(cmp.Compare(v1, v2), cmp.Compare(t1, t2))
-}
-
-func maxSyncVersion(v1, t1, v2, t2 int64) (int64, int64) {
-	if cmpSyncVersion(v1, t1, v2, t2) >= 0 {
-		return v1, t1
-	}
-	return v2, t2
-}
-
 func unionInt64(a, b []int64) []int64 {
 	if len(a) == 0 && len(b) == 0 {
 		return nil
@@ -558,9 +547,16 @@ func fillMangaCatalogDefaults(dst *mihon.Manga, src mihon.Manga) {
 }
 
 func mergeAliasManga(dst *mihon.Manga, dstCanon bool, src mihon.Manga, srcCanon bool) bool {
+	// Always anchor catalog metadata on the canonical source copy so the
+	// merged result does not depend on remote array arrival order.
+	if srcCanon && !dstCanon {
+		*dst, src = src, *dst
+		dstCanon, srcCanon = srcCanon, dstCanon
+	}
+
 	dv, dt, _ := mihon.SyncVersion(dst.Unknown, "manga")
 	sv, st, _ := mihon.SyncVersion(src.Unknown, "manga")
-	mv, mt := maxSyncVersion(dv, dt, sv, st)
+	mv, mt := max(dv, sv), max(dt, st)
 
 	var outCanon bool
 	switch {
@@ -570,18 +566,16 @@ func mergeAliasManga(dst *mihon.Manga, dstCanon bool, src mihon.Manga, srcCanon 
 		fillMangaCatalogDefaults(dst, src)
 		outCanon = dstCanon || srcCanon
 	case dst.Favorite && !src.Favorite:
-		if srcCanon && cmpSyncVersion(sv, st, dv, dt) > 0 {
-			dst.Favorite = false
-			dst.Categories = nil
-			fillMangaCatalogDefaults(dst, src)
-			outCanon = true
-		} else {
-			dst.Categories = unionInt64(dst.Categories, nil)
-			fillMangaCatalogDefaults(dst, src)
-			outCanon = dstCanon || srcCanon
-		}
+		// After anchoring on the canonical copy, src is non-canonical; never
+		// let a non-canonical unfavorite override a surviving favorite.
+		dst.Categories = unionInt64(dst.Categories, nil)
+		fillMangaCatalogDefaults(dst, src)
+		outCanon = dstCanon || srcCanon
 	case !dst.Favorite && src.Favorite:
-		if dstCanon && cmpSyncVersion(dv, dt, sv, st) > 0 {
+		// Version is a per-key monotonic counter and is not comparable across
+		// distinct mihon_id keys; adopt a canonical unfavorite only when its
+		// Modified timestamp is strictly newer than the alias favorite.
+		if dstCanon && dt > st {
 			dst.Categories = nil
 			fillMangaCatalogDefaults(dst, src)
 			outCanon = true
@@ -619,7 +613,7 @@ func mergeAliasManga(dst *mihon.Manga, dstCanon bool, src mihon.Manga, srcCanon 
 			dc.LastPageRead = max(dc.LastPageRead, sc.LastPageRead)
 			dcv, dct, _ := mihon.SyncVersion(dc.Unknown, "chapter")
 			scv, sct, _ := mihon.SyncVersion(sc.Unknown, "chapter")
-			cv, ct := maxSyncVersion(dcv, dct, scv, sct)
+			cv, ct := max(dcv, scv), max(dct, sct)
 			if cv != 0 || ct != 0 {
 				dc.Unknown = mihon.SetSyncVersion(nil, "chapter", cv, ct, "")
 			}

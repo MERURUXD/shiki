@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -386,8 +387,21 @@ func (db *DB) CommitSync(ctx context.Context, r *SyncRound, res syncyomi.Respons
 		s := SyncTx{tx, r.user}
 		// Suppress the removal journal only within this writer transaction.
 		var active int
-		if err := tx.QueryRowContext(ctx, "UPDATE syncyomi SET active=0 WHERE user_id=? AND scope=? AND active RETURNING pending", r.user, r.scope).Scan(&active); err != nil {
+		var curState []byte
+		if err := tx.QueryRowContext(ctx, "UPDATE syncyomi SET active=0 WHERE user_id=? AND scope=? AND active RETURNING pending, state", r.user, r.scope).Scan(&active, &curState); err != nil {
 			return err
+		}
+		// If plugin installation normalized syncyomi.state while this round was
+		// in flight, adopt the normalized index so CommitSync never resurrects
+		// pre-normalization non-canonical keys.
+		if len(r.prepared) > 0 && !bytes.Equal(curState, r.prepared) {
+			reloaded := syncIndex{}
+			if len(curState) > 0 {
+				if err := json.Unmarshal(curState, &reloaded); err != nil {
+					return err
+				}
+			}
+			r.sent = reloaded
 		}
 		local, _, err := s.Snapshot(ctx)
 		if err != nil {

@@ -2598,3 +2598,96 @@ func TestSyncRemapSourceDeletedCanonicalReemitsSurvivingAliasAndHigherAliasVersi
 		}
 	})
 }
+
+func TestSyncCommitPreservesNormalizedStateAfterInFlightPluginUpgrade(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+	scope := []byte("scope-inflight-norm")
+	if _, err := f.db.SyncDevice(ctx, f.alice, scope, true); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-inflight", Version: "1.0.0"}, []PluginSource{{
+		Key:      "site-inflight",
+		Name:     "Site Inflight",
+		MihonIDs: []int64{100},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	foreignSrc, err := f.db.ResolveMihonSource(ctx, 200, "Foreign 200")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreignManga, err := f.db.AddBrowsedManga(ctx, foreignSrc, []model.MangaInfo{{URL: "/comic/inflight", Title: "Inflight"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.AddToLibrary(ctx, f.alice, foreignManga[0].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 1 establishes baseline under 200|/comic/inflight.
+	r1, err := f.db.PrepareSync(ctx, f.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 1, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 2 starts while 200|/comic/inflight is still non-canonical.
+	r2, err := f.db.PrepareSync(ctx, f.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// While r2 is in flight, plugin v2 claims 200 under 100 and normalizes syncyomi.state.
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-inflight", Version: "2.0.0"}, []PluginSource{{
+		Key:      "site-inflight",
+		Name:     "Site Inflight",
+		MihonIDs: []int64{100, 200},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// CommitSync must succeed and must NOT overwrite normalized syncyomi.state with stale 200| keys.
+	if err := f.db.CommitSync(ctx, r2, syncyomi.Response{Cursor: 2, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatalf("in-flight CommitSync failed: %v", err)
+	}
+
+	var rawState []byte
+	if err := f.db.r.QueryRowContext(ctx, `SELECT state FROM syncyomi WHERE user_id = ? AND scope = ?`, f.alice, scope).Scan(&rawState); err != nil {
+		t.Fatal(err)
+	}
+	var idx syncIndex
+	if err := json.Unmarshal(rawState, &idx); err != nil {
+		t.Fatal(err)
+	}
+	for k := range idx {
+		if strings.HasPrefix(k, "m200|") || strings.HasPrefix(k, "c200|") || strings.HasPrefix(k, "h200|") {
+			t.Fatalf("CommitSync resurrected non-canonical key %q in syncyomi.state: %+v", k, idx)
+		}
+	}
+	if _, ok := idx["m100|/comic/inflight"]; !ok {
+		t.Fatalf("syncyomi.state missing normalized key m100|/comic/inflight: %+v", idx)
+	}
+
+	// Round 3 must emit canonical 100|/comic/inflight (and never 200|).
+	r3, err := f.db.PrepareSync(ctx, f.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundCanon, foundOld bool
+	for _, m := range r3.Request.Backup.Manga {
+		if m.Source == 100 && m.URL == "/comic/inflight" && m.Favorite {
+			foundCanon = true
+		}
+		if m.Source == 200 {
+			foundOld = true
+		}
+	}
+	if !foundCanon || foundOld {
+		t.Fatalf("Round 3 PrepareSync manga=%+v; want 100|/comic/inflight Favorite=true and no 200", r3.Request.Backup.Manga)
+	}
+}

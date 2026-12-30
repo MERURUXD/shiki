@@ -588,96 +588,108 @@ func TestSyncCanonicalKeysMergesMultiAliasAndGuardsWireDuplicates(t *testing.T) 
 	const chAlias = "/comic/" + chCanon
 
 	t.Run("merges distinct aliases deterministically", func(t *testing.T) {
-		b := &mihon.SyncBackup{
-			Backup: mihon.Backup{
-				Manga: []mihon.Manga{
-					{
-						Source:     200,
-						URL:        "/comic/fiction",
-						Title:      "Alias Title",
-						Favorite:   true,
-						DateAdded:  1700000001000,
-						Categories: []int64{2, 1},
-						Unknown:    mihon.SetSyncVersion(nil, "manga", 1, 100, ""),
-						Chapters: []mihon.Chapter{{
-							URL:          chAlias,
-							Read:         false,
-							Bookmark:     true,
-							LastPageRead: 15,
-							Unknown:      mihon.SetSyncVersion(nil, "chapter", 4, 400, ""),
-						}},
-						History: []mihon.History{{URL: chAlias, LastRead: 1700000008000, ReadDuration: 250}},
-					},
-					{
-						Source:     100,
-						URL:        "/comic/fiction",
-						Title:      "Canon Title",
-						Favorite:   true,
-						DateAdded:  1700000003000,
-						Categories: []int64{3, 2},
-						Unknown:    mihon.SetSyncVersion(nil, "manga", 2, 200, ""),
-						Chapters: []mihon.Chapter{{
-							URL:          chCanon,
-							Read:         true,
-							Bookmark:     false,
-							LastPageRead: 7,
-							Unknown:      mihon.SetSyncVersion(nil, "chapter", 2, 200, ""),
-						}},
-						History: []mihon.History{{URL: chCanon, LastRead: 1700000004000, ReadDuration: 600}},
-					},
+		aliasEntry := mihon.Manga{
+			Source:     200,
+			URL:        "/comic/fiction",
+			Title:      "Alias Title",
+			Author:     "Alias Author",
+			Artist:     "Alias Artist",
+			Favorite:   true,
+			DateAdded:  1700000001000,
+			Categories: []int64{2, 1},
+			Unknown:    mihon.SetSyncVersion(nil, "manga", 1, 100, ""),
+			Chapters: []mihon.Chapter{{
+				URL:          chAlias,
+				Name:         "Alias Ch 1",
+				Read:         false,
+				Bookmark:     true,
+				LastPageRead: 15,
+				Unknown:      mihon.SetSyncVersion(nil, "chapter", 4, 400, ""),
+			}},
+			History: []mihon.History{{URL: chAlias, LastRead: 1700000008000, ReadDuration: 250}},
+		}
+		canonEntry := mihon.Manga{
+			Source:     100,
+			URL:        "/comic/fiction",
+			Title:      "Canon Title",
+			Author:     "Canon Author",
+			Favorite:   true,
+			DateAdded:  1700000003000,
+			Categories: []int64{3, 2},
+			Unknown:    mihon.SetSyncVersion(nil, "manga", 2, 200, ""),
+			Chapters: []mihon.Chapter{{
+				URL:          chCanon,
+				Name:         "Canon Ch 1",
+				Read:         true,
+				Bookmark:     false,
+				LastPageRead: 7,
+				Unknown:      mihon.SetSyncVersion(nil, "chapter", 2, 200, ""),
+			}},
+			History: []mihon.History{{URL: chCanon, LastRead: 1700000004000, ReadDuration: 600}},
+		}
+		for _, order := range [][]mihon.Manga{
+			{aliasEntry, canonEntry},
+			{canonEntry, aliasEntry},
+		} {
+			b := &mihon.SyncBackup{
+				Backup: mihon.Backup{Manga: slices.Clone(order)},
+				Deletions: []mihon.Deletion{
+					{Kind: "manga", Key: "200|/comic/fiction", At: 300},
+					{Kind: "history", Key: "200|/comic/fiction\x1f" + chAlias, At: 150},
+					{Kind: "history", Key: "100|/comic/fiction\x1f" + chCanon, At: 250},
 				},
-			},
-			Deletions: []mihon.Deletion{
-				{Kind: "manga", Key: "200|/comic/fiction", At: 300},
-				{Kind: "history", Key: "200|/comic/fiction\x1f" + chAlias, At: 150},
-				{Kind: "history", Key: "100|/comic/fiction\x1f" + chCanon, At: 250},
-			},
-		}
-		if err := s.canonicalSyncKeys(ctx, b); err != nil {
-			t.Fatalf("canonicalSyncKeys: %v", err)
-		}
-		if len(b.Manga) != 1 {
-			t.Fatalf("merged manga count = %d, want 1", len(b.Manga))
-		}
-		got := b.Manga[0]
-		if got.Source != 100 || !got.Favorite || got.DateAdded != 1700000001000 {
-			t.Fatalf("merged manga header = %+v", got)
-		}
-		if !slices.Equal(got.Categories, []int64{1, 2, 3}) {
-			t.Fatalf("merged categories = %v, want [1 2 3]", got.Categories)
-		}
-		if v, mod, _ := mihon.SyncVersion(got.Unknown, "manga"); v != 2 || mod != 200 {
-			t.Fatalf("merged manga sync version = (%d, %d), want (2, 200)", v, mod)
-		}
-		if len(got.Chapters) != 1 {
-			t.Fatalf("merged chapters count = %d, want 1", len(got.Chapters))
-		}
-		ch := got.Chapters[0]
-		if ch.URL != chCanon || !ch.Read || !ch.Bookmark || ch.LastPageRead != 15 {
-			t.Fatalf("merged chapter = %+v", ch)
-		}
-		if v, mod, _ := mihon.SyncVersion(ch.Unknown, "chapter"); v != 4 || mod != 400 {
-			t.Fatalf("merged chapter sync version = (%d, %d), want (4, 400)", v, mod)
-		}
-		if len(got.History) != 1 || got.History[0].URL != chCanon || got.History[0].LastRead != 1700000008000 || got.History[0].ReadDuration != 600 {
-			t.Fatalf("merged history = %+v", got.History)
-		}
-		// Stale manga deletion for live favorite must be dropped; duplicate history deletions must collapse to max At=250.
-		wantDel := []mihon.Deletion{{Kind: "history", Key: "100|/comic/fiction\x1f" + chCanon, At: 250}}
-		if !reflect.DeepEqual(b.Deletions, wantDel) {
-			t.Fatalf("merged deletions = %+v, want %+v", b.Deletions, wantDel)
+			}
+			if err := s.canonicalSyncKeys(ctx, b); err != nil {
+				t.Fatalf("canonicalSyncKeys: %v", err)
+			}
+			if len(b.Manga) != 1 {
+				t.Fatalf("merged manga count = %d, want 1", len(b.Manga))
+			}
+			got := b.Manga[0]
+			if got.Source != 100 || !got.Favorite || got.DateAdded != 1700000001000 {
+				t.Fatalf("merged manga header = %+v", got)
+			}
+			// Canonical catalog metadata must win regardless of arrival order, while missing fields fall back to alias.
+			if got.Title != "Canon Title" || got.Author != "Canon Author" || got.Artist != "Alias Artist" {
+				t.Fatalf("merged catalog metadata = (Title=%q Author=%q Artist=%q), want Canon Title / Canon Author / Alias Artist",
+					got.Title, got.Author, got.Artist)
+			}
+			if !slices.Equal(got.Categories, []int64{1, 2, 3}) {
+				t.Fatalf("merged categories = %v, want [1 2 3]", got.Categories)
+			}
+			if v, mod, _ := mihon.SyncVersion(got.Unknown, "manga"); v != 2 || mod != 200 {
+				t.Fatalf("merged manga sync version = (%d, %d), want (2, 200)", v, mod)
+			}
+			if len(got.Chapters) != 1 {
+				t.Fatalf("merged chapters count = %d, want 1", len(got.Chapters))
+			}
+			ch := got.Chapters[0]
+			if ch.URL != chCanon || ch.Name != "Canon Ch 1" || !ch.Read || !ch.Bookmark || ch.LastPageRead != 15 {
+				t.Fatalf("merged chapter = %+v", ch)
+			}
+			if v, mod, _ := mihon.SyncVersion(ch.Unknown, "chapter"); v != 4 || mod != 400 {
+				t.Fatalf("merged chapter sync version = (%d, %d), want (4, 400)", v, mod)
+			}
+			if len(got.History) != 1 || got.History[0].URL != chCanon || got.History[0].LastRead != 1700000008000 || got.History[0].ReadDuration != 600 {
+				t.Fatalf("merged history = %+v", got.History)
+			}
+			// Stale manga deletion for live favorite must be dropped; duplicate history deletions must collapse to max At=250.
+			wantDel := []mihon.Deletion{{Kind: "history", Key: "100|/comic/fiction\x1f" + chCanon, At: 250}}
+			if !reflect.DeepEqual(b.Deletions, wantDel) {
+				t.Fatalf("merged deletions = %+v, want %+v", b.Deletions, wantDel)
+			}
 		}
 	})
 
-	t.Run("adopts unfavorite only when canonical source has strictly higher version", func(t *testing.T) {
+	t.Run("adopts unfavorite only when canonical source has strictly newer Modified", func(t *testing.T) {
 		for _, order := range [][]mihon.Manga{
 			{
-				{Source: 200, URL: "/comic/fiction", Favorite: true, Unknown: mihon.SetSyncVersion(nil, "manga", 2, 200, "")},
-				{Source: 100, URL: "/comic/fiction", Favorite: false, Unknown: mihon.SetSyncVersion(nil, "manga", 3, 300, "")},
+				{Source: 200, URL: "/comic/fiction", Favorite: true, Unknown: mihon.SetSyncVersion(nil, "manga", 9, 200, "")},
+				{Source: 100, URL: "/comic/fiction", Favorite: false, Unknown: mihon.SetSyncVersion(nil, "manga", 1, 300, "")},
 			},
 			{
-				{Source: 100, URL: "/comic/fiction", Favorite: false, Unknown: mihon.SetSyncVersion(nil, "manga", 3, 300, "")},
-				{Source: 200, URL: "/comic/fiction", Favorite: true, Unknown: mihon.SetSyncVersion(nil, "manga", 2, 200, "")},
+				{Source: 100, URL: "/comic/fiction", Favorite: false, Unknown: mihon.SetSyncVersion(nil, "manga", 1, 300, "")},
+				{Source: 200, URL: "/comic/fiction", Favorite: true, Unknown: mihon.SetSyncVersion(nil, "manga", 9, 200, "")},
 			},
 		} {
 			b := &mihon.SyncBackup{Backup: mihon.Backup{Manga: order}}
@@ -685,20 +697,32 @@ func TestSyncCanonicalKeysMergesMultiAliasAndGuardsWireDuplicates(t *testing.T) 
 				t.Fatalf("canonicalSyncKeys: %v", err)
 			}
 			if len(b.Manga) != 1 || b.Manga[0].Favorite {
-				t.Fatalf("expected canonical higher-version unfavorite to win, got %+v", b.Manga)
+				t.Fatalf("expected canonical newer-Modified unfavorite to win, got %+v", b.Manga)
+			}
+			if v, mod, _ := mihon.SyncVersion(b.Manga[0].Unknown, "manga"); v != 9 || mod != 300 {
+				t.Fatalf("merged version = (%d, %d), want (9, 300)", v, mod)
 			}
 		}
 	})
 
-	t.Run("keeps favorite over non-canonical higher-version or equal-version unfavorite", func(t *testing.T) {
+	t.Run("keeps favorite over non-canonical, equal-Modified, or older-Modified canonical unfavorite", func(t *testing.T) {
 		cases := [][]mihon.Manga{
 			{
-				{Source: 100, URL: "/comic/fiction", Favorite: true, Categories: []int64{4}, Unknown: mihon.SetSyncVersion(nil, "manga", 1, 100, "")},
-				{Source: 200, URL: "/comic/fiction", Favorite: false, Unknown: mihon.SetSyncVersion(nil, "manga", 9, 900, "")},
+				{Source: 100, URL: "/comic/fiction", Title: "Canon Title", Favorite: true, Categories: []int64{4}, Unknown: mihon.SetSyncVersion(nil, "manga", 1, 100, "")},
+				{Source: 200, URL: "/comic/fiction", Title: "Alias Title", Favorite: false, Unknown: mihon.SetSyncVersion(nil, "manga", 9, 900, "")},
 			},
 			{
-				{Source: 200, URL: "/comic/fiction", Favorite: true, Categories: []int64{4}, Unknown: mihon.SetSyncVersion(nil, "manga", 2, 200, "")},
-				{Source: 100, URL: "/comic/fiction", Favorite: false, Unknown: mihon.SetSyncVersion(nil, "manga", 2, 200, "")},
+				{Source: 200, URL: "/comic/fiction", Title: "Alias Title", Favorite: true, Categories: []int64{4}, Unknown: mihon.SetSyncVersion(nil, "manga", 2, 200, "")},
+				{Source: 100, URL: "/comic/fiction", Title: "Canon Title", Favorite: false, Unknown: mihon.SetSyncVersion(nil, "manga", 2, 200, "")},
+			},
+			// Canonical unfavorite has higher per-key Version (9) but older Modified (100 < 500): alias favorite survives.
+			{
+				{Source: 200, URL: "/comic/fiction", Title: "Alias Title", Favorite: true, Categories: []int64{4}, Unknown: mihon.SetSyncVersion(nil, "manga", 1, 500, "")},
+				{Source: 100, URL: "/comic/fiction", Title: "Canon Title", Favorite: false, Unknown: mihon.SetSyncVersion(nil, "manga", 9, 100, "")},
+			},
+			{
+				{Source: 100, URL: "/comic/fiction", Title: "Canon Title", Favorite: false, Unknown: mihon.SetSyncVersion(nil, "manga", 9, 100, "")},
+				{Source: 200, URL: "/comic/fiction", Title: "Alias Title", Favorite: true, Categories: []int64{4}, Unknown: mihon.SetSyncVersion(nil, "manga", 1, 500, "")},
 			},
 		}
 		for _, manga := range cases {
@@ -706,8 +730,8 @@ func TestSyncCanonicalKeysMergesMultiAliasAndGuardsWireDuplicates(t *testing.T) 
 			if err := s.canonicalSyncKeys(ctx, b); err != nil {
 				t.Fatalf("canonicalSyncKeys: %v", err)
 			}
-			if len(b.Manga) != 1 || !b.Manga[0].Favorite || !slices.Equal(b.Manga[0].Categories, []int64{4}) {
-				t.Fatalf("expected live favorite to survive, got %+v", b.Manga)
+			if len(b.Manga) != 1 || !b.Manga[0].Favorite || !slices.Equal(b.Manga[0].Categories, []int64{4}) || b.Manga[0].Title != "Canon Title" {
+				t.Fatalf("expected live favorite with canonical metadata to survive, got %+v", b.Manga)
 			}
 		}
 	})
