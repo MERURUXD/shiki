@@ -392,25 +392,32 @@ func (s SyncTx) canonicalSyncKeys(ctx context.Context, b *mihon.SyncBackup) erro
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	seen := map[string]bool{}
+	rawSeen := map[string]bool{}
+	canonIndex := map[string]int{}
+	merged := make([]mihon.Manga, 0, len(b.Manga))
+	mergedCanon := make([]bool, 0, len(b.Manga))
 	for i := range b.Manga {
-		m := &b.Manga[i]
-		if a, ok := aliases[m.Source]; ok {
+		m := b.Manga[i]
+		rawKey := mangaKey(m)
+		if rawSeen[rawKey] || !validSyncKey(rawKey) || strings.Contains(m.URL, "\x1f") {
+			return fmt.Errorf("ambiguous sync identity")
+		}
+		rawSeen[rawKey] = true
+
+		a, aliased := aliases[m.Source]
+		if aliased {
 			m.Source = a.id
+			m.Chapters = slices.Clone(m.Chapters)
 			for j, c := range m.Chapters {
 				m.Chapters[j].URL = chapteralias.Canonical(a.rule, m.URL, c.URL)
 			}
+			m.History = slices.Clone(m.History)
 			for j, h := range m.History {
 				m.History[j].URL = chapteralias.Canonical(a.rule, m.URL, h.URL)
 			}
 		}
-		k := mangaKey(*m)
-		if seen[k] || !validSyncKey(k) || strings.Contains(m.URL, "\x1f") {
-			return fmt.Errorf("ambiguous sync identity")
-		}
-		seen[k] = true
-		// Each kind has its own key space. Distinct wire paths may
-		// normalize to the same local chapter through an import alias.
+		// Each kind has its own key space. Distinct wire paths within a single
+		// manga entry may normalize to the same local chapter through an import alias.
 		urls := make(map[string]bool, len(m.Chapters))
 		for _, c := range m.Chapters {
 			if urls[c.URL] {
@@ -425,24 +432,222 @@ func (s SyncTx) canonicalSyncKeys(ctx context.Context, b *mihon.SyncBackup) erro
 			}
 			urls[h.URL] = true
 		}
-	}
-	for i, d := range b.Deletions {
-		if d.Kind != "manga" && d.Kind != "chapter" && d.Kind != "history" {
+
+		k := mangaKey(m)
+		if !validSyncKey(k) {
+			return fmt.Errorf("ambiguous sync identity")
+		}
+		if idx, ok := canonIndex[k]; ok {
+			mergedCanon[idx] = mergeAliasManga(&merged[idx], mergedCanon[idx], m, !aliased)
 			continue
 		}
-		src, rest, _ := strings.Cut(d.Key, "|")
-		id, err := strconv.ParseInt(src, 10, 64)
-		if err != nil {
-			return err
-		}
-		if a, ok := aliases[id]; ok {
-			m, c, child := strings.Cut(rest, "\x1f")
-			k := mangaKey(mihon.Manga{Source: a.id, URL: m})
-			if child {
-				k = childKey(k, chapteralias.Canonical(a.rule, m, c))
-			}
-			b.Deletions[i].Key = k
+		canonIndex[k] = len(merged)
+		merged = append(merged, m)
+		mergedCanon = append(mergedCanon, !aliased)
+	}
+	b.Manga = merged
+
+	liveFavorites := make(map[string]bool, len(b.Manga))
+	for _, m := range b.Manga {
+		if m.Favorite {
+			liveFavorites[mangaKey(m)] = true
 		}
 	}
+
+	type delKey struct {
+		kind string
+		key  string
+	}
+	delIdx := make(map[delKey]int, len(b.Deletions))
+	deduped := make([]mihon.Deletion, 0, len(b.Deletions))
+	for _, d := range b.Deletions {
+		if d.Kind == "manga" || d.Kind == "chapter" || d.Kind == "history" {
+			src, rest, _ := strings.Cut(d.Key, "|")
+			id, err := strconv.ParseInt(src, 10, 64)
+			if err != nil {
+				return err
+			}
+			if a, ok := aliases[id]; ok {
+				m, c, child := strings.Cut(rest, "\x1f")
+				k := mangaKey(mihon.Manga{Source: a.id, URL: m})
+				if child {
+					k = childKey(k, chapteralias.Canonical(a.rule, m, c))
+				}
+				d.Key = k
+			}
+			if d.Kind == "manga" && liveFavorites[d.Key] {
+				continue
+			}
+		}
+		dk := delKey{kind: d.Kind, key: d.Key}
+		if i, ok := delIdx[dk]; ok {
+			if d.At > deduped[i].At {
+				deduped[i].At = d.At
+			}
+			continue
+		}
+		delIdx[dk] = len(deduped)
+		deduped = append(deduped, d)
+	}
+	b.Deletions = deduped
 	return nil
+}
+
+func unionInt64(a, b []int64) []int64 {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	out := make([]int64, 0, len(a)+len(b))
+	out = append(out, a...)
+	out = append(out, b...)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func earliestValidDateAdded(a, b int64) int64 {
+	aValid := a > 0 && a <= maxMillis
+	bValid := b > 0 && b <= maxMillis
+	switch {
+	case aValid && bValid:
+		return min(a, b)
+	case aValid:
+		return a
+	case bValid:
+		return b
+	default:
+		return a
+	}
+}
+
+func fillMangaCatalogDefaults(dst *mihon.Manga, src mihon.Manga) {
+	if dst.Title == "" {
+		dst.Title = src.Title
+	}
+	if dst.Artist == "" {
+		dst.Artist = src.Artist
+	}
+	if dst.Author == "" {
+		dst.Author = src.Author
+	}
+	if dst.Description == "" {
+		dst.Description = src.Description
+	}
+	if len(dst.Genres) == 0 && len(src.Genres) > 0 {
+		dst.Genres = slices.Clone(src.Genres)
+	}
+	if dst.Status == 0 {
+		dst.Status = src.Status
+	}
+	if dst.ThumbnailURL == "" {
+		dst.ThumbnailURL = src.ThumbnailURL
+	}
+	if !dst.Initialized && src.Initialized {
+		dst.Initialized = true
+	}
+}
+
+func mergeAliasManga(dst *mihon.Manga, dstCanon bool, src mihon.Manga, srcCanon bool) bool {
+	// Always anchor catalog metadata on the canonical source copy so the
+	// merged result does not depend on remote array arrival order.
+	if srcCanon && !dstCanon {
+		*dst, src = src, *dst
+		dstCanon, srcCanon = srcCanon, dstCanon
+	}
+
+	dv, dt, _ := mihon.SyncVersion(dst.Unknown, "manga")
+	sv, st, _ := mihon.SyncVersion(src.Unknown, "manga")
+	mv, mt := max(dv, sv), max(dt, st)
+
+	var outCanon bool
+	switch {
+	case dst.Favorite && src.Favorite:
+		dst.Categories = unionInt64(dst.Categories, src.Categories)
+		dst.DateAdded = earliestValidDateAdded(dst.DateAdded, src.DateAdded)
+		fillMangaCatalogDefaults(dst, src)
+		outCanon = dstCanon || srcCanon
+	case dst.Favorite && !src.Favorite:
+		// After anchoring on the canonical copy, src is non-canonical; never
+		// let a non-canonical unfavorite override a surviving favorite.
+		dst.Categories = unionInt64(dst.Categories, nil)
+		fillMangaCatalogDefaults(dst, src)
+		outCanon = dstCanon || srcCanon
+	case !dst.Favorite && src.Favorite:
+		// Version is a per-key monotonic counter and is not comparable across
+		// distinct mihon_id keys; adopt a canonical unfavorite only when its
+		// Modified timestamp is strictly newer than the alias favorite.
+		if dstCanon && dt > st {
+			dst.Categories = nil
+			fillMangaCatalogDefaults(dst, src)
+			outCanon = true
+		} else {
+			dst.Favorite = true
+			dst.Categories = unionInt64(nil, src.Categories)
+			dst.DateAdded = src.DateAdded
+			fillMangaCatalogDefaults(dst, src)
+			outCanon = dstCanon || srcCanon
+		}
+	default:
+		dst.Categories = nil
+		fillMangaCatalogDefaults(dst, src)
+		outCanon = dstCanon || srcCanon
+	}
+	if mv != 0 || mt != 0 {
+		dst.Unknown = mihon.SetSyncVersion(nil, "manga", mv, mt, "")
+	}
+
+	if len(src.Chapters) > 0 {
+		chIdx := make(map[string]int, len(dst.Chapters))
+		for i, c := range dst.Chapters {
+			chIdx[c.URL] = i
+		}
+		for _, sc := range src.Chapters {
+			i, ok := chIdx[sc.URL]
+			if !ok {
+				chIdx[sc.URL] = len(dst.Chapters)
+				dst.Chapters = append(dst.Chapters, sc)
+				continue
+			}
+			dc := &dst.Chapters[i]
+			dc.Read = dc.Read || sc.Read
+			dc.Bookmark = dc.Bookmark || sc.Bookmark
+			dc.LastPageRead = max(dc.LastPageRead, sc.LastPageRead)
+			dcv, dct, _ := mihon.SyncVersion(dc.Unknown, "chapter")
+			scv, sct, _ := mihon.SyncVersion(sc.Unknown, "chapter")
+			cv, ct := max(dcv, scv), max(dct, sct)
+			if cv != 0 || ct != 0 {
+				dc.Unknown = mihon.SetSyncVersion(nil, "chapter", cv, ct, "")
+			}
+			if dc.Name == "" {
+				dc.Name = sc.Name
+			}
+			if dc.Scanlator == "" {
+				dc.Scanlator = sc.Scanlator
+			}
+			if dc.DateFetch == 0 {
+				dc.DateFetch = sc.DateFetch
+			}
+			if dc.DateUpload == 0 {
+				dc.DateUpload = sc.DateUpload
+			}
+		}
+	}
+
+	if len(src.History) > 0 {
+		hIdx := make(map[string]int, len(dst.History))
+		for i, h := range dst.History {
+			hIdx[h.URL] = i
+		}
+		for _, sh := range src.History {
+			i, ok := hIdx[sh.URL]
+			if !ok {
+				hIdx[sh.URL] = len(dst.History)
+				dst.History = append(dst.History, sh)
+				continue
+			}
+			dh := &dst.History[i]
+			dh.LastRead = max(dh.LastRead, sh.LastRead)
+			dh.ReadDuration = max(dh.ReadDuration, sh.ReadDuration)
+		}
+	}
+	return outCanon
 }

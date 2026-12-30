@@ -2,11 +2,17 @@ package store
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"slices"
+	"strconv"
+	"strings"
 
+	"github.com/MERURUXD/shiki/internal/backup/mihon"
+	"github.com/MERURUXD/shiki/internal/chapteralias"
 	"github.com/MERURUXD/shiki/internal/model"
 )
 
@@ -452,6 +458,450 @@ func remapSource(ctx context.Context, tx *sql.Tx, from, to int64) (moved, merged
 		}
 	}
 	return moved, merged, uniqueChapterIDs(affected), nil
+}
+
+type syncAliasTarget struct {
+	sourceID int64
+	canonID  int64
+	rule     string
+}
+
+// normalizeSyncStateForSources normalizes SyncYomi removal tombstones and
+// persisted state keys referencing any non-canonical mihon_id across sourceIDs
+// in a single pass over syncyomi_removal and syncyomi.state.
+// For manga and history keys it is additive: old alias keys in syncyomi.state
+// (and non-live removals) are retained alongside canonical keys so unfavoriting
+// or clearing history on a claimed source still propagates deletions to old IDs
+// on other devices, while stale removals for live library entries or live
+// history are cleared.
+func normalizeSyncStateForSources(ctx context.Context, tx *sql.Tx, sourceIDs []int64, droppedAliases map[int64]map[int64]string) error {
+	if len(sourceIDs) == 0 {
+		return nil
+	}
+	sourceSet := make(map[int64]struct{}, len(sourceIDs))
+	for _, id := range sourceIDs {
+		sourceSet[id] = struct{}{}
+	}
+	type aliasEntry struct {
+		mihonID int64
+		rule    string
+	}
+	bySource := make(map[int64][]aliasEntry, len(sourceIDs))
+	aliasRows, err := tx.QueryContext(ctx, `SELECT source_id, mihon_id, chapter_url_rule FROM source_alias`)
+	if err != nil {
+		return err
+	}
+	for aliasRows.Next() {
+		var srcID, mihonID int64
+		var rule string
+		if err := aliasRows.Scan(&srcID, &mihonID, &rule); err != nil {
+			aliasRows.Close()
+			return err
+		}
+		if _, ok := sourceSet[srcID]; ok {
+			bySource[srcID] = append(bySource[srcID], aliasEntry{mihonID: mihonID, rule: rule})
+		}
+	}
+	if err := errors.Join(aliasRows.Err(), aliasRows.Close()); err != nil {
+		return err
+	}
+
+	canonToSource := map[int64]int64{}
+	nonCanon := map[int64]syncAliasTarget{}
+	for _, srcID := range sourceIDs {
+		entries := bySource[srcID]
+		var canonID int64
+		hasCanon := false
+		for _, e := range entries {
+			if e.rule == "" && (!hasCanon || e.mihonID < canonID) {
+				canonID = e.mihonID
+				hasCanon = true
+			}
+		}
+		if !hasCanon {
+			continue
+		}
+		hasNonCanon := false
+		for _, e := range entries {
+			if e.mihonID != canonID {
+				nonCanon[e.mihonID] = syncAliasTarget{sourceID: srcID, canonID: canonID, rule: e.rule}
+				hasNonCanon = true
+			}
+		}
+		for id, rule := range droppedAliases[srcID] {
+			if id != canonID {
+				if _, exists := nonCanon[id]; !exists {
+					nonCanon[id] = syncAliasTarget{sourceID: srcID, canonID: canonID, rule: rule}
+				}
+				hasNonCanon = true
+			}
+		}
+		if hasNonCanon {
+			canonToSource[canonID] = srcID
+		}
+	}
+	if len(nonCanon) == 0 {
+		return nil
+	}
+
+	if err := normalizeSyncRemovals(ctx, tx, canonToSource, nonCanon); err != nil {
+		return err
+	}
+	return normalizeSyncIndex(ctx, tx, nonCanon)
+}
+
+func parseSyncEntityKey(rawKey string, hasChild bool) (srcID int64, mangaURL, chapterURL string, ok bool) {
+	mPart := rawKey
+	if hasChild {
+		var found bool
+		mPart, chapterURL, found = strings.Cut(rawKey, "\x1f")
+		if !found {
+			return 0, "", "", false
+		}
+	}
+	srcStr, mURL, found := strings.Cut(mPart, "|")
+	if !found {
+		return 0, "", "", false
+	}
+	id, err := strconv.ParseInt(srcStr, 10, 64)
+	if err != nil {
+		return 0, "", "", false
+	}
+	return id, mURL, chapterURL, true
+}
+
+func parseSyncEntitySourceID(rawKey string, hasChild bool) (int64, bool) {
+	srcStr, rest, found := strings.Cut(rawKey, "|")
+	if !found {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(srcStr, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	if hasChild && !strings.Contains(rest, "\x1f") {
+		return 0, false
+	}
+	return id, true
+}
+
+func normalizeSyncRemovals(ctx context.Context, tx *sql.Tx, canonToSource map[int64]int64, nonCanon map[int64]syncAliasTarget) error {
+	rows, err := tx.QueryContext(ctx, `SELECT id, user_id, scope, kind, key, at FROM syncyomi_removal WHERE kind IN ('manga', 'history') ORDER BY id`)
+	if err != nil {
+		return err
+	}
+	type removalRow struct {
+		id     int64
+		userID model.UserID
+		scope  []byte
+		kind   string
+		key    string
+		at     int64
+	}
+	var pending []removalRow
+	for rows.Next() {
+		var r removalRow
+		if err := rows.Scan(&r.id, &r.userID, &r.scope, &r.kind, &r.key, &r.at); err != nil {
+			rows.Close()
+			return err
+		}
+		r.scope = bytes.Clone(r.scope)
+		pending = append(pending, r)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+
+	type groupKey struct {
+		userID model.UserID
+		scope  string
+		kind   string
+		key    string
+	}
+	type keepRow struct {
+		id        int64
+		origKey   string
+		targetKey string
+		origAt    int64
+		maxAt     int64
+	}
+	type supplementRow struct {
+		userID model.UserID
+		scope  []byte
+		kind   string
+		key    string
+		at     int64
+	}
+	kept := map[groupKey]*keepRow{}
+	var keepOrder []groupKey
+	var deleteIDs []int64
+	canonNeed := map[groupKey]*supplementRow{}
+	var canonNeedOrder []groupKey
+
+	for _, r := range pending {
+		hasChild := r.kind == "history"
+		srcID, mURL, cURL, ok := parseSyncEntityKey(r.key, hasChild)
+		if !ok {
+			continue
+		}
+		target, isNonCanon := nonCanon[srcID]
+		if !isNonCanon {
+			sourceID, isCanon := canonToSource[srcID]
+			if !isCanon {
+				continue
+			}
+			target = syncAliasTarget{sourceID: sourceID, canonID: srcID}
+		}
+		canonKey := r.key
+		canonChapterURL := cURL
+		if isNonCanon {
+			mk := mangaKey(mihon.Manga{Source: target.canonID, URL: mURL})
+			if hasChild {
+				canonChapterURL = chapteralias.Canonical(target.rule, mURL, cURL)
+				canonKey = childKey(mk, canonChapterURL)
+			} else {
+				canonKey = mk
+			}
+		}
+
+		var live bool
+		if r.kind == "manga" {
+			err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+				SELECT 1 FROM library_entry l
+				JOIN manga m ON m.id = l.manga_id
+				WHERE l.user_id = ? AND m.source_id = ? AND m.url = ?
+			)`, r.userID, target.sourceID, mURL).Scan(&live)
+		} else {
+			err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+				SELECT 1 FROM chapter_state s
+				JOIN chapter c ON c.id = s.chapter_id
+				JOIN manga m ON m.id = c.manga_id
+				WHERE s.user_id = ? AND m.source_id = ? AND m.url = ? AND c.url = ? AND s.last_read_at IS NOT NULL
+			)`, r.userID, target.sourceID, mURL, canonChapterURL).Scan(&live)
+		}
+		if err != nil {
+			return err
+		}
+		if live {
+			deleteIDs = append(deleteIDs, r.id)
+			continue
+		}
+
+		// For manga and history removals where the item is no longer live,
+		// keep the old alias removal so other devices still receive deletions
+		// for the old ID, and also ensure a canonical removal exists.
+		targetKey := r.key
+		if isNonCanon {
+			cgk := groupKey{userID: r.userID, scope: string(r.scope), kind: r.kind, key: canonKey}
+			if need, exists := canonNeed[cgk]; exists {
+				if r.at > need.at {
+					need.at = r.at
+				}
+			} else {
+				canonNeed[cgk] = &supplementRow{
+					userID: r.userID,
+					scope:  r.scope,
+					kind:   r.kind,
+					key:    canonKey,
+					at:     r.at,
+				}
+				canonNeedOrder = append(canonNeedOrder, cgk)
+			}
+		}
+
+		gk := groupKey{userID: r.userID, scope: string(r.scope), kind: r.kind, key: targetKey}
+		if cur, exists := kept[gk]; exists {
+			if r.at > cur.maxAt {
+				cur.maxAt = r.at
+			}
+			deleteIDs = append(deleteIDs, r.id)
+			continue
+		}
+		kept[gk] = &keepRow{
+			id:        r.id,
+			origKey:   r.key,
+			targetKey: targetKey,
+			origAt:    r.at,
+			maxAt:     r.at,
+		}
+		keepOrder = append(keepOrder, gk)
+	}
+
+	var inserts []*supplementRow
+	for _, cgk := range canonNeedOrder {
+		need := canonNeed[cgk]
+		if cur, exists := kept[cgk]; exists {
+			if need.at > cur.maxAt {
+				cur.maxAt = need.at
+			}
+			continue
+		}
+		inserts = append(inserts, need)
+	}
+
+	for _, id := range deleteIDs {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM syncyomi_removal WHERE id = ?`, id); err != nil {
+			return err
+		}
+	}
+	for _, gk := range keepOrder {
+		cur := kept[gk]
+		if cur.targetKey == cur.origKey && cur.maxAt == cur.origAt {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE syncyomi_removal SET key = ?, at = ? WHERE id = ?`, cur.targetKey, cur.maxAt, cur.id); err != nil {
+			return err
+		}
+	}
+	for _, ins := range inserts {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO syncyomi_removal(user_id, scope, kind, key, at) VALUES(?, ?, ?, ?, ?)`, ins.userID, ins.scope, ins.kind, ins.key, ins.at); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func normalizeSyncIndex(ctx context.Context, tx *sql.Tx, nonCanon map[int64]syncAliasTarget) error {
+	rows, err := tx.QueryContext(ctx, `SELECT user_id, scope, state FROM syncyomi WHERE state IS NOT NULL AND length(state) > 0`)
+	if err != nil {
+		return err
+	}
+	type stateUpdate struct {
+		userID model.UserID
+		scope  []byte
+		data   []byte
+	}
+	var updates []stateUpdate
+	for rows.Next() {
+		var userID model.UserID
+		var scope, rawState []byte
+		if err := rows.Scan(&userID, &scope, &rawState); err != nil {
+			rows.Close()
+			return err
+		}
+		var idx syncIndex
+		if err := json.Unmarshal(rawState, &idx); err != nil {
+			rows.Close()
+			return err
+		}
+		var affected []string
+		for k := range idx {
+			if len(k) < 2 || (k[0] != 'm' && k[0] != 'c' && k[0] != 'h') {
+				continue
+			}
+			srcID, ok := parseSyncEntitySourceID(k[1:], k[0] != 'm')
+			if !ok {
+				continue
+			}
+			if _, isNonCanon := nonCanon[srcID]; isNonCanon {
+				affected = append(affected, k)
+			}
+		}
+		if len(affected) == 0 {
+			continue
+		}
+		slices.Sort(affected)
+		changed := false
+		for _, oldKey := range affected {
+			prefix := oldKey[0]
+			hasChild := prefix != 'm'
+			srcID, mURL, cURL, _ := parseSyncEntityKey(oldKey[1:], hasChild)
+			target := nonCanon[srcID]
+			incoming := idx[oldKey]
+			if prefix == 'c' {
+				delete(idx, oldKey)
+				changed = true
+				if incoming.Version == 0 && incoming.Modified == 0 && !incoming.Deleted {
+					// An untouched catalog chapter under an old alias has no personal
+					// state; omit it so SyncRound.build treats it as unknown (Version 0)
+					// and it never disturbs an existing canonical stamp.
+					continue
+				}
+			}
+			mk := mangaKey(mihon.Manga{Source: target.canonID, URL: mURL})
+			var newKey string
+			if hasChild {
+				newKey = string(prefix) + childKey(mk, chapteralias.Canonical(target.rule, mURL, cURL))
+			} else {
+				newKey = string(prefix) + mk
+			}
+			if existing, exists := idx[newKey]; exists {
+				merged := mergeSyncStamp(existing, incoming)
+				if merged != existing {
+					idx[newKey] = merged
+					changed = true
+				}
+			} else {
+				// The remote server has not acknowledged newKey yet. Keep its
+				// version floor and presence (for rewritten removals) while
+				// clearing Value so the next incremental sync emits newKey.
+				incoming.Value = ""
+				idx[newKey] = incoming
+				changed = true
+			}
+		}
+		if !changed {
+			continue
+		}
+		data, err := json.Marshal(idx)
+		if err != nil {
+			rows.Close()
+			return err
+		}
+		if bytes.Equal(data, rawState) {
+			continue
+		}
+		updates = append(updates, stateUpdate{
+			userID: userID,
+			scope:  bytes.Clone(scope),
+			data:   data,
+		})
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+
+	for _, u := range updates {
+		if _, err := tx.ExecContext(ctx, `UPDATE syncyomi SET state = ? WHERE user_id = ? AND scope = ?`, u.data, u.userID, u.scope); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func mergeSyncStamp(existing, incoming syncStamp) syncStamp {
+	if existing.Deleted != incoming.Deleted {
+		// Preserve the higher version/modified floor from both sides and clear
+		// Value so the next sync round re-emits the surviving local state.
+		return syncStamp{
+			Version:  max(existing.Version, incoming.Version),
+			Modified: max(existing.Modified, incoming.Modified),
+		}
+	}
+	if c := cmp.Or(cmp.Compare(existing.Version, incoming.Version), cmp.Compare(existing.Modified, incoming.Modified)); c != 0 {
+		if c > 0 {
+			existing.Modified = max(existing.Modified, incoming.Modified)
+			return existing
+		}
+		// Incoming alias has a higher version/modified than the canonical key:
+		// adopt the version floor and clear Value so the next sync emits newKey.
+		return syncStamp{
+			Version:  max(existing.Version, incoming.Version),
+			Modified: max(existing.Modified, incoming.Modified),
+			Deleted:  incoming.Deleted,
+		}
+	}
+	if existing.Value == incoming.Value {
+		return existing
+	}
+	return syncStamp{
+		Version:  existing.Version,
+		Modified: existing.Modified,
+		Deleted:  existing.Deleted,
+	}
 }
 
 func uniqueChapterIDs(ids []model.ChapterID) []model.ChapterID {
