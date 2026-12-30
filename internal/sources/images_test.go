@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/plugin"
 	"github.com/MERURUXD/shiki/internal/plugin/plugintest"
 	"github.com/MERURUXD/shiki/internal/sources"
+	"github.com/MERURUXD/shiki/internal/store"
 	"github.com/MERURUXD/shiki/internal/store/storetest"
 )
 
@@ -677,5 +679,385 @@ func TestFlightDetachedCachePopulateAndUncachedCoverCancel(t *testing.T) {
 		waitFor(t, "uncached cover request dropped", func() bool {
 			return e.site.inImage.Load() == 0 && e.site.dropped.Load() == 1
 		})
+	})
+}
+
+func buildHeaderMergePlugin(t *testing.T) []byte {
+	t.Helper()
+	sdkDir, err := filepath.Abs(filepath.Join("..", "..", "sdk"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	goMod := fmt.Sprintf(`module shiki.test/headermerge
+
+go 1.27.3
+
+require github.com/MERURUXD/shiki/sdk v0.0.0
+
+replace github.com/MERURUXD/shiki/sdk => %s
+`, filepath.ToSlash(sdkDir))
+	mainGo := `package main
+
+import (
+	"fmt"
+
+	"github.com/MERURUXD/shiki/sdk"
+)
+
+func init() {
+	sdk.Register(sdk.Plugin{
+		ID:      "headermerge",
+		Version: "1.0.0",
+		Sources: []sdk.Source{pageHeaderSource{}, dupCoverHeaderSource{}},
+	})
+}
+
+func main() {}
+
+type pageHeaderSource struct{}
+
+func (pageHeaderSource) Info() sdk.SourceInfo {
+	return sdk.SourceInfo{
+		Key:  "headermerge",
+		Name: "请求头合并测试",
+		Lang: "zh",
+		ImageHeaders: map[string]string{
+			"Referer":   "https://source-default.example/",
+			"X-Fiction": "1",
+		},
+	}
+}
+
+func (pageHeaderSource) Popular(*sdk.Env, int) (sdk.MangaPage, error) {
+	return sdk.MangaPage{
+		Manga: []sdk.Manga{{
+			URL:          "/m/1",
+			Title:        "测试漫画",
+			ThumbnailURL: "https://img.headermerge.test/cover.png",
+		}},
+	}, nil
+}
+
+func (pageHeaderSource) Latest(*sdk.Env, int) (sdk.MangaPage, error) {
+	return sdk.MangaPage{}, sdk.ErrUnsupported
+}
+
+func (pageHeaderSource) Search(*sdk.Env, sdk.SearchQuery) (sdk.MangaPage, error) {
+	return sdk.MangaPage{}, nil
+}
+
+func (pageHeaderSource) Details(_ *sdk.Env, u string) (sdk.Manga, error) {
+	return sdk.Manga{
+		URL:          u,
+		Title:        "测试漫画",
+		ThumbnailURL: "https://img.headermerge.test/cover.png",
+	}, nil
+}
+
+func (pageHeaderSource) Chapters(*sdk.Env, string) ([]sdk.Chapter, error) {
+	return []sdk.Chapter{
+		{URL: "/c/case-override", Name: "第1话"},
+		{URL: "/c/accept-override", Name: "第2话"},
+		{URL: "/c/empty-override", Name: "第3话"},
+		{URL: "/c/nil-headers", Name: "第4话"},
+	}, nil
+}
+
+func (pageHeaderSource) Pages(_ *sdk.Env, chapterURL string) ([]sdk.Page, error) {
+	switch chapterURL {
+	case "/c/case-override":
+		pages := make([]sdk.Page, 12)
+		for i := range pages {
+			pages[i] = sdk.Page{
+				URL:     fmt.Sprintf("https://img.headermerge.test/case-p%d.png", i),
+				Headers: map[string]string{"referer": "https://page-override.example/ch/1"},
+			}
+		}
+		return pages, nil
+	case "/c/accept-override":
+		return []sdk.Page{{
+			URL:     "https://img.headermerge.test/accept.png",
+			Headers: map[string]string{"accept": "image/webp"},
+		}}, nil
+	case "/c/empty-override":
+		return []sdk.Page{{
+			URL:     "https://img.headermerge.test/empty.png",
+			Headers: map[string]string{"referer": ""},
+		}}, nil
+	case "/c/nil-headers":
+		return []sdk.Page{{
+			URL: "https://img.headermerge.test/nil.png",
+		}}, nil
+	default:
+		return nil, fmt.Errorf("unknown chapter %s", chapterURL)
+	}
+}
+
+type dupCoverHeaderSource struct{}
+
+func (dupCoverHeaderSource) Info() sdk.SourceInfo {
+	return sdk.SourceInfo{
+		Key:  "headermerge-dup",
+		Name: "重复请求头测试",
+		Lang: "zh",
+		ImageHeaders: map[string]string{
+			"Referer": "https://upper.example/",
+			"referer": "https://lower.example/",
+		},
+	}
+}
+
+func (dupCoverHeaderSource) Popular(*sdk.Env, int) (sdk.MangaPage, error) {
+	return sdk.MangaPage{
+		Manga: []sdk.Manga{{
+			URL:          "/m/dup",
+			Title:        "重复头漫画",
+			ThumbnailURL: "https://img.headermerge.test/dup-cover.png",
+		}},
+	}, nil
+}
+
+func (dupCoverHeaderSource) Latest(*sdk.Env, int) (sdk.MangaPage, error) {
+	return sdk.MangaPage{}, sdk.ErrUnsupported
+}
+
+func (dupCoverHeaderSource) Search(*sdk.Env, sdk.SearchQuery) (sdk.MangaPage, error) {
+	return sdk.MangaPage{}, nil
+}
+
+func (dupCoverHeaderSource) Details(_ *sdk.Env, u string) (sdk.Manga, error) {
+	return sdk.Manga{
+		URL:          u,
+		Title:        "重复头漫画",
+		ThumbnailURL: "https://img.headermerge.test/dup-cover.png",
+	}, nil
+}
+
+func (dupCoverHeaderSource) Chapters(*sdk.Env, string) ([]sdk.Chapter, error) {
+	return nil, nil
+}
+
+func (dupCoverHeaderSource) Pages(*sdk.Env, string) ([]sdk.Page, error) {
+	return nil, nil
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainGo), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return plugintest.Build(t, dir, nil)
+}
+
+func TestPageImageHeadersCaseInsensitiveMerge(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dir := t.TempDir()
+	db := storetest.OpenAt(t, filepath.Join(dir, "shiki.db"))
+
+	var (
+		mu       sync.Mutex
+		recorded = map[string][]http.Header{}
+	)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET img.headermerge.test/{file}", func(w http.ResponseWriter, r *http.Request) {
+		f := r.PathValue("file")
+		mu.Lock()
+		recorded[f] = append(recorded[f], r.Header.Clone())
+		mu.Unlock()
+		w.Write(png(f))
+	})
+
+	rt, err := plugin.NewRuntime(ctx, plugin.Config{
+		CacheDir:    plugintest.CacheDir(t),
+		SharedCache: true,
+		Transport:   plugintest.Site(t, mux),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { rt.Close(ctx) })
+
+	// Leave Images nil to disable cache and prefetch so every call hits the image server.
+	m, err := sources.New(sources.Config{
+		DB:        db,
+		Runtime:   rt,
+		Dir:       filepath.Join(dir, "plugins"),
+		Downloads: filepath.Join(dir, "downloads"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+
+	if _, err := m.InstallFile(ctx, buildHeaderMergePlugin(t)); err != nil {
+		t.Fatal(err)
+	}
+	allSources, err := db.Sources(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var srcID, dupSrcID model.SourceID
+	for _, s := range allSources {
+		switch s.Key {
+		case "headermerge":
+			srcID = s.ID
+		case "headermerge-dup":
+			dupSrcID = s.ID
+		}
+	}
+	if srcID == 0 || dupSrcID == 0 {
+		t.Fatalf("missing test sources: %+v", allSources)
+	}
+
+	list, _, err := m.Browse(ctx, srcID, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mangaID := list[0].ID
+	if _, err := m.Refresh(ctx, mangaID); err != nil {
+		t.Fatal(err)
+	}
+	chs, err := db.Chapters(ctx, mangaID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chapterByURL := map[string]model.ChapterID{}
+	for _, ch := range chs {
+		chapterByURL[ch.URL] = ch.ID
+	}
+
+	t.Run("page_image_case_insensitive_override", func(t *testing.T) {
+		const attempts = 40
+		chID := chapterByURL["/c/case-override"]
+		for i := range attempts {
+			body, ct := readImage(t)(m.PageImage(ctx, chID, 0))
+			if body != string(png("case-p0.png")) || ct != "image/png" {
+				t.Fatalf("attempt %d: got %q %s", i, body, ct)
+			}
+		}
+		mu.Lock()
+		reqs := append([]http.Header(nil), recorded["case-p0.png"]...)
+		mu.Unlock()
+		if len(reqs) != attempts {
+			t.Fatalf("recorded %d requests for case-p0.png, want %d", len(reqs), attempts)
+		}
+		for i, h := range reqs {
+			if got := h.Get("Referer"); got != "https://page-override.example/ch/1" {
+				t.Fatalf("request %d: Referer = %q, want %q", i, got, "https://page-override.example/ch/1")
+			}
+			if got := h.Get("X-Fiction"); got != "1" {
+				t.Fatalf("request %d: X-Fiction = %q, want %q", i, got, "1")
+			}
+		}
+	})
+
+	t.Run("chapter_download_case_insensitive_override", func(t *testing.T) {
+		mu.Lock()
+		clear(recorded)
+		mu.Unlock()
+		chID := chapterByURL["/c/case-override"]
+		if n, err := m.EnqueueDownloads(ctx, []model.ChapterID{chID}); err != nil || n != 1 {
+			t.Fatalf("EnqueueDownloads = %d, %v", n, err)
+		}
+		waitFor(t, "chapter download done", func() bool {
+			d, err := db.Download(ctx, chID)
+			return err == nil && d.State == store.DownloadDone
+		})
+		for p := range 12 {
+			file := fmt.Sprintf("case-p%d.png", p)
+			mu.Lock()
+			reqs := append([]http.Header(nil), recorded[file]...)
+			mu.Unlock()
+			if len(reqs) != 1 {
+				t.Fatalf("recorded %d requests for downloaded %s, want 1", len(reqs), file)
+			}
+			if got := reqs[0].Get("Referer"); got != "https://page-override.example/ch/1" {
+				t.Fatalf("%s: Referer = %q, want %q", file, got, "https://page-override.example/ch/1")
+			}
+			if got := reqs[0].Get("X-Fiction"); got != "1" {
+				t.Fatalf("%s: X-Fiction = %q, want %q", file, got, "1")
+			}
+		}
+	})
+
+	t.Run("lowercase_accept_avoids_default_fallback", func(t *testing.T) {
+		chID := chapterByURL["/c/accept-override"]
+		readImage(t)(m.PageImage(ctx, chID, 0))
+		mu.Lock()
+		reqs := append([]http.Header(nil), recorded["accept.png"]...)
+		mu.Unlock()
+		if len(reqs) != 1 {
+			t.Fatalf("recorded %d requests for accept.png, want 1", len(reqs))
+		}
+		if got := reqs[0].Get("Accept"); got != "image/webp" {
+			t.Fatalf("Accept = %q, want %q", got, "image/webp")
+		}
+		if got := reqs[0].Get("Referer"); got != "https://source-default.example/" {
+			t.Fatalf("Referer = %q, want %q", got, "https://source-default.example/")
+		}
+	})
+
+	t.Run("empty_string_page_header_overrides_source_default", func(t *testing.T) {
+		const attempts = 20
+		chID := chapterByURL["/c/empty-override"]
+		for range attempts {
+			readImage(t)(m.PageImage(ctx, chID, 0))
+		}
+		mu.Lock()
+		reqs := append([]http.Header(nil), recorded["empty.png"]...)
+		mu.Unlock()
+		if len(reqs) != attempts {
+			t.Fatalf("recorded %d requests for empty.png, want %d", len(reqs), attempts)
+		}
+		for i, h := range reqs {
+			if got := h.Get("Referer"); got != "" {
+				t.Fatalf("request %d: Referer = %q, want empty string", i, got)
+			}
+			if got := h.Get("X-Fiction"); got != "1" {
+				t.Fatalf("request %d: X-Fiction = %q, want %q", i, got, "1")
+			}
+		}
+	})
+
+	t.Run("nil_page_headers_keeps_source_defaults", func(t *testing.T) {
+		chID := chapterByURL["/c/nil-headers"]
+		readImage(t)(m.PageImage(ctx, chID, 0))
+		mu.Lock()
+		reqs := append([]http.Header(nil), recorded["nil.png"]...)
+		mu.Unlock()
+		if len(reqs) != 1 {
+			t.Fatalf("recorded %d requests for nil.png, want 1", len(reqs))
+		}
+		if got := reqs[0].Get("Referer"); got != "https://source-default.example/" {
+			t.Fatalf("Referer = %q, want %q", got, "https://source-default.example/")
+		}
+		if got := reqs[0].Get("X-Fiction"); got != "1" {
+			t.Fatalf("X-Fiction = %q, want %q", got, "1")
+		}
+	})
+
+	t.Run("cover_deterministic_order_with_duplicate_case_keys", func(t *testing.T) {
+		dupList, _, err := m.Browse(ctx, dupSrcID, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		const attempts = 20
+		for range attempts {
+			readImage(t)(m.Cover(ctx, dupList[0].ID))
+		}
+		mu.Lock()
+		reqs := append([]http.Header(nil), recorded["dup-cover.png"]...)
+		mu.Unlock()
+		if len(reqs) != attempts {
+			t.Fatalf("recorded %d requests for dup-cover.png, want %d", len(reqs), attempts)
+		}
+		for i, h := range reqs {
+			if got := h.Get("Referer"); got != "https://lower.example/" {
+				t.Fatalf("request %d: Referer = %q, want %q", i, got, "https://lower.example/")
+			}
+		}
 	})
 }
