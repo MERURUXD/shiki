@@ -48,6 +48,7 @@ var replyLists = map[string]replyList{
 	"details":  {},
 	"chapters": {maxReplyChapters, "chapters"},
 	"pages":    {maxReplyPages, "pages"},
+	"login":    {},
 }
 
 // checkReply walks b, a result already known to be valid JSON, and reports

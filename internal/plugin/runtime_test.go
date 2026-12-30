@@ -2155,3 +2155,30 @@ func TestDeferredPruneCacheConcurrentClose(t *testing.T) {
 		t.Fatalf("Load(B) during concurrent Close = %v, want nil or ErrClosed", err)
 	}
 }
+
+func TestEmptySourceRejected(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+
+	p := load(t, newRuntime(t, plugin.Config{Transport: fictionSite(t, nil)}), nil)
+	form := map[string]string{"user": "alice", "password": "fictional"}
+
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"background", ctx},
+		{"canceled before acquire", canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := p.Popular(tc.ctx, "", nil, 1); !errors.Is(err, plugin.ErrUnknownSource) {
+				t.Fatalf("Popular(empty source) = %v, want ErrUnknownSource", err)
+			}
+			if got, err := p.Login(tc.ctx, "", nil, form); !errors.Is(err, plugin.ErrUnknownSource) || got != nil {
+				t.Fatalf("Login(empty source) = %v, %v; want nil, ErrUnknownSource", got, err)
+			}
+		})
+	}
+}

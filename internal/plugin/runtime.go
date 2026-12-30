@@ -1334,19 +1334,16 @@ type callState struct {
 
 // do runs one call. Prefs travel inside the request and are never logged.
 func (p *Plugin) do(ctx context.Context, c call, out any) error {
-	st := &callState{p: p}
-	var secrets []string
-	if c.Source != "" {
-		if st.src = p.sources[c.Source]; st.src == nil {
-			return fmt.Errorf("%w: plugin %s has no source %q", ErrUnknownSource, p.man.ID, c.Source)
-		}
-		c.Prefs = effectivePrefs(st.src.info, c.Prefs)
-		secrets = c.secrets(st.src.info)
-		st.secrets = secrets
-		if c.Method == "login" {
-			st.src = st.src.withOwnCookies()
-		}
+	src := p.sources[c.Source]
+	if src == nil {
+		return fmt.Errorf("%w: plugin %s has no source %q", ErrUnknownSource, p.man.ID, c.Source)
 	}
+	c.Prefs = effectivePrefs(src.info, c.Prefs)
+	secrets := c.secrets(src.info)
+	if c.Method == "login" {
+		src = src.withOwnCookies()
+	}
+	st := &callState{p: p, src: src, secrets: secrets}
 	in, err := p.acquire(ctx)
 	if err != nil {
 		return err
