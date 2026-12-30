@@ -14,7 +14,7 @@ import (
 // trackers are the trackers whose backup entries become track records.
 // Mihon and Shiki number them, their statuses and their scores alike.
 // Entries of other trackers stay in the manga's residue.
-var trackers = map[model.TrackerID]bool{model.TrackerAniList: true, model.TrackerBangumi: true}
+var trackers = map[model.TrackerID]bool{model.TrackerMyAnimeList: true, model.TrackerAniList: true, model.TrackerBangumi: true}
 
 // splitTracks takes the entries that can become track records out of a
 // manga's unknown fields: one per supported tracker, bound to an entry.

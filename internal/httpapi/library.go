@@ -597,6 +597,26 @@ func (s *server) listMeta(w http.ResponseWriter, r *http.Request) error {
 			return badRequest("at most %d keys per request", maxBatch)
 		}
 	}
+	switch f.Scope {
+	case model.MetaManga:
+		if f.Target != nil && *f.Target > 0 {
+			if err := s.checkLocalState(r, model.MangaID(*f.Target), 0); err != nil {
+				return err
+			}
+		}
+	case model.MetaChapter:
+		if f.Target != nil && *f.Target > 0 {
+			if err := s.checkLocalState(r, 0, model.ChapterID(*f.Target)); err != nil {
+				return err
+			}
+		}
+		if f.Manga != nil && *f.Manga > 0 {
+			if err := s.checkLocalState(r, *f.Manga, 0); err != nil {
+				return err
+			}
+		}
+	}
+	f.ExcludeSource = s.excludedSource(r)
 	m, err := s.DB.ListMeta(r.Context(), currentUser(r).ID, f)
 	if err != nil {
 		return err

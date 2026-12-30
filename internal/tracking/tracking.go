@@ -1,5 +1,5 @@
 // Package tracking keeps users' manga in step with their lists on trackers
-// such as AniList and Bangumi: logins, search, binding a manga to an entry
+// such as AniList, Bangumi and MyAnimeList: logins, search, binding a manga to an entry
 // and moving its status, progress, score and dates both ways.
 //
 // Shiki never pushes progress on its own when chapters are read; clients

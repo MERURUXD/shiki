@@ -1157,6 +1157,358 @@ func TestNonAdminLocalMetaIsolation(t *testing.T) {
 	})
 }
 
+func TestLocalReadEndpointsIsolation(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	fix := newLocalBatchFixture(t, false, 2, 2)
+
+	// Add two more local manga under the same local source so we can test both
+	// a mixed-source work (local primary + remote secondary) and a local-only work.
+	localExtra, err := fix.env.db.AddBrowsedManga(ctx, fix.lc.SourceID(), []model.MangaInfo{
+		{URL: "/local/synthetic-local-only-1", Title: "Synthetic Local Only Book 1"},
+		{URL: "/local/synthetic-local-only-2", Title: "Synthetic Local Only Book 2"},
+	})
+	if err != nil || len(localExtra) != 2 {
+		t.Fatalf("seed extra local manga: %+v %v", localExtra, err)
+	}
+	localManga1 := fix.localManga
+	localManga2 := localExtra[0].ID
+	localManga3 := localExtra[1].ID
+	localCh1 := fix.localChapters[0]
+	localCh2 := fix.localChapters[1]
+	remoteManga1 := fix.remoteManga[0]
+	remoteCh1 := fix.remoteChaps[0]
+	remoteCh2 := fix.remoteChaps[1]
+
+	baseTime := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
+
+	seedUserData := func(uid model.UserID) (mixedWorkID, localOnlyWorkID model.WorkID) {
+		t.Helper()
+		for _, mid := range []model.MangaID{localManga1, remoteManga1} {
+			if err := fix.env.db.AddToLibrary(ctx, uid, mid); err != nil {
+				t.Fatalf("AddToLibrary(%d): %v", mid, err)
+			}
+		}
+		readTrue := true
+		// Mark both local chapters read (finished=1) and 1 of 2 remote chapters read (finished=0).
+		if _, err := fix.env.db.PatchChapterStatesAndCount(ctx, uid, []model.ChapterID{localCh1, localCh2}, store.StatePatch{
+			Read: &readTrue, ReadAt: baseTime.Add(2 * time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fix.env.db.PatchChapterStatesAndCount(ctx, uid, []model.ChapterID{remoteCh1}, store.StatePatch{
+			Read: &readTrue, ReadAt: baseTime.Add(3 * time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Record interleaved remote and local reading sessions (t+1m remote, t+2m local, t+3m remote, t+4m local).
+		sessions := []store.ReadSession{
+			{
+				Chapter:     remoteCh1,
+				StartedAt:   baseTime.Add(1 * time.Minute),
+				Duration:    2 * time.Minute,
+				SessionID:   fmt.Sprintf("u%d-r1", uid),
+				EndedAt:     baseTime.Add(3 * time.Minute),
+				CompletedAt: baseTime.Add(3 * time.Minute),
+				PageCount:   20,
+				Pages:       []store.PageRange{{Start: 0, End: 10}},
+			},
+			{
+				Chapter:     localCh1,
+				StartedAt:   baseTime.Add(2 * time.Minute),
+				Duration:    7 * time.Minute,
+				SessionID:   fmt.Sprintf("u%d-l1", uid),
+				EndedAt:     baseTime.Add(9 * time.Minute),
+				CompletedAt: baseTime.Add(9 * time.Minute),
+				PageCount:   30,
+				Pages:       []store.PageRange{{Start: 0, End: 25}},
+			},
+			{
+				Chapter:   remoteCh2,
+				StartedAt: baseTime.Add(3 * time.Minute),
+				Duration:  3 * time.Minute,
+				SessionID: fmt.Sprintf("u%d-r2", uid),
+				EndedAt:   baseTime.Add(6 * time.Minute),
+				PageCount: 20,
+				Pages:     []store.PageRange{{Start: 0, End: 5}},
+			},
+			{
+				Chapter:   localCh2,
+				StartedAt: baseTime.Add(4 * time.Minute),
+				Duration:  11 * time.Minute,
+				SessionID: fmt.Sprintf("u%d-l2", uid),
+				EndedAt:   baseTime.Add(15 * time.Minute),
+				PageCount: 30,
+				Pages:     []store.PageRange{{Start: 0, End: 15}},
+			},
+		}
+		if skipped, err := fix.env.db.RecordReading(ctx, uid, sessions); err != nil || skipped != 0 {
+			t.Fatalf("RecordReading: skipped=%d err=%v", skipped, err)
+		}
+
+		// Mixed-source work with localManga1 as primary (is_primary=1) and remoteManga1 as secondary.
+		mixedWork, _, err := fix.env.db.SaveWork(ctx, uid, 0, 0, localManga1, []model.MangaID{localManga1, remoteManga1})
+		if err != nil {
+			t.Fatalf("SaveWork mixed: %v", err)
+		}
+		// Local-only work containing only local manga members.
+		localOnlyWork, _, err := fix.env.db.SaveWork(ctx, uid, 0, 0, localManga2, []model.MangaID{localManga2, localManga3})
+		if err != nil {
+			t.Fatalf("SaveWork local-only: %v", err)
+		}
+
+		// Seed work mark records for both works.
+		if _, err := fix.env.db.SetWorkMarks(ctx, uid, []store.WorkMarkEdit{
+			{MangaID: remoteManga1, WorkID: mixedWork.ID, Feature: "nsfw", Value: "1"},
+			{MangaID: localManga2, WorkID: localOnlyWork.ID, Feature: "nsfw", Value: "1"},
+		}); err != nil {
+			t.Fatalf("SetWorkMarks: %v", err)
+		}
+
+		// Seed manga, chapter, and global meta (including legacy favorite, nsfw, tags).
+		if err := fix.env.db.SetMeta(ctx, uid, map[model.MetaKey]string{
+			{Scope: model.MetaManga, TargetID: int64(localManga1), Key: "note"}:                         "local-secret",
+			{Scope: model.MetaManga, TargetID: int64(remoteManga1), Key: "note"}:                        "remote-ok",
+			{Scope: model.MetaChapter, TargetID: int64(localCh1), Key: "ch-note"}:                       "local-ch-secret",
+			{Scope: model.MetaChapter, TargetID: int64(remoteCh1), Key: "ch-note"}:                      "remote-ch-ok",
+			{Scope: model.MetaGlobal, TargetID: 0, Key: fmt.Sprintf("sukimi.favorite.%d", localManga1)}: "1001",
+			{Scope: model.MetaGlobal, TargetID: 0, Key: fmt.Sprintf("sukimi.nsfw.m.%d", localManga1)}:   "1",
+			{Scope: model.MetaGlobal, TargetID: 0, Key: fmt.Sprintf("sukimi.tags.%d", localManga1)}:     `{"add":["LocalTag"]}`,
+			{Scope: model.MetaGlobal, TargetID: 0, Key: fmt.Sprintf("sukimi.nsfw.m.%d", remoteManga1)}:  "1",
+			{Scope: model.MetaGlobal, TargetID: 0, Key: "user.pref"}:                                    "dark",
+		}); err != nil {
+			t.Fatalf("SetMeta: %v", err)
+		}
+		return mixedWork.ID, localOnlyWork.ID
+	}
+
+	userMixedWork, userLocalOnlyWork := seedUserData(fix.regularUser.ID)
+	adminMixedWork, _ := seedUserData(fix.adminUser.ID)
+
+	t.Run("readingSessions", func(t *testing.T) {
+		// Explicit local manga, local chapter, and combined probes -> 404 not_found for non-admin.
+		for _, path := range []string{
+			fmt.Sprintf("/api/v1/reading/sessions?mangaId=%d", localManga1),
+			fmt.Sprintf("/api/v1/reading/sessions?chapterId=%d", localCh1),
+			fmt.Sprintf("/api/v1/reading/sessions?mangaId=%d&chapterId=%d", localManga1, remoteCh1),
+			fmt.Sprintf("/api/v1/reading/sessions?mangaId=%d&chapterId=%d", remoteManga1, localCh1),
+		} {
+			var apiErr api.Error
+			fix.env.want(http.StatusNotFound, http.MethodGet, path, fix.userToken, nil, &apiErr)
+			if apiErr.Code != api.CodeNotFound {
+				t.Fatalf("GET %s code = %q, want %q", path, apiErr.Code, api.CodeNotFound)
+			}
+		}
+
+		// Paginated broad query (limit=1) returns only the 2 remote sessions without breaking cursor.
+		var gotSessionIDs []string
+		cursor := ""
+		for range 5 {
+			path := "/api/v1/reading/sessions?limit=1"
+			if cursor != "" {
+				path += "&cursor=" + cursor
+			}
+			var page api.ReadingPage
+			fix.env.want(http.StatusOK, http.MethodGet, path, fix.userToken, nil, &page)
+			for _, e := range page.Entries {
+				if e.MangaID == int64(localManga1) || e.SourceID == int64(fix.lc.SourceID()) {
+					t.Fatalf("non-admin reading sessions leaked local entry: %+v", e)
+				}
+				gotSessionIDs = append(gotSessionIDs, e.SessionID)
+			}
+			if page.Next == "" {
+				break
+			}
+			cursor = page.Next
+		}
+		if len(gotSessionIDs) != 2 {
+			t.Fatalf("non-admin paginated sessions = %v, want 2 remote sessions", gotSessionIDs)
+		}
+
+		// Admin retains full access to explicit local query and all 4 sessions.
+		var adminLocalPage api.ReadingPage
+		fix.env.want(http.StatusOK, http.MethodGet, fmt.Sprintf("/api/v1/reading/sessions?mangaId=%d", localManga1), fix.adminToken, nil, &adminLocalPage)
+		if len(adminLocalPage.Entries) != 2 {
+			t.Fatalf("admin local sessions = %d, want 2", len(adminLocalPage.Entries))
+		}
+	})
+
+	t.Run("readingSamples", func(t *testing.T) {
+		// Non-admin requesting local manga alone -> 200 OK with empty slice.
+		var localOnly []api.ReadingSample
+		fix.env.want(http.StatusOK, http.MethodPost, "/api/v1/reading/samples", fix.userToken, api.MangaIDs{
+			IDs: []int64{int64(localManga1)},
+		}, &localOnly)
+		if len(localOnly) != 0 {
+			t.Fatalf("non-admin local readingSamples = %+v, want empty", localOnly)
+		}
+
+		// Non-admin requesting mixed [local, remote] -> only remote samples.
+		var mixed []api.ReadingSample
+		fix.env.want(http.StatusOK, http.MethodPost, "/api/v1/reading/samples", fix.userToken, api.MangaIDs{
+			IDs: []int64{int64(localManga1), int64(remoteManga1)},
+		}, &mixed)
+		if len(mixed) != 2 {
+			t.Fatalf("non-admin mixed readingSamples len = %d, want 2 remote samples", len(mixed))
+		}
+		for _, s := range mixed {
+			if s.MangaID == int64(localManga1) || s.SourceID == int64(fix.lc.SourceID()) {
+				t.Fatalf("non-admin mixed readingSamples leaked local sample: %+v", s)
+			}
+		}
+
+		// Admin requesting local manga -> receives local samples.
+		var adminSamples []api.ReadingSample
+		fix.env.want(http.StatusOK, http.MethodPost, "/api/v1/reading/samples", fix.adminToken, api.MangaIDs{
+			IDs: []int64{int64(localManga1)},
+		}, &adminSamples)
+		if len(adminSamples) != 2 {
+			t.Fatalf("admin local readingSamples = %d, want 2", len(adminSamples))
+		}
+	})
+
+	t.Run("stats", func(t *testing.T) {
+		// Explicit local manga, local chapter, and combined probes -> 404 not_found for non-admin.
+		for _, path := range []string{
+			fmt.Sprintf("/api/v1/stats?mangaId=%d", localManga1),
+			fmt.Sprintf("/api/v1/stats?chapterId=%d", localCh1),
+			fmt.Sprintf("/api/v1/stats?mangaId=%d&chapterId=%d", localManga1, remoteCh1),
+			fmt.Sprintf("/api/v1/stats?mangaId=%d&chapterId=%d", remoteManga1, localCh1),
+		} {
+			var apiErr api.Error
+			fix.env.want(http.StatusNotFound, http.MethodGet, path, fix.userToken, nil, &apiErr)
+			if apiErr.Code != api.CodeNotFound {
+				t.Fatalf("GET %s code = %q, want %q", path, apiErr.Code, api.CodeNotFound)
+			}
+		}
+
+		// Broad all-time stats exclude local manga from library, totals, and topManga.
+		var st api.Stats
+		fix.env.want(http.StatusOK, http.MethodGet, "/api/v1/stats?top=10", fix.userToken, nil, &st)
+		if st.Library.Manga != 1 || st.Library.Finished != 0 || st.Library.Chapters != 2 || st.Library.Read != 1 {
+			t.Fatalf("non-admin library stats = %+v, want {Manga:1 Finished:0 Chapters:2 Read:1}", st.Library)
+		}
+		if st.DurationMs != (5*time.Minute).Milliseconds() || st.Sessions != 2 || st.ChaptersRead != 1 || st.Reading.Completions != 1 || st.Reading.PagesRead != 15 {
+			t.Fatalf("non-admin reading stats leaked local data: duration=%d sessions=%d chaptersRead=%d reading=%+v",
+				st.DurationMs, st.Sessions, st.ChaptersRead, st.Reading)
+		}
+		if len(st.TopManga) != 1 || st.TopManga[0].Manga.ID != int64(remoteManga1) {
+			t.Fatalf("non-admin topManga = %+v, want only remoteManga1 (%d)", st.TopManga, remoteManga1)
+		}
+
+		// Mixed-source work with local primary falls back to visible remote member in both all-time and windowed groupBy=work.
+		since := baseTime.Add(-time.Hour).Format(time.RFC3339)
+		for _, path := range []string{
+			"/api/v1/stats?groupBy=work&top=10",
+			"/api/v1/stats?groupBy=work&top=10&since=" + since,
+		} {
+			var wst api.Stats
+			fix.env.want(http.StatusOK, http.MethodGet, path, fix.userToken, nil, &wst)
+			if len(wst.TopWorks) != 1 {
+				t.Fatalf("%s: topWorks = %+v, want 1", path, wst.TopWorks)
+			}
+			w := wst.TopWorks[0]
+			if w.WorkID != int64(userMixedWork) || w.Manga.ID != int64(remoteManga1) || w.DurationMs != (5*time.Minute).Milliseconds() {
+				t.Fatalf("%s: topWorks[0] = %+v, want work=%d manga=%d duration=%d",
+					path, w, userMixedWork, remoteManga1, (5 * time.Minute).Milliseconds())
+			}
+		}
+
+		// Admin retains full stats including local library, reading time, and local primary work.
+		var adminSt api.Stats
+		fix.env.want(http.StatusOK, http.MethodGet, "/api/v1/stats?groupBy=work&top=10", fix.adminToken, nil, &adminSt)
+		if adminSt.Library.Manga != 2 || adminSt.Library.Finished != 1 || adminSt.Library.Read != 3 {
+			t.Fatalf("admin library stats = %+v, want {Manga:2 Finished:1 Read:3}", adminSt.Library)
+		}
+		if adminSt.DurationMs != (23*time.Minute).Milliseconds() || len(adminSt.TopWorks) != 1 ||
+			adminSt.TopWorks[0].WorkID != int64(adminMixedWork) || adminSt.TopWorks[0].Manga.ID != int64(localManga1) {
+			t.Fatalf("admin stats = duration=%d topWorks=%+v, want duration=23m work=%d primary=%d",
+				adminSt.DurationMs, adminSt.TopWorks, adminMixedWork, localManga1)
+		}
+	})
+
+	t.Run("listMeta", func(t *testing.T) {
+		// Explicit local manga, local chapter, and combined probes -> 404 not_found for non-admin.
+		for _, path := range []string{
+			fmt.Sprintf("/api/v1/meta?scope=manga&target=%d", localManga1),
+			fmt.Sprintf("/api/v1/meta?scope=chapter&target=%d", localCh1),
+			fmt.Sprintf("/api/v1/meta?scope=chapter&manga=%d", localManga1),
+			fmt.Sprintf("/api/v1/meta?scope=chapter&target=%d&manga=%d", remoteCh1, localManga1),
+			fmt.Sprintf("/api/v1/meta?scope=chapter&target=%d&manga=%d", localCh1, remoteManga1),
+		} {
+			var apiErr api.Error
+			fix.env.want(http.StatusNotFound, http.MethodGet, path, fix.userToken, nil, &apiErr)
+			if apiErr.Code != api.CodeNotFound {
+				t.Fatalf("GET %s code = %q, want %q", path, apiErr.Code, api.CodeNotFound)
+			}
+		}
+
+		// Broad scope=manga and scope=chapter exclude local objects.
+		var mangaMeta api.MetaList
+		fix.env.want(http.StatusOK, http.MethodGet, "/api/v1/meta?scope=manga", fix.userToken, nil, &mangaMeta)
+		if len(mangaMeta.Entries) != 1 || mangaMeta.Entries[0].Target != int64(remoteManga1) {
+			t.Fatalf("non-admin scope=manga meta = %+v, want only remoteManga1", mangaMeta.Entries)
+		}
+
+		var chapterMeta api.MetaList
+		fix.env.want(http.StatusOK, http.MethodGet, "/api/v1/meta?scope=chapter", fix.userToken, nil, &chapterMeta)
+		if len(chapterMeta.Entries) != 1 || chapterMeta.Entries[0].Target != int64(remoteCh1) {
+			t.Fatalf("non-admin scope=chapter meta = %+v, want only remoteCh1", chapterMeta.Entries)
+		}
+
+		// Broad scope=global excludes legacy local manga keys and local-only work, keeps mixed work and remote keys.
+		var globalMeta api.MetaList
+		fix.env.want(http.StatusOK, http.MethodGet, "/api/v1/meta?scope=global", fix.userToken, nil, &globalMeta)
+		gotKeys := map[string]bool{}
+		for _, e := range globalMeta.Entries {
+			gotKeys[e.Key] = true
+		}
+		for _, forbidden := range []string{
+			fmt.Sprintf("sukimi.favorite.%d", localManga1),
+			fmt.Sprintf("sukimi.nsfw.m.%d", localManga1),
+			fmt.Sprintf("sukimi.tags.%d", localManga1),
+			fmt.Sprintf("sukimi.work.%d", userLocalOnlyWork),
+		} {
+			if gotKeys[forbidden] {
+				t.Fatalf("non-admin scope=global meta leaked forbidden key %q: %+v", forbidden, globalMeta.Entries)
+			}
+		}
+		for _, required := range []string{
+			"user.pref",
+			fmt.Sprintf("sukimi.nsfw.m.%d", remoteManga1),
+			fmt.Sprintf("sukimi.work.%d", userMixedWork),
+		} {
+			if !gotKeys[required] {
+				t.Fatalf("non-admin scope=global meta missing expected key %q: %+v", required, globalMeta.Entries)
+			}
+		}
+
+		// Non-preset global prefix (mayMatchPresetMarks() == false) also filters local legacy keys.
+		var nsfwMeta api.MetaList
+		fix.env.want(http.StatusOK, http.MethodGet, "/api/v1/meta?scope=global&prefix=sukimi.nsfw.", fix.userToken, nil, &nsfwMeta)
+		if len(nsfwMeta.Entries) != 1 || nsfwMeta.Entries[0].Key != fmt.Sprintf("sukimi.nsfw.m.%d", remoteManga1) {
+			t.Fatalf("non-admin nsfw prefix meta = %+v, want only remoteManga1", nsfwMeta.Entries)
+		}
+
+		// Targeted keys query filters local legacy keys and local-only work, keeps mixed work.
+		var targetedMeta api.MetaList
+		fix.env.want(http.StatusOK, http.MethodGet, fmt.Sprintf(
+			"/api/v1/meta?scope=global&key=sukimi.favorite.%d&key=sukimi.work.%d&key=sukimi.work.%d",
+			localManga1, userLocalOnlyWork, userMixedWork), fix.userToken, nil, &targetedMeta)
+		if len(targetedMeta.Entries) != 1 || targetedMeta.Entries[0].Key != fmt.Sprintf("sukimi.work.%d", userMixedWork) {
+			t.Fatalf("non-admin targeted global meta = %+v, want only mixed work", targetedMeta.Entries)
+		}
+
+		// Admin retains full read access to local manga, chapter, and global meta.
+		var adminMangaMeta api.MetaList
+		fix.env.want(http.StatusOK, http.MethodGet, fmt.Sprintf("/api/v1/meta?scope=manga&target=%d", localManga1), fix.adminToken, nil, &adminMangaMeta)
+		if len(adminMangaMeta.Entries) != 1 || adminMangaMeta.Entries[0].Value != "local-secret" {
+			t.Fatalf("admin local manga meta = %+v, want local-secret", adminMangaMeta.Entries)
+		}
+	})
+}
+
 func BenchmarkCheckLocalState(b *testing.B) {
 	ctx := b.Context()
 	// Seed 2,000 remote manga with 1 chapter each so both chapter and manga

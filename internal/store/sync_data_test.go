@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"math"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/MERURUXD/shiki/internal/backup/mihon"
 	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/syncyomi"
 )
 
 func syncDataTx(t *testing.T, db *DB, uid model.UserID) SyncTx {
@@ -750,6 +752,324 @@ func TestSyncCanonicalKeysMergesMultiAliasAndGuardsWireDuplicates(t *testing.T) 
 		}
 		if err := s.canonicalSyncKeys(ctx, bHist); err == nil {
 			t.Fatal("expected ambiguous sync history error")
+		}
+	})
+}
+
+func TestSyncDataPreservesPromotedOutsideLibraryShelves(t *testing.T) {
+	t.Parallel()
+
+	findPreset := func(t *testing.T, db *DB, uid model.UserID, key string) model.Category {
+		t.Helper()
+		cats, err := db.Categories(t.Context(), uid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range cats {
+			if c.Preset == key {
+				return c
+			}
+		}
+		t.Fatalf("preset category %q not found", key)
+		return model.Category{}
+	}
+
+	queryCategoryManga := func(t *testing.T, q interface {
+		QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	}, uid model.UserID, mid model.MangaID) map[model.CategoryID]int64 {
+		t.Helper()
+		rows, err := q.QueryContext(t.Context(), `SELECT category_id, added_at FROM category_manga WHERE user_id = ? AND manga_id = ?`, uid, mid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		got := make(map[model.CategoryID]int64)
+		for rows.Next() {
+			var cid model.CategoryID
+			var addedAt int64
+			if err := rows.Scan(&cid, &addedAt); err != nil {
+				t.Fatal(err)
+			}
+			got[cid] = addedAt
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	countExternal := func(t *testing.T, q interface {
+		QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	}, uid model.UserID, mid model.MangaID) int {
+		t.Helper()
+		var n int
+		if err := q.QueryRowContext(t.Context(), `SELECT count(*) FROM category_external_manga WHERE user_id = ? AND manga_id = ?`, uid, mid).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	t.Run("OutsideLibraryPromotedOnFirstImport", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		f := newFixture(t)
+		later := findPreset(t, f.db, f.alice, "later")
+		customOutside, err := f.db.CreateCategory(ctx, f.alice, "Custom Outside")
+		if err != nil {
+			t.Fatal(err)
+		}
+		allow := true
+		customOutside, err = f.db.UpdateCategory(ctx, f.alice, customOutside.ID, CategoryPatch{
+			AllowOutsideLibrary: &allow,
+			Revision:            &customOutside.Revision,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		browsed, err := f.db.AddBrowsedManga(ctx, f.source, []model.MangaInfo{{URL: "/comic/outside", Title: "Outside"}})
+		if err != nil || len(browsed) != 1 {
+			t.Fatalf("AddBrowsedManga: %v (len=%d)", err, len(browsed))
+		}
+		outsideID := browsed[0].ID
+
+		s := syncDataTx(t, f.db, f.alice)
+		if _, err := s.tx.ExecContext(ctx, `INSERT INTO source_alias(mihon_id, source_id) VALUES (42, ?)`, f.source); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.tx.ExecContext(ctx, `INSERT INTO category_external_manga(user_id, category_id, manga_id, added_at) VALUES
+			(?1, ?2, ?3, 11111),
+			(?1, ?4, ?3, 22222)`, f.alice, later.ID, outsideID, customOutside.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// Pass a slice with spare capacity to verify syncMembership does not mutate m.Categories in place.
+		backing := make([]int64, 0, 4)
+		m := mihon.Manga{
+			Source:     42,
+			URL:        "/comic/outside",
+			Title:      "Outside",
+			Favorite:   true,
+			DateAdded:  99999,
+			Categories: backing,
+		}
+		if err := s.Apply(ctx, &mihon.Backup{Manga: []mihon.Manga{m}}); err != nil {
+			t.Fatal(err)
+		}
+		if len(m.Categories) != 0 || len(backing[:cap(backing)]) != 4 || backing[:4][0] != 0 {
+			t.Fatalf("syncMembership mutated caller's m.Categories slice: len=%d backing=%v", len(m.Categories), backing[:4])
+		}
+
+		got := queryCategoryManga(t, s.tx, f.alice, outsideID)
+		want := map[model.CategoryID]int64{
+			later.ID:         11111,
+			customOutside.ID: 22222,
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("category_manga = %v, want %v", got, want)
+		}
+		if n := countExternal(t, s.tx, f.alice, outsideID); n != 0 {
+			t.Fatalf("category_external_manga count = %d, want 0", n)
+		}
+	})
+
+	t.Run("UnfavoriteThenRefavoriteRestoresPresetShelf", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		f := newFixture(t)
+		fav := findPreset(t, f.db, f.alice, "favorite")
+
+		s := syncDataTx(t, f.db, f.alice)
+		if _, err := s.tx.ExecContext(ctx, `INSERT INTO source_alias(mihon_id, source_id) VALUES (42, ?)`, f.source); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.tx.ExecContext(ctx, `INSERT INTO category_manga(user_id, category_id, manga_id, added_at) VALUES (?, ?, ?, 33333)`,
+			f.alice, fav.ID, f.manga); err != nil {
+			t.Fatal(err)
+		}
+
+		// Remote unfavorite triggers category_internal_to_external, stashing favorite shelf.
+		if err := s.Apply(ctx, &mihon.Backup{Manga: []mihon.Manga{{
+			Source:   42,
+			URL:      "/comic/fiction",
+			Title:    "Fiction",
+			Favorite: false,
+		}}}); err != nil {
+			t.Fatal(err)
+		}
+		if n := countExternal(t, s.tx, f.alice, f.manga); n != 1 {
+			t.Fatalf("after unfavorite category_external_manga count = %d, want 1", n)
+		}
+
+		// Remote re-favorite with empty categories must restore favorite shelf and original added_at.
+		if err := s.Apply(ctx, &mihon.Backup{Manga: []mihon.Manga{{
+			Source:    42,
+			URL:       "/comic/fiction",
+			Title:     "Fiction",
+			Favorite:  true,
+			DateAdded: 88888,
+		}}}); err != nil {
+			t.Fatal(err)
+		}
+		got := queryCategoryManga(t, s.tx, f.alice, f.manga)
+		want := map[model.CategoryID]int64{fav.ID: 33333}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("after re-favorite category_manga = %v, want %v", got, want)
+		}
+		if n := countExternal(t, s.tx, f.alice, f.manga); n != 0 {
+			t.Fatalf("after re-favorite category_external_manga count = %d, want 0", n)
+		}
+	})
+
+	t.Run("InLibraryAuthoritativeRemovalStillDeletesOutsideShelf", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		f := newFixture(t)
+		fav := findPreset(t, f.db, f.alice, "favorite")
+		regular, err := f.db.CreateCategory(ctx, f.alice, "Regular")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		s := syncDataTx(t, f.db, f.alice)
+		if _, err := s.tx.ExecContext(ctx, `INSERT INTO source_alias(mihon_id, source_id) VALUES (42, ?)`, f.source); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.tx.ExecContext(ctx, `INSERT INTO category_manga(user_id, category_id, manga_id, added_at) VALUES
+			(?1, ?2, ?3, 12000),
+			(?1, ?4, ?3, 13000)`, f.alice, fav.ID, f.manga, regular.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// Manga is already in library_entry: remote removes favorite and keeps only regular.
+		if err := s.Apply(ctx, &mihon.Backup{Manga: []mihon.Manga{{
+			Source:     42,
+			URL:        "/comic/fiction",
+			Title:      "Fiction",
+			Favorite:   true,
+			DateAdded:  77777,
+			Categories: []int64{int64(regular.ID)},
+		}}}); err != nil {
+			t.Fatal(err)
+		}
+		got := queryCategoryManga(t, s.tx, f.alice, f.manga)
+		want := map[model.CategoryID]int64{regular.ID: 13000}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("in-library authoritative sync category_manga = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("MultiRoundIdempotencyAndOverlapPreservesAddedAt", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		f, prepare := syncFixture(t)
+		later := findPreset(t, f.db, f.alice, "later")
+		customOutside, err := f.db.CreateCategory(ctx, f.alice, "Custom Outside")
+		if err != nil {
+			t.Fatal(err)
+		}
+		allow := true
+		customOutside, err = f.db.UpdateCategory(ctx, f.alice, customOutside.ID, CategoryPatch{
+			AllowOutsideLibrary: &allow,
+			Revision:            &customOutside.Revision,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		regular, err := f.db.CreateCategory(ctx, f.alice, "Regular")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		browsed, err := f.db.AddBrowsedManga(ctx, f.source, []model.MangaInfo{{URL: "/comic/multi", Title: "Multi"}})
+		if err != nil || len(browsed) != 1 {
+			t.Fatalf("AddBrowsedManga: %v (len=%d)", err, len(browsed))
+		}
+		multiID := browsed[0].ID
+
+		if _, err := f.db.w.ExecContext(ctx, `INSERT INTO category_external_manga(user_id, category_id, manga_id, added_at) VALUES
+			(?1, ?2, ?3, 44444),
+			(?1, ?4, ?3, 55555)`, f.alice, later.ID, multiID, customOutside.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// Round 1: remote adds /comic/multi as Favorite with later (overlapping promoted) + regular.
+		r1 := prepare()
+		orderByName := make(map[string]int64, len(r1.Request.Backup.Categories))
+		for _, c := range r1.Request.Backup.Categories {
+			orderByName[c.Name] = c.Order
+		}
+		laterOrder := orderByName[later.Name]
+		customOrder := orderByName[customOutside.Name]
+		regularOrder := orderByName[regular.Name]
+
+		reply1 := &mihon.SyncBackup{}
+		reply1.Categories = slices.Clone(r1.Request.Backup.Categories)
+		reply1.Manga = []mihon.Manga{{
+			Source:     9,
+			URL:        "/comic/multi",
+			Title:      "Multi",
+			Favorite:   true,
+			DateAdded:  90000,
+			Categories: []int64{laterOrder, regularOrder},
+		}}
+		if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 1, Backup: reply1}); err != nil {
+			t.Fatal(err)
+		}
+
+		want := map[model.CategoryID]int64{
+			later.ID:         44444, // overlap with m.Categories must preserve original promoted added_at
+			customOutside.ID: 55555, // promoted-only shelf preserved
+			regular.ID:       90000, // remote-only shelf added with DateAdded
+		}
+		if got := queryCategoryManga(t, f.db.r, f.alice, multiID); !reflect.DeepEqual(got, want) {
+			t.Fatalf("after round 1 category_manga = %v, want %v", got, want)
+		}
+
+		// Round 2: PrepareSync (Snapshot) must export all 3 categories for /comic/multi.
+		r2 := prepare()
+		var exported *mihon.Manga
+		for i := range r2.Request.Backup.Manga {
+			if r2.Request.Backup.Manga[i].URL == "/comic/multi" {
+				exported = &r2.Request.Backup.Manga[i]
+				break
+			}
+		}
+		if exported == nil {
+			t.Fatalf("round 2 PrepareSync did not export /comic/multi with promoted shelves")
+		}
+		gotOrders := slices.Clone(exported.Categories)
+		slices.Sort(gotOrders)
+		wantOrders := []int64{laterOrder, customOrder, regularOrder}
+		slices.Sort(wantOrders)
+		if !slices.Equal(gotOrders, wantOrders) {
+			t.Fatalf("round 2 exported categories = %v, want %v", gotOrders, wantOrders)
+		}
+
+		// Remote acknowledges and echoes all 3 categories back; must remain idempotent and keep original added_at.
+		reply2 := &mihon.SyncBackup{}
+		reply2.Categories = slices.Clone(r2.Request.Backup.Categories)
+		reply2.Manga = []mihon.Manga{{
+			Source:     9,
+			URL:        "/comic/multi",
+			Title:      "Multi",
+			Favorite:   true,
+			DateAdded:  90000,
+			Categories: wantOrders,
+		}}
+		if err := f.db.CommitSync(ctx, r2, syncyomi.Response{Cursor: 2, Backup: reply2}); err != nil {
+			t.Fatal(err)
+		}
+		if got := queryCategoryManga(t, f.db.r, f.alice, multiID); !reflect.DeepEqual(got, want) {
+			t.Fatalf("after round 2 category_manga = %v, want %v", got, want)
+		}
+
+		// Round 3: no further local diffs should be queued for /comic/multi.
+		r3 := prepare()
+		for _, m := range r3.Request.Backup.Manga {
+			if m.URL == "/comic/multi" {
+				t.Fatalf("round 3 unexpectedly re-sent /comic/multi: %+v", m)
+			}
 		}
 	})
 }

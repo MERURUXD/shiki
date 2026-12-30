@@ -169,8 +169,19 @@ func (s *server) readingSessions(w http.ResponseWriter, r *http.Request) error {
 	if !at.IsZero() && id <= 0 {
 		return badRequest("bad cursor")
 	}
+	if rq.Manga != 0 {
+		if err := s.checkLocalState(r, rq.Manga, 0); err != nil {
+			return err
+		}
+	}
+	if rq.Chapter != 0 {
+		if err := s.checkLocalState(r, 0, rq.Chapter); err != nil {
+			return err
+		}
+	}
 	rq.Limit = limit
 	rq.Before = store.ReadingCursor{StartedAt: at, ID: id}
+	rq.ExcludeSource = s.excludedSource(r)
 	entries, next, err := s.DB.ReadingSessions(r.Context(), currentUser(r).ID, rq)
 	if err != nil {
 		return err
@@ -215,7 +226,7 @@ func (s *server) readingSamples(w http.ResponseWriter, r *http.Request) error {
 			return badRequest("manga IDs must be positive")
 		}
 	}
-	entries, err := s.DB.ReadingSamples(r.Context(), currentUser(r).ID, req.IDs)
+	entries, err := s.DB.ReadingSamplesExcludingSource(r.Context(), currentUser(r).ID, req.IDs, s.excludedSource(r))
 	if err != nil {
 		return err
 	}
@@ -264,6 +275,17 @@ func (s *server) stats(w http.ResponseWriter, r *http.Request) error {
 		}
 		sq.Top = n
 	}
+	if rq.Manga != 0 {
+		if err := s.checkLocalState(r, rq.Manga, 0); err != nil {
+			return err
+		}
+	}
+	if rq.Chapter != 0 {
+		if err := s.checkLocalState(r, 0, rq.Chapter); err != nil {
+			return err
+		}
+	}
+	sq.ExcludeSource = s.excludedSource(r)
 	st, err := s.DB.Stats(r.Context(), currentUser(r).ID, sq)
 	if err != nil {
 		return err

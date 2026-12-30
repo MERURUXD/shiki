@@ -151,6 +151,7 @@ func New(cfg Config) (*Manager, error) {
 	m.fetches.Go, m.listFlight.Go = m.background, m.background
 	m.fetches.Context, m.listFlight.Context = ctx, ctx
 	m.fetches.MaxDetached, m.listFlight.MaxDetached = detachedFetches, detachedFetches
+	m.fetches.DetachedTimeout, m.listFlight.DetachedTimeout = detachedFetchTimeout, detachedListTimeout
 	m.SetLimits(cfg.DownloadsAtOnce, cfg.UpdateSourcesAtOnce)
 	m.dl.maxBytes.Store(cfg.DownloadsMaxBytes)
 	if m.dl.dir != "" {

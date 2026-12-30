@@ -175,30 +175,69 @@ type ShelfResult struct {
 	Included, Excluded []model.MangaID
 }
 
-func shelfRuleNeedsChapters(field string) bool {
+type shelfChapterMode uint8
+
+const (
+	shelfChaptersNone shelfChapterMode = iota
+	shelfChaptersActivity
+	shelfChaptersStarted
+	shelfChaptersCounts
+)
+
+func shelfRuleChapterMode(field string) shelfChapterMode {
 	switch field {
 	case "category", "source", "author", "tag", "genre", "favorite", "later", "nsfw", "estimatedMinutes":
-		return false
+		return shelfChaptersNone
+	case "lastReadDays", "updatedDays":
+		return shelfChaptersActivity
+	case "started":
+		return shelfChaptersStarted
 	default:
-		return true
+		return shelfChaptersCounts
 	}
+}
+
+func shelfRulesChapterMode(rules []ShelfRule) shelfChapterMode {
+	mode := shelfChaptersNone
+	for _, r := range rules {
+		if m := shelfRuleChapterMode(r.Field); m > mode {
+			mode = m
+			if mode == shelfChaptersCounts {
+				return mode
+			}
+		}
+	}
+	return mode
+}
+
+// shelvesChapterMode computes the highest chapter-loading tier required by any
+// valid shelf. Invalid shelves never evaluate rules in DB.Shelves and are skipped.
+// Unknown fields conservatively return shelfChaptersCounts.
+func shelvesChapterMode(shelves []Shelf) shelfChapterMode {
+	mode := shelfChaptersNone
+	for _, s := range shelves {
+		if s.InvalidCategory || validateShelf(s) != nil {
+			continue
+		}
+		if m := shelfRulesChapterMode(s.Rules); m > mode {
+			mode = m
+			if mode == shelfChaptersCounts {
+				return mode
+			}
+		}
+	}
+	return mode
+}
+
+func shelfRuleNeedsChapters(field string) bool {
+	return shelfRuleChapterMode(field) != shelfChaptersNone
 }
 
 // shelvesNeedChapters reports whether any valid shelf requires chapter-derived
 // facts. Invalid shelves never evaluate rules in DB.Shelves and are skipped.
 // Unknown fields conservatively return true.
 func shelvesNeedChapters(shelves []Shelf) bool {
-	for _, s := range shelves {
-		if s.InvalidCategory || validateShelf(s) != nil {
-			continue
-		}
-		for _, r := range s.Rules {
-			if shelfRuleNeedsChapters(r.Field) {
-				return true
-			}
-		}
-	}
-	return false
+	return shelvesChapterMode(shelves) != shelfChaptersNone
 }
 
 // Shelves evaluates all rules against one account snapshot. A primary manga
@@ -210,7 +249,7 @@ func (db *DB) Shelves(ctx context.Context, uid model.UserID) ([]ShelfResult, err
 		if err != nil || len(shelves) == 0 {
 			return err
 		}
-		facts, err := loadShelfFactsForShelves(ctx, tx, uid, !shelvesNeedChapters(shelves))
+		facts, err := loadShelfFactsForShelves(ctx, tx, uid, shelvesChapterMode(shelves))
 		if err != nil {
 			return err
 		}

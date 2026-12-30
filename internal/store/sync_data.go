@@ -301,11 +301,41 @@ func (s SyncTx) syncMembership(ctx context.Context, mid model.MangaID, m mihon.M
 	if addedAt < 0 || addedAt > maxMillis {
 		addedAt = stamp // keep unknown joins out of the chapter updates feed
 	}
+	// Collect outside-library shelves that category_external_to_internal will
+	// promote when this manga enters library_entry so they survive the cleanup below.
+	var promoted []int64
+	rows, err := s.tx.QueryContext(ctx, `SELECT category_id FROM category_external_manga
+		WHERE user_id = ?1 AND manga_id = ?2
+		AND NOT EXISTS (SELECT 1 FROM library_entry WHERE user_id = ?1 AND manga_id = ?2)`, s.userID, mid)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var cid int64
+		if err := rows.Scan(&cid); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		promoted = append(promoted, cid)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
 	if _, err := s.tx.ExecContext(ctx, `INSERT INTO library_entry(user_id, manga_id, added_at) VALUES(?, ?, ?)
 		ON CONFLICT (user_id, manga_id) DO UPDATE SET added_at = excluded.added_at`, s.userID, mid, addedAt); err != nil {
 		return err
 	}
-	keep, err := json.Marshal(nonNil(m.Categories))
+	keepIDs := nonNil(m.Categories)
+	if len(promoted) > 0 {
+		keepIDs = make([]int64, 0, len(m.Categories)+len(promoted))
+		keepIDs = append(keepIDs, m.Categories...)
+		keepIDs = append(keepIDs, promoted...)
+	}
+	keep, err := json.Marshal(keepIDs)
 	if err != nil {
 		return err
 	}

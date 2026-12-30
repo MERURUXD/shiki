@@ -1394,3 +1394,82 @@ func TestJapaneseVolumeMarkerAndVolResetMerge(t *testing.T) {
 		"= A:第2卷 第2话 B:第2巻 第2話",
 	}})
 }
+
+func TestSingleEntriesEquivalence(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		src  Source
+	}{
+		{
+			name: "empty",
+			src:  Source{Manga: 1, Title: "Empty"},
+		},
+		{
+			name: "simple_numbered",
+			src:  source(1, "Simple", "Ch. 1", "Ch. 2", "Ch. 3"),
+		},
+		{
+			name: "adjacent_multi_scanlator",
+			src:  source(1, "MultiScan", "第1话|甲组", "第1话|乙组", "第2话|甲组"),
+		},
+		{
+			name: "separate_scanlator_runs",
+			src:  source(1, "Runs", "第1话|甲组", "第2话|甲组", "第1话|乙组", "第2话|乙组"),
+		},
+		{
+			name: "replaced_missing_upload",
+			src:  source(1, "Replaced", "-第1话|甲组", "第1话|甲组", "第2话|甲组"),
+		},
+		{
+			name: "ambiguous_duplicate",
+			src:  source(1, "Dup", "第1话", "第1话", "第2话"),
+		},
+		{
+			name: "ambiguous_mixed_parts",
+			src:  source(1, "Parts", "第1话", "第1话 上", "第1话 下", "第2话"),
+		},
+		{
+			name: "opaque_unnumbered",
+			src:  source(1, "Opaque", "序章", "番外篇", "后记"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := SingleEntries(tc.src)
+			u := Unify(tc.src.Manga, []Source{tc.src}, nil)
+			if len(tc.src.Chapters) == 0 {
+				if len(got) != 0 || len(u.Sequences) != 0 {
+					t.Fatalf("empty source: got=%+v unify=%+v", got, u)
+				}
+				return
+			}
+			if len(u.Sequences) != 1 {
+				t.Fatalf("unexpected sequence count: %d", len(u.Sequences))
+			}
+			wantEntries := u.Sequences[0].Entries
+			wantAmbiguous := slices.ContainsFunc(wantEntries, func(e Entry) bool {
+				return e.Match == Ambiguous || e.Conflict != 0
+			})
+			gotAmbiguous := slices.ContainsFunc(got, func(e SingleEntry) bool {
+				return e.Match == Ambiguous
+			})
+			if gotAmbiguous != wantAmbiguous {
+				t.Fatalf("ambiguous = %v, want %v (got=%+v, unify=%+v)", gotAmbiguous, wantAmbiguous, got, wantEntries)
+			}
+			if wantAmbiguous {
+				return
+			}
+			if len(got) != len(wantEntries) {
+				t.Fatalf("len(got) = %d, want %d", len(got), len(wantEntries))
+			}
+			for i := range got {
+				if got[i].Match != wantEntries[i].Match || !slices.Equal(got[i].Versions, wantEntries[i].Versions) {
+					t.Fatalf("entry[%d] = %+v, want Match=%v Versions=%+v", i, got[i], wantEntries[i].Match, wantEntries[i].Versions)
+				}
+			}
+		})
+	}
+}

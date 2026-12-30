@@ -113,16 +113,20 @@ func TestReadingTimeUsesIndexes(t *testing.T) {
 	if !strings.Contains(plan, "COVERING INDEX read_event_chapter (user_id=?)") || strings.Contains(plan, "TEMP B-TREE") {
 		t.Errorf("user read events do not walk read_event_chapter as a covering index: %s", plan)
 	}
-	for name, q := range map[string]string{
-		"export": exportChaptersQuery,
-		"sync":   syncChaptersQuery,
+	for _, tc := range []struct {
+		name string
+		q    string
+		args []any
+	}{
+		{"export", exportChaptersQuery, []any{1, `[1,2]`}},
+		{"sync", syncChaptersQuery, []any{1}},
 	} {
-		full := queryPlan(t, db, q, 1)
+		full := queryPlan(t, db, tc.q, tc.args...)
 		if strings.Contains(full, "read_event") {
-			t.Errorf("%s chapters query still references read_event: %s", name, full)
+			t.Errorf("%s chapters query still references read_event: %s", tc.name, full)
 		}
-		if top := topLevelQueryPlan(t, db, q, 1); strings.Contains(top, "TEMP B-TREE") {
-			t.Errorf("%s chapters query sorts in a temp B-tree: %s", name, top)
+		if top := topLevelQueryPlan(t, db, tc.q, tc.args...); strings.Contains(top, "TEMP B-TREE") {
+			t.Errorf("%s chapters query sorts in a temp B-tree: %s", tc.name, top)
 		}
 	}
 }
