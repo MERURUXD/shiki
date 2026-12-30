@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +24,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/jobs"
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/plugin"
+	"github.com/MERURUXD/shiki/internal/plugin/plugintest"
 	"github.com/MERURUXD/shiki/internal/settings"
 	"github.com/MERURUXD/shiki/internal/sources"
 	"github.com/MERURUXD/shiki/internal/store"
@@ -907,4 +910,183 @@ func TestDeleteUserBlocksInFlightUserJobs(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestDeleteUserCancelsUnreferencedDownloadAhead(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	var gated atomic.Bool
+	var hits atomic.Int32
+	var dropped atomic.Int32
+	var gateMu sync.Mutex
+	gate := make(chan struct{})
+	getGate := func() chan struct{} {
+		gateMu.Lock()
+		defer gateMu.Unlock()
+		return gate
+	}
+	resetGate := func() {
+		gateMu.Lock()
+		gate = make(chan struct{})
+		gateMu.Unlock()
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET api.fiction.test/list", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"items":[{"id":"1","title":"甲","cover":"https://img.fiction.test/cover.png"}]}`)
+	})
+	mux.HandleFunc("GET api.fiction.test/manga/1", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"id":"1","title":"甲","cover":"https://img.fiction.test/cover.png"}`)
+	})
+	mux.HandleFunc("GET api.fiction.test/manga/1/chapters", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"chapters":[{"id":"c1","name":"第1话"},{"id":"c2","name":"第2话"}]}`)
+	})
+	mux.HandleFunc("GET api.fiction.test/chapter/{id}", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"images":["https://img.fiction.test/p0.png","https://img.fiction.test/p1.png"]}`)
+	})
+	mux.HandleFunc("GET img.fiction.test/{file}", func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if gated.Load() {
+			select {
+			case <-getGate():
+			case <-r.Context().Done():
+				dropped.Add(1)
+				return
+			}
+		}
+		w.Write([]byte("\x89PNG\r\n\x1a\n" + r.PathValue("file")))
+	})
+
+	rt, err := plugin.NewRuntime(ctx, plugin.Config{
+		CacheDir:    plugintest.CacheDir(t),
+		SharedCache: true,
+		Transport:   plugintest.Site(t, mux),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { rt.Close(ctx) })
+
+	dir := t.TempDir()
+	dlDir := filepath.Join(dir, "downloads")
+	var mgr *sources.Manager
+	e := newEnv(t, func(cfg *Config) {
+		var merr error
+		mgr, merr = sources.New(sources.Config{
+			DB:        cfg.DB,
+			Runtime:   rt,
+			Dir:       filepath.Join(dir, "plugins"),
+			Downloads: dlDir,
+		})
+		if merr != nil {
+			t.Fatal(merr)
+		}
+		t.Cleanup(mgr.Close)
+		cfg.Sources = mgr
+	})
+
+	if _, err := mgr.InstallFile(ctx, plugintest.Fiction(t, nil)); err != nil {
+		t.Fatal(err)
+	}
+	srcs, err := e.db.Sources(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var srcID model.SourceID
+	for _, s := range srcs {
+		if s.Key == "fiction" {
+			srcID = s.ID
+			break
+		}
+	}
+	list, _, err := mgr.Browse(ctx, srcID, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+	if err != nil || len(list) == 0 {
+		t.Fatalf("Browse = %+v, %v", list, err)
+	}
+	if _, err := mgr.Refresh(ctx, list[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	chs, err := e.db.Chapters(ctx, list[0].ID)
+	if err != nil || len(chs) != 2 {
+		t.Fatalf("Chapters = %+v, %v", chs, err)
+	}
+	c1, c2 := chs[0].ID, chs[1].ID
+
+	admin := e.setupAdmin().AccessToken
+	var victim1, victim2, bystander api.User
+	e.want(201, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "victim1", Password: "victim1-pass", Role: "user"}, &victim1)
+	e.want(201, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "victim2", Password: "victim2-pass", Role: "user"}, &victim2)
+	e.want(201, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "bystander", Password: "bystander-pass", Role: "user"}, &bystander)
+
+	waitCond := func(desc string, fn func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if fn() {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+	cbzCount := func() int {
+		entries, err := os.ReadDir(dlDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, ent := range entries {
+			if strings.HasSuffix(ent.Name(), ".cbz") {
+				n++
+			}
+		}
+		return n
+	}
+
+	// Case 1: victim1 exclusively holds in-flight download_ahead for c1.
+	// Deleting victim1 must immediately cancel the download and leave no orphan CBZ.
+	gated.Store(true)
+	if _, _, err := mgr.SetDownloadAhead(ctx, model.UserID(victim1.ID), []store.DownloadChoice{{Chapter: c1}}); err != nil {
+		t.Fatal(err)
+	}
+	waitCond("c1 in-flight fetch", func() bool { return hits.Load() > 0 })
+
+	e.want(204, "DELETE", "/api/v1/users/"+itoa(victim1.ID), admin, nil, nil)
+
+	waitCond("c1 upstream cancelled", func() bool { return dropped.Load() > 0 })
+	waitCond("c1 download row removed", func() bool {
+		_, derr := e.db.Download(ctx, c1)
+		return errors.Is(derr, model.ErrNotFound)
+	})
+	if n := cbzCount(); n != 0 {
+		t.Fatalf("cbz files after deleting victim1 = %d, want 0", n)
+	}
+
+	// Case 2: victim2 and bystander share in-flight download_ahead for c2.
+	// Deleting victim2 must NOT cancel c2; opening the gate lets it finish.
+	close(getGate())
+	resetGate()
+	droppedBefore := dropped.Load()
+	hitsBefore := hits.Load()
+	if _, _, err := mgr.SetDownloadAhead(ctx, model.UserID(victim2.ID), []store.DownloadChoice{{Chapter: c2}}); err != nil {
+		t.Fatal(err)
+	}
+	waitCond("c2 in-flight fetch", func() bool { return hits.Load() > hitsBefore })
+	if _, _, err := mgr.SetDownloadAhead(ctx, model.UserID(bystander.ID), []store.DownloadChoice{{Chapter: c2}}); err != nil {
+		t.Fatal(err)
+	}
+
+	e.want(204, "DELETE", "/api/v1/users/"+itoa(victim2.ID), admin, nil, nil)
+	if dropped.Load() != droppedBefore {
+		t.Fatalf("shared download c2 was cancelled on victim2 deletion: dropped=%d->%d", droppedBefore, dropped.Load())
+	}
+	close(getGate())
+	waitCond("c2 finished", func() bool {
+		d, derr := e.db.Download(ctx, c2)
+		return derr == nil && d.State == store.DownloadDone
+	})
+	if n := cbzCount(); n != 1 {
+		t.Fatalf("cbz files after shared c2 finished = %d, want 1", n)
+	}
 }

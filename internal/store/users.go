@@ -77,13 +77,27 @@ func (db *DB) User(ctx context.Context, id model.UserID) (model.User, error) {
 }
 
 // DeleteUser removes an account and all of its personal data. The local
-// user is not an account and cannot be deleted.
-func (db *DB) DeleteUser(ctx context.Context, id model.UserID) error {
-	res, err := db.w.ExecContext(ctx, `DELETE FROM users WHERE id = ? AND is_local = 0`, id)
-	if err != nil {
+// user is not an account and cannot be deleted. It returns any running
+// speculative (retention = 0) download chapters that lost their last
+// download_ahead reference due to the cascaded deletion.
+func (db *DB) DeleteUser(ctx context.Context, id model.UserID) ([]model.ChapterID, error) {
+	var released []model.ChapterID
+	err := db.tx(ctx, func(tx *sql.Tx) error {
+		released = nil
+		res, err := tx.ExecContext(ctx, `DELETE FROM users WHERE id = ? AND is_local = 0`, id)
+		if err != nil {
+			return err
+		}
+		if err := requireAffected(res); err != nil {
+			return err
+		}
+		released, err = unreferencedRunningDownloads(ctx, tx)
 		return err
+	})
+	if err != nil {
+		return nil, err
 	}
-	return requireAffected(res)
+	return released, nil
 }
 
 func requireAffected(res sql.Result) error {

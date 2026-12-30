@@ -179,7 +179,7 @@ func TestDeleteUserKeepsSharedDataAndOthers(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := f.db.DeleteUser(ctx, f.alice); err != nil {
+	if _, err := f.db.DeleteUser(ctx, f.alice); err != nil {
 		t.Fatal(err)
 	}
 	// Every table with a user_id column, including ones added later, must
@@ -251,7 +251,7 @@ func TestDeletedUserIDsAreNotReused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.DeleteUser(ctx, b.ID); err != nil {
+	if _, err := db.DeleteUser(ctx, b.ID); err != nil {
 		t.Fatal(err)
 	}
 	c, err := db.CreateUser(ctx, "c", model.RoleUser, "h")
@@ -262,7 +262,7 @@ func TestDeletedUserIDsAreNotReused(t *testing.T) {
 		t.Fatalf("new user got id %d after deleting %d", c.ID, b.ID)
 	}
 	// Deleting a lower id leaves the numbering where it is.
-	if err := db.DeleteUser(ctx, a.ID); err != nil {
+	if _, err := db.DeleteUser(ctx, a.ID); err != nil {
 		t.Fatal(err)
 	}
 	local, err := db.EnsureLocalUser(ctx)

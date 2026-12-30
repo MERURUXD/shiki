@@ -3,17 +3,20 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
 )
 
-func setAhead(t *testing.T, db *DB, uid model.UserID, want int, choices ...DownloadChoice) {
+func setAhead(t *testing.T, db *DB, uid model.UserID, want int, choices ...DownloadChoice) []model.ChapterID {
 	t.Helper()
-	if n, _, err := db.SetDownloadAhead(t.Context(), uid, choices); err != nil || n != want {
+	n, _, released, err := db.SetDownloadAhead(t.Context(), uid, choices)
+	if err != nil || n != want {
 		t.Fatalf("ahead = %d, %v, want %d", n, err, want)
 	}
+	return released
 }
 
 func TestDownloadAheadSharedWindow(t *testing.T) {
@@ -26,7 +29,7 @@ func TestDownloadAheadSharedWindow(t *testing.T) {
 	setAhead(t, f.db, f.alice, 1, first, first)
 	setAhead(t, f.db, f.bob, 0, DownloadChoice{Chapter: b, Alternatives: []model.ChapterID{a}})
 	setAhead(t, f.db, f.alice, 1, second)
-	if n, _, err := f.db.SetDownloadAhead(ctx, f.alice, []DownloadChoice{first, {Chapter: 999}}); n != 0 || !errors.Is(err, model.ErrNotFound) {
+	if n, _, _, err := f.db.SetDownloadAhead(ctx, f.alice, []DownloadChoice{first, {Chapter: 999}}); n != 0 || !errors.Is(err, model.ErrNotFound) {
 		t.Fatalf("invalid window = %d, %v", n, err)
 	}
 	if got := downloadStates(t, f.db); len(got) != 2 || got[a] != DownloadQueued || got[b] != DownloadQueued {
@@ -60,8 +63,8 @@ func TestDownloadAheadSharedWindow(t *testing.T) {
 	if d, err := db.Download(ctx, b); err != nil || d.State != DownloadQueued || d.Tries != 0 {
 		t.Fatal(d, err)
 	}
-	if err := db.DeleteUser(ctx, f.alice); err != nil {
-		t.Fatal(err)
+	if released, err := db.DeleteUser(ctx, f.alice); err != nil || len(released) != 0 {
+		t.Fatalf("DeleteUser = %v, %v", released, err)
 	}
 	if got := downloadStates(t, db); len(got) != 0 {
 		t.Fatal(got)
@@ -97,9 +100,17 @@ func TestDownloadAheadReleaseRunning(t *testing.T) {
 			t.Fatal(ok, err)
 		}
 	}
-	setAhead(t, f.db, f.alice, 0)
-	if ok, err := f.db.FinishDownload(ctx, a, "a.cbz", 1, 1); !ok || err != nil {
-		t.Fatal(ok, err)
+	released := setAhead(t, f.db, f.alice, 0)
+	if !slices.Equal(released, []model.ChapterID{a, b}) {
+		t.Fatalf("released = %v, want [%d %d]", released, a, b)
+	}
+	// FinishDownload rejects an unreferenced retention=0 running download and
+	// deletes its row so the caller discards the file.
+	if ok, err := f.db.FinishDownload(ctx, a, "a.cbz", 1, 1); ok || err != nil {
+		t.Fatalf("FinishDownload(unreferenced) = %v, %v, want false, nil", ok, err)
+	}
+	if _, err := f.db.Download(ctx, a); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("unreferenced download a still exists: %v", err)
 	}
 	if tr, err := f.db.FailDownload(ctx, b, "failed", time.Time{}); tr != DownloadRemoved || err != nil {
 		t.Fatal(tr, err)
@@ -107,7 +118,7 @@ func TestDownloadAheadReleaseRunning(t *testing.T) {
 	if tr, err := f.db.FailDownload(ctx, b, "failed", time.Time{}); tr != DownloadUnchanged || err != nil {
 		t.Fatal(tr, err)
 	}
-	if got := downloadStates(t, f.db); len(got) != 1 || got[a] != DownloadDone {
+	if got := downloadStates(t, f.db); len(got) != 0 {
 		t.Fatal(got)
 	}
 
@@ -127,7 +138,9 @@ func TestDownloadAheadReleaseRunning(t *testing.T) {
 		if ok, err := f.db.StartDownload(ctx, b); !ok || err != nil {
 			t.Fatalf("%s start: %v, %v", tc.name, ok, err)
 		}
-		setAhead(t, f.db, f.alice, 0)
+		if rel := setAhead(t, f.db, f.alice, 0); !slices.Equal(rel, []model.ChapterID{b}) {
+			t.Fatalf("%s released = %v, want [%d]", tc.name, rel, b)
+		}
 		if tr, err := tc.fn(); tr != DownloadRemoved || err != nil {
 			t.Fatalf("%s after release = %v, %v, want DownloadRemoved", tc.name, tr, err)
 		}
@@ -136,11 +149,20 @@ func TestDownloadAheadReleaseRunning(t *testing.T) {
 		}
 	}
 
-	// While another user still holds a download_ahead reference, all three
-	// transitions keep the row and report DownloadUpdated.
+	// While another user still holds a download_ahead reference, releasing alice
+	// reports no released running chapter, all three transitions keep the row,
+	// and FinishDownload succeeds.
 	setAhead(t, f.db, f.alice, 1, DownloadChoice{Chapter: b})
 	setAhead(t, f.db, f.bob, 0, DownloadChoice{Chapter: b})
-	setAhead(t, f.db, f.alice, 0)
+	if ok, err := f.db.StartDownload(ctx, b); !ok || err != nil {
+		t.Fatalf("shared start: %v, %v", ok, err)
+	}
+	if rel := setAhead(t, f.db, f.alice, 0); len(rel) != 0 {
+		t.Fatalf("shared release = %v, want empty", rel)
+	}
+	if tr, err := f.db.RequeueDownload(ctx, b); tr != DownloadUpdated || err != nil {
+		t.Fatalf("shared requeue = %v, %v", tr, err)
+	}
 	for _, tc := range cases {
 		if ok, err := f.db.StartDownload(ctx, b); !ok || err != nil {
 			t.Fatalf("shared %s start: %v, %v", tc.name, ok, err)
@@ -152,8 +174,68 @@ func TestDownloadAheadReleaseRunning(t *testing.T) {
 			t.Fatalf("shared %s download = %+v, %v", tc.name, d, err)
 		}
 	}
+	if ok, err := f.db.StartDownload(ctx, b); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if ok, err := f.db.FinishDownload(ctx, b, "b.cbz", 1, 1); !ok || err != nil {
+		t.Fatalf("FinishDownload(shared) = %v, %v, want true, nil", ok, err)
+	}
 	setAhead(t, f.db, f.bob, 0)
-	if got := downloadStates(t, f.db); len(got) != 1 || got[a] != DownloadDone {
+	if got := downloadStates(t, f.db); len(got) != 1 || got[b] != DownloadDone {
+		t.Fatal(got)
+	}
+
+	// Promoted (retention >= 1) in-flight chapter is never reported as released
+	// and always succeeds in FinishDownload.
+	setAhead(t, f.db, f.alice, 1, DownloadChoice{Chapter: a})
+	if ok, err := f.db.StartDownload(ctx, a); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if n, err := f.db.EnqueueKeptDownloads(ctx, []model.ChapterID{a}); n != 0 || err != nil {
+		t.Fatalf("promote = %d, %v", n, err)
+	}
+	if rel := setAhead(t, f.db, f.alice, 0); len(rel) != 0 {
+		t.Fatalf("promoted release = %v, want empty", rel)
+	}
+	if ok, err := f.db.FinishDownload(ctx, a, "a.cbz", 1, 1); !ok || err != nil {
+		t.Fatalf("FinishDownload(promoted) = %v, %v, want true, nil", ok, err)
+	}
+	if got := downloadStates(t, f.db); len(got) != 2 || got[a] != DownloadDone || got[b] != DownloadDone {
+		t.Fatal(got)
+	}
+}
+
+func TestDeleteUserReturnsUnreferencedRunningDownloadAhead(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+	a, b := f.chapters[0], f.chapters[1]
+
+	// alice holds a (exclusively) and b (shared with bob), both running.
+	setAhead(t, f.db, f.alice, 2, exactDownloads(f.chapters)...)
+	setAhead(t, f.db, f.bob, 0, DownloadChoice{Chapter: b})
+	for _, id := range f.chapters {
+		if ok, err := f.db.StartDownload(ctx, id); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+	}
+
+	released, err := f.db.DeleteUser(ctx, f.alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(released, []model.ChapterID{a}) {
+		t.Fatalf("DeleteUser released = %v, want [%d]", released, a)
+	}
+	// a lost its last reference: FinishDownload rejects and deletes the row.
+	if ok, err := f.db.FinishDownload(ctx, a, "a.cbz", 1, 1); ok || err != nil {
+		t.Fatalf("FinishDownload(a) = %v, %v, want false, nil", ok, err)
+	}
+	// b is still referenced by bob: FinishDownload succeeds.
+	if ok, err := f.db.FinishDownload(ctx, b, "b.cbz", 1, 1); !ok || err != nil {
+		t.Fatalf("FinishDownload(b) = %v, %v, want true, nil", ok, err)
+	}
+	if got := downloadStates(t, f.db); len(got) != 1 || got[b] != DownloadDone {
 		t.Fatal(got)
 	}
 }
@@ -256,7 +338,7 @@ func TestDownloadAheadPrefersFile(t *testing.T) {
 		t.Fatal(ok, err)
 	}
 	choice := DownloadChoice{Chapter: a, Alternatives: []model.ChapterID{b}}
-	if n, selected, err := f.db.SetDownloadAhead(ctx, f.bob, []DownloadChoice{choice}); err != nil || n != 0 || len(selected) != 1 || selected[0] != b {
+	if n, selected, _, err := f.db.SetDownloadAhead(ctx, f.bob, []DownloadChoice{choice}); err != nil || n != 0 || len(selected) != 1 || selected[0] != b {
 		t.Fatalf("expected readable alternative %d, got %v (%d queued): %v", b, selected, n, err)
 	}
 	if n, err := f.db.EnqueueAutomatic(ctx, []DownloadChoice{choice}); n != 0 || err != nil {

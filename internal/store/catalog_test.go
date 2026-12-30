@@ -81,7 +81,7 @@ func TestLocalUserCannotBeDeleted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.DeleteUser(ctx, local.ID); !errors.Is(err, model.ErrNotFound) {
+	if _, err := db.DeleteUser(ctx, local.ID); !errors.Is(err, model.ErrNotFound) {
 		t.Fatalf("DeleteUser(local) = %v, want ErrNotFound", err)
 	}
 	if _, err := db.User(ctx, local.ID); err != nil {

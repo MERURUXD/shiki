@@ -28,12 +28,14 @@ const (
 // EnqueueDownloads appends available chapters and retries failed ones.
 // Unknown chapters roll back the batch. Promotions do not count as new jobs.
 func (db *DB) EnqueueDownloads(ctx context.Context, ids []model.ChapterID) (int, error) {
-	return db.enqueue(ctx, exactDownloads(ids), ordinaryDownload, 0, nil)
+	n, _, err := db.enqueue(ctx, exactDownloads(ids), ordinaryDownload, 0, nil)
+	return n, err
 }
 
 // EnqueueKeptDownloads also protects existing downloads from delete-after-read.
 func (db *DB) EnqueueKeptDownloads(ctx context.Context, ids []model.ChapterID) (int, error) {
-	return db.enqueue(ctx, exactDownloads(ids), keptDownload, 0, nil)
+	n, _, err := db.enqueue(ctx, exactDownloads(ids), keptDownload, 0, nil)
+	return n, err
 }
 
 func exactDownloads(ids []model.ChapterID) []DownloadChoice {
@@ -46,22 +48,30 @@ func exactDownloads(ids []model.ChapterID) []DownloadChoice {
 
 // EnqueueAutomatic shares files and active jobs across versions.
 func (db *DB) EnqueueAutomatic(ctx context.Context, choices []DownloadChoice) (int, error) {
-	return db.enqueue(ctx, choices, ordinaryDownload, 0, nil)
+	n, _, err := db.enqueue(ctx, choices, ordinaryDownload, 0, nil)
+	return n, err
 }
 
 // SetDownloadAhead replaces one user's window. An empty window releases it.
-func (db *DB) SetDownloadAhead(ctx context.Context, uid model.UserID, choices []DownloadChoice) (int, []model.ChapterID, error) {
+// It returns the number of newly queued chapters, the chapter chosen for each
+// input choice, and any running speculative (retention = 0) chapters that now
+// have no remaining download_ahead references and should be cancelled.
+func (db *DB) SetDownloadAhead(ctx context.Context, uid model.UserID, choices []DownloadChoice) (int, []model.ChapterID, []model.ChapterID, error) {
 	selected := make([]model.ChapterID, len(choices))
-	n, err := db.enqueue(ctx, choices, aheadOnly, uid, selected)
+	n, released, err := db.enqueue(ctx, choices, aheadOnly, uid, selected)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
-	return n, selected, nil
+	return n, selected, released, nil
 }
 
-func (db *DB) enqueue(ctx context.Context, choices []DownloadChoice, retention downloadRetention, uid model.UserID, selected []model.ChapterID) (int, error) {
-	n := 0
+func (db *DB) enqueue(ctx context.Context, choices []DownloadChoice, retention downloadRetention, uid model.UserID, selected []model.ChapterID) (int, []model.ChapterID, error) {
+	var n int
+	var released []model.ChapterID
 	err := db.tx(ctx, func(tx *sql.Tx) error {
+		n = 0
+		released = nil
+		clear(selected)
 		var pos int64
 		if err := tx.QueryRowContext(ctx, `SELECT coalesce(max(position), 0) FROM download`).Scan(&pos); err != nil {
 			return err
@@ -97,14 +107,43 @@ func (db *DB) enqueue(ctx context.Context, choices []DownloadChoice, retention d
 		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `DELETE FROM download_ahead WHERE user_id = ?
-			AND chapter_id NOT IN (SELECT value FROM json_each(?))`, uid, string(ids))
+		if _, err := tx.ExecContext(ctx, `DELETE FROM download_ahead WHERE user_id = ?
+			AND chapter_id NOT IN (SELECT value FROM json_each(?))`, uid, string(ids)); err != nil {
+			return err
+		}
+		released, err = unreferencedRunningDownloads(ctx, tx)
 		return err
 	})
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	return n, nil
+	return n, released, nil
+}
+
+// unreferencedRunningDownloads lists running speculative (retention = 0)
+// downloads that no longer have any download_ahead reference.
+func unreferencedRunningDownloads(ctx context.Context, tx *sql.Tx) ([]model.ChapterID, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT d.chapter_id
+		FROM download d
+		WHERE d.state = 'downloading' AND d.retention = 0
+			AND NOT EXISTS (SELECT 1 FROM download_ahead a WHERE a.chapter_id = d.chapter_id)
+		ORDER BY d.chapter_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []model.ChapterID
+	for rows.Next() {
+		var id model.ChapterID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return ids, nil
 }
 
 func queueChoice(ctx context.Context, tx *sql.Tx, choice DownloadChoice, retention downloadRetention, pos, at int64) (model.ChapterID, bool, error) {

@@ -1249,13 +1249,24 @@ func (m *Manager) EnqueueKeptDownloads(ctx context.Context, ids []model.ChapterI
 	return n, err
 }
 
+// CancelRunningDownloads stops in-flight downloads for the given chapters and
+// notifies the queue dispatcher and subscribers.
+func (m *Manager) CancelRunningDownloads(ids []model.ChapterID) {
+	if m.dl.dir == "" || len(ids) == 0 {
+		return
+	}
+	m.cancelRunning(ids)
+	m.queueChanged()
+}
+
 func (m *Manager) SetDownloadAhead(ctx context.Context, uid model.UserID, choices []store.DownloadChoice) (int, []model.ChapterID, error) {
 	if err := m.downloadsEnabled(); err != nil {
 		return 0, nil, err
 	}
-	n, selected, err := m.cfg.DB.SetDownloadAhead(ctx, uid, choices)
+	n, selected, released, err := m.cfg.DB.SetDownloadAhead(ctx, uid, choices)
 	// A replacement may remove pending work without adding a chapter.
 	if err == nil {
+		m.cancelRunning(released)
 		m.queueChanged()
 	}
 	return n, selected, err

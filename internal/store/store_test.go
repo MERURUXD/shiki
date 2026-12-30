@@ -540,7 +540,7 @@ func TestUpgradeKeepsUserIDFloor(t *testing.T) {
 	if u.ID != 8 {
 		t.Fatalf("new user after upgrade = %d, want 8", u.ID)
 	}
-	if err := db.DeleteUser(ctx, u.ID); err != nil {
+	if _, err := db.DeleteUser(ctx, u.ID); err != nil {
 		t.Fatal(err)
 	}
 	if u, err = db.CreateUser(ctx, "erin", model.RoleUser, ""); err != nil || u.ID != 9 {
