@@ -115,6 +115,24 @@ func DownloadPageForTest(ctx context.Context, m *Manager, id model.ChapterID, in
 // FetchWaiting reports how many callers wait for the shared fetch of key.
 func FetchWaiting(m *Manager, key string) int { return m.fetches.Waiting(key) }
 
+// DetachedTimeouts returns the DetachedTimeout configured on the manager's
+// image fetch and page-list flights.
+func DetachedTimeouts(m *Manager) (fetches, lists time.Duration) {
+	return m.fetches.DetachedTimeout, m.listFlight.DetachedTimeout
+}
+
+// CapDetachedTimeouts shortens positive DetachedTimeout values on the manager's
+// flights for fast tests while leaving zero (unconfigured) timeouts unchanged.
+// Call it before the first fetch or page-list request.
+func CapDetachedTimeouts(m *Manager, fetches, lists time.Duration) {
+	if m.fetches.DetachedTimeout > 0 && (fetches < m.fetches.DetachedTimeout) {
+		m.fetches.DetachedTimeout = fetches
+	}
+	if m.listFlight.DetachedTimeout > 0 && (lists < m.listFlight.DetachedTimeout) {
+		m.listFlight.DetachedTimeout = lists
+	}
+}
+
 // DownloadWakePending reports whether a wake signal is currently queued for the
 // download dispatcher.
 func DownloadWakePending(m *Manager) bool { return len(m.dl.wake) > 0 }

@@ -37,6 +37,13 @@ const (
 	// detachedFetches bounds how many abandoned kept fetches may keep
 	// running in the background to populate the cache, matching prefetchSlots.
 	detachedFetches = 4
+	// detachedFetchTimeout bounds how long an abandoned kept image, cover, or
+	// repo-icon fetch may keep running after its last caller leaves.
+	detachedFetchTimeout = 15 * time.Second
+	// detachedListTimeout bounds how long an abandoned kept page-list call may
+	// keep running after its last caller leaves, preventing plugin instance
+	// starvation.
+	detachedListTimeout = 5 * time.Second
 	// prefetchAhead is how many following pages a page request warms.
 	prefetchAhead = 3
 )
