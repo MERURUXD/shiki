@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/backup/mihon"
+	"github.com/MERURUXD/shiki/internal/chapteralias"
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/syncyomi"
 )
@@ -2214,4 +2215,386 @@ func TestSyncRemapSourceReverseCanonicalSwitchAndIdempotent(t *testing.T) {
 	if !bytes.Equal(stateBefore, stateAfter) {
 		t.Fatalf("InstallPlugin not idempotent:\nbefore=%s\nafter=%s", stateBefore, stateAfter)
 	}
+}
+
+func TestSyncInstallPluginImportAliasSmallerIDPreservesCanonicalUnfavorite(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+	scope := []byte("import-alias-unfav")
+	if _, err := f.db.SyncDevice(ctx, f.alice, scope, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plugin v1 declares MihonID=200; favorite /comic/x and sync.
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-alias-unfav", Version: "1.0.0"}, []PluginSource{{
+		Key:      "site-x",
+		Name:     "Site X",
+		MihonIDs: []int64{200},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	src200, err := f.db.ResolveMihonSource(ctx, 200, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manga, err := f.db.AddBrowsedManga(ctx, src200, []model.MangaInfo{{URL: "/comic/x", Title: "Comic X"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.AddToLibrary(ctx, f.alice, manga[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	r1, err := f.db.PrepareSync(ctx, f.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 1, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Existing foreign source with smaller MihonID=100.
+	if _, err := f.db.ResolveMihonSource(ctx, 100, "Foreign 100"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unfavorite /comic/x before plugin upgrade, without syncing yet.
+	if err := f.db.RemoveFromLibrary(ctx, f.alice, manga[0].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plugin v2 adds import alias 100 (smaller than canonical 200) with comic-uuid-path.
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-alias-unfav", Version: "2.0.0"}, []PluginSource{{
+		Key:      "site-x",
+		Name:     "Site X",
+		MihonIDs: []int64{200},
+		MihonImportAliases: []MihonImportAlias{{
+			ID:             100,
+			ChapterURLRule: chapteralias.ComicUUIDPath,
+		}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Next PrepareSync must emit unfavorite for canonical 200|/comic/x, NOT alias 100|/comic/x.
+	r2, err := f.db.PrepareSync(ctx, f.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saw200Unfav, saw100 bool
+	for _, m := range r2.Request.Backup.Manga {
+		if m.URL != "/comic/x" {
+			continue
+		}
+		if m.Source == 200 && !m.Favorite {
+			saw200Unfav = true
+		}
+		if m.Source == 100 {
+			saw100 = true
+		}
+	}
+	if !saw200Unfav || saw100 {
+		t.Fatalf("Round 2 PrepareSync emitted manga=%+v; want 200|/comic/x Favorite=false and no 100|/comic/x", r2.Request.Backup.Manga)
+	}
+}
+
+func TestSyncInstallPluginImportAliasSmallerIDPreservesChapterVersion(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+	scope := []byte("import-alias-chver")
+	if _, err := f.db.SyncDevice(ctx, f.alice, scope, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plugin v1 declares MihonID=200; favorite /comic/x with one read chapter and sync.
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-alias-chver", Version: "1.0.0"}, []PluginSource{{
+		Key:      "site-x",
+		Name:     "Site X",
+		MihonIDs: []int64{200},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	src200, err := f.db.ResolveMihonSource(ctx, 200, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manga, err := f.db.AddBrowsedManga(ctx, src200, []model.MangaInfo{{URL: "/comic/x", Title: "Comic X"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.AddToLibrary(ctx, f.alice, manga[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.SyncChaptersByURL(ctx, manga[0].ID, []model.ChapterInfo{{URL: "/comic/x/ch1", Name: "Ch 1", Number: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	chs, err := f.db.Chapters(ctx, manga[0].ID)
+	if err != nil || len(chs) != 1 {
+		t.Fatalf("Chapters = %+v, %v", chs, err)
+	}
+	if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{chs[0].ID}, StatePatch{Read: ptr(true)}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 1: server responds with chapter at version 5.
+	r1, err := f.db.PrepareSync(ctx, f.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply1 := &mihon.SyncBackup{
+		Backup: mihon.Backup{
+			Manga: []mihon.Manga{{
+				Source:   200,
+				URL:      "/comic/x",
+				Title:    "Comic X",
+				Favorite: true,
+				Unknown:  mihon.SetSyncVersion(nil, "manga", 1, 100, ""),
+				Chapters: []mihon.Chapter{{
+					URL:     "/comic/x/ch1",
+					Read:    true,
+					Unknown: mihon.SetSyncVersion(nil, "chapter", 5, 500, ""),
+				}},
+			}},
+		},
+	}
+	if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 1, Backup: reply1}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Existing foreign source with smaller MihonID=100.
+	if _, err := f.db.ResolveMihonSource(ctx, 100, "Foreign 100"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Before upgrade, mark chapter unread locally.
+	if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{chs[0].ID}, StatePatch{Read: ptr(false)}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plugin v2 adds import alias 100 (smaller than canonical 200) with comic-uuid-path.
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-alias-chver", Version: "2.0.0"}, []PluginSource{{
+		Key:      "site-x",
+		Name:     "Site X",
+		MihonIDs: []int64{200},
+		MihonImportAliases: []MihonImportAlias{{
+			ID:             100,
+			ChapterURLRule: chapteralias.ComicUUIDPath,
+		}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Next PrepareSync must emit chapter /comic/x/ch1 under 200 with Read=false and version 6.
+	r2, err := f.db.PrepareSync(ctx, f.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotVer int64
+	var gotRead bool
+	var found bool
+	for _, m := range r2.Request.Backup.Manga {
+		if m.Source != 200 || m.URL != "/comic/x" {
+			continue
+		}
+		for _, c := range m.Chapters {
+			if c.URL == "/comic/x/ch1" {
+				gotVer, _, _ = mihon.SyncVersion(c.Unknown, "chapter")
+				gotRead = c.Read
+				found = true
+			}
+		}
+	}
+	if !found || gotRead || gotVer != 6 {
+		t.Fatalf("Round 2 PrepareSync chapter = (found=%v read=%v ver=%d), want found=true read=false ver=6; manga=%+v",
+			found, gotRead, gotVer, r2.Request.Backup.Manga)
+	}
+}
+
+func TestSyncRemapSourceDeletedCanonicalReemitsSurvivingAliasAndHigherAliasVersion(t *testing.T) {
+	t.Parallel()
+
+	t.Run("DeletedCanonicalReemitsSurvivingAliasAtNextVersion", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		f := newFixture(t)
+		scope := []byte("deleted-canon-surviving-alias")
+		if _, err := f.db.SyncDevice(ctx, f.alice, scope, true); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-del-canon", Version: "1.0.0"}, []PluginSource{{
+			Key:      "site-m",
+			Name:     "Site M",
+			MihonIDs: []int64{100},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		src100, err := f.db.ResolveMihonSource(ctx, 100, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		m100, err := f.db.AddBrowsedManga(ctx, src100, []model.MangaInfo{{URL: "/m/x", Title: "X 100"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.AddToLibrary(ctx, f.alice, m100[0].ID); err != nil {
+			t.Fatal(err)
+		}
+
+		src200, err := f.db.ResolveMihonSource(ctx, 200, "Foreign 200")
+		if err != nil {
+			t.Fatal(err)
+		}
+		m200, err := f.db.AddBrowsedManga(ctx, src200, []model.MangaInfo{{URL: "/m/x", Title: "X 200"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.AddToLibrary(ctx, f.alice, m200[0].ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// Round 1: sync both 100|/m/x (version 5) and 200|/m/x (version 1) as Favorite=true.
+		r1, err := f.db.PrepareSync(ctx, f.alice, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply1 := &mihon.SyncBackup{
+			Backup: mihon.Backup{
+				Manga: []mihon.Manga{
+					{Source: 100, URL: "/m/x", Title: "X 100", Favorite: true, Unknown: mihon.SetSyncVersion(nil, "manga", 5, 500, "")},
+					{Source: 200, URL: "/m/x", Title: "X 200", Favorite: true, Unknown: mihon.SetSyncVersion(nil, "manga", 1, 100, "")},
+				},
+			},
+		}
+		if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 1, Backup: reply1}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Round 2: remote deletes 100|/m/x (leaving it Deleted=true at version 5), while 200|/m/x stays favorited at version 1.
+		r2, err := f.db.PrepareSync(ctx, f.alice, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply2 := &mihon.SyncBackup{
+			Deletions: []mihon.Deletion{{Kind: "manga", Key: "100|/m/x", At: 600}},
+		}
+		if err := f.db.CommitSync(ctx, r2, syncyomi.Response{Cursor: 2, Backup: reply2}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Plugin v2 claims 200 alongside 100.
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-del-canon", Version: "2.0.0"}, []PluginSource{{
+			Key:      "site-m",
+			Name:     "Site M",
+			MihonIDs: []int64{100, 200},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Next PrepareSync must emit 100|/m/x as Favorite=true with version 6.
+		r3, err := f.db.PrepareSync(ctx, f.alice, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var found, fav bool
+		var ver int64
+		for _, m := range r3.Request.Backup.Manga {
+			if m.Source == 100 && m.URL == "/m/x" {
+				found = true
+				fav = m.Favorite
+				ver, _, _ = mihon.SyncVersion(m.Unknown, "manga")
+			}
+		}
+		if !found || !fav || ver != 6 {
+			t.Fatalf("Round 3 PrepareSync 100|/m/x = (found=%v fav=%v ver=%d), want found=true fav=true ver=6; manga=%+v",
+				found, fav, ver, r3.Request.Backup.Manga)
+		}
+	})
+
+	t.Run("HigherVersionAliasOverridesCanonicalAndReemits", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		f := newFixture(t)
+		scope := []byte("higher-alias-ver")
+		if _, err := f.db.SyncDevice(ctx, f.alice, scope, true); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-high-alias", Version: "1.0.0"}, []PluginSource{{
+			Key:      "site-m",
+			Name:     "Site M",
+			MihonIDs: []int64{100},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		src100, err := f.db.ResolveMihonSource(ctx, 100, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		m100, err := f.db.AddBrowsedManga(ctx, src100, []model.MangaInfo{{URL: "/m/y", Title: "Y 100"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.AddToLibrary(ctx, f.alice, m100[0].ID); err != nil {
+			t.Fatal(err)
+		}
+
+		src200, err := f.db.ResolveMihonSource(ctx, 200, "Foreign 200")
+		if err != nil {
+			t.Fatal(err)
+		}
+		m200, err := f.db.AddBrowsedManga(ctx, src200, []model.MangaInfo{{URL: "/m/y", Title: "Y 200"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.AddToLibrary(ctx, f.alice, m200[0].ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// Round 1: canonical 100|/m/y is at version 1, alias 200|/m/y is at version 5 (both Favorite=true).
+		r1, err := f.db.PrepareSync(ctx, f.alice, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply1 := &mihon.SyncBackup{
+			Backup: mihon.Backup{
+				Manga: []mihon.Manga{
+					{Source: 100, URL: "/m/y", Title: "Y 100", Favorite: true, Unknown: mihon.SetSyncVersion(nil, "manga", 1, 100, "")},
+					{Source: 200, URL: "/m/y", Title: "Y 200", Favorite: true, Unknown: mihon.SetSyncVersion(nil, "manga", 5, 500, "")},
+				},
+			},
+		}
+		if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 1, Backup: reply1}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Plugin v2 claims 200 alongside 100.
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-high-alias", Version: "2.0.0"}, []PluginSource{{
+			Key:      "site-m",
+			Name:     "Site M",
+			MihonIDs: []int64{100, 200},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Next PrepareSync must re-emit 100|/m/y at version 6 so the remote receives the higher version.
+		r2, err := f.db.PrepareSync(ctx, f.alice, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var found, fav bool
+		var ver int64
+		for _, m := range r2.Request.Backup.Manga {
+			if m.Source == 100 && m.URL == "/m/y" {
+				found = true
+				fav = m.Favorite
+				ver, _, _ = mihon.SyncVersion(m.Unknown, "manga")
+			}
+		}
+		if !found || !fav || ver != 6 {
+			t.Fatalf("Round 2 PrepareSync 100|/m/y = (found=%v fav=%v ver=%d), want found=true fav=true ver=6; manga=%+v",
+				found, fav, ver, r2.Request.Backup.Manga)
+		}
+	})
 }

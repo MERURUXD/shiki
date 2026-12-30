@@ -457,9 +457,6 @@ func remapSource(ctx context.Context, tx *sql.Tx, from, to int64) (moved, merged
 			return 0, 0, nil, err
 		}
 	}
-	if err := normalizeSyncStateForSource(ctx, tx, to); err != nil {
-		return 0, 0, nil, err
-	}
 	return moved, merged, uniqueChapterIDs(affected), nil
 }
 
@@ -467,7 +464,7 @@ func remapSource(ctx context.Context, tx *sql.Tx, from, to int64) (moved, merged
 // and persisted state keys referencing any non-canonical mihon_id of sourceID
 // so that every key uses the current canonical min(mihon_id) and stale
 // tombstones cannot unfavorite surviving library entries or clear live history.
-func normalizeSyncStateForSource(ctx context.Context, tx *sql.Tx, sourceID int64) error {
+func normalizeSyncStateForSource(ctx context.Context, tx *sql.Tx, sourceID int64, extraNonCanon map[int64]string) error {
 	var canon sql.NullInt64
 	if err := tx.QueryRowContext(ctx, `SELECT min(mihon_id) FROM source_alias WHERE source_id = ? AND chapter_url_rule = ''`, sourceID).Scan(&canon); err != nil {
 		return err
@@ -495,6 +492,13 @@ func normalizeSyncStateForSource(ctx context.Context, tx *sql.Tx, sourceID int64
 	}
 	if err := errors.Join(aliasRows.Err(), aliasRows.Close()); err != nil {
 		return err
+	}
+	for id, rule := range extraNonCanon {
+		if id != canonID {
+			if _, exists := nonCanon[id]; !exists {
+				nonCanon[id] = rule
+			}
+		}
 	}
 	if len(nonCanon) == 0 {
 		return nil
@@ -719,12 +723,14 @@ func normalizeSyncIndexForSource(ctx context.Context, tx *sql.Tx, canonID int64,
 				newKey = string(prefix) + mk
 			}
 			incoming := idx[oldKey]
+			if prefix == 'c' && incoming.Version == 0 && incoming.Modified == 0 && !incoming.Deleted {
+				// An untouched catalog chapter under an old alias has no personal
+				// state; omit it so SyncRound.build treats it as unknown (Version 0)
+				// and it never disturbs an existing canonical stamp.
+				continue
+			}
 			if existing, exists := next[newKey]; exists {
 				next[newKey] = mergeSyncStamp(existing, incoming)
-			} else if prefix == 'c' && incoming.Version == 0 && incoming.Modified == 0 && !incoming.Deleted {
-				// An untouched catalog chapter under an old alias has no personal
-				// state; omit it so SyncRound.build treats it as unknown (Version 0).
-				continue
 			} else {
 				// The remote server has not acknowledged newKey yet. Keep its
 				// version floor and presence (for rewritten removals) while
@@ -744,31 +750,36 @@ func normalizeSyncIndexForSource(ctx context.Context, tx *sql.Tx, canonID int64,
 	return nil
 }
 
-func mergeSyncStamp(a, b syncStamp) syncStamp {
-	if a.Deleted != b.Deleted {
-		if !a.Deleted {
-			return a
+func mergeSyncStamp(existing, incoming syncStamp) syncStamp {
+	if existing.Deleted != incoming.Deleted {
+		// Preserve the higher version/modified floor from both sides and clear
+		// Value so the next sync round re-emits the surviving local state.
+		return syncStamp{
+			Version:  max(existing.Version, incoming.Version),
+			Modified: max(existing.Modified, incoming.Modified),
 		}
-		return b
 	}
-	if c := cmp.Or(cmp.Compare(a.Version, b.Version), cmp.Compare(a.Modified, b.Modified)); c != 0 {
+	if c := cmp.Or(cmp.Compare(existing.Version, incoming.Version), cmp.Compare(existing.Modified, incoming.Modified)); c != 0 {
 		if c > 0 {
-			return a
+			existing.Modified = max(existing.Modified, incoming.Modified)
+			return existing
 		}
-		return b
-	}
-	aFav := strings.HasPrefix(a.Value, "true ")
-	bFav := strings.HasPrefix(b.Value, "true ")
-	if aFav != bFav {
-		if aFav {
-			return a
+		// Incoming alias has a higher version/modified than the canonical key:
+		// adopt the version floor and clear Value so the next sync emits newKey.
+		return syncStamp{
+			Version:  max(existing.Version, incoming.Version),
+			Modified: max(existing.Modified, incoming.Modified),
+			Deleted:  incoming.Deleted,
 		}
-		return b
 	}
-	if cmp.Compare(a.Value, b.Value) >= 0 {
-		return a
+	if existing.Value == incoming.Value {
+		return existing
 	}
-	return b
+	return syncStamp{
+		Version:  existing.Version,
+		Modified: existing.Modified,
+		Deleted:  existing.Deleted,
+	}
 }
 
 func uniqueChapterIDs(ids []model.ChapterID) []model.ChapterID {

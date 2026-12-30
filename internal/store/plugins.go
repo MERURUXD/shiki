@@ -244,8 +244,23 @@ func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []Plu
 				return err
 			}
 		}
-		if err := dropUnclaimedAliases(ctx, tx, rec.ID, claimed); err != nil {
+		droppedAliases, err := dropUnclaimedAliases(ctx, tx, rec.ID, claimed)
+		if err != nil {
 			return err
+		}
+		// Normalize SyncYomi state and removal tombstones once after all claims,
+		// chapter_url_rule updates, legacy chapter URL normalization, and alias
+		// drops have completed, so min(mihon_id) WHERE chapter_url_rule = ''
+		// reflects each source's final canonical ID.
+		normSources := make([]int64, 0, len(ids))
+		for _, srcID := range ids {
+			normSources = append(normSources, srcID)
+		}
+		slices.Sort(normSources)
+		for _, srcID := range slices.Compact(normSources) {
+			if err := normalizeSyncStateForSource(ctx, tx, srcID, droppedAliases[srcID]); err != nil {
+				return err
+			}
 		}
 		for _, s := range sources {
 			if err := pruneSourceSettings(ctx, tx, ids[s.Key], s.PreferenceKeys); err != nil {
@@ -309,33 +324,44 @@ func droppedSources(ctx context.Context, tx *sql.Tx, plugin string, keep map[str
 
 // dropUnclaimedAliases deletes the Mihon ids the plugin's sources answer to
 // but it no longer declares, so another plugin may claim them. Their manga
-// stay where they are.
-func dropUnclaimedAliases(ctx context.Context, tx *sql.Tx, plugin string, claimed map[int64]string) error {
-	rows, err := tx.QueryContext(ctx, `SELECT a.mihon_id FROM source_alias a JOIN source s ON s.id = a.source_id
+// stay where they are. It returns the dropped aliases keyed by source id so
+// SyncYomi state can still rewrite keys that referenced a dropped canonical id.
+func dropUnclaimedAliases(ctx context.Context, tx *sql.Tx, plugin string, claimed map[int64]string) (map[int64]map[int64]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT a.mihon_id, a.source_id, a.chapter_url_rule FROM source_alias a JOIN source s ON s.id = a.source_id
 		WHERE s.plugin_id = ?`, plugin)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	var drop []int64
+	type droppedAlias struct {
+		mihon    int64
+		sourceID int64
+		rule     string
+	}
+	var drop []droppedAlias
 	for rows.Next() {
-		var mihon int64
-		if err := rows.Scan(&mihon); err != nil {
+		var d droppedAlias
+		if err := rows.Scan(&d.mihon, &d.sourceID, &d.rule); err != nil {
 			rows.Close()
-			return err
+			return nil, err
 		}
-		if _, ok := claimed[mihon]; !ok {
-			drop = append(drop, mihon)
+		if _, ok := claimed[d.mihon]; !ok {
+			drop = append(drop, d)
 		}
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return err
+		return nil, err
 	}
-	for _, mihon := range drop {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM source_alias WHERE mihon_id = ?`, mihon); err != nil {
-			return err
+	dropped := map[int64]map[int64]string{}
+	for _, d := range drop {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM source_alias WHERE mihon_id = ?`, d.mihon); err != nil {
+			return nil, err
 		}
+		if dropped[d.sourceID] == nil {
+			dropped[d.sourceID] = map[int64]string{}
+		}
+		dropped[d.sourceID][d.mihon] = d.rule
 	}
-	return nil
+	return dropped, nil
 }
 
 func claimSource(ctx context.Context, tx *sql.Tx, plugin string, s PluginSource) (int64, error) {
