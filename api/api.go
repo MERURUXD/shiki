@@ -1466,7 +1466,9 @@ type DownloadWindow struct {
 }
 
 // DownloadAhead replaces the caller's current window. Supply up to 50
-// reliable successors of Anchor in reading order. Empty clears the window.
+// reliable successors of Anchor in reading order. An empty list with Anchor 0
+// releases the window completely; a positive Anchor keeps an in-flight
+// download of the current chapter referenced until the window moves or closes.
 type DownloadAhead struct {
 	Anchor     int64   `json:"anchor"`
 	ChapterIDs []int64 `json:"chapterIds"`

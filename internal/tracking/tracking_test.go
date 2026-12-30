@@ -456,7 +456,7 @@ func TestRecordsOfOtherUsersAreOutOfReach(t *testing.T) {
 	if err := e.svc.Unbind(e.ctx, bob.ID, r.ID, false); !errors.Is(err, model.ErrNotFound) {
 		t.Fatalf("unbinding someone else's record: %v", err)
 	}
-	if err := e.db.DeleteUser(e.ctx, e.user); err != nil {
+	if _, err := e.db.DeleteUser(e.ctx, e.user); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := e.db.Tracks(e.ctx, e.user); len(got) != 0 {

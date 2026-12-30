@@ -235,10 +235,36 @@ func (db *DB) StartDownload(ctx context.Context, id model.ChapterID) (bool, erro
 	return db.setDownload(ctx, id, DownloadQueued, `state = 'downloading', tries = tries + 1, retry_at = NULL`)
 }
 
-// FinishDownload records a running download as done in file.
+// FinishDownload records a running download as done in file, unless it is a
+// speculative (retention = 0) download that lost all download_ahead references
+// before completion; in that case the unreferenced row is removed and false is
+// returned so the caller discards the file.
 func (db *DB) FinishDownload(ctx context.Context, id model.ChapterID, file string, pages int, size int64) (bool, error) {
-	return db.setDownload(ctx, id, DownloadDownloading, `state = 'done', file = ?, pages = ?, size = ?, error = '', completed_at = ?`,
-		file, pages, size, now())
+	var ok bool
+	err := db.tx(ctx, func(tx *sql.Tx) error {
+		ok = false
+		res, err := tx.ExecContext(ctx, `UPDATE download
+			SET state = 'done', file = ?, pages = ?, size = ?, error = '', completed_at = ?
+			WHERE chapter_id = ? AND state = 'downloading'
+				AND (retention > 0 OR EXISTS (SELECT 1 FROM download_ahead WHERE chapter_id = ?))`,
+			file, pages, size, now(), id, id)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			ok = true
+			return nil
+		}
+		_, err = tx.ExecContext(ctx, `DELETE FROM download
+			WHERE chapter_id = ? AND state = 'downloading' AND retention = 0
+				AND NOT EXISTS (SELECT 1 FROM download_ahead WHERE chapter_id = ?)`, id, id)
+		return err
+	})
+	return ok && err == nil, err
 }
 
 // FailDownload records why a running download failed. With a retry time
@@ -393,12 +419,15 @@ func (db *DB) DeleteDownloads(ctx context.Context, ids []model.ChapterID) (remov
 
 // RequeueDamagedDownload puts a finished download whose file is damaged
 // at the end of the queue to download again, if it is still done in that
-// file and the source still lists the chapter. It reports whether it did;
+// file and the source still lists the chapter. It promotes speculative
+// (retention = 0) downloads to ordinary retention (1) so an explicit repair
+// is not treated as an unreferenced read-ahead job. It reports whether it did;
 // the old file is the caller's to remove.
 func (db *DB) RequeueDamagedDownload(ctx context.Context, id model.ChapterID, file string) (bool, error) {
 	var ok bool
 	err := db.tx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `UPDATE download SET state = 'queued',
+				retention = max(retention, 1),
 				position = (SELECT coalesce(max(position), 0) + 1 FROM download), file = '', pages = 0, size = 0,
 				tries = 0, error = '', retry_at = NULL, queued_at = ?3, completed_at = NULL
 			WHERE chapter_id = ?1 AND state = 'done' AND file = ?2

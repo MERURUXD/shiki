@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
 	"errors"
@@ -1525,21 +1526,18 @@ func TestDownloadAheadReturnBroadcastsReload(t *testing.T) {
 		e.site.gated.Store(true)
 		t.Cleanup(func() { close(e.site.gate) })
 
-		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, "chapter downloading", func() bool { return e.site.hit("p0.png") > 0 })
 
-		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, nil); err != nil {
-			t.Fatal(err)
-		}
 		rep.mu.Lock()
 		mark := len(rep.all)
 		rep.mu.Unlock()
-
-		if err := e.m.PauseDownloads(); err != nil {
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, nil); err != nil {
 			t.Fatal(err)
 		}
+
 		waitFor(t, "download row removed", func() bool {
 			_, err := e.db.Download(e.ctx, e.chapter)
 			return errors.Is(err, model.ErrNotFound)
@@ -1563,12 +1561,14 @@ func TestDownloadAheadReturnBroadcastsReload(t *testing.T) {
 		e.m.OnDownload(rep.add)
 		e.site.gated.Store(true)
 
-		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, "chapter downloading", func() bool { return e.site.hit("p0.png") > 0 })
 
-		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, nil); err != nil {
+		// Release directly in the store to exercise FailDownload -> DownloadRemoved
+		// when a worker fails before cancellation takes effect.
+		if _, _, _, err := e.db.SetDownloadAhead(e.ctx, u.ID, 0, nil); err != nil {
 			t.Fatal(err)
 		}
 		rep.mu.Lock()
@@ -1601,12 +1601,12 @@ func TestDownloadAheadReturnBroadcastsReload(t *testing.T) {
 		e.m.OnDownload(rep.add)
 		e.site.gated.Store(true)
 
-		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, "chapter downloading", func() bool { return e.site.hit("p0.png") > 0 })
 
-		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, nil); err != nil {
+		if _, _, _, err := e.db.SetDownloadAhead(e.ctx, u.ID, 0, nil); err != nil {
 			t.Fatal(err)
 		}
 		rep.mu.Lock()
@@ -1647,7 +1647,7 @@ func TestDownloadAheadReturnBroadcastsReload(t *testing.T) {
 			return nil, &os.PathError{Op: "open", Path: filepath.Join(dir, pattern), Err: sources.ErrDiskFull}
 		})
 
-		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -1656,7 +1656,7 @@ func TestDownloadAheadReturnBroadcastsReload(t *testing.T) {
 			t.Fatal("download did not reach createTemp")
 		}
 
-		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, nil); err != nil {
+		if _, _, _, err := e.db.SetDownloadAhead(e.ctx, u.ID, 0, nil); err != nil {
 			t.Fatal(err)
 		}
 		rep.mu.Lock()
@@ -1692,19 +1692,16 @@ func TestDownloadAheadReturnBroadcastsReload(t *testing.T) {
 				return
 			}
 			once.Do(func() {
-				if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, nil); err != nil {
-					t.Errorf("release download ahead: %v", err)
-				}
 				rep.mu.Lock()
 				mark.Store(int64(len(rep.all)))
 				rep.mu.Unlock()
-				if err := e.m.PauseDownloads(); err != nil {
-					t.Errorf("pause downloads: %v", err)
+				if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, nil); err != nil {
+					t.Errorf("release download ahead: %v", err)
 				}
 			})
 		})
 
-		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, "download row removed", func() bool {
@@ -2785,5 +2782,578 @@ func TestInstallPluginRemapCancelsAndCapsConcurrency(t *testing.T) {
 	}
 	if c2WhileC1Active.Load() {
 		t.Fatal("c2 fetched images while c1 was still running in the download manager")
+	}
+}
+
+func TestDownloadAheadReleaseCancelsInFlightAndPreventsOrphans(t *testing.T) {
+	t.Parallel()
+	const (
+		rounds    = 5
+		pageCount = 4
+		pageBytes = 16 * 1024
+	)
+	e := newImageEnv(t, pageCount, false)
+	e.site.pageSize = pageBytes
+	e.site.chapters.Store(1 + rounds)
+	if _, err := e.m.Refresh(e.ctx, e.manga); err != nil {
+		t.Fatal(err)
+	}
+	chs, err := e.db.Chapters(e.ctx, e.manga)
+	if err != nil || len(chs) != 1+rounds {
+		t.Fatalf("chapters = %d, %v", len(chs), err)
+	}
+	keptID := chs[0].ID
+
+	// Create an explicitly kept offline copy (retention = 2) and record its checksum.
+	if n, err := e.m.EnqueueKeptDownloads(e.ctx, []model.ChapterID{keptID}); err != nil || n != 1 {
+		t.Fatalf("EnqueueKeptDownloads = %d, %v", n, err)
+	}
+	var keptDL store.Download
+	waitFor(t, "kept chapter done", func() bool {
+		var derr error
+		keptDL, derr = e.db.Download(e.ctx, keptID)
+		return derr == nil && keptDL.State == store.DownloadDone
+	})
+	keptPath := filepath.Join(e.cfg.Downloads, keptDL.File)
+	keptDataBefore, err := os.ReadFile(keptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keptSumBefore := sha256.Sum256(keptDataBefore)
+
+	dirStats := func() (cbzCount int, totalBytes int64) {
+		entries, err := os.ReadDir(e.cfg.Downloads)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ent := range entries {
+			if strings.HasSuffix(ent.Name(), ".cbz") {
+				cbzCount++
+				if info, err := ent.Info(); err == nil {
+					totalBytes += info.Size()
+				}
+			}
+		}
+		return cbzCount, totalBytes
+	}
+	totalPageHits := func() int {
+		sum := 0
+		for i := range pageCount {
+			sum += e.site.hit(fmt.Sprintf("p%d.png", i))
+		}
+		return sum
+	}
+
+	cbzBefore, bytesBefore := dirStats()
+	u, err := e.db.CreateUser(e.ctx, "alice", model.RoleUser, "hash")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	extraAfterRelease := 0
+	var closeGateOnce sync.Once
+	closeGate := func() { closeGateOnce.Do(func() { close(e.site.gate) }) }
+	t.Cleanup(closeGate)
+	e.site.gated.Store(true)
+
+	for r := range rounds {
+		chID := chs[1+r].ID
+		beforeStartHits := totalPageHits()
+		droppedBefore := e.site.dropped.Load()
+
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, []store.DownloadChoice{{Chapter: chID}}); err != nil {
+			t.Fatalf("round %d SetDownloadAhead: %v", r, err)
+		}
+		waitFor(t, fmt.Sprintf("round %d in-flight page fetches", r), func() bool {
+			return totalPageHits() >= beforeStartHits+2
+		})
+
+		hitsAtRelease := totalPageHits()
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, nil); err != nil {
+			t.Fatalf("round %d release SetDownloadAhead: %v", r, err)
+		}
+
+		// Wait for the in-flight requests to be cancelled without opening the gate.
+		deadline := time.Now().Add(5 * time.Second)
+		cancelled := false
+		for time.Now().Before(deadline) {
+			if e.site.dropped.Load() >= droppedBefore+2 {
+				cancelled = true
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !cancelled {
+			closeGate()
+			waitFor(t, fmt.Sprintf("round %d uncancelled download settled", r), func() bool {
+				d, derr := e.db.Download(e.ctx, chID)
+				return errors.Is(derr, model.ErrNotFound) || (derr == nil && d.State == store.DownloadDone)
+			})
+		} else {
+			waitFor(t, fmt.Sprintf("round %d download row removed", r), func() bool {
+				_, derr := e.db.Download(e.ctx, chID)
+				return errors.Is(derr, model.ErrNotFound)
+			})
+			waitFor(t, fmt.Sprintf("round %d worker exited", r), func() bool {
+				return !sources.IsRunningDownload(e.m, chID) && e.site.inImage.Load() == 0
+			})
+		}
+		if delta := totalPageHits() - hitsAtRelease; delta > 0 {
+			extraAfterRelease += delta
+		}
+	}
+
+	cbzAfter, bytesAfter := dirStats()
+	doneRows, err := e.db.Downloads(e.ctx, store.DownloadDone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orphanedDone := 0
+	for _, d := range doneRows {
+		if d.ChapterID != keptID {
+			orphanedDone++
+		}
+	}
+	keptDataAfter, err := os.ReadFile(keptPath)
+	keptIntact := err == nil && sha256.Sum256(keptDataAfter) == keptSumBefore
+
+	t.Logf("metrics: rounds=%d dropped=%d extra_after_release=%d cbz_files=%d->%d dl_bytes=%d->%d(+%d) orphaned_done_rows=%d offline_kept_intact=%v",
+		rounds, e.site.dropped.Load(), extraAfterRelease, cbzBefore, cbzAfter, bytesBefore, bytesAfter, bytesAfter-bytesBefore, orphanedDone, keptIntact)
+
+	if e.site.dropped.Load() < rounds {
+		t.Errorf("upstream cancellations = %d, want >= %d", e.site.dropped.Load(), rounds)
+	}
+	if extraAfterRelease != 0 {
+		t.Errorf("extra page requests after release = %d, want 0", extraAfterRelease)
+	}
+	if cbzAfter != cbzBefore {
+		t.Errorf("cbz files = %d, want %d (delta +%d)", cbzAfter, cbzBefore, cbzAfter-cbzBefore)
+	}
+	if orphanedDone != 0 {
+		t.Errorf("orphaned done rows = %d, want 0", orphanedDone)
+	}
+	if !keptIntact {
+		t.Errorf("explicitly kept offline copy was modified or removed")
+	}
+}
+
+func TestDownloadAheadCommitRaceRejectsUnreferenced(t *testing.T) {
+	t.Parallel()
+	e := newImageEnv(t, 2, false)
+	u, err := e.db.CreateUser(e.ctx, "alice", model.RoleUser, "hash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rep reports
+	e.m.OnDownload(rep.add)
+
+	var releaseOnce sync.Once
+	syncEntered := make(chan struct{})
+	var mark atomic.Int64
+	// Release the download-ahead window inside syncDir: after commitDownload's
+	// ctx.Err() check and os.Rename, right before DB.FinishDownload.
+	sources.SetDownloadDirSync(e.m, func(string) error {
+		releaseOnce.Do(func() {
+			rep.mu.Lock()
+			mark.Store(int64(len(rep.all)))
+			rep.mu.Unlock()
+			if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, nil); err != nil {
+				t.Errorf("release inside syncDir: %v", err)
+			}
+			close(syncEntered)
+		})
+		return nil
+	})
+
+	if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-syncEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("download did not reach syncDir")
+	}
+	waitFor(t, "worker finishes commit race", func() bool {
+		return !sources.IsRunningDownload(e.m, e.chapter)
+	})
+	if _, err := e.db.Download(e.ctx, e.chapter); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("download row after commit race = %v, want ErrNotFound", err)
+	}
+	if files := e.files(t); len(files) != 0 {
+		t.Fatalf("orphan files left after commit race: %v", files)
+	}
+	waitFor(t, "queue reload broadcast after commit race", func() bool {
+		rep.mu.Lock()
+		defer rep.mu.Unlock()
+		for _, p := range rep.all[int(mark.Load()):] {
+			if p.ChapterID == 0 {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestDownloadAheadCancelPreservesConcurrentReaderAndProtectedJobs(t *testing.T) {
+	t.Parallel()
+
+	t.Run("shared_page_fetch_reader_unaffected", func(t *testing.T) {
+		e := newImageEnv(t, 2, true)
+		u, err := e.db.CreateUser(e.ctx, "alice", model.RoleUser, "hash")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.site.gated.Store(true)
+
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "download-ahead fetching p0.png", func() bool { return e.site.hit("p0.png") > 0 })
+
+		readerDone := make(chan error, 1)
+		go func() {
+			im, err := e.m.PageImage(e.ctx, e.chapter, 0)
+			if err != nil {
+				readerDone <- err
+				return
+			}
+			_, rerr := io.ReadAll(im.Body)
+			im.Close()
+			readerDone <- rerr
+		}()
+		waitFor(t, "reader joined shared flight", func() bool {
+			return e.site.inImage.Load() >= 1
+		})
+		// Give the reader a moment to join m.fetches.Do before releasing download-ahead.
+		time.Sleep(30 * time.Millisecond)
+
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "download-ahead row removed", func() bool {
+			_, err := e.db.Download(e.ctx, e.chapter)
+			return errors.Is(err, model.ErrNotFound)
+		})
+		close(e.site.gate)
+		select {
+		case err := <-readerDone:
+			if err != nil {
+				t.Fatalf("reader PageImage failed after download-ahead cancel: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for reader PageImage")
+		}
+	})
+
+	t.Run("promoted_in_flight_unaffected", func(t *testing.T) {
+		e := newImageEnv(t, 2, false)
+		u, err := e.db.CreateUser(e.ctx, "alice", model.RoleUser, "hash")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.site.gated.Store(true)
+
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "chapter downloading", func() bool { return e.site.hit("p0.png") > 0 })
+
+		// Promote in-flight speculative download to explicitly kept (retention = 2).
+		if n, err := e.m.EnqueueKeptDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil || n != 0 {
+			t.Fatalf("EnqueueKeptDownloads = %d, %v", n, err)
+		}
+		// Releasing alice's download-ahead must not cancel the promoted download.
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+		if e.site.dropped.Load() != 0 {
+			t.Fatalf("promoted download was cancelled: dropped=%d", e.site.dropped.Load())
+		}
+		close(e.site.gate)
+		d := e.waitState(t, store.DownloadDone)
+		if d.File == "" || len(e.files(t)) != 1 {
+			t.Fatalf("promoted download file missing: %+v files=%v", d, e.files(t))
+		}
+	})
+
+	t.Run("shared_user_window_unaffected", func(t *testing.T) {
+		e := newImageEnv(t, 2, false)
+		alice, err := e.db.CreateUser(e.ctx, "alice", model.RoleUser, "hash")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bob, err := e.db.CreateUser(e.ctx, "bob", model.RoleUser, "hash")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.site.gated.Store(true)
+
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, alice.ID, 0, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "chapter downloading", func() bool { return e.site.hit("p0.png") > 0 })
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, bob.ID, 0, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
+			t.Fatal(err)
+		}
+		// Releasing alice while bob still holds download_ahead must not cancel.
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, alice.ID, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+		if e.site.dropped.Load() != 0 {
+			t.Fatalf("shared download was cancelled: dropped=%d", e.site.dropped.Load())
+		}
+		close(e.site.gate)
+		d := e.waitState(t, store.DownloadDone)
+		if d.File == "" || len(e.files(t)) != 1 {
+			t.Fatalf("shared download file missing: %+v files=%v", d, e.files(t))
+		}
+	})
+}
+
+func TestDownloadAheadOpeningInFlightChapterFinishesAndReuses(t *testing.T) {
+	t.Parallel()
+
+	t.Run("open_in_flight_chapter_finishes_and_avoids_refetch", func(t *testing.T) {
+		const pageCount = 20
+		e := newImageEnv(t, pageCount, false)
+		e.site.chapters.Store(3)
+		if _, err := e.m.Refresh(e.ctx, e.manga); err != nil {
+			t.Fatal(err)
+		}
+		chs, err := e.db.Chapters(e.ctx, e.manga)
+		if err != nil || len(chs) != 3 {
+			t.Fatalf("chapters = %d, %v", len(chs), err)
+		}
+		c1, c2, c3 := chs[0].ID, chs[1].ID, chs[2].ID
+		u, err := e.db.CreateUser(e.ctx, "alice", model.RoleUser, "hash")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Gate c2 deterministically at page 16 (after pages 0..15 have been fetched).
+		reached16 := make(chan struct{})
+		var gateOnce sync.Once
+		e.site.latency = func(f string) time.Duration {
+			if f == "p16.png" {
+				gateOnce.Do(func() {
+					e.site.gated.Store(true)
+					close(reached16)
+				})
+			}
+			return 0
+		}
+		var closeGateOnce sync.Once
+		closeGate := func() { closeGateOnce.Do(func() { close(e.site.gate) }) }
+		t.Cleanup(closeGate)
+
+		// User is reading c1 with ahead window [c2].
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, c1, []store.DownloadChoice{{Chapter: c2}}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-reached16:
+		case <-time.After(5 * time.Second):
+			t.Fatal("c2 did not reach page 16")
+		}
+		waitFor(t, "c2 blocked on remaining pages", func() bool {
+			return e.site.inImage.Load() > 0 && sources.IsRunningDownload(e.m, c2)
+		})
+
+		// User flips to c2 (anchor = c2) and shifts the ahead window forward to c3.
+		// Because c2 is the current anchor, it must NOT be cancelled.
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, c2, []store.DownloadChoice{{Chapter: c3}}); err != nil {
+			t.Fatal(err)
+		}
+		if e.site.dropped.Load() != 0 {
+			t.Fatalf("in-flight anchor c2 was cancelled on open: dropped=%d", e.site.dropped.Load())
+		}
+
+		// Release the gate for c2 to finish, then read all 20 pages of c2 in order.
+		// Pause after c2 finishes or count hits on c2 directly; first let c2 finish
+		// while user reads pages sequentially.
+		e.site.gated.Store(false)
+		closeGate()
+
+		waitFor(t, "c2 finished downloading", func() bool {
+			d, derr := e.db.Download(e.ctx, c2)
+			return derr == nil && d.State == store.DownloadDone
+		})
+		// Cancel c3 so we can verify c2's finished download stays on disk and
+		// reading all 20 pages of c2 serves from local CBZ with zero extra hits.
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, c2, nil); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "c3 settled", func() bool {
+			return !sources.IsRunningDownload(e.m, c3)
+		})
+
+		totalHitsBeforeRead := 0
+		for i := range pageCount {
+			totalHitsBeforeRead += e.site.hit(fmt.Sprintf("p%d.png", i))
+		}
+		for i := range pageCount {
+			im, err := e.m.PageImage(e.ctx, c2, i)
+			if err != nil {
+				t.Fatalf("PageImage(c2, %d): %v", i, err)
+			}
+			if _, err := io.ReadAll(im.Body); err != nil {
+				im.Close()
+				t.Fatalf("read page %d: %v", i, err)
+			}
+			im.Close()
+		}
+		totalHitsAfterRead := 0
+		for i := range pageCount {
+			totalHitsAfterRead += e.site.hit(fmt.Sprintf("p%d.png", i))
+		}
+		if totalHitsAfterRead != totalHitsBeforeRead {
+			t.Fatalf("reading finished c2 fetched %d extra upstream pages, want 0", totalHitsAfterRead-totalHitsBeforeRead)
+		}
+		d, err := e.db.Download(e.ctx, c2)
+		if err != nil || d.State != store.DownloadDone || d.File == "" {
+			t.Fatalf("c2 download after reading = %+v, %v, want done", d, err)
+		}
+		if _, err := os.Stat(filepath.Join(e.cfg.Downloads, d.File)); err != nil {
+			t.Fatalf("c2 CBZ missing on disk: %v", err)
+		}
+	})
+
+	t.Run("subsequent_window_move_and_reader_close_cancel_anchor", func(t *testing.T) {
+		for _, mode := range []string{"move_window", "close_reader"} {
+			t.Run(mode, func(t *testing.T) {
+				e := newImageEnv(t, 4, false)
+				e.site.chapters.Store(3)
+				if _, err := e.m.Refresh(e.ctx, e.manga); err != nil {
+					t.Fatal(err)
+				}
+				chs, err := e.db.Chapters(e.ctx, e.manga)
+				if err != nil || len(chs) != 3 {
+					t.Fatalf("chapters = %d, %v", len(chs), err)
+				}
+				c1, c2, c3 := chs[0].ID, chs[1].ID, chs[2].ID
+				u, err := e.db.CreateUser(e.ctx, "alice", model.RoleUser, "hash")
+				if err != nil {
+					t.Fatal(err)
+				}
+				e.site.gated.Store(true)
+				t.Cleanup(func() { close(e.site.gate) })
+
+				// Start pre-downloading c2 while on c1.
+				if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, c1, []store.DownloadChoice{{Chapter: c2}}); err != nil {
+					t.Fatal(err)
+				}
+				waitFor(t, "c2 downloading", func() bool { return e.site.hit("p0.png") > 0 })
+
+				// Open c2: anchor keeps c2 alive.
+				if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, c2, nil); err != nil {
+					t.Fatal(err)
+				}
+				if e.site.dropped.Load() != 0 {
+					t.Fatalf("c2 cancelled when opened as anchor: dropped=%d", e.site.dropped.Load())
+				}
+
+				// Now move window again to c3 or close the reader before c2 finishes:
+				// c2 must now be cancelled and removed with no orphan CBZ.
+				nextAnchor := model.ChapterID(0)
+				if mode == "move_window" {
+					nextAnchor = c3
+				}
+				if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, nextAnchor, nil); err != nil {
+					t.Fatal(err)
+				}
+				waitFor(t, "c2 upstream cancelled", func() bool { return e.site.dropped.Load() > 0 })
+				waitFor(t, "c2 download row removed", func() bool {
+					_, derr := e.db.Download(e.ctx, c2)
+					return errors.Is(derr, model.ErrNotFound)
+				})
+				if files := e.files(t); len(files) != 0 {
+					t.Fatalf("orphan files after %s: %v", mode, files)
+				}
+			})
+		}
+	})
+}
+
+// TestVerifyRequeuesDamagedDownloadAhead verifies that a chapter originally
+// downloaded via SetDownloadAhead (retention = 0) whose window has since moved
+// away is repaired and kept on disk when VerifyDownloads requeues a damaged
+// archive, even if another read-ahead window update occurs while repairing.
+func TestVerifyRequeuesDamagedDownloadAhead(t *testing.T) {
+	t.Parallel()
+	e := newImageEnv(t, 3, false)
+	u, err := e.db.CreateUser(e.ctx, "alice", model.RoleUser, "hash")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-download the chapter via SetDownloadAhead and wait for completion.
+	if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
+		t.Fatal(err)
+	}
+	old := e.waitState(t, store.DownloadDone)
+
+	// Move/release the window so the finished chapter has no download_ahead refs.
+	if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt the finished CBZ on disk.
+	file := filepath.Join(e.cfg.Downloads, old.File)
+	data, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flipFirstPage(t, data)
+	if err := os.WriteFile(file, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Gate upstream fetches so we can also exercise a window update mid-repair.
+	hitsBeforeRepair := e.site.hit("p0.png")
+	e.site.gated.Store(true)
+	gateClosed := false
+	closeGate := func() {
+		if !gateClosed {
+			gateClosed = true
+			close(e.site.gate)
+		}
+	}
+	t.Cleanup(closeGate)
+
+	rep, err := e.m.VerifyDownloads(e.ctx, func(int, int) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Checked != 1 || rep.Requeued != 1 || len(rep.Kept) != 0 || rep.Unreadable != 0 {
+		t.Fatalf("VerifyDownloads = %+v, want Checked=1 Requeued=1", rep)
+	}
+
+	waitFor(t, "repair download in-flight", func() bool {
+		return e.site.hit("p0.png") > hitsBeforeRepair && sources.IsRunningDownload(e.m, e.chapter)
+	})
+	// Moving/releasing the read-ahead window during repair must NOT cancel it.
+	if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if e.site.dropped.Load() != 0 {
+		t.Fatalf("repair download was cancelled by window update: dropped=%d", e.site.dropped.Load())
+	}
+
+	e.site.gated.Store(false)
+	closeGate()
+
+	d := e.waitState(t, store.DownloadDone)
+	if d.File == "" || d.File == old.File || d.Pages != 3 {
+		t.Fatalf("repaired download = %+v, old = %+v", d, old)
+	}
+	waitFor(t, "only repaired file on disk", func() bool {
+		return slices.Equal(e.files(t), []string{d.File})
+	})
+	rep2, err := e.m.VerifyDownloads(e.ctx, func(int, int) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep2.Checked != 1 || rep2.Requeued != 0 || len(rep2.Kept) != 0 || rep2.Unreadable != 0 {
+		t.Fatalf("second VerifyDownloads = %+v, want Checked=1 Requeued=0", rep2)
 	}
 }

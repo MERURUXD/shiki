@@ -215,7 +215,7 @@ func TestUserSettingsArePerUser(t *testing.T) {
 		}
 	}
 
-	if err := db.DeleteUser(ctx, alice.ID); err != nil {
+	if _, err := db.DeleteUser(ctx, alice.ID); err != nil {
 		t.Fatal(err)
 	}
 	if stored, _ := db.UserSettings(ctx, alice.ID); len(stored) != 0 {

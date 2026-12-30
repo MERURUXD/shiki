@@ -452,6 +452,17 @@ func TestLocalBatchHTTPEndpoints(t *testing.T) {
 		// Regular user with local anchor -> 404.
 		fix.env.want(http.StatusNotFound, http.MethodPut, "/api/v1/downloads/ahead", fix.userToken,
 			api.DownloadAhead{Anchor: lc1, ChapterIDs: []int64{rcNext1}}, nil)
+		// Regular user with local anchor and empty chapterIds -> 404.
+		fix.env.want(http.StatusNotFound, http.MethodPut, "/api/v1/downloads/ahead", fix.userToken,
+			api.DownloadAhead{Anchor: lc1}, nil)
+		// Negative anchor (empty or non-empty chapterIds) -> 400.
+		fix.env.want(http.StatusBadRequest, http.MethodPut, "/api/v1/downloads/ahead", fix.userToken,
+			api.DownloadAhead{Anchor: -1}, nil)
+		fix.env.want(http.StatusBadRequest, http.MethodPut, "/api/v1/downloads/ahead", fix.userToken,
+			api.DownloadAhead{Anchor: -1, ChapterIDs: []int64{rcNext1}}, nil)
+		// Regular user with remote anchor and empty chapterIds -> 200.
+		fix.env.want(http.StatusOK, http.MethodPut, "/api/v1/downloads/ahead", fix.userToken,
+			api.DownloadAhead{Anchor: rcOldest}, nil)
 		// Regular user with local successor -> 404.
 		fix.env.want(http.StatusNotFound, http.MethodPut, "/api/v1/downloads/ahead", fix.userToken,
 			api.DownloadAhead{Anchor: rcOldest, ChapterIDs: []int64{rcNext1, lc1}}, nil)
