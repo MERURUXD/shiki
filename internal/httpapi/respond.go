@@ -176,22 +176,41 @@ func (s *server) handle(fn func(http.ResponseWriter, *http.Request) error) http.
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, v any) error {
+	return decodeJSONBody(w, r, v, false)
+}
+
+func decodeOptionalEmptyJSON(w http.ResponseWriter, r *http.Request) error {
+	if r.Body == nil {
+		return nil
+	}
+	var req struct{}
+	return decodeJSONBody(w, r, &req, true)
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, v any, allowEmpty bool) error {
 	// A JSON body is small; a client trickling it in is holding the
-	// connection, not uploading. The whole body, including anything after
-	// the JSON value, is read under a deadline. Once it is all in, the
-	// deadline is lifted: net/http keeps reading in the background to
-	// notice a client leaving, and a deadline firing there would cancel the
-	// request. If it is not all in, the deadline stays, so net/http gives
-	// up draining the rest and closes the connection. Without a network
-	// connection underneath (in-process transport) there is no deadline.
+	// connection, not uploading. The whole body, including any trailing
+	// whitespace after the JSON value, is read under a deadline. Once it is
+	// all in, the deadline is lifted: net/http keeps reading in the
+	// background to notice a client leaving, and a deadline firing there
+	// would cancel the request. If it is not all in, the deadline stays, so
+	// net/http gives up draining the rest and closes the connection.
+	// Without a network connection underneath (in-process transport) there
+	// is no deadline.
 	body := http.MaxBytesReader(w, r.Body, maxJSONBody)
 	dec := json.NewDecoder(body)
 	dec.DisallowUnknownFields()
 	rc := http.NewResponseController(w)
 	deadline := rc.SetReadDeadline(time.Now().Add(jsonBodyTimeout)) == nil
 	err := dec.Decode(v)
-	if err == nil {
-		_, err = io.Copy(io.Discard, body)
+	if allowEmpty && errors.Is(err, io.EOF) {
+		err = nil
+	} else if err == nil {
+		if _, err = dec.Token(); errors.Is(err, io.EOF) {
+			err = nil
+		} else if err == nil {
+			err = errors.New("trailing data after JSON value")
+		}
 	}
 	if err == nil && deadline {
 		err = rc.SetReadDeadline(time.Time{})
@@ -202,35 +221,6 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, v any) error {
 		return err
 	case errors.Is(err, os.ErrDeadlineExceeded):
 		return &httpError{http.StatusRequestTimeout, api.CodeInvalid, "request body read timed out"}
-	case err != nil:
-		return badRequest("bad JSON body: %v", err)
-	}
-	return nil
-}
-
-func decodeOptionalEmptyJSON(w http.ResponseWriter, r *http.Request) error {
-	if r.Body == nil {
-		return nil
-	}
-	var req struct{}
-	body := http.MaxBytesReader(w, r.Body, maxJSONBody)
-	dec := json.NewDecoder(body)
-	dec.DisallowUnknownFields()
-	rc := http.NewResponseController(w)
-	deadline := rc.SetReadDeadline(time.Now().Add(jsonBodyTimeout)) == nil
-	err := dec.Decode(&req)
-	if errors.Is(err, io.EOF) {
-		err = nil
-	} else if err == nil {
-		_, err = io.Copy(io.Discard, body)
-	}
-	if err == nil && deadline {
-		err = rc.SetReadDeadline(time.Time{})
-	}
-	var mbe *http.MaxBytesError
-	switch {
-	case errors.As(err, &mbe):
-		return err
 	case err != nil:
 		return badRequest("bad JSON body: %v", err)
 	}
