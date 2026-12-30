@@ -60,3 +60,61 @@ func TestReadingSamples(t *testing.T) {
 	check([]int64{int64(second)}, want[20:])
 	check(nil, nil)
 }
+
+func TestReadingSamplesExcludingSource(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	ctx := t.Context()
+
+	localSrc, err := f.db.UpsertSource(ctx, model.Source{Key: model.LocalSourceKey, Kind: model.SourcePlugin, Name: "Local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localBooks, err := f.db.AddBrowsedManga(ctx, localSrc, []model.MangaInfo{{URL: "/local/book", Title: "Local Book"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localManga := localBooks[0].ID
+	localChs, err := f.db.SyncChapters(ctx, localManga, []model.ChapterInfo{{URL: "/local/book/1", Name: "Ch 1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	remoteSession := ReadSession{
+		Chapter: f.chapters[0], SessionID: "remote-1",
+		StartedAt: fromMillis(2000), Duration: time.Second, Pages: []PageRange{{0, 5}},
+	}
+	localSession := ReadSession{
+		Chapter: localChs.IDs[0], SessionID: "local-1",
+		StartedAt: fromMillis(3000), Duration: 2 * time.Second, Pages: []PageRange{{0, 8}},
+	}
+	recordTestReading(t, f.db, f.alice, remoteSession, localSession)
+
+	ids := []int64{int64(localManga), int64(f.manga)}
+	got, err := f.db.ReadingSamplesExcludingSource(ctx, f.alice, ids, localSrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRemote := []ReadingEntry{{ReadSession: remoteSession, Manga: f.manga, Source: f.source}}
+	if !slices.EqualFunc(got, wantRemote, sameReadingEntry) {
+		t.Fatalf("ReadingSamplesExcludingSource(localSrc) = %+v, want %+v", got, wantRemote)
+	}
+
+	// Local-only request with localSrc excluded returns empty.
+	empty, err := f.db.ReadingSamplesExcludingSource(ctx, f.alice, []int64{int64(localManga)}, localSrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(empty) != 0 {
+		t.Fatalf("ReadingSamplesExcludingSource(local only) = %+v, want empty", empty)
+	}
+
+	// Zero excludeSource preserves full results.
+	all, err := f.db.ReadingSamplesExcludingSource(ctx, f.alice, ids, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("ReadingSamplesExcludingSource(0) len = %d, want 2", len(all))
+	}
+}

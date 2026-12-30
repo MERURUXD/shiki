@@ -19,13 +19,14 @@ import (
 // open. Offset is the user's offset from UTC, which decides where a day
 // starts.
 type StatsQuery struct {
-	Since, Until time.Time
-	Offset       time.Duration
-	Top          int // how many entries to rank by reading time
-	Work         model.WorkID
-	Manga        model.MangaID
-	Chapter      model.ChapterID
-	GroupByWork  bool
+	Since, Until  time.Time
+	Offset        time.Duration
+	Top           int // how many entries to rank by reading time
+	Work          model.WorkID
+	Manga         model.MangaID
+	Chapter       model.ChapterID
+	GroupByWork   bool
+	ExcludeSource model.SourceID
 }
 
 type LibraryStats struct {
@@ -111,11 +112,44 @@ const libraryDownloadedQuery = `SELECT count(*)
 	CROSS JOIN library_entry e ON e.user_id = ?1 AND e.manga_id = c.manga_id
 	WHERE d.state = 'done'`
 
+const libraryChaptersExcludingSourceQuery = `SELECT e.manga_id, count(c.id)
+	FROM library_entry e
+	JOIN manga m ON m.id = e.manga_id AND m.source_id != ?2
+	LEFT JOIN chapter c ON c.manga_id = e.manga_id AND c.missing_since IS NULL
+	WHERE e.user_id = ?1
+	GROUP BY e.manga_id`
+
+const libraryReadExcludingSourceQuery = `SELECT c.manga_id, count(*)
+	FROM chapter_state st
+	CROSS JOIN chapter c ON c.id = st.chapter_id AND c.missing_since IS NULL
+	CROSS JOIN library_entry e ON e.user_id = st.user_id AND e.manga_id = c.manga_id
+	CROSS JOIN manga m ON m.id = c.manga_id AND m.source_id != ?2
+	WHERE st.user_id = ?1 AND st.read = 1
+	GROUP BY c.manga_id`
+
+const libraryDownloadedExcludingSourceQuery = `SELECT count(*)
+	FROM download d
+	CROSS JOIN chapter c ON c.id = d.chapter_id AND c.missing_since IS NULL
+	CROSS JOIN library_entry e ON e.user_id = ?1 AND e.manga_id = c.manga_id
+	CROSS JOIN manga m ON m.id = c.manga_id AND m.source_id != ?2
+	WHERE d.state = 'done'`
+
 func libraryStats(ctx context.Context, tx *sql.Tx, uid model.UserID) (LibraryStats, error) {
+	return libraryStatsExcludingSource(ctx, tx, uid, 0)
+}
+
+func libraryStatsExcludingSource(ctx context.Context, tx *sql.Tx, uid model.UserID, excludeSource model.SourceID) (LibraryStats, error) {
 	var lib LibraryStats
 	var chaptersByManga map[model.MangaID]int
 
-	rows, err := tx.QueryContext(ctx, libraryChaptersQuery, uid)
+	chaptersQ, readQ, dlQ := libraryChaptersQuery, libraryReadQuery, libraryDownloadedQuery
+	args := []any{uid}
+	if excludeSource != 0 {
+		chaptersQ, readQ, dlQ = libraryChaptersExcludingSourceQuery, libraryReadExcludingSourceQuery, libraryDownloadedExcludingSourceQuery
+		args = append(args, excludeSource)
+	}
+
+	rows, err := tx.QueryContext(ctx, chaptersQ, args...)
 	if err != nil {
 		return lib, err
 	}
@@ -143,7 +177,7 @@ func libraryStats(ctx context.Context, tx *sql.Tx, uid model.UserID) (LibrarySta
 		return lib, nil
 	}
 
-	rows, err = tx.QueryContext(ctx, libraryReadQuery, uid)
+	rows, err = tx.QueryContext(ctx, readQ, args...)
 	if err != nil {
 		return lib, err
 	}
@@ -164,7 +198,7 @@ func libraryStats(ctx context.Context, tx *sql.Tx, uid model.UserID) (LibrarySta
 		return lib, err
 	}
 
-	if err := tx.QueryRowContext(ctx, libraryDownloadedQuery, uid).Scan(&lib.Downloaded); err != nil {
+	if err := tx.QueryRowContext(ctx, dlQ, args...).Scan(&lib.Downloaded); err != nil {
 		return lib, err
 	}
 	return lib, nil
@@ -178,7 +212,7 @@ func readingStats(ctx context.Context, tx *sql.Tx, uid model.UserID, q StatsQuer
 		}
 	}
 	var err error
-	s.Library, err = libraryStats(ctx, tx, uid)
+	s.Library, err = libraryStatsExcludingSource(ctx, tx, uid, q.ExcludeSource)
 	if err != nil {
 		return s, err
 	}
@@ -262,7 +296,7 @@ func readingStats(ctx context.Context, tx *sql.Tx, uid model.UserID, q StatsQuer
 	if q.Top <= 0 {
 		return s, nil
 	}
-	err = s.hydrateRanked(ctx, tx, ranked, q.GroupByWork)
+	err = s.hydrateRankedExcludingSource(ctx, tx, ranked, q.GroupByWork, q.ExcludeSource)
 	return s, err
 }
 
@@ -289,6 +323,10 @@ func statsChapterScope(q StatsQuery, args []any) (string, []any) {
 	if q.Chapter != 0 {
 		args = append(args, q.Chapter)
 		scope += fmt.Sprintf(" AND chapter_id = ?%d", len(args))
+	}
+	if q.ExcludeSource != 0 {
+		args = append(args, q.ExcludeSource)
+		scope += fmt.Sprintf(" AND chapter_id NOT IN (SELECT ch.id FROM chapter ch JOIN manga mg ON mg.id = ch.manga_id WHERE mg.source_id = ?%d)", len(args))
 	}
 	return scope, args
 }
@@ -333,7 +371,13 @@ func (s *Stats) readingDaysAndRank(
 		return nil, rows.Err()
 	}
 	queryArgs := append(slices.Clone(args), q.Top)
-	rows, err := tx.QueryContext(ctx, readingDaysAndRankQuery(scope, q.GroupByWork, len(queryArgs)), queryArgs...)
+	topParam := len(queryArgs)
+	excludeParam := 0
+	if q.GroupByWork && q.ExcludeSource != 0 {
+		queryArgs = append(queryArgs, q.ExcludeSource)
+		excludeParam = len(queryArgs)
+	}
+	rows, err := tx.QueryContext(ctx, readingDaysAndRankQueryWithExclude(scope, q.GroupByWork, topParam, excludeParam), queryArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -542,7 +586,15 @@ func (s *Stats) readingDaysAndRankAllTime(
 		return ranked, nil
 	}
 
-	wrows, err := tx.QueryContext(ctx, `SELECT manga_id, work_id, is_primary FROM work_member WHERE user_id = ?1`, uid)
+	var wrows *sql.Rows
+	if q.ExcludeSource != 0 {
+		wrows, err = tx.QueryContext(ctx, `SELECT wm.manga_id, wm.work_id, wm.is_primary
+			FROM work_member wm JOIN manga m ON m.id = wm.manga_id
+			WHERE wm.user_id = ?1 AND m.source_id != ?2
+			ORDER BY wm.work_id, wm.is_primary DESC, wm.manga_id`, uid, q.ExcludeSource)
+	} else {
+		wrows, err = tx.QueryContext(ctx, `SELECT manga_id, work_id, is_primary FROM work_member WHERE user_id = ?1`, uid)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -562,6 +614,8 @@ func (s *Stats) readingDaysAndRankAllTime(
 			mangaWork[wMangaID] = wWorkID
 		}
 		if isPrimary != 0 {
+			workPrimary[wWorkID] = wMangaID
+		} else if q.ExcludeSource != 0 && workPrimary[wWorkID] == 0 {
 			workPrimary[wWorkID] = wMangaID
 		}
 	}
@@ -623,6 +677,10 @@ func readingDaysQuery(scope string) string {
 // Pre-aggregating ev by chapter_id before CROSS JOIN chapter ensures SQLite
 // looks up chapters by INTEGER PRIMARY KEY rather than scanning chapter_manga_fetched.
 func readingDaysAndRankQuery(scope string, groupByWork bool, topParam int) string {
+	return readingDaysAndRankQueryWithExclude(scope, groupByWork, topParam, 0)
+}
+
+func readingDaysAndRankQueryWithExclude(scope string, groupByWork bool, topParam, excludeSourceParam int) string {
 	byManga := `SELECT c.manga_id, total(b.chapter_ms) AS ms
 		FROM (SELECT chapter_id, total(duration_ms) AS chapter_ms FROM ev GROUP BY chapter_id) b
 		CROSS JOIN chapter c ON c.id = b.chapter_id
@@ -639,6 +697,27 @@ func readingDaysAndRankQuery(scope string, groupByWork bool, topParam int) strin
 	}
 	// Keep work IDs and standalone manga IDs in separate grouping keys.
 	// Resolve primary manga only for entries that made the ranking.
+	if excludeSourceParam != 0 {
+		return fmt.Sprintf(`WITH `+countedEvents(scope)+`, ranked AS (
+			SELECT wm.work_id, CASE WHEN wm.work_id IS NULL THEN t.manga_id END AS standalone_id, total(t.ms) AS ms
+			FROM (`+byManga+`) t
+			LEFT JOIN work_member wm ON wm.user_id = ?1 AND wm.manga_id = t.manga_id
+			GROUP BY wm.work_id, standalone_id HAVING total(t.ms) > 0
+			ORDER BY ms DESC, wm.work_id, standalone_id LIMIT ?%d)
+		`+days+`
+		UNION ALL
+		SELECT 1, '', ms, rep_id, work_id FROM (
+			SELECT r.ms,
+				CASE WHEN r.work_id IS NOT NULL THEN (
+					SELECT p.manga_id FROM work_member p
+					JOIN manga pm ON pm.id = p.manga_id
+					WHERE p.user_id = ?1 AND p.work_id = r.work_id AND pm.source_id != ?%d
+					ORDER BY p.is_primary DESC, p.manga_id LIMIT 1
+				) ELSE r.standalone_id END AS rep_id,
+				coalesce(r.work_id, 0) AS work_id
+			FROM ranked r
+		) WHERE rep_id IS NOT NULL`, topParam, excludeSourceParam)
+	}
 	return fmt.Sprintf(`WITH `+countedEvents(scope)+`, ranked AS (
 		SELECT wm.work_id, CASE WHEN wm.work_id IS NULL THEN t.manga_id END AS standalone_id, total(t.ms) AS ms
 		FROM (`+byManga+`) t
@@ -654,6 +733,10 @@ func readingDaysAndRankQuery(scope string, groupByWork bool, topParam int) strin
 }
 
 func (s *Stats) hydrateRanked(ctx context.Context, tx *sql.Tx, ranked []rankedEntry, groupByWork bool) error {
+	return s.hydrateRankedExcludingSource(ctx, tx, ranked, groupByWork, 0)
+}
+
+func (s *Stats) hydrateRankedExcludingSource(ctx context.Context, tx *sql.Tx, ranked []rankedEntry, groupByWork bool, excludeSource model.SourceID) error {
 	if len(ranked) == 0 {
 		return nil
 	}
@@ -666,7 +749,13 @@ func (s *Stats) hydrateRanked(ctx context.Context, tx *sql.Tx, ranked []rankedEn
 	if err != nil {
 		return err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT `+mangaColumns+` FROM manga m WHERE m.id IN (SELECT value FROM json_each(?))`, string(list))
+	query := `SELECT ` + mangaColumns + ` FROM manga m WHERE m.id IN (SELECT value FROM json_each(?))`
+	args := []any{string(list)}
+	if excludeSource != 0 {
+		query += ` AND m.source_id != ?`
+		args = append(args, excludeSource)
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
