@@ -233,8 +233,9 @@ type MetaKey struct {
 
 // Trackers Shiki can talk to, by Mihon's ids.
 const (
-	TrackerAniList TrackerID = 2
-	TrackerBangumi TrackerID = 5
+	TrackerMyAnimeList TrackerID = 1
+	TrackerAniList     TrackerID = 2
+	TrackerBangumi     TrackerID = 5
 )
 
 // Track binds a user's manga to an entry on a tracker. Score is on the

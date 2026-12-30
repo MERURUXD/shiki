@@ -455,7 +455,7 @@ func TestFailedScheduledUpdateIsRetriedSoon(t *testing.T) {
 	}
 }
 
-// TestRealTrackersHaveApps: both trackers log in through Shiki's apps,
+// TestRealTrackersHaveApps: all trackers log in through Shiki's apps,
 // with the redirects registered there. Nothing is sent anywhere.
 func TestRealTrackersHaveApps(t *testing.T) {
 	t.Parallel()

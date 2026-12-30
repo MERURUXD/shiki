@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strings"
 )
@@ -36,10 +37,16 @@ const maxResponse = 4 << 20
 // call sends one request and decodes a JSON reply into out (unless nil).
 // A 401 is ErrExpired; other failures are *Error.
 func call(ctx context.Context, c *http.Client, name, ua, method, url, token, contentType string, body []byte, out any) error {
+	return callWith(ctx, c, name, ua, method, url, token, contentType, nil, body, out)
+}
+
+// callWith is call with headers of the tracker's own.
+func callWith(ctx context.Context, c *http.Client, name, ua, method, url, token, contentType string, header http.Header, body []byte, out any) error {
 	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
 	if err != nil {
 		return &Error{Tracker: name, Msg: "bad request"}
 	}
+	maps.Copy(req.Header, header)
 	if body != nil {
 		req.Header.Set("Content-Type", contentType)
 	}
