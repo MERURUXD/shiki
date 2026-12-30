@@ -32,12 +32,13 @@ type PageRange struct {
 }
 
 type ReadingQuery struct {
-	Since, Until time.Time
-	Work         model.WorkID
-	Manga        model.MangaID
-	Chapter      model.ChapterID
-	Before       ReadingCursor
-	Limit        int
+	Since, Until  time.Time
+	Work          model.WorkID
+	Manga         model.MangaID
+	Chapter       model.ChapterID
+	Before        ReadingCursor
+	Limit         int
+	ExcludeSource model.SourceID
 }
 
 type ReadingCursor struct {
@@ -302,6 +303,10 @@ func readingSessions(ctx context.Context, db querier, uid model.UserID, q Readin
 	if q.Chapter != 0 {
 		query += ` AND e.chapter_id = ?`
 		args = append(args, q.Chapter)
+	}
+	if q.ExcludeSource != 0 {
+		query += ` AND m.source_id != ?`
+		args = append(args, q.ExcludeSource)
 	}
 	if !q.Before.StartedAt.IsZero() {
 		query += ` AND (e.read_at, e.id) < (?, ?)`

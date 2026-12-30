@@ -333,3 +333,64 @@ func wantReadingEntries(t *testing.T, db *DB, uid model.UserID, want ...ReadingE
 func sameReadingEntry(a, b ReadingEntry) bool {
 	return reflect.DeepEqual(a, b)
 }
+
+func TestReadingSessionsExcludeSourcePagination(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	ctx := t.Context()
+
+	localSrc, err := f.db.UpsertSource(ctx, model.Source{Key: model.LocalSourceKey, Kind: model.SourcePlugin, Name: "Local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localBooks, err := f.db.AddBrowsedManga(ctx, localSrc, []model.MangaInfo{{URL: "/local/book", Title: "Local Book"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localChs, err := f.db.SyncChapters(ctx, localBooks[0].ID, []model.ChapterInfo{{URL: "/local/book/1", Name: "Ch 1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recordTestReading(t, f.db, f.alice,
+		ReadSession{Chapter: f.chapters[0], SessionID: "r1", StartedAt: fromMillis(1000), Duration: time.Second},
+		ReadSession{Chapter: localChs.IDs[0], SessionID: "l1", StartedAt: fromMillis(2000), Duration: time.Second},
+		ReadSession{Chapter: f.chapters[1], SessionID: "r2", StartedAt: fromMillis(3000), Duration: time.Second},
+		ReadSession{Chapter: localChs.IDs[0], SessionID: "l2", StartedAt: fromMillis(4000), Duration: time.Second},
+	)
+
+	var gotIDs []string
+	var cur ReadingCursor
+	for range 5 {
+		entries, next, err := f.db.ReadingSessions(ctx, f.alice, ReadingQuery{
+			Limit:         1,
+			Before:        cur,
+			ExcludeSource: localSrc,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if e.Source == localSrc {
+				t.Fatalf("ReadingSessions leaked excluded source entry: %+v", e)
+			}
+			gotIDs = append(gotIDs, e.SessionID)
+		}
+		if next == (ReadingCursor{}) {
+			break
+		}
+		cur = next
+	}
+	if !slices.Equal(gotIDs, []string{"r2", "r1"}) {
+		t.Fatalf("paginated ExcludeSource session IDs = %v, want [r2 r1]", gotIDs)
+	}
+
+	// ExcludeSource == 0 returns all 4 sessions.
+	all, _, err := f.db.ReadingSessions(ctx, f.alice, ReadingQuery{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 4 {
+		t.Fatalf("ReadingSessions(ExcludeSource=0) len = %d, want 4", len(all))
+	}
+}

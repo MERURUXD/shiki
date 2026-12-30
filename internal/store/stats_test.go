@@ -1672,3 +1672,93 @@ func BenchmarkLibraryStats(b *testing.B) {
 		})
 	}
 }
+
+func TestStatsExcludeSource(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	ctx := t.Context()
+
+	localSrc, err := f.db.UpsertSource(ctx, model.Source{Key: model.LocalSourceKey, Kind: model.SourcePlugin, Name: "Local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localBooks, err := f.db.AddBrowsedManga(ctx, localSrc, []model.MangaInfo{{URL: "/local/book", Title: "Local Book"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localManga := localBooks[0].ID
+	localChs, err := f.db.SyncChapters(ctx, localManga, []model.ChapterInfo{{URL: "/local/book/1", Name: "Ch 1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.AddToLibrary(ctx, f.alice, localManga); err != nil {
+		t.Fatal(err)
+	}
+
+	readTrue := true
+	at := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	if _, err := f.db.PatchChapterStatesAndCount(ctx, f.alice, []model.ChapterID{localChs.IDs[0]}, StatePatch{Read: &readTrue, ReadAt: at}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.PatchChapterStatesAndCount(ctx, f.alice, []model.ChapterID{f.chapters[0]}, StatePatch{Read: &readTrue, ReadAt: at}); err != nil {
+		t.Fatal(err)
+	}
+	// Mark both local and remote chapter as downloaded.
+	if _, err := f.db.w.ExecContext(ctx, `INSERT INTO download (chapter_id, state, position, queued_at) VALUES (?, 'done', 1, 1000), (?, 'done', 2, 1000)`,
+		localChs.IDs[0], f.chapters[0]); err != nil {
+		t.Fatal(err)
+	}
+
+	recordTestReading(t, f.db, f.alice,
+		ReadSession{Chapter: f.chapters[0], SessionID: "r1", StartedAt: at, Duration: 4 * time.Minute, EndedAt: at.Add(4 * time.Minute), CompletedAt: at.Add(4 * time.Minute), PageCount: 10, Pages: []PageRange{{0, 6}}},
+		ReadSession{Chapter: localChs.IDs[0], SessionID: "l1", StartedAt: at.Add(time.Minute), Duration: 9 * time.Minute, EndedAt: at.Add(10 * time.Minute), CompletedAt: at.Add(10 * time.Minute), PageCount: 10, Pages: []PageRange{{0, 10}}},
+	)
+
+	// Mixed work with localManga as primary and f.manga as secondary.
+	work, _, err := f.db.SaveWork(ctx, f.alice, 0, 0, localManga, []model.MangaID{localManga, f.manga})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		since time.Time
+	}{
+		{"all-time", time.Time{}},
+		{"windowed", at.Add(-time.Hour)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := f.db.Stats(ctx, f.alice, StatsQuery{
+				Since:         tc.since,
+				Top:           10,
+				GroupByWork:   true,
+				ExcludeSource: localSrc,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Library.Manga != 1 || st.Library.Finished != 0 || st.Library.Chapters != 2 || st.Library.Read != 1 || st.Library.Downloaded != 1 {
+				t.Fatalf("Library = %+v, want {Manga:1 Finished:0 Chapters:2 Read:1 Downloaded:1}", st.Library)
+			}
+			if st.Duration != 4*time.Minute || st.Sessions != 1 || st.ChaptersRead != 1 || st.Reading.Completions != 1 || st.Reading.PagesRead != 6 {
+				t.Fatalf("reading stats leaked local: dur=%v sessions=%d chRead=%d reading=%+v",
+					st.Duration, st.Sessions, st.ChaptersRead, st.Reading)
+			}
+			if len(st.TopWorks) != 1 || st.TopWorks[0].Work != work.ID || st.TopWorks[0].Manga.ID != f.manga || st.TopWorks[0].Duration != 4*time.Minute {
+				t.Fatalf("TopWorks = %+v, want work=%d fallback manga=%d dur=4m", st.TopWorks, work.ID, f.manga)
+			}
+		})
+	}
+
+	// ExcludeSource == 0 retains full local + remote stats and local primary work.
+	full, err := f.db.Stats(ctx, f.alice, StatsQuery{Top: 10, GroupByWork: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if full.Library.Manga != 2 || full.Library.Finished != 1 || full.Library.Downloaded != 2 || full.Duration != 13*time.Minute {
+		t.Fatalf("full stats = lib:%+v dur:%v", full.Library, full.Duration)
+	}
+	if len(full.TopWorks) != 1 || full.TopWorks[0].Manga.ID != localManga {
+		t.Fatalf("full TopWorks = %+v, want local primary %d", full.TopWorks, localManga)
+	}
+}
