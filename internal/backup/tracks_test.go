@@ -26,7 +26,9 @@ var (
 		Score: 85, Status: 1, StartedAt: startedMs, Unknown: forkField})
 	bgmEntry = mihon.AppendTracking(nil, mihon.Tracking{SyncID: 5, MediaID: 2001, Title: "虚构之月",
 		LastChapterRead: 3, Score: 8, Status: 3, FinishedAt: 1712000000000, Private: true})
-	malEntry = mihon.AppendTracking(nil, mihon.Tracking{SyncID: 1, MediaID: 3001, Title: "Fictional Moon", Status: 1})
+	malEntry = mihon.AppendTracking(nil, mihon.Tracking{SyncID: 1, MediaID: 3001, Title: "Fictional Moon", Score: 9, Status: 7})
+	// kitsuEntry is of a tracker Shiki does not support.
+	kitsuEntry = mihon.AppendTracking(nil, mihon.Tracking{SyncID: 3, MediaID: 4001, Title: "Fictional Moon", Status: 1})
 )
 
 func trackedBackup(unknown ...[]byte) *mihon.Backup {
@@ -80,11 +82,14 @@ func (e env) tracks(t *testing.T, uid model.UserID) map[model.TrackerID]model.Tr
 func TestTrackingEntriesRoundTrip(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.mustImport(t, e.alice, trackedBackup(malEntry, viewer, alEntry, bgmEntry))
+	e.mustImport(t, e.alice, trackedBackup(malEntry, kitsuEntry, viewer, alEntry, bgmEntry))
 
 	got := e.tracks(t, e.alice)
 	al, bgm := got[model.TrackerAniList], got[model.TrackerBangumi]
-	if len(got) != 2 || al.RemoteID != 1001 || al.LibraryID != 555 || al.Score != 85 || al.Status != 1 ||
+	if mal := got[model.TrackerMyAnimeList]; mal.RemoteID != 3001 || mal.Score != 9 || mal.Status != 7 {
+		t.Fatalf("myanimelist = %+v", mal)
+	}
+	if len(got) != 3 || al.RemoteID != 1001 || al.LibraryID != 555 || al.Score != 85 || al.Status != 1 ||
 		al.LastChapterRead != 12 || al.TotalChapters != 40 || al.Title != "Fictional Moon" ||
 		!al.StartedAt.Equal(tracking.Day(time.UnixMilli(startedMs))) || !al.FinishedAt.IsZero() {
 		t.Fatalf("tracks = %+v", got)
@@ -100,7 +105,7 @@ func TestTrackingEntriesRoundTrip(t *testing.T) {
 		t.Helper()
 		b := e.mustExport(t, e.alice)
 		es, rest := entries(t, b.Manga[0])
-		want := map[int32][]byte{1: malEntry, 2: alEntry, 5: bgmEntry}
+		want := map[int32][]byte{1: malEntry, 2: alEntry, 3: kitsuEntry, 5: bgmEntry}
 		if len(es) != len(want) {
 			t.Fatalf("exported %d entries", len(es))
 		}
@@ -114,7 +119,7 @@ func TestTrackingEntriesRoundTrip(t *testing.T) {
 		}
 	}
 	check()
-	e.mustImport(t, e.alice, trackedBackup(malEntry, viewer, alEntry, bgmEntry))
+	e.mustImport(t, e.alice, trackedBackup(malEntry, kitsuEntry, viewer, alEntry, bgmEntry))
 	if again := e.tracks(t, e.alice); again[model.TrackerAniList] != al || again[model.TrackerBangumi] != bgm {
 		t.Fatalf("import twice changed the tracks: %+v", again)
 	}

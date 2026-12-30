@@ -1314,7 +1314,7 @@ type Event struct {
 	Changed    *Changed          `json:"changed,omitempty"`
 }
 
-// Tracker is a tracker (AniList, Bangumi...) as the caller sees it. Ids are
+// Tracker is a tracker (AniList, Bangumi, MyAnimeList...) as the caller sees it. Ids are
 // Mihon's tracker ids.
 type Tracker struct {
 	ID   int64  `json:"id"`
