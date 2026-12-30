@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -55,8 +54,7 @@ func (db *DB) PreviewShelf(ctx context.Context, uid model.UserID, id int64, matc
 			return err
 		}
 		s.InvalidCategory = len(missing) != 0
-		needChapters := slices.ContainsFunc(rules, func(r ShelfRule) bool { return shelfRuleNeedsChapters(r.Field) })
-		facts, err := loadShelfFactsForShelves(ctx, tx, uid, !needChapters)
+		facts, err := loadShelfFactsForShelves(ctx, tx, uid, shelfRulesChapterMode(rules))
 		if err != nil {
 			return err
 		}

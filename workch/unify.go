@@ -94,6 +94,46 @@ func Unify(primary int, sources []Source, missing []int) Unified {
 	return unifyProfiles(primary, ps, missing)
 }
 
+// SingleEntry summarizes one logical chapter from a single source without
+// constructing multi-source alignment structures.
+type SingleEntry struct {
+	Match    MatchKind
+	Versions []Ref
+}
+
+// SingleEntries parses one source and returns its logical chapter groups.
+// For a single source with chapters, ambiguity and version grouping match
+// Unify(s.Manga, []Source{s}, nil). Returns nil when s has no chapters.
+func SingleEntries(s Source) []SingleEntry {
+	if len(s.Chapters) == 0 {
+		return nil
+	}
+	chs, _, _, _ := parseSource(s, false)
+	ls := localsOf(chs)
+	total := 0
+	for _, l := range ls {
+		for _, c := range l.chs {
+			total += 1 + len(c.replaced)
+		}
+	}
+	buf := make([]Ref, 0, total)
+	out := make([]SingleEntry, len(ls))
+	for i, l := range ls {
+		start := len(buf)
+		for _, c := range l.chs {
+			buf = append(buf, c.ref)
+			buf = append(buf, c.replaced...)
+		}
+		vs := buf[start:len(buf):len(buf)]
+		m := l.match
+		if m != Ambiguous && len(vs) > 1 {
+			m = Same
+		}
+		out[i] = SingleEntry{Match: m, Versions: vs}
+	}
+	return out
+}
+
 // UnifyWithHeads runs Unify and computes per-source chapter headings in a single parse pass per source.
 // The returned headings slice parallels sources, with headings[i] matching Heads(sources[i]).
 func UnifyWithHeads(primary int, sources []Source, missing []int) (Unified, [][]Heading) {
