@@ -43,18 +43,18 @@ const shelfMembers = `WITH members AS (
 ) `
 
 type shelfQuery struct {
-	members      string
-	args         []any
-	download     *DownloadWork
-	skipChapters bool
+	members     string
+	args        []any
+	download    *DownloadWork
+	chapterMode shelfChapterMode
 }
 
 func loadShelfFacts(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]shelfFacts, error) {
-	return loadShelfFactsForShelves(ctx, tx, uid, false)
+	return loadShelfFactsForShelves(ctx, tx, uid, shelfChaptersCounts)
 }
 
-func loadShelfFactsForShelves(ctx context.Context, tx *sql.Tx, uid model.UserID, skipChapters bool) ([]shelfFacts, error) {
-	return (shelfQuery{members: shelfMembers, args: []any{uid}, skipChapters: skipChapters}).load(ctx, tx, uid)
+func loadShelfFactsForShelves(ctx context.Context, tx *sql.Tx, uid model.UserID, mode shelfChapterMode) ([]shelfFacts, error) {
+	return (shelfQuery{members: shelfMembers, args: []any{uid}, chapterMode: mode}).load(ctx, tx, uid)
 }
 
 func (q shelfQuery) load(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]shelfFacts, error) {
@@ -69,9 +69,9 @@ func (q shelfQuery) load(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]s
 	adult := map[model.SourceID]bool{}
 	var facts []shelfFacts
 	byMember := map[model.MangaID]int{}
-	loadChapters := !q.skipChapters || q.download != nil
+	needTitles := q.download != nil || q.chapterMode >= shelfChaptersStarted
 	var titles map[model.MangaID]string
-	if loadChapters {
+	if needTitles {
 		titles = map[model.MangaID]string{}
 	}
 	for rows.Next() {
@@ -90,7 +90,7 @@ func (q shelfQuery) load(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]s
 		i := len(facts) - 1
 		f := &facts[i]
 		byMember[mid] = i
-		if loadChapters {
+		if needTitles {
 			titles[mid] = title
 		}
 		if preferred {
@@ -153,8 +153,42 @@ func (q shelfQuery) load(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]s
 	if err := q.loadShelfOverrides(ctx, tx, uid, facts, byMember); err != nil {
 		return nil, err
 	}
-	if loadChapters {
+	if q.download != nil {
 		if err := q.loadShelfChapters(ctx, tx, facts, byMember, titles); err != nil {
+			return nil, err
+		}
+		return facts, nil
+	}
+	switch q.chapterMode {
+	case shelfChaptersNone:
+	case shelfChaptersActivity:
+		if _, err := loadShelfReadStates(ctx, tx, uid, facts, byMember, false); err != nil {
+			return nil, err
+		}
+		if _, err := q.loadShelfChapterActivity(ctx, tx, facts, byMember, false); err != nil {
+			return nil, err
+		}
+	case shelfChaptersStarted:
+		if _, err := loadShelfReadStates(ctx, tx, uid, facts, byMember, false); err != nil {
+			return nil, err
+		}
+		liveMembers, err := q.loadShelfChapterActivity(ctx, tx, facts, byMember, true)
+		if err != nil {
+			return nil, err
+		}
+		if err := loadShelfStartedComplete(ctx, tx, facts, liveMembers, titles); err != nil {
+			return nil, err
+		}
+	default:
+		readSet, err := loadShelfReadStates(ctx, tx, uid, facts, byMember, true)
+		if err != nil {
+			return nil, err
+		}
+		downloadedSet, err := loadShelfDoneDownloads(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+		if err := q.loadShelfChapterCounts(ctx, tx, facts, byMember, titles, readSet, downloadedSet); err != nil {
 			return nil, err
 		}
 	}
@@ -319,7 +353,390 @@ func (q shelfQuery) loadShelfChapters(ctx context.Context, tx *sql.Tx, facts []s
 	return nil
 }
 
+const (
+	shelfReadStatesSQL = `
+		SELECT c.manga_id, s.chapter_id, s.read, s.last_page, s.last_read_at
+		FROM chapter_state s
+		JOIN chapter c ON c.id = s.chapter_id
+		WHERE s.user_id = ?1 AND (s.read != 0 OR s.last_page > 0 OR s.last_read_at IS NOT NULL)`
+
+	shelfDoneDownloadsSQL = `
+		SELECT chapter_id FROM download WHERE state = 'done'`
+
+	shelfChapterActivitySQL = `
+		SELECT b.mid, (
+			SELECT MAX(c.fetched_at) FROM chapter c INDEXED BY chapter_manga_live
+			WHERE c.manga_id = b.mid AND c.missing_since IS NULL
+		)
+		FROM members b`
+
+	shelfStartedChaptersSQL = `
+		SELECT id, name, scanlator
+		FROM chapter
+		WHERE manga_id = ?1 AND missing_since IS NULL
+		ORDER BY source_order DESC, id DESC`
+
+	shelfChapterCountsSQL = `
+		SELECT b.mid, c.id, c.name, c.scanlator, c.fetched_at
+		FROM members b
+		CROSS JOIN chapter c INDEXED BY chapter_manga_live ON c.manga_id = b.mid AND c.missing_since IS NULL`
+)
+
+// loadShelfReadStates scans the user's chapter_state rows by primary key and
+// updates Started and LastRead on matching cards (including missing chapters,
+// excluding bookmark-only rows). When needReadSet is true it also returns the
+// set of chapter IDs marked read.
+func loadShelfReadStates(ctx context.Context, tx *sql.Tx, uid model.UserID, facts []shelfFacts, byMember map[model.MangaID]int, needReadSet bool) (map[int]struct{}, error) {
+	rows, err := tx.QueryContext(ctx, shelfReadStatesSQL, uid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var readSet map[int]struct{}
+	if needReadSet {
+		readSet = map[int]struct{}{}
+	}
+	for rows.Next() {
+		var mid model.MangaID
+		var cid int
+		var read bool
+		var page int
+		var last sql.NullInt64
+		if err := rows.Scan(&mid, &cid, &read, &page, &last); err != nil {
+			return nil, err
+		}
+		i, ok := byMember[mid]
+		if !ok {
+			continue
+		}
+		f := &facts[i]
+		f.Started = f.Started || read || page > 0 || last.Valid
+		if t := fromNullMillis(last); t.After(f.LastRead) {
+			f.LastRead = t
+		}
+		if needReadSet && read {
+			readSet[cid] = struct{}{}
+		}
+	}
+	return readSet, rows.Err()
+}
+
+// loadShelfDoneDownloads scans the download_queue covering index for completed
+// downloads.
+func loadShelfDoneDownloads(ctx context.Context, tx *sql.Tx) (map[int]struct{}, error) {
+	rows, err := tx.QueryContext(ctx, shelfDoneDownloadsSQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var done map[int]struct{}
+	for rows.Next() {
+		var cid int
+		if err := rows.Scan(&cid); err != nil {
+			return nil, err
+		}
+		if done == nil {
+			done = map[int]struct{}{}
+		}
+		done[cid] = struct{}{}
+	}
+	return done, rows.Err()
+}
+
+// loadShelfChapterActivity aggregates the latest live fetched_at per member
+// using the chapter_manga_live covering index without sorting. When trackLive
+// is true it also returns the set of members that have at least one live chapter.
+func (q shelfQuery) loadShelfChapterActivity(ctx context.Context, tx *sql.Tx, facts []shelfFacts, byMember map[model.MangaID]int, trackLive bool) (map[model.MangaID]struct{}, error) {
+	rows, err := tx.QueryContext(ctx, q.members+shelfChapterActivitySQL, q.args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var live map[model.MangaID]struct{}
+	if trackLive {
+		live = make(map[model.MangaID]struct{}, len(byMember))
+	}
+	for rows.Next() {
+		var mid model.MangaID
+		var fetched sql.NullInt64
+		if err := rows.Scan(&mid, &fetched); err != nil {
+			return nil, err
+		}
+		if !fetched.Valid {
+			continue
+		}
+		if trackLive {
+			live[mid] = struct{}{}
+		}
+		if i, ok := byMember[mid]; ok {
+			f := &facts[i]
+			if t := fromMillis(fetched.Int64); t.After(f.Updated) {
+				f.Updated = t
+			}
+		}
+	}
+	return live, rows.Err()
+}
+
+// loadShelfStartedComplete determines Complete for unstarted cards only,
+// skipping all started cards and cards missing live chapters on any member.
+func loadShelfStartedComplete(ctx context.Context, tx *sql.Tx, facts []shelfFacts, liveMembers map[model.MangaID]struct{}, titles map[model.MangaID]string) error {
+	var stmt *sql.Stmt
+	defer func() {
+		if stmt != nil {
+			_ = stmt.Close()
+		}
+	}()
+	var chBuf []workch.Chapter
+	var multi []workch.Source
+	for i := range facts {
+		f := &facts[i]
+		if f.Started {
+			continue
+		}
+		allLive := len(f.Members) > 0
+		for _, mid := range f.Members {
+			if _, ok := liveMembers[mid]; !ok {
+				allLive = false
+				break
+			}
+		}
+		if !allLive {
+			continue
+		}
+		if stmt == nil {
+			var err error
+			stmt, err = tx.PrepareContext(ctx, shelfStartedChaptersSQL)
+			if err != nil {
+				return err
+			}
+		}
+		if len(f.Members) == 1 {
+			mid := f.Members[0]
+			chBuf = chBuf[:0]
+			if err := scanLiveChapters(ctx, stmt, mid, &chBuf); err != nil {
+				return err
+			}
+			f.countSingleSource(workch.Source{Manga: int(mid), Title: titles[mid], Chapters: chBuf}, nil, nil, false)
+			continue
+		}
+		multi = multi[:0]
+		for _, mid := range f.Members {
+			var chs []workch.Chapter
+			if err := scanLiveChapters(ctx, stmt, mid, &chs); err != nil {
+				return err
+			}
+			if len(chs) == 0 {
+				break
+			}
+			multi = append(multi, workch.Source{Manga: int(mid), Title: titles[mid], Chapters: chs})
+		}
+		f.countMultiSources(multi, nil, nil, false)
+	}
+	return nil
+}
+
+func scanLiveChapters(ctx context.Context, stmt *sql.Stmt, mid model.MangaID, dst *[]workch.Chapter) error {
+	rows, err := stmt.QueryContext(ctx, mid)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ch workch.Chapter
+		if err := rows.Scan(&ch.ID, &ch.Name, &ch.Scanlator); err != nil {
+			return err
+		}
+		*dst = append(*dst, ch)
+	}
+	return rows.Err()
+}
+
+// loadShelfChapterCounts scans live chapters via chapter_manga_live without
+// temporary B-tree sorting, updates Updated, and computes logical chapter
+// counts using the single-source fast path whenever possible.
+func (q shelfQuery) loadShelfChapterCounts(ctx context.Context, tx *sql.Tx, facts []shelfFacts, byMember map[model.MangaID]int, titles map[model.MangaID]string, readSet, downloadedSet map[int]struct{}) error {
+	rows, err := tx.QueryContext(ctx, q.members+shelfChapterCountsSQL, q.args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	var curMid model.MangaID
+	var curBuf []workch.Chapter
+	var multi map[int][]workch.Source
+
+	flushMember := func() {
+		if curMid == 0 {
+			return
+		}
+		idx := byMember[curMid]
+		f := &facts[idx]
+		if len(f.Members) == 1 {
+			f.countSingleSource(workch.Source{Manga: int(curMid), Title: titles[curMid], Chapters: curBuf}, readSet, downloadedSet, true)
+			curBuf = curBuf[:0]
+			return
+		}
+		if multi == nil {
+			multi = map[int][]workch.Source{}
+		}
+		src := workch.Source{Manga: int(curMid), Title: titles[curMid], Chapters: slices.Clone(curBuf)}
+		curBuf = curBuf[:0]
+		srcs := append(multi[idx], src)
+		if len(srcs) == len(f.Members) {
+			f.countMultiSources(srcs, readSet, downloadedSet, true)
+			delete(multi, idx)
+		} else {
+			multi[idx] = srcs
+		}
+	}
+
+	for rows.Next() {
+		var mid model.MangaID
+		var ch workch.Chapter
+		var fetched int64
+		if err := rows.Scan(&mid, &ch.ID, &ch.Name, &ch.Scanlator, &fetched); err != nil {
+			return err
+		}
+		if mid != curMid {
+			flushMember()
+			curMid = mid
+		}
+		f := &facts[byMember[mid]]
+		if t := fromMillis(fetched); t.After(f.Updated) {
+			f.Updated = t
+		}
+		curBuf = append(curBuf, ch)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	flushMember()
+	return nil
+}
+
+func (f *shelfFacts) countSingleSource(src workch.Source, readSet, downloadedSet map[int]struct{}, count bool) {
+	entries := workch.SingleEntries(src)
+	if len(entries) == 0 {
+		return
+	}
+	for _, e := range entries {
+		if e.Match == workch.Ambiguous {
+			return
+		}
+	}
+	f.Complete = true
+	if !count {
+		return
+	}
+	f.Total = len(entries)
+	hasRead := len(readSet) > 0
+	hasDownloaded := len(downloadedSet) > 0
+	if !hasRead && !hasDownloaded {
+		f.Unread = len(entries)
+		return
+	}
+	for _, e := range entries {
+		var read, downloaded bool
+		for _, ref := range e.Versions {
+			if hasRead && !read {
+				_, read = readSet[ref.Chapter]
+			}
+			if hasDownloaded && !downloaded {
+				_, downloaded = downloadedSet[ref.Chapter]
+			}
+		}
+		if downloaded {
+			f.Downloaded++
+		}
+		if !read {
+			f.Unread++
+			if downloaded {
+				f.DownloadedUnread++
+			}
+		}
+	}
+}
+
+func (f *shelfFacts) countMultiSources(sources []workch.Source, readSet, downloadedSet map[int]struct{}, count bool) {
+	if len(sources) != len(f.Members) {
+		return
+	}
+	u := workch.Unify(int(f.Primary), sources, nil)
+	if len(u.Sequences) != 1 {
+		return
+	}
+	entries := u.Sequences[0].Entries
+	for _, e := range entries {
+		if e.Match == workch.Ambiguous || e.Conflict != 0 {
+			return
+		}
+	}
+	f.Complete = true
+	if !count {
+		return
+	}
+	f.Total = len(entries)
+	hasRead := len(readSet) > 0
+	hasDownloaded := len(downloadedSet) > 0
+	if !hasRead && !hasDownloaded {
+		f.Unread = len(entries)
+		return
+	}
+	for _, e := range entries {
+		var read, downloaded bool
+		for _, ref := range e.Versions {
+			if hasRead && !read {
+				_, read = readSet[ref.Chapter]
+			}
+			if hasDownloaded && !downloaded {
+				_, downloaded = downloadedSet[ref.Chapter]
+			}
+		}
+		if downloaded {
+			f.Downloaded++
+		}
+		if !read {
+			f.Unread++
+			if downloaded {
+				f.DownloadedUnread++
+			}
+		}
+	}
+}
+
 func (f *shelfFacts) countChapters(sources []workch.Source, versions map[int]shelfVersion, w *DownloadWork) {
+	if w == nil && len(f.Members) == 1 && len(sources) == 1 {
+		entries := workch.SingleEntries(sources[0])
+		if len(entries) == 0 {
+			return
+		}
+		for _, e := range entries {
+			if e.Match == workch.Ambiguous {
+				return
+			}
+		}
+		f.Complete = true
+		f.Total = len(entries)
+		for _, e := range entries {
+			var read, downloaded bool
+			for _, ref := range e.Versions {
+				v := versions[ref.Chapter]
+				read = read || v.read
+				downloaded = downloaded || v.downloaded
+			}
+			if downloaded {
+				f.Downloaded++
+			}
+			if !read {
+				f.Unread++
+				if downloaded {
+					f.DownloadedUnread++
+				}
+			}
+		}
+		return
+	}
 	u := workch.Unify(int(f.Primary), sources, nil)
 	if w != nil {
 		w.Unified = u
