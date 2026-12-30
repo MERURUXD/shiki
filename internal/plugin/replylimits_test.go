@@ -51,6 +51,15 @@ func TestReplyLimits(t *testing.T) {
 	fullChapter := func(i int) string {
 		return fmt.Sprintf(`{"url":"/c/%d","name":"第%d话","scanlator":"s","number":%d,"uploadedAt":"2024-01-01T00:00:00Z"}`, i, i, i)
 	}
+	loginObj := func(n int, repeated bool) string {
+		list := jsonList(n, func(i int) string {
+			if repeated {
+				return `"token":"v"`
+			}
+			return fmt.Sprintf(`"k%d":"v"`, i)
+		})
+		return "{" + list[1:len(list)-1] + "}"
+	}
 	cases := []struct {
 		name, method, result string
 		ok                   bool
@@ -76,6 +85,15 @@ func TestReplyLimits(t *testing.T) {
 		{"lone surrogates over limit", "chapters", `[{"url":"/c/1","name":"` + lone + `"}]`, false},
 		{"chapters at limit with every field", "chapters", jsonList(maxReplyChapters, fullChapter), true},
 		{"repeated members", "pages", `[{"url":"https://img.test/1.jpg"` + repeated.String() + `}]`, false},
+		{"login at entry limit", "login", loginObj(maxReplyEntries, false), true},
+		{"login over entry limit", "login", loginObj(maxReplyEntries+1, false), false},
+		{"login repeated keys over entry limit", "login", loginObj(maxReplyEntries+1, true), false},
+		{"login key at string limit", "login", `{"` + long + `":"v"}`, true},
+		{"login key over string limit", "login", `{"` + long + `x":"v"}`, false},
+		{"login value at string limit", "login", `{"token":"` + long + `"}`, true},
+		{"login value over string limit", "login", `{"token":"` + long + `x"}`, false},
+		{"login empty object", "login", `{}`, true},
+		{"login null", "login", `null`, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -87,6 +105,8 @@ func TestReplyLimits(t *testing.T) {
 				out = new([]Page)
 			case "details":
 				out = new(Manga)
+			case "login":
+				out = new(map[string]string)
 			default:
 				out = new(MangaPage)
 			}
