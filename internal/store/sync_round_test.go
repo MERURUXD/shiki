@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -2039,7 +2040,7 @@ func TestSyncRemapSourceClearsStaleRemovalAndPreventsSilentUnfavorite(t *testing
 			t.Fatalf("syncyomi.state for user=%d scope=%q dropped old manga key m200|/manga/bar: %+v", uid, sc, idx)
 		}
 		for k := range idx {
-			if strings.HasPrefix(k, "c200|") || strings.HasPrefix(k, "h200|") {
+			if strings.HasPrefix(k, "c200|") {
 				rows.Close()
 				t.Fatalf("syncyomi.state for user=%d scope=%q still contains non-canonical key %q", uid, sc, k)
 			}
@@ -2678,7 +2679,7 @@ func TestSyncCommitPreservesNormalizedStateAfterInFlightPluginUpgrade(t *testing
 		t.Fatal(err)
 	}
 	for k := range idx {
-		if strings.HasPrefix(k, "c200|") || strings.HasPrefix(k, "h200|") {
+		if strings.HasPrefix(k, "c200|") {
 			t.Fatalf("CommitSync resurrected non-canonical key %q in syncyomi.state: %+v", k, idx)
 		}
 	}
@@ -2947,4 +2948,207 @@ func TestSyncRemapSourceUnfavoriteEmitsOldAlias(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestSyncRemapSourceClearHistoryEmitsOldAlias(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name           string
+		clearBeforeUpg bool
+	}{
+		{name: "AfterClaim", clearBeforeUpg: false},
+		{name: "BeforeClaim", clearBeforeUpg: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			f := newFixture(t)
+			scope := []byte("clear-history-old-alias-" + tc.name)
+			if _, err := f.db.SyncDevice(ctx, f.alice, scope, true); err != nil {
+				t.Fatal(err)
+			}
+
+			// Plugin v1 declares MihonID=100.
+			if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-hist-old", Version: "1.0.0"}, []PluginSource{{
+				Key:      "site-h",
+				Name:     "Site H",
+				MihonIDs: []int64{100},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Round 1: remote sends 200|/m/x with chapter /c/1 and reading history.
+			r1, err := f.db.PrepareSync(ctx, f.alice, scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			readAt := time.Unix(1700010000, 0).UnixMilli()
+			reply1 := &mihon.SyncBackup{
+				Backup: mihon.Backup{
+					Manga: []mihon.Manga{{
+						Source:   200,
+						URL:      "/m/x",
+						Title:    "X 200",
+						Favorite: true,
+						Chapters: []mihon.Chapter{{URL: "/c/1", Name: "Ch 1", Read: true}},
+						History:  []mihon.History{{URL: "/c/1", LastRead: readAt}},
+						Unknown:  mihon.SetSyncVersion(nil, "manga", 1, 100, ""),
+					}},
+				},
+			}
+			if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 1, Backup: reply1}); err != nil {
+				t.Fatal(err)
+			}
+
+			if tc.clearBeforeUpg {
+				if _, err := f.db.ClearHistory(ctx, f.alice, HistoryClear{All: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Plugin v2 claims {100, 200}.
+			if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-hist-old", Version: "2.0.0"}, []PluginSource{{
+				Key:      "site-h",
+				Name:     "Site H",
+				MihonIDs: []int64{100, 200},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+
+			if !tc.clearBeforeUpg {
+				if _, err := f.db.ClearHistory(ctx, f.alice, HistoryClear{All: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Next PrepareSync must emit history deletions for BOTH 100|/m/x\x1f/c/1 and 200|/m/x\x1f/c/1.
+			r2, err := f.db.PrepareSync(ctx, f.alice, scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := map[string]bool{}
+			for _, d := range r2.Request.Deletions {
+				if d.Kind == "history" {
+					got[d.Key] = true
+				}
+			}
+			for _, wantKey := range []string{"100|/m/x\x1f/c/1", "200|/m/x\x1f/c/1"} {
+				if !got[wantKey] {
+					t.Fatalf("Round 2 PrepareSync missing history deletion %q; got=%+v", wantKey, r2.Request.Deletions)
+				}
+			}
+		})
+	}
+}
+
+func TestSyncInstallPluginSinglePassMultiSourceNoOpRepeat(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+	scope := []byte("single-pass-multi-source")
+	if _, err := f.db.SyncDevice(ctx, f.alice, scope, true); err != nil {
+		t.Fatal(err)
+	}
+
+	const numSources = 20
+	v1Sources := make([]PluginSource, 0, numSources)
+	v2Sources := make([]PluginSource, 0, numSources)
+	for i := range numSources {
+		canon := int64(1000 + i*10)
+		alias := canon + 1
+		v1Sources = append(v1Sources, PluginSource{
+			Key:      fmt.Sprintf("site-%02d", i),
+			Name:     fmt.Sprintf("Site %02d", i),
+			MihonIDs: []int64{canon},
+		})
+		v2Sources = append(v2Sources, PluginSource{
+			Key:      fmt.Sprintf("site-%02d", i),
+			Name:     fmt.Sprintf("Site %02d", i),
+			MihonIDs: []int64{canon, alias},
+		})
+	}
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-multi", Version: "1.0.0"}, v1Sources); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed syncyomi.state with entries across multiple non-canonical aliases plus unrelated keys.
+	seedIdx := syncIndex{}
+	for i := range numSources {
+		alias := int64(1000 + i*10 + 1)
+		seedIdx[fmt.Sprintf("m%d|/m/a", alias)] = syncStamp{Value: "true []", Version: 2, Modified: 200}
+		seedIdx[fmt.Sprintf("h%d|/m/a\x1f/c/1", alias)] = syncStamp{Value: "1700000000000", Version: 1, Modified: 100}
+		seedIdx[fmt.Sprintf("c%d|/m/a\x1f/c/1", alias)] = syncStamp{Value: "true false 0", Version: 3, Modified: 300}
+	}
+	seedRaw, err := json.Marshal(seedIdx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.w.ExecContext(ctx, `UPDATE syncyomi SET state = ? WHERE user_id = ? AND scope = ?`, seedRaw, f.alice, scope); err != nil {
+		t.Fatal(err)
+	}
+
+	// Track actual UPDATE statements on syncyomi.state using a temp audit table + trigger.
+	if _, err := f.db.w.ExecContext(ctx, `
+		CREATE TABLE test_syncyomi_updates (n INTEGER NOT NULL);
+		CREATE TRIGGER test_syncyomi_state_upd AFTER UPDATE OF state ON syncyomi BEGIN
+			INSERT INTO test_syncyomi_updates(n) VALUES (1);
+		END;
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Upgrade v1 -> v2 must normalize all 20 sources in a SINGLE state UPDATE.
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-multi", Version: "2.0.0"}, v2Sources); err != nil {
+		t.Fatal(err)
+	}
+	var updatesAfterUpgrade int
+	if err := f.db.r.QueryRowContext(ctx, `SELECT COUNT(*) FROM test_syncyomi_updates`).Scan(&updatesAfterUpgrade); err != nil {
+		t.Fatal(err)
+	}
+	if updatesAfterUpgrade != 1 {
+		t.Fatalf("v1->v2 upgrade wrote syncyomi.state %d times, want 1", updatesAfterUpgrade)
+	}
+
+	// Verify all 20 sources were normalized properly.
+	var stateAfterUpgrade []byte
+	if err := f.db.r.QueryRowContext(ctx, `SELECT state FROM syncyomi WHERE user_id = ? AND scope = ?`, f.alice, scope).Scan(&stateAfterUpgrade); err != nil {
+		t.Fatal(err)
+	}
+	var idx syncIndex
+	if err := json.Unmarshal(stateAfterUpgrade, &idx); err != nil {
+		t.Fatal(err)
+	}
+	for i := range numSources {
+		canon := int64(1000 + i*10)
+		alias := canon + 1
+		for _, k := range []string{
+			fmt.Sprintf("m%d|/m/a", canon),
+			fmt.Sprintf("m%d|/m/a", alias),
+			fmt.Sprintf("h%d|/m/a\x1f/c/1", canon),
+			fmt.Sprintf("h%d|/m/a\x1f/c/1", alias),
+			fmt.Sprintf("c%d|/m/a\x1f/c/1", canon),
+		} {
+			if _, ok := idx[k]; !ok {
+				t.Fatalf("missing expected key %q after single-pass upgrade", k)
+			}
+		}
+		if _, leaked := idx[fmt.Sprintf("c%d|/m/a\x1f/c/1", alias)]; leaked {
+			t.Fatalf("old chapter key c%d|/m/a\\x1f/c/1 was not removed", alias)
+		}
+	}
+
+	// Re-installing the exact same v2 manifest must NOT write back syncyomi.state at all.
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-multi", Version: "2.0.1"}, v2Sources); err != nil {
+		t.Fatal(err)
+	}
+	var updatesAfterRepeat int
+	if err := f.db.r.QueryRowContext(ctx, `SELECT COUNT(*) FROM test_syncyomi_updates`).Scan(&updatesAfterRepeat); err != nil {
+		t.Fatal(err)
+	}
+	if updatesAfterRepeat != 1 {
+		t.Fatalf("repeat no-op InstallPlugin wrote syncyomi.state %d additional times, want 0", updatesAfterRepeat-1)
+	}
 }

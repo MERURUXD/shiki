@@ -248,19 +248,18 @@ func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []Plu
 		if err != nil {
 			return err
 		}
-		// Normalize SyncYomi state and removal tombstones once after all claims,
-		// chapter_url_rule updates, legacy chapter URL normalization, and alias
-		// drops have completed, so min(mihon_id) WHERE chapter_url_rule = ''
-		// reflects each source's final canonical ID.
+		// Normalize SyncYomi state and removal tombstones once across all
+		// affected sources after all claims, chapter_url_rule updates, legacy
+		// chapter URL normalization, and alias drops have completed, so
+		// min(mihon_id) WHERE chapter_url_rule = '' reflects each source's
+		// final canonical ID.
 		normSources := make([]int64, 0, len(ids))
 		for _, srcID := range ids {
 			normSources = append(normSources, srcID)
 		}
 		slices.Sort(normSources)
-		for _, srcID := range slices.Compact(normSources) {
-			if err := normalizeSyncStateForSource(ctx, tx, srcID, droppedAliases[srcID]); err != nil {
-				return err
-			}
+		if err := normalizeSyncStateForSources(ctx, tx, slices.Compact(normSources), droppedAliases); err != nil {
+			return err
 		}
 		for _, s := range sources {
 			if err := pruneSourceSettings(ctx, tx, ids[s.Key], s.PreferenceKeys); err != nil {
