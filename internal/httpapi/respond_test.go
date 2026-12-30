@@ -271,6 +271,153 @@ func TestDecodeJSONReadDeadlineReturnsRequestTimeout(t *testing.T) {
 	}
 }
 
+func TestDecodeOptionalEmptyJSONReadDeadlineReturnsRequestTimeout(t *testing.T) {
+	old := jsonBodyTimeout
+	jsonBodyTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { jsonBodyTimeout = old })
+
+	cases := []struct {
+		name    string
+		handler func(http.ResponseWriter, *http.Request) error
+		payload string
+	}{
+		{
+			name: "decodeOptionalEmptyJSON incomplete body",
+			handler: func(w http.ResponseWriter, r *http.Request) error {
+				return decodeOptionalEmptyJSON(w, r)
+			},
+			payload: "{",
+		},
+		{
+			name: "decodeOptionalEmptyJSON stall after object",
+			handler: func(w http.ResponseWriter, r *http.Request) error {
+				return decodeOptionalEmptyJSON(w, r)
+			},
+			payload: "{}",
+		},
+		{
+			name: "decodeJSON stall after object",
+			handler: func(w http.ResponseWriter, r *http.Request) error {
+				var req struct {
+					Name string `json:"name"`
+				}
+				return decodeJSON(w, r, &req)
+			},
+			payload: `{"name":"ok"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs syncBuffer
+			s := &server{log: slog.New(slog.NewTextHandler(&logs, nil))}
+			ts := httptest.NewServer(s.handle(tc.handler))
+			t.Cleanup(ts.Close)
+
+			conn, err := net.Dial("tcp", strings.TrimPrefix(ts.URL, "http://"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if _, err := fmt.Fprintf(conn, "POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n%s", tc.payload); err != nil {
+				t.Fatal(err)
+			}
+			conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatalf("no response after read deadline: %v", err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != http.StatusRequestTimeout {
+				t.Fatalf("status = %d, want %d; body=%q", resp.StatusCode, http.StatusRequestTimeout, body)
+			}
+			var e api.Error
+			if err := json.Unmarshal(body, &e); err != nil {
+				t.Fatalf("unmarshal error body %q: %v", body, err)
+			}
+			if e.Code != api.CodeInvalid || e.Message != "request body read timed out" {
+				t.Fatalf("error = %+v, want code %q message %q", e, api.CodeInvalid, "request body read timed out")
+			}
+			if strings.Contains(string(body), "read tcp") {
+				t.Fatalf("response body leaked TCP address: %q", body)
+			}
+			if logs.String() != "" {
+				t.Fatalf("unexpected internal error log: %q", logs.String())
+			}
+		})
+	}
+}
+
+func TestDecodeJSONTrailingData(t *testing.T) {
+	t.Parallel()
+
+	t.Run("decodeJSON valid with trailing whitespace", func(t *testing.T) {
+		t.Parallel()
+		w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("{\"name\":\"ok\"} \t\r\n "))
+		var req struct {
+			Name string `json:"name"`
+		}
+		if err := decodeJSON(w, r, &req); err != nil {
+			t.Fatalf("decodeJSON = %v, want nil", err)
+		}
+		if req.Name != "ok" {
+			t.Fatalf("req.Name = %q, want %q", req.Name, "ok")
+		}
+		if len(w.deadlines) != 2 || w.deadlines[0].IsZero() || !w.deadlines[1].IsZero() {
+			t.Fatalf("deadlines = %v, want [non-zero, zero]", w.deadlines)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "second json object", body: `{"name":"ok"}{"unknown":true}`},
+		{name: "trailing string", body: `{"name":"ok"}"x"`},
+		{name: "trailing null", body: `{"name":"ok"}null`},
+		{name: "trailing garbage", body: `{"name":"ok"} trailing-garbage`},
+	} {
+		t.Run("decodeJSON rejects "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+			r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.body))
+			var req struct {
+				Name string `json:"name"`
+			}
+			err := decodeJSON(w, r, &req)
+			var he *httpError
+			if !errors.As(err, &he) || he.status != http.StatusBadRequest || he.code != api.CodeInvalid {
+				t.Fatalf("decodeJSON(%q) = %v, want 400 %q", tc.body, err, api.CodeInvalid)
+			}
+			if len(w.deadlines) != 1 || w.deadlines[0].IsZero() {
+				t.Fatalf("deadlines = %v, want single non-zero deadline (not cleared on error)", w.deadlines)
+			}
+		})
+	}
+
+	t.Run("decodeJSON oversized trailing whitespace returns MaxBytesError", func(t *testing.T) {
+		t.Parallel()
+		w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"name":"ok"}`+strings.Repeat(" ", maxJSONBody)))
+		var req struct {
+			Name string `json:"name"`
+		}
+		err := decodeJSON(w, r, &req)
+		var mbe *http.MaxBytesError
+		if !errors.As(err, &mbe) {
+			t.Fatalf("decodeJSON(oversized trailing) = %v, want *http.MaxBytesError", err)
+		}
+		if len(w.deadlines) != 1 || w.deadlines[0].IsZero() {
+			t.Fatalf("deadlines = %v, want single non-zero deadline (not cleared on error)", w.deadlines)
+		}
+	})
+}
+
 // BenchmarkWriteJSON writes small and library-sized answers.
 //
 //	go test ./internal/httpapi -run '^$' -bench WriteJSON -benchmem -count 6
