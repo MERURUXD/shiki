@@ -454,3 +454,65 @@ func TestDownloadAheadPreservesRunningAnchor(t *testing.T) {
 		t.Fatalf("queued anchor b should be removed on release, got %v", err)
 	}
 }
+
+func TestRequeueDamagedDownloadAheadPromotesRetention(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+	a, b := f.chapters[0], f.chapters[1]
+
+	// Speculative (retention = 0) download finishes, then its window is released.
+	setAhead(t, f.db, f.alice, 1, DownloadChoice{Chapter: a})
+	if ok, err := f.db.StartDownload(ctx, a); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if ok, err := f.db.FinishDownload(ctx, a, "a.cbz", 3, 100); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	setAhead(t, f.db, f.alice, 0)
+
+	// RequeueDamagedDownload must promote retention from 0 to 1 so the repair
+	// download is neither cancelled on window updates nor dropped by FinishDownload.
+	if ok, err := f.db.RequeueDamagedDownload(ctx, a, "a.cbz"); !ok || err != nil {
+		t.Fatalf("RequeueDamagedDownload(a) = %v, %v, want true, nil", ok, err)
+	}
+	var ret int
+	if err := f.db.r.QueryRowContext(ctx, `SELECT retention FROM download WHERE chapter_id = ?`, a).Scan(&ret); err != nil {
+		t.Fatal(err)
+	}
+	if ret != int(ordinaryDownload) {
+		t.Fatalf("requeued ahead retention = %d, want %d", ret, ordinaryDownload)
+	}
+	if ok, err := f.db.StartDownload(ctx, a); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if rel := setAhead(t, f.db, f.alice, 0); len(rel) != 0 {
+		t.Fatalf("window update during repair released = %v, want empty", rel)
+	}
+	if ok, err := f.db.FinishDownload(ctx, a, "a-repaired.cbz", 3, 120); !ok || err != nil {
+		t.Fatalf("FinishDownload(repaired a) = %v, %v, want true, nil", ok, err)
+	}
+	if d, err := f.db.Download(ctx, a); err != nil || d.State != DownloadDone || d.File != "a-repaired.cbz" {
+		t.Fatalf("repaired download = %+v, %v", d, err)
+	}
+
+	// Kept (retention = 2) downloads must keep retention = 2 across RequeueDamagedDownload.
+	if n, err := f.db.EnqueueKeptDownloads(ctx, []model.ChapterID{b}); n != 1 || err != nil {
+		t.Fatal(n, err)
+	}
+	if ok, err := f.db.StartDownload(ctx, b); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if ok, err := f.db.FinishDownload(ctx, b, "b.cbz", 3, 100); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if ok, err := f.db.RequeueDamagedDownload(ctx, b, "b.cbz"); !ok || err != nil {
+		t.Fatalf("RequeueDamagedDownload(b) = %v, %v, want true, nil", ok, err)
+	}
+	if err := f.db.r.QueryRowContext(ctx, `SELECT retention FROM download WHERE chapter_id = ?`, b).Scan(&ret); err != nil {
+		t.Fatal(err)
+	}
+	if ret != int(keptDownload) {
+		t.Fatalf("requeued kept retention = %d, want %d", ret, keptDownload)
+	}
+}

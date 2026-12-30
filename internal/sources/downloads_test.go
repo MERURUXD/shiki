@@ -3273,3 +3273,87 @@ func TestDownloadAheadOpeningInFlightChapterFinishesAndReuses(t *testing.T) {
 		}
 	})
 }
+
+// TestVerifyRequeuesDamagedDownloadAhead verifies that a chapter originally
+// downloaded via SetDownloadAhead (retention = 0) whose window has since moved
+// away is repaired and kept on disk when VerifyDownloads requeues a damaged
+// archive, even if another read-ahead window update occurs while repairing.
+func TestVerifyRequeuesDamagedDownloadAhead(t *testing.T) {
+	t.Parallel()
+	e := newImageEnv(t, 3, false)
+	u, err := e.db.CreateUser(e.ctx, "alice", model.RoleUser, "hash")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-download the chapter via SetDownloadAhead and wait for completion.
+	if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
+		t.Fatal(err)
+	}
+	old := e.waitState(t, store.DownloadDone)
+
+	// Move/release the window so the finished chapter has no download_ahead refs.
+	if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt the finished CBZ on disk.
+	file := filepath.Join(e.cfg.Downloads, old.File)
+	data, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flipFirstPage(t, data)
+	if err := os.WriteFile(file, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Gate upstream fetches so we can also exercise a window update mid-repair.
+	hitsBeforeRepair := e.site.hit("p0.png")
+	e.site.gated.Store(true)
+	gateClosed := false
+	closeGate := func() {
+		if !gateClosed {
+			gateClosed = true
+			close(e.site.gate)
+		}
+	}
+	t.Cleanup(closeGate)
+
+	rep, err := e.m.VerifyDownloads(e.ctx, func(int, int) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Checked != 1 || rep.Requeued != 1 || len(rep.Kept) != 0 || rep.Unreadable != 0 {
+		t.Fatalf("VerifyDownloads = %+v, want Checked=1 Requeued=1", rep)
+	}
+
+	waitFor(t, "repair download in-flight", func() bool {
+		return e.site.hit("p0.png") > hitsBeforeRepair && sources.IsRunningDownload(e.m, e.chapter)
+	})
+	// Moving/releasing the read-ahead window during repair must NOT cancel it.
+	if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if e.site.dropped.Load() != 0 {
+		t.Fatalf("repair download was cancelled by window update: dropped=%d", e.site.dropped.Load())
+	}
+
+	e.site.gated.Store(false)
+	closeGate()
+
+	d := e.waitState(t, store.DownloadDone)
+	if d.File == "" || d.File == old.File || d.Pages != 3 {
+		t.Fatalf("repaired download = %+v, old = %+v", d, old)
+	}
+	waitFor(t, "only repaired file on disk", func() bool {
+		return slices.Equal(e.files(t), []string{d.File})
+	})
+	rep2, err := e.m.VerifyDownloads(e.ctx, func(int, int) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep2.Checked != 1 || rep2.Requeued != 0 || len(rep2.Kept) != 0 || rep2.Unreadable != 0 {
+		t.Fatalf("second VerifyDownloads = %+v, want Checked=1 Requeued=0", rep2)
+	}
+}

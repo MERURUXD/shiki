@@ -316,14 +316,11 @@ func (s *server) downloadAhead(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
 	}
-	if len(req.ChapterIDs) > 50 || len(req.ChapterIDs) > 0 && req.Anchor <= 0 {
+	if req.Anchor < 0 || len(req.ChapterIDs) > 50 || len(req.ChapterIDs) > 0 && req.Anchor <= 0 {
 		return badRequest("expected a current chapter and up to 50 successors")
 	}
 	uid := currentUser(r).ID
 	anchor := model.ChapterID(req.Anchor)
-	if anchor < 0 {
-		anchor = 0
-	}
 	var choices []store.DownloadChoice
 	if len(req.ChapterIDs) > 0 {
 		chapters := typed[model.ChapterID](req.ChapterIDs)
@@ -335,6 +332,10 @@ func (s *server) downloadAhead(w http.ResponseWriter, r *http.Request) error {
 		}
 		choices, err = s.Settings.PlanAhead(r.Context(), uid, anchor, chapters)
 		if err != nil {
+			return err
+		}
+	} else if anchor > 0 {
+		if err := s.checkLocalChapters(r, []model.ChapterID{anchor}); err != nil {
 			return err
 		}
 	}

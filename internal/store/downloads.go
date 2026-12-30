@@ -419,12 +419,15 @@ func (db *DB) DeleteDownloads(ctx context.Context, ids []model.ChapterID) (remov
 
 // RequeueDamagedDownload puts a finished download whose file is damaged
 // at the end of the queue to download again, if it is still done in that
-// file and the source still lists the chapter. It reports whether it did;
+// file and the source still lists the chapter. It promotes speculative
+// (retention = 0) downloads to ordinary retention (1) so an explicit repair
+// is not treated as an unreferenced read-ahead job. It reports whether it did;
 // the old file is the caller's to remove.
 func (db *DB) RequeueDamagedDownload(ctx context.Context, id model.ChapterID, file string) (bool, error) {
 	var ok bool
 	err := db.tx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `UPDATE download SET state = 'queued',
+				retention = max(retention, 1),
 				position = (SELECT coalesce(max(position), 0) + 1 FROM download), file = '', pages = 0, size = 0,
 				tries = 0, error = '', retry_at = NULL, queued_at = ?3, completed_at = NULL
 			WHERE chapter_id = ?1 AND state = 'done' AND file = ?2
