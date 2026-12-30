@@ -103,8 +103,8 @@ func (m *Manager) fetchImage(ctx context.Context, what, rawURL string, header ma
 	if err != nil {
 		return fail(0, errors.New("bad request"))
 	}
-	for k, v := range header {
-		req.Header.Set(k, v)
+	for _, k := range slices.Sorted(maps.Keys(header)) {
+		req.Header.Set(k, header[k])
 	}
 	if req.Header.Get("Accept") == "" {
 		req.Header.Set("Accept", "image/avif,image/webp,image/*,*/*;q=0.8")
@@ -380,6 +380,20 @@ func (m *Manager) settingsCurrent(sourceID model.SourceID, gen uint64) bool {
 	return m.prefGen[sourceID] == gen
 }
 
+// mergeImageHeaders merges source-level default image headers with per-page
+// overrides using canonical HTTP header names so Page.Headers always wins
+// regardless of key casing, without retaining case-variant duplicates.
+func mergeImageHeaders(defaults, overrides map[string]string) map[string]string {
+	h := make(map[string]string, len(defaults)+len(overrides))
+	for _, k := range slices.Sorted(maps.Keys(defaults)) {
+		h[http.CanonicalHeaderKey(k)] = defaults[k]
+	}
+	for _, k := range slices.Sorted(maps.Keys(overrides)) {
+		h[http.CanonicalHeaderKey(k)] = overrides[k]
+	}
+	return h
+}
+
 // pageList returns the chapter's pages, reusing a recent list unless
 // fresh is set, and records the page count. The fetch is shared (see
 // images.Flight for keep), so one caller giving up does not fail the
@@ -411,12 +425,7 @@ func (m *Manager) pageList(ctx context.Context, c model.Chapter, fresh, keep boo
 			if pages[i].Text != nil {
 				continue
 			}
-			h := maps.Clone(info.ImageHeaders)
-			if h == nil {
-				h = map[string]string{}
-			}
-			maps.Copy(h, pages[i].Headers)
-			pages[i].Headers = h
+			pages[i].Headers = mergeImageHeaders(info.ImageHeaders, pages[i].Headers)
 		}
 		listSnap := snap
 		if sourceID != snap.sourceID {
