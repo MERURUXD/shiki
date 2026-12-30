@@ -28,13 +28,13 @@ const (
 // EnqueueDownloads appends available chapters and retries failed ones.
 // Unknown chapters roll back the batch. Promotions do not count as new jobs.
 func (db *DB) EnqueueDownloads(ctx context.Context, ids []model.ChapterID) (int, error) {
-	n, _, err := db.enqueue(ctx, exactDownloads(ids), ordinaryDownload, 0, nil)
+	n, _, err := db.enqueue(ctx, exactDownloads(ids), ordinaryDownload, 0, 0, nil)
 	return n, err
 }
 
 // EnqueueKeptDownloads also protects existing downloads from delete-after-read.
 func (db *DB) EnqueueKeptDownloads(ctx context.Context, ids []model.ChapterID) (int, error) {
-	n, _, err := db.enqueue(ctx, exactDownloads(ids), keptDownload, 0, nil)
+	n, _, err := db.enqueue(ctx, exactDownloads(ids), keptDownload, 0, 0, nil)
 	return n, err
 }
 
@@ -48,24 +48,28 @@ func exactDownloads(ids []model.ChapterID) []DownloadChoice {
 
 // EnqueueAutomatic shares files and active jobs across versions.
 func (db *DB) EnqueueAutomatic(ctx context.Context, choices []DownloadChoice) (int, error) {
-	n, _, err := db.enqueue(ctx, choices, ordinaryDownload, 0, nil)
+	n, _, err := db.enqueue(ctx, choices, ordinaryDownload, 0, 0, nil)
 	return n, err
 }
 
-// SetDownloadAhead replaces one user's window. An empty window releases it.
-// It returns the number of newly queued chapters, the chapter chosen for each
-// input choice, and any running speculative (retention = 0) chapters that now
-// have no remaining download_ahead references and should be cancelled.
-func (db *DB) SetDownloadAhead(ctx context.Context, uid model.UserID, choices []DownloadChoice) (int, []model.ChapterID, []model.ChapterID, error) {
+// SetDownloadAhead replaces one user's window. An empty window with anchor == 0
+// releases it. When anchor > 0 is an in-flight speculative (retention = 0)
+// download, its download_ahead reference is kept so the chapter the user just
+// opened can finish downloading until the user moves the window again or closes
+// the reader. It returns the number of newly queued chapters, the chapter
+// chosen for each input choice, and any running speculative (retention = 0)
+// chapters that now have no remaining download_ahead references and should be
+// cancelled.
+func (db *DB) SetDownloadAhead(ctx context.Context, uid model.UserID, anchor model.ChapterID, choices []DownloadChoice) (int, []model.ChapterID, []model.ChapterID, error) {
 	selected := make([]model.ChapterID, len(choices))
-	n, released, err := db.enqueue(ctx, choices, aheadOnly, uid, selected)
+	n, released, err := db.enqueue(ctx, choices, aheadOnly, uid, anchor, selected)
 	if err != nil {
 		return 0, nil, nil, err
 	}
 	return n, selected, released, nil
 }
 
-func (db *DB) enqueue(ctx context.Context, choices []DownloadChoice, retention downloadRetention, uid model.UserID, selected []model.ChapterID) (int, []model.ChapterID, error) {
+func (db *DB) enqueue(ctx context.Context, choices []DownloadChoice, retention downloadRetention, uid model.UserID, anchor model.ChapterID, selected []model.ChapterID) (int, []model.ChapterID, error) {
 	var n int
 	var released []model.ChapterID
 	err := db.tx(ctx, func(tx *sql.Tx) error {
@@ -102,13 +106,28 @@ func (db *DB) enqueue(ctx context.Context, choices []DownloadChoice, retention d
 		if retention != aheadOnly {
 			return nil
 		}
+		if anchor > 0 {
+			// Keep an in-flight speculative download of the chapter the user
+			// just opened referenced until the window moves again or closes.
+			if _, err := tx.ExecContext(ctx, `INSERT INTO download_ahead (user_id, chapter_id)
+				SELECT ?, chapter_id FROM download
+				WHERE chapter_id = ? AND state = 'downloading' AND retention = 0
+				ON CONFLICT DO NOTHING`, uid, anchor); err != nil {
+				return err
+			}
+		}
 		// Release only after claiming replacements so overlapping jobs keep their position and retry time.
 		ids, err := json.Marshal(window)
 		if err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM download_ahead WHERE user_id = ?
-			AND chapter_id NOT IN (SELECT value FROM json_each(?))`, uid, string(ids)); err != nil {
+			AND chapter_id NOT IN (SELECT value FROM json_each(?))
+			AND NOT (chapter_id = ? AND EXISTS (
+				SELECT 1 FROM download d
+				WHERE d.chapter_id = download_ahead.chapter_id
+					AND d.state = 'downloading' AND d.retention = 0
+			))`, uid, string(ids), anchor); err != nil {
 			return err
 		}
 		released, err = unreferencedRunningDownloads(ctx, tx)

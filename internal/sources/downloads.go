@@ -1259,11 +1259,11 @@ func (m *Manager) CancelRunningDownloads(ids []model.ChapterID) {
 	m.queueChanged()
 }
 
-func (m *Manager) SetDownloadAhead(ctx context.Context, uid model.UserID, choices []store.DownloadChoice) (int, []model.ChapterID, error) {
+func (m *Manager) SetDownloadAhead(ctx context.Context, uid model.UserID, anchor model.ChapterID, choices []store.DownloadChoice) (int, []model.ChapterID, error) {
 	if err := m.downloadsEnabled(); err != nil {
 		return 0, nil, err
 	}
-	n, selected, released, err := m.cfg.DB.SetDownloadAhead(ctx, uid, choices)
+	n, selected, released, err := m.cfg.DB.SetDownloadAhead(ctx, uid, anchor, choices)
 	// A replacement may remove pending work without adding a chapter.
 	if err == nil {
 		m.cancelRunning(released)

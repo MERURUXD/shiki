@@ -1047,7 +1047,7 @@ func TestDeleteUserCancelsUnreferencedDownloadAhead(t *testing.T) {
 	// Case 1: victim1 exclusively holds in-flight download_ahead for c1.
 	// Deleting victim1 must immediately cancel the download and leave no orphan CBZ.
 	gated.Store(true)
-	if _, _, err := mgr.SetDownloadAhead(ctx, model.UserID(victim1.ID), []store.DownloadChoice{{Chapter: c1}}); err != nil {
+	if _, _, err := mgr.SetDownloadAhead(ctx, model.UserID(victim1.ID), 0, []store.DownloadChoice{{Chapter: c1}}); err != nil {
 		t.Fatal(err)
 	}
 	waitCond("c1 in-flight fetch", func() bool { return hits.Load() > 0 })
@@ -1069,11 +1069,11 @@ func TestDeleteUserCancelsUnreferencedDownloadAhead(t *testing.T) {
 	resetGate()
 	droppedBefore := dropped.Load()
 	hitsBefore := hits.Load()
-	if _, _, err := mgr.SetDownloadAhead(ctx, model.UserID(victim2.ID), []store.DownloadChoice{{Chapter: c2}}); err != nil {
+	if _, _, err := mgr.SetDownloadAhead(ctx, model.UserID(victim2.ID), 0, []store.DownloadChoice{{Chapter: c2}}); err != nil {
 		t.Fatal(err)
 	}
 	waitCond("c2 in-flight fetch", func() bool { return hits.Load() > hitsBefore })
-	if _, _, err := mgr.SetDownloadAhead(ctx, model.UserID(bystander.ID), []store.DownloadChoice{{Chapter: c2}}); err != nil {
+	if _, _, err := mgr.SetDownloadAhead(ctx, model.UserID(bystander.ID), 0, []store.DownloadChoice{{Chapter: c2}}); err != nil {
 		t.Fatal(err)
 	}
 
