@@ -2011,7 +2011,9 @@ func TestSyncRemapSourceClearsStaleRemovalAndPreventsSilentUnfavorite(t *testing
 		t.Fatalf("syncyomi_removal still has %d rows with non-canonical prefix 200|", staleRemovals)
 	}
 
-	// All syncyomi.state JSON blobs (including Alice's inactive scope and Bob's scope) must have no 200| keys.
+	// All syncyomi.state JSON blobs (including Alice's inactive scope and Bob's scope)
+	// must have canonical m100|/manga/bar populated, retain m200|/manga/bar for future
+	// unfavorite propagation, and have no non-canonical c200|/h200| keys.
 	rows, err := f.db.r.QueryContext(ctx, "SELECT user_id, scope, state FROM syncyomi WHERE state IS NOT NULL AND length(state) > 0")
 	if err != nil {
 		t.Fatal(err)
@@ -2028,8 +2030,16 @@ func TestSyncRemapSourceClearsStaleRemovalAndPreventsSilentUnfavorite(t *testing
 			rows.Close()
 			t.Fatal(err)
 		}
+		if _, ok := idx["m100|/manga/bar"]; !ok {
+			rows.Close()
+			t.Fatalf("syncyomi.state for user=%d scope=%q missing canonical key m100|/manga/bar: %+v", uid, sc, idx)
+		}
+		if _, ok := idx["m200|/manga/bar"]; !ok {
+			rows.Close()
+			t.Fatalf("syncyomi.state for user=%d scope=%q dropped old manga key m200|/manga/bar: %+v", uid, sc, idx)
+		}
 		for k := range idx {
-			if strings.HasPrefix(k, "m200|") || strings.HasPrefix(k, "c200|") || strings.HasPrefix(k, "h200|") {
+			if strings.HasPrefix(k, "c200|") || strings.HasPrefix(k, "h200|") {
 				rows.Close()
 				t.Fatalf("syncyomi.state for user=%d scope=%q still contains non-canonical key %q", uid, sc, k)
 			}
@@ -2162,9 +2172,8 @@ func TestSyncRemapSourceReverseCanonicalSwitchAndIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Verify syncyomi_removal deduplicated 100|/manga/unfav and 200|/manga/unfav into a single row with max(at)=999.
-	var removalKeys []string
-	var removalAts []int64
+	// Verify syncyomi_removal retains 200|/manga/unfav (at=999) and updates 100|/manga/unfav to max(at)=999.
+	removalMap := map[string]int64{}
 	rRows, err := f.db.r.QueryContext(ctx, "SELECT key, at FROM syncyomi_removal WHERE user_id=? AND scope=? ORDER BY id", f.alice, scope)
 	if err != nil {
 		t.Fatal(err)
@@ -2176,15 +2185,19 @@ func TestSyncRemapSourceReverseCanonicalSwitchAndIdempotent(t *testing.T) {
 			rRows.Close()
 			t.Fatal(err)
 		}
-		removalKeys = append(removalKeys, k)
-		removalAts = append(removalAts, at)
+		if _, dup := removalMap[k]; dup {
+			rRows.Close()
+			t.Fatalf("syncyomi_removal contains duplicate key %q", k)
+		}
+		removalMap[k] = at
 	}
 	rRows.Close()
-	if !slices.Equal(removalKeys, []string{"100|/manga/unfav"}) || !slices.Equal(removalAts, []int64{999}) {
-		t.Fatalf("syncyomi_removal = keys:%v ats:%v, want [100|/manga/unfav] [999]", removalKeys, removalAts)
+	if len(removalMap) != 2 || removalMap["100|/manga/unfav"] != 999 || removalMap["200|/manga/unfav"] != 999 {
+		t.Fatalf("syncyomi_removal = %v, want 100|/manga/unfav=999 and 200|/manga/unfav=999", removalMap)
 	}
 
-	// Verify syncyomi.state rewrote 200| keys to 100| keys and preferred non-Deleted over Deleted=true.
+	// Verify syncyomi.state populated 100| keys (preferring non-Deleted over Deleted=true)
+	// while retaining old manga key m200|/manga/live for future unfavorite propagation.
 	var stateBefore []byte
 	if err := f.db.r.QueryRowContext(ctx, "SELECT state FROM syncyomi WHERE user_id=? AND scope=?", f.alice, scope).Scan(&stateBefore); err != nil {
 		t.Fatal(err)
@@ -2196,8 +2209,8 @@ func TestSyncRemapSourceReverseCanonicalSwitchAndIdempotent(t *testing.T) {
 	if st, ok := idx["m100|/manga/live"]; !ok || st.Deleted {
 		t.Fatalf("syncyomi.state m100|/manga/live = (%+v, %v), want present and Deleted=false", st, ok)
 	}
-	if _, ok := idx["m200|/manga/live"]; ok {
-		t.Fatalf("syncyomi.state still has old m200|/manga/live: %+v", idx)
+	if _, ok := idx["m200|/manga/live"]; !ok {
+		t.Fatalf("syncyomi.state dropped old m200|/manga/live: %+v", idx)
 	}
 
 	// Re-running InstallPlugin with the same aliases must be strictly idempotent.
@@ -2665,12 +2678,15 @@ func TestSyncCommitPreservesNormalizedStateAfterInFlightPluginUpgrade(t *testing
 		t.Fatal(err)
 	}
 	for k := range idx {
-		if strings.HasPrefix(k, "m200|") || strings.HasPrefix(k, "c200|") || strings.HasPrefix(k, "h200|") {
+		if strings.HasPrefix(k, "c200|") || strings.HasPrefix(k, "h200|") {
 			t.Fatalf("CommitSync resurrected non-canonical key %q in syncyomi.state: %+v", k, idx)
 		}
 	}
 	if _, ok := idx["m100|/comic/inflight"]; !ok {
 		t.Fatalf("syncyomi.state missing normalized key m100|/comic/inflight: %+v", idx)
+	}
+	if _, ok := idx["m200|/comic/inflight"]; !ok {
+		t.Fatalf("syncyomi.state missing retained old key m200|/comic/inflight: %+v", idx)
 	}
 
 	// Round 3 must emit canonical 100|/comic/inflight (and never 200|).
@@ -2690,4 +2706,245 @@ func TestSyncCommitPreservesNormalizedStateAfterInFlightPluginUpgrade(t *testing
 	if !foundCanon || foundOld {
 		t.Fatalf("Round 3 PrepareSync manga=%+v; want 100|/comic/inflight Favorite=true and no 200", r3.Request.Backup.Manga)
 	}
+}
+
+func TestSyncRemapSourceUnfavoriteEmitsOldAlias(t *testing.T) {
+	t.Parallel()
+
+	type claimCase struct {
+		name           string
+		hadLocalCanon  bool
+		unfavBeforeUpg bool
+	}
+	cases := []claimCase{
+		{name: "AfterClaimWithoutLocalCanonical", hadLocalCanon: false, unfavBeforeUpg: false},
+		{name: "AfterClaimWithLocalCanonical", hadLocalCanon: true, unfavBeforeUpg: false},
+		{name: "BeforeClaimWithoutLocalCanonical", hadLocalCanon: false, unfavBeforeUpg: true},
+		{name: "BeforeClaimWithLocalCanonical", hadLocalCanon: true, unfavBeforeUpg: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			f := newFixture(t)
+			scope := []byte("unfav-old-alias-" + tc.name)
+			if _, err := f.db.SyncDevice(ctx, f.alice, scope, true); err != nil {
+				t.Fatal(err)
+			}
+
+			// Plugin v1 declares MihonID=100.
+			if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-unfav-old", Version: "1.0.0"}, []PluginSource{{
+				Key:      "site-m",
+				Name:     "Site M",
+				MihonIDs: []int64{100},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+
+			var m100ID model.MangaID
+			if tc.hadLocalCanon {
+				src100, err := f.db.ResolveMihonSource(ctx, 100, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				ms, err := f.db.AddBrowsedManga(ctx, src100, []model.MangaInfo{{URL: "/m/x", Title: "X 100"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				m100ID = ms[0].ID
+				if err := f.db.AddToLibrary(ctx, f.alice, m100ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Foreign source 200 has /m/x favorited and synced at remote version 5.
+			src200, err := f.db.ResolveMihonSource(ctx, 200, "Foreign 200")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ms200, err := f.db.AddBrowsedManga(ctx, src200, []model.MangaInfo{{URL: "/m/x", Title: "X 200"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			m200ID := ms200[0].ID
+			if err := f.db.AddToLibrary(ctx, f.alice, m200ID); err != nil {
+				t.Fatal(err)
+			}
+
+			r1, err := f.db.PrepareSync(ctx, f.alice, scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reply1 := &mihon.SyncBackup{
+				Backup: mihon.Backup{
+					Manga: []mihon.Manga{
+						{Source: 200, URL: "/m/x", Title: "X 200", Favorite: true, Unknown: mihon.SetSyncVersion(nil, "manga", 5, 500, "")},
+					},
+				},
+			}
+			if tc.hadLocalCanon {
+				reply1.Manga = append(reply1.Manga, mihon.Manga{
+					Source: 100, URL: "/m/x", Title: "X 100", Favorite: true, Unknown: mihon.SetSyncVersion(nil, "manga", 1, 100, ""),
+				})
+			}
+			if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 1, Backup: reply1}); err != nil {
+				t.Fatal(err)
+			}
+
+			if tc.unfavBeforeUpg {
+				if err := f.db.RemoveFromLibrary(ctx, f.alice, m200ID); err != nil {
+					t.Fatal(err)
+				}
+				if tc.hadLocalCanon {
+					if err := f.db.RemoveFromLibrary(ctx, f.alice, m100ID); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			// Plugin v2 claims {100, 200}.
+			if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-unfav-old", Version: "2.0.0"}, []PluginSource{{
+				Key:      "site-m",
+				Name:     "Site M",
+				MihonIDs: []int64{100, 200},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+
+			if !tc.unfavBeforeUpg {
+				// After claim, /m/x lives under the plugin source; unfavorite it.
+				lib, err := f.db.LibraryItems(ctx, f.alice)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var targetID model.MangaID
+				for _, item := range lib {
+					if item.MangaSummary.Manga.URL == "/m/x" {
+						targetID = item.MangaID
+						break
+					}
+				}
+				if targetID == 0 {
+					t.Fatalf("LibraryItems after claim missing /m/x: %+v", lib)
+				}
+				if err := f.db.RemoveFromLibrary(ctx, f.alice, targetID); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Next PrepareSync must emit Favorite=false for BOTH 100|/m/x and 200|/m/x at version 6.
+			r2, err := f.db.PrepareSync(ctx, f.alice, scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := map[int64]struct {
+				fav bool
+				ver int64
+			}{}
+			for _, m := range r2.Request.Backup.Manga {
+				if m.URL != "/m/x" {
+					continue
+				}
+				v, _, _ := mihon.SyncVersion(m.Unknown, "manga")
+				got[m.Source] = struct {
+					fav bool
+					ver int64
+				}{fav: m.Favorite, ver: v}
+			}
+			for _, id := range []int64{100, 200} {
+				entry, ok := got[id]
+				if !ok || entry.fav || entry.ver != 6 {
+					t.Fatalf("Round 2 PrepareSync %d|/m/x = (ok=%v fav=%v ver=%d), want ok=true fav=false ver=6; all=%+v",
+						id, ok, entry.fav, entry.ver, r2.Request.Backup.Manga)
+				}
+			}
+		})
+	}
+
+	t.Run("BeforeDroppedOldCanonicalID", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		f := newFixture(t)
+		scope := []byte("unfav-dropped-old-id")
+		if _, err := f.db.SyncDevice(ctx, f.alice, scope, true); err != nil {
+			t.Fatal(err)
+		}
+
+		// Plugin v1 declares MihonID=200; favorite /m/x and sync at version 5.
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-unfav-drop", Version: "1.0.0"}, []PluginSource{{
+			Key:      "site-m",
+			Name:     "Site M",
+			MihonIDs: []int64{200},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		src200, err := f.db.ResolveMihonSource(ctx, 200, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ms, err := f.db.AddBrowsedManga(ctx, src200, []model.MangaInfo{{URL: "/m/x", Title: "X 200"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.AddToLibrary(ctx, f.alice, ms[0].ID); err != nil {
+			t.Fatal(err)
+		}
+
+		r1, err := f.db.PrepareSync(ctx, f.alice, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply1 := &mihon.SyncBackup{
+			Backup: mihon.Backup{
+				Manga: []mihon.Manga{
+					{Source: 200, URL: "/m/x", Title: "X 200", Favorite: true, Unknown: mihon.SetSyncVersion(nil, "manga", 5, 500, "")},
+				},
+			},
+		}
+		if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 1, Backup: reply1}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Unfavorite /m/x before plugin upgrade (unsynced).
+		if err := f.db.RemoveFromLibrary(ctx, f.alice, ms[0].ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// Plugin v2 switches MihonIDs to {300}, dropping 200.
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-unfav-drop", Version: "2.0.0"}, []PluginSource{{
+			Key:      "site-m",
+			Name:     "Site M",
+			MihonIDs: []int64{300},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Next PrepareSync must still emit Favorite=false for dropped 200|/m/x (and 300|/m/x) at version 6.
+		r2, err := f.db.PrepareSync(ctx, f.alice, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[int64]struct {
+			fav bool
+			ver int64
+		}{}
+		for _, m := range r2.Request.Backup.Manga {
+			if m.URL != "/m/x" {
+				continue
+			}
+			v, _, _ := mihon.SyncVersion(m.Unknown, "manga")
+			got[m.Source] = struct {
+				fav bool
+				ver int64
+			}{fav: m.Favorite, ver: v}
+		}
+		for _, id := range []int64{200, 300} {
+			entry, ok := got[id]
+			if !ok || entry.fav || entry.ver != 6 {
+				t.Fatalf("Round 2 PrepareSync %d|/m/x = (ok=%v fav=%v ver=%d), want ok=true fav=false ver=6; all=%+v",
+					id, ok, entry.fav, entry.ver, r2.Request.Backup.Manga)
+			}
+		}
+	})
 }

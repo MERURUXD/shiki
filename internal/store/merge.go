@@ -460,10 +460,12 @@ func remapSource(ctx context.Context, tx *sql.Tx, from, to int64) (moved, merged
 	return moved, merged, uniqueChapterIDs(affected), nil
 }
 
-// normalizeSyncStateForSource rewrites or clears SyncYomi removal tombstones
-// and persisted state keys referencing any non-canonical mihon_id of sourceID
-// so that every key uses the current canonical min(mihon_id) and stale
-// tombstones cannot unfavorite surviving library entries or clear live history.
+// normalizeSyncStateForSource normalizes SyncYomi removal tombstones and
+// persisted state keys referencing any non-canonical mihon_id of sourceID.
+// For manga keys it is additive: old alias keys in syncyomi.state (and
+// non-live manga removals) are retained alongside canonical keys so
+// unfavoriting a claimed source still propagates Favorite=false to old IDs on
+// other devices, while stale removals for live library entries are cleared.
 func normalizeSyncStateForSource(ctx context.Context, tx *sql.Tx, sourceID int64, extraNonCanon map[int64]string) error {
 	var canon sql.NullInt64
 	if err := tx.QueryRowContext(ctx, `SELECT min(mihon_id) FROM source_alias WHERE source_id = ? AND chapter_url_rule = ''`, sourceID).Scan(&canon); err != nil {
@@ -573,9 +575,17 @@ func normalizeSyncRemovalsForSource(ctx context.Context, tx *sql.Tx, sourceID, c
 		origAt    int64
 		maxAt     int64
 	}
+	type supplementRow struct {
+		userID model.UserID
+		scope  []byte
+		key    string
+		at     int64
+	}
 	kept := map[groupKey]*keepRow{}
 	var keepOrder []groupKey
 	var deleteIDs []int64
+	canonNeed := map[groupKey]*supplementRow{}
+	var canonNeedOrder []groupKey
 
 	for _, r := range pending {
 		hasChild := r.kind == "history"
@@ -587,15 +597,15 @@ func normalizeSyncRemovalsForSource(ctx context.Context, tx *sql.Tx, sourceID, c
 		if srcID != canonID && !isNonCanon {
 			continue
 		}
-		targetKey := r.key
+		canonKey := r.key
 		canonChapterURL := cURL
 		if isNonCanon {
 			mk := mangaKey(mihon.Manga{Source: canonID, URL: mURL})
 			if hasChild {
 				canonChapterURL = chapteralias.Canonical(rule, mURL, cURL)
-				targetKey = childKey(mk, canonChapterURL)
+				canonKey = childKey(mk, canonChapterURL)
 			} else {
-				targetKey = mk
+				canonKey = mk
 			}
 		}
 
@@ -622,6 +632,30 @@ func normalizeSyncRemovalsForSource(ctx context.Context, tx *sql.Tx, sourceID, c
 			continue
 		}
 
+		// For manga removals where the manga is no longer in the library, keep
+		// the old alias removal so other devices still receive Favorite=false
+		// for the old ID, and also ensure a canonical removal exists.
+		targetKey := canonKey
+		if r.kind == "manga" {
+			targetKey = r.key
+			if isNonCanon {
+				cgk := groupKey{userID: r.userID, scope: string(r.scope), kind: "manga", key: canonKey}
+				if need, exists := canonNeed[cgk]; exists {
+					if r.at > need.at {
+						need.at = r.at
+					}
+				} else {
+					canonNeed[cgk] = &supplementRow{
+						userID: r.userID,
+						scope:  r.scope,
+						key:    canonKey,
+						at:     r.at,
+					}
+					canonNeedOrder = append(canonNeedOrder, cgk)
+				}
+			}
+		}
+
 		gk := groupKey{userID: r.userID, scope: string(r.scope), kind: r.kind, key: targetKey}
 		if cur, exists := kept[gk]; exists {
 			if r.at > cur.maxAt {
@@ -640,6 +674,18 @@ func normalizeSyncRemovalsForSource(ctx context.Context, tx *sql.Tx, sourceID, c
 		keepOrder = append(keepOrder, gk)
 	}
 
+	var inserts []*supplementRow
+	for _, cgk := range canonNeedOrder {
+		need := canonNeed[cgk]
+		if cur, exists := kept[cgk]; exists {
+			if need.at > cur.maxAt {
+				cur.maxAt = need.at
+			}
+			continue
+		}
+		inserts = append(inserts, need)
+	}
+
 	for _, id := range deleteIDs {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM syncyomi_removal WHERE id = ?`, id); err != nil {
 			return err
@@ -651,6 +697,11 @@ func normalizeSyncRemovalsForSource(ctx context.Context, tx *sql.Tx, sourceID, c
 			continue
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE syncyomi_removal SET key = ?, at = ? WHERE id = ?`, cur.targetKey, cur.maxAt, cur.id); err != nil {
+			return err
+		}
+	}
+	for _, ins := range inserts {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO syncyomi_removal(user_id, scope, kind, key, at) VALUES(?, ?, 'manga', ?, ?)`, ins.userID, ins.scope, ins.key, ins.at); err != nil {
 			return err
 		}
 	}
@@ -702,6 +753,12 @@ func normalizeSyncIndexForSource(ctx context.Context, tx *sql.Tx, canonID int64,
 			}
 			if _, isNonCanon := nonCanon[srcID]; isNonCanon {
 				affected = append(affected, k)
+				if k[0] == 'm' {
+					// Keep the old manga key in syncyomi.state alongside the
+					// canonical key so unfavoriting later still emits
+					// Favorite=false for previously synced old IDs.
+					next[k] = st
+				}
 				continue
 			}
 			next[k] = st
@@ -742,6 +799,9 @@ func normalizeSyncIndexForSource(ctx context.Context, tx *sql.Tx, canonID int64,
 		data, err := json.Marshal(next)
 		if err != nil {
 			return err
+		}
+		if bytes.Equal(data, row.state) {
+			continue
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE syncyomi SET state = ? WHERE user_id = ? AND scope = ?`, data, row.userID, row.scope); err != nil {
 			return err
