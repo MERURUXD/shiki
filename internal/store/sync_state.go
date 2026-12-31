@@ -177,10 +177,6 @@ func (r *SyncRound) build(b *mihon.Backup, ids map[int64]string, removed map[str
 		}
 		st, changed := r.sent.stamp("m"+key, r.mangaValue(m), modified, "")
 		emitManga := st.Emit
-		if emitManga {
-			st.Emit = false
-			r.sent["m"+key] = st
-		}
 		delete(removed, "m"+key)
 		deleted := st.Deleted
 		childEdit := false
@@ -191,6 +187,7 @@ func (r *SyncRound) build(b *mihon.Backup, ids map[int64]string, removed map[str
 		}
 		chapters, history := m.Chapters, m.History
 		m.Chapters, m.History = nil, nil
+		var clearEmit []string
 		for _, c := range chapters {
 			k := childKey(key, c.URL)
 			if !validSyncKey(k) || c.URL == "" {
@@ -199,34 +196,30 @@ func (r *SyncRound) build(b *mihon.Backup, ids map[int64]string, removed map[str
 			_, modified, _ := mihon.SyncVersion(c.Unknown, "chapter")
 			_, known := r.sent["c"+k]
 			stamp, dirty := r.sent.stamp("c"+k, chapterValue(c), modified, "")
-			emitCh := stamp.Emit
-			if emitCh {
-				stamp.Emit = false
-				r.sent["c"+k] = stamp
-			}
 			if !known && modified == 0 {
 				// An untouched catalog chapter must lose to existing personal state.
 				stamp.Version = 0
 				r.sent["c"+k] = stamp
 			}
 			childEdit = childEdit || (dirty && modified > 0)
-			if (dirty || emitCh || r.Request.Full) && !stamp.Deleted {
+			if (dirty || stamp.Emit || r.Request.Full) && !stamp.Deleted {
 				c.Unknown = mihon.SetSyncVersion(nil, "chapter", stamp.Version, stamp.Modified, "")
 				m.Chapters = append(m.Chapters, c)
+				if stamp.Emit {
+					clearEmit = append(clearEmit, "c"+k)
+				}
 			}
 		}
 		for _, h := range history {
 			k := childKey(key, h.URL)
 			delete(removed, "h"+k)
 			stamp, dirty := r.sent.stamp("h"+k, strconv.FormatInt(h.LastRead, 10), h.LastRead/1000, "")
-			emitHist := stamp.Emit
-			if emitHist {
-				stamp.Emit = false
-				r.sent["h"+k] = stamp
-			}
 			childEdit = childEdit || dirty
-			if dirty || emitHist || r.Request.Full {
+			if dirty || stamp.Emit || r.Request.Full {
 				m.History = append(m.History, h)
+				if stamp.Emit {
+					clearEmit = append(clearEmit, "h"+k)
+				}
 			}
 		}
 		if deleted {
@@ -240,6 +233,15 @@ func (r *SyncRound) build(b *mihon.Backup, ids map[int64]string, removed map[str
 			m.Unknown = mihon.SetSyncVersion(nil, "manga", st.Version, st.Modified, "")
 		}
 		if changed || emitManga || r.Request.Full || len(m.Chapters)+len(m.History) > 0 {
+			if emitManga {
+				st.Emit = false
+				r.sent["m"+key] = st
+			}
+			for _, k := range clearEmit {
+				s := r.sent[k]
+				s.Emit = false
+				r.sent[k] = s
+			}
 			out.Manga = append(out.Manga, m)
 		}
 	}
@@ -264,6 +266,10 @@ func (r *SyncRound) build(b *mihon.Backup, ids map[int64]string, removed map[str
 			}
 			m := mihon.Manga{Source: id, URL: url}
 			st, _ = r.sent.stamp(k, r.mangaValue(m), at, "")
+			if st.Emit {
+				st.Emit = false
+				r.sent[k] = st
+			}
 			m.Unknown = mihon.SetSyncVersion(nil, "manga", st.Version, st.Modified, "")
 			out.Manga = append(out.Manga, m)
 		case 'k':
