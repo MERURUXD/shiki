@@ -52,29 +52,54 @@ func (db *DB) EnqueueAutomatic(ctx context.Context, choices []DownloadChoice) (i
 	return n, err
 }
 
+// DownloadAheadRelease reports speculative (retention = 0) downloads affected
+// when download_ahead references are removed: Running lists in-flight
+// downloads that lost their last reference and should be cancelled; Removed
+// lists queued or failed downloads deleted by the download_ahead_release
+// trigger.
+type DownloadAheadRelease struct {
+	Running []model.ChapterID
+	Removed []model.ChapterID
+}
+
+// Affected returns all chapter IDs in Running and Removed.
+func (r DownloadAheadRelease) Affected() []model.ChapterID {
+	switch {
+	case len(r.Running) == 0:
+		return r.Removed
+	case len(r.Removed) == 0:
+		return r.Running
+	default:
+		out := make([]model.ChapterID, 0, len(r.Running)+len(r.Removed))
+		out = append(out, r.Running...)
+		out = append(out, r.Removed...)
+		return out
+	}
+}
+
 // SetDownloadAhead replaces one user's window. An empty window with anchor == 0
 // releases it. When anchor > 0 is an in-flight speculative (retention = 0)
 // download, its download_ahead reference is kept so the chapter the user just
 // opened can finish downloading until the user moves the window again or closes
 // the reader. It returns the number of newly queued chapters, the chapter
-// chosen for each input choice, and any running speculative (retention = 0)
-// chapters that now have no remaining download_ahead references and should be
-// cancelled.
-func (db *DB) SetDownloadAhead(ctx context.Context, uid model.UserID, anchor model.ChapterID, choices []DownloadChoice) (int, []model.ChapterID, []model.ChapterID, error) {
+// chosen for each input choice, and any speculative (retention = 0) chapters
+// that lost their last reference (in-flight ones to cancel and queued/failed
+// ones deleted by the download_ahead_release trigger).
+func (db *DB) SetDownloadAhead(ctx context.Context, uid model.UserID, anchor model.ChapterID, choices []DownloadChoice) (int, []model.ChapterID, DownloadAheadRelease, error) {
 	selected := make([]model.ChapterID, len(choices))
 	n, released, err := db.enqueue(ctx, choices, aheadOnly, uid, anchor, selected)
 	if err != nil {
-		return 0, nil, nil, err
+		return 0, nil, DownloadAheadRelease{}, err
 	}
 	return n, selected, released, nil
 }
 
-func (db *DB) enqueue(ctx context.Context, choices []DownloadChoice, retention downloadRetention, uid model.UserID, anchor model.ChapterID, selected []model.ChapterID) (int, []model.ChapterID, error) {
+func (db *DB) enqueue(ctx context.Context, choices []DownloadChoice, retention downloadRetention, uid model.UserID, anchor model.ChapterID, selected []model.ChapterID) (int, DownloadAheadRelease, error) {
 	var n int
-	var released []model.ChapterID
+	var released DownloadAheadRelease
 	err := db.tx(ctx, func(tx *sql.Tx) error {
 		n = 0
-		released = nil
+		released = DownloadAheadRelease{}
 		clear(selected)
 		var pos int64
 		if err := tx.QueryRowContext(ctx, `SELECT coalesce(max(position), 0) FROM download`).Scan(&pos); err != nil {
@@ -121,20 +146,42 @@ func (db *DB) enqueue(ctx context.Context, choices []DownloadChoice, retention d
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM download_ahead WHERE user_id = ?
+		rows, err := tx.QueryContext(ctx, `DELETE FROM download_ahead WHERE user_id = ?
 			AND chapter_id NOT IN (SELECT value FROM json_each(?))
 			AND NOT (chapter_id = ? AND EXISTS (
 				SELECT 1 FROM download d
 				WHERE d.chapter_id = download_ahead.chapter_id
 					AND d.state = 'downloading' AND d.retention = 0
-			))`, uid, string(ids), anchor); err != nil {
+			))
+			RETURNING chapter_id`, uid, string(ids), anchor)
+		if err != nil {
 			return err
 		}
-		released, err = unreferencedRunningDownloads(ctx, tx)
+		var dropped []model.ChapterID
+		for rows.Next() {
+			var id model.ChapterID
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
+			}
+			dropped = append(dropped, id)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		released.Running, err = unreferencedRunningDownloads(ctx, tx)
+		if err != nil {
+			return err
+		}
+		released.Removed, err = removedAheadDownloads(ctx, tx, dropped)
 		return err
 	})
 	if err != nil {
-		return 0, nil, err
+		return 0, DownloadAheadRelease{}, err
 	}
 	return n, released, nil
 }
@@ -147,6 +194,58 @@ func unreferencedRunningDownloads(ctx context.Context, tx *sql.Tx) ([]model.Chap
 		WHERE d.state = 'downloading' AND d.retention = 0
 			AND NOT EXISTS (SELECT 1 FROM download_ahead a WHERE a.chapter_id = d.chapter_id)
 		ORDER BY d.chapter_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []model.ChapterID
+	for rows.Next() {
+		var id model.ChapterID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// removedAheadDownloads returns the subset of dropped download_ahead chapter
+// IDs whose download rows were deleted by the download_ahead_release trigger.
+func removedAheadDownloads(ctx context.Context, tx *sql.Tx, dropped []model.ChapterID) ([]model.ChapterID, error) {
+	if len(dropped) == 0 {
+		return nil, nil
+	}
+	raw, err := json.Marshal(dropped)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT value
+		FROM json_each(?)
+		WHERE NOT EXISTS (SELECT 1 FROM download d WHERE d.chapter_id = value)
+		ORDER BY value`, string(raw))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []model.ChapterID
+	for rows.Next() {
+		var id model.ChapterID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+func userDownloadAheadChapters(ctx context.Context, tx *sql.Tx, uid model.UserID) ([]model.ChapterID, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT chapter_id FROM download_ahead WHERE user_id = ?`, uid)
 	if err != nil {
 		return nil, err
 	}

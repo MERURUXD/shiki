@@ -275,7 +275,12 @@ func (m *Manager) ForgetMissingDownloads(ctx context.Context) (int, []model.Mang
 		return 0, nil, err
 	}
 	m.holdChanged()
-	m.queueChanged()
+	ids := make([]model.ChapterID, len(gone))
+	for i, d := range gone {
+		ids[i] = d.ChapterID
+	}
+	m.reportReloadFor(ids)
+	m.wakeDownloads()
 	return len(gone), downloadedMangaIDs(gone), nil
 }
 
@@ -300,7 +305,19 @@ func (m *Manager) forgetMissing(ctx context.Context) ([]store.Download, error) {
 	if err != nil {
 		return nil, err
 	}
-	gone, err := m.cfg.DB.ForgetMissingDownloads(ctx, lost, lostOrphans)
+	var gone []store.Download
+	func() {
+		m.dl.transitionMu.Lock()
+		defer m.dl.transitionMu.Unlock()
+		gone, err = m.cfg.DB.ForgetMissingDownloads(ctx, lost, lostOrphans)
+		if err == nil && len(gone) > 0 {
+			ids := make([]model.ChapterID, len(gone))
+			for i, d := range gone {
+				ids[i] = d.ChapterID
+			}
+			m.invalidateDownloadReports(ids)
+		}
+	}()
 	if err != nil {
 		return nil, err
 	}

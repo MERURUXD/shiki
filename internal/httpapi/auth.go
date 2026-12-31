@@ -338,12 +338,15 @@ func (s *server) deleteUser(w http.ResponseWriter, r *http.Request) error {
 		return badRequest("cannot delete yourself")
 	}
 	uid := model.UserID(id)
-	released, err := s.DB.DeleteUser(r.Context(), uid)
+	if s.Sources != nil {
+		err = s.Sources.ReleaseDownloadAhead(func() (store.DownloadAheadRelease, error) {
+			return s.DB.DeleteUser(r.Context(), uid)
+		})
+	} else {
+		_, err = s.DB.DeleteUser(r.Context(), uid)
+	}
 	if err != nil {
 		return err
-	}
-	if s.Sources != nil {
-		s.Sources.CancelRunningDownloads(released)
 	}
 	s.stopUserEventStreams(uid, "")
 	s.jobs.CancelOwner(uid)

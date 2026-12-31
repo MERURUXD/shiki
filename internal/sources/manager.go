@@ -147,7 +147,7 @@ func New(cfg Config) (*Manager, error) {
 		ctx: ctx, cancel: cancel, cache: cfg.Images, images: cfg.Runtime.ImageClient(),
 		lists: map[model.ChapterID]pageList{}, prefHash: map[model.SourceID]string{}, prefGen: map[model.SourceID]uint64{}, prefetchSlots: make(chan struct{}, 4), updating: map[model.SourceID]chan struct{}{},
 		dl: downloads{dir: cfg.Downloads, syncDir: fsutil.SyncDir, createTemp: os.CreateTemp, settleRetry: retryAfter, wake: make(chan struct{}, 1), unremoved: map[string]int64{},
-			running: map[model.ChapterID]context.CancelFunc{}, runningSource: map[model.ChapterID]model.SourceID{}, progress: map[model.ChapterID][2]int{}}}
+			activeGen: map[model.ChapterID]uint64{}, running: map[model.ChapterID]context.CancelFunc{}, runningSource: map[model.ChapterID]model.SourceID{}, progress: map[model.ChapterID][2]int{}}}
 	m.fetches.Go, m.listFlight.Go = m.background, m.background
 	m.fetches.Context, m.listFlight.Context = ctx, ctx
 	m.fetches.MaxDetached, m.listFlight.MaxDetached = detachedFetches, detachedFetches
@@ -554,7 +554,15 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 		}
 		srcs = append(srcs, src)
 	}
-	res, err := m.cfg.DB.InstallPlugin(ctx, rec, srcs)
+	var res store.InstallResult
+	func() {
+		m.dl.transitionMu.Lock()
+		defer m.dl.transitionMu.Unlock()
+		res, err = m.cfg.DB.InstallPlugin(ctx, rec, srcs)
+		if err == nil {
+			m.applyDownloadsAffectedLocked(res.AffectedDownloads, res.SourceRemaps)
+		}
+	}()
 	if err != nil {
 		if !reusesModule {
 			os.Remove(path)
@@ -568,7 +576,7 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 	m.loaded[man.ID] = p
 	m.mu.Unlock()
 	m.invalidatePageLists(res.AffectedSources...)
-	m.downloadsAffected(res.AffectedDownloads, res.SourceRemaps)
+	m.notifyDownloadsAffected(res.AffectedDownloads, res.SourceRemaps)
 	if prev != nil {
 		prev.Close()
 	}
@@ -969,7 +977,7 @@ func (m *Manager) Refresh(ctx context.Context, id model.MangaID) (store.SyncResu
 		return res, err
 	}
 	if err == nil {
-		m.downloadsAffected(res.AffectedDownloads, nil)
+		m.notifyDownloadsAffected(res.AffectedDownloads, nil)
 		m.downloadNew(ctx, id, res)
 	}
 	// The details are stored even when the chapter list is refused.
@@ -1085,11 +1093,18 @@ func (m *Manager) refresh(ctx context.Context, manga model.Manga) (res store.Syn
 	for i, c := range chs {
 		list[i] = model.ChapterInfo{URL: c.URL, Name: c.Name, Scanlator: c.Scanlator, Number: numbers[i], SourceOrder: i, UploadedAt: c.UploadedAt}
 	}
-	if len(sourceInfo.MihonImportAliases) > 0 {
-		res, err = m.cfg.DB.SyncChaptersByURL(ctx, manga.ID, list)
-	} else {
-		res, err = m.cfg.DB.SyncChapters(ctx, manga.ID, list)
-	}
+	func() {
+		m.dl.transitionMu.Lock()
+		defer m.dl.transitionMu.Unlock()
+		if len(sourceInfo.MihonImportAliases) > 0 {
+			res, err = m.cfg.DB.SyncChaptersByURL(ctx, manga.ID, list)
+		} else {
+			res, err = m.cfg.DB.SyncChapters(ctx, manga.ID, list)
+		}
+		if err == nil {
+			m.applyDownloadsAffectedLocked(res.AffectedDownloads, nil)
+		}
+	}()
 	return res, true, err
 }
 
