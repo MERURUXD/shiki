@@ -711,3 +711,20 @@ func TestLocalComicBatchQueryPlans(t *testing.T) {
 		t.Errorf("sourceActiveChapterURLsQuery does not use manga(source_id, url) and chapter(manga_id, ...) indexes: %s", plan)
 	}
 }
+
+func TestCompletedDownloadPageUsesCursorIndex(t *testing.T) {
+	t.Parallel()
+	db := openTest(t)
+	for _, cursor := range []DownloadCursor{{}, {At: time.UnixMilli(1), Chapter: 2}} {
+		for _, exclude := range []model.SourceID{0, 1} {
+			q, args := completedDownloadPage(cursor, 200, exclude)
+			plan := queryPlan(t, db, q, args...)
+			if !strings.Contains(plan, "USING INDEX download_completed") || strings.Contains(plan, "TEMP B-TREE") {
+				t.Errorf("page should already be in index order: %s", plan)
+			}
+			if cursor.Chapter != 0 && !strings.Contains(plan, "SEARCH d USING INDEX download_completed") {
+				t.Errorf("later pages must seek to the cursor: %s", plan)
+			}
+		}
+	}
+}

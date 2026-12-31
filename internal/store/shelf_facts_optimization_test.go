@@ -321,6 +321,18 @@ func TestShelfFactsExplainQueryPlans(t *testing.T) {
 			wantContain: []string{"COVERING INDEX download_queue"},
 		},
 		{
+			name:        "loadShelfDeviceDownloads",
+			sql:         shelfDoneDownloadsSQL + shelfDeviceDownloadsSQL,
+			args:        []any{"[1,2,2]"},
+			wantContain: []string{"COVERING INDEX download_queue", "SEARCH c USING INTEGER PRIMARY KEY"},
+		},
+		{
+			name:        "checkServerFilesAlongsideDeviceDownloads",
+			sql:         shelfDownloadFilesSQL + shelfDeviceDownloadsSQL,
+			args:        []any{"[1,2,2]"},
+			wantContain: []string{"SEARCH d USING INDEX download_queue", "SEARCH c USING INTEGER PRIMARY KEY"},
+		},
+		{
 			name:        "loadShelfChapterActivity",
 			sql:         shelfMembers + shelfChapterActivitySQL,
 			args:        []any{env.uid},

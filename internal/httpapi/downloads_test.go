@@ -1,0 +1,302 @@
+package httpapi
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/model"
+	"github.com/MERURUXD/shiki/internal/store"
+)
+
+const completedPath = "/api/v1/downloads/completed"
+
+func TestDownloadTaskMatchesOnlyItsOwnCompletion(t *testing.T) {
+	t.Parallel()
+	e, dir := newDownloadsEnv(t)
+	admin, reader := e.twoUsers()
+	if err := e.s.Sources.PauseDownloads(); err != nil {
+		t.Fatal(err)
+	}
+	_, ids := e.seedManga("Shared", 2)
+	const path = "/api/v1/downloads"
+	req := api.DownloadRequest{ChapterIDs: []int64{ids[0], ids[0]}}
+	queue := func(url, user string) string {
+		t.Helper()
+		var r api.DownloadEnqueued
+		e.want(200, "POST", url, user, req, &r)
+		if r.Queued != 1 || len(r.Tasks) != 1 || r.Tasks[0].ChapterID != ids[0] || r.Tasks[0].TaskID == "" {
+			t.Fatalf("newly queued tasks = %+v", r)
+		}
+		return r.Tasks[0].TaskID
+	}
+	first := queue(path, reader)
+	var active []api.Download
+	e.want(200, "GET", path, admin, nil, &active)
+	if len(active) != 1 || active[0].TaskID != first {
+		t.Fatalf("active task lost its identity: %+v", active)
+	}
+	e.want(204, "POST", path+"/cancel", admin, req, nil)
+	second := queue(path+"/keep", admin)
+	if second == first {
+		t.Fatal("requeue reused another request's identity")
+	}
+	seedFinishedDownload(t, e.db, dir, ids[0], "shared.cbz")
+	var skipped api.DownloadEnqueued
+	e.want(200, "POST", path+"/keep", reader, req, &skipped)
+	if skipped.Queued != 0 || len(skipped.Tasks) > 0 {
+		t.Fatalf("existing file claimed as new: %+v", skipped)
+	}
+	e.want(200, "POST", path, reader, api.DownloadRequest{ChapterIDs: ids}, nil)
+	e.want(204, "POST", path+"/cancel", reader, api.DownloadRequest{ChapterIDs: ids}, nil)
+	var result api.CompletedDownloadPage
+	e.want(200, "GET", completedPath, reader, nil, &result)
+	if len(result.Items) != 1 || result.Items[0].ChapterID != ids[0] || result.Items[0].TaskID != second {
+		t.Fatalf("cancelling the queue changed an existing completion: %+v", result)
+	}
+}
+
+func TestCompletedDownloadsRequest(t *testing.T) {
+	t.Parallel()
+	e, dir := newDownloadsEnv(t)
+	admin, reader := e.twoUsers()
+	e.want(401, "GET", completedPath, "", nil, nil)
+	for _, q := range []string{
+		"limit=0", "limit=501", "limit=no", "limit=1&limit=2", "cursor=no", "cursor=1", "cursor=-1.1",
+		"cursor=1.0", "cursor=1.-1", "cursor=1.2.3", "cursor=%zz", "cursor=1.2&cursor=bad", "cursor=9223372036854775808.1",
+	} {
+		e.want(400, "GET", completedPath+"?"+q, reader, nil, nil)
+	}
+	if err := e.s.Sources.PauseDownloads(); err != nil {
+		t.Fatal(err)
+	}
+	manga, ch := e.seedManga("Fiction", 1)
+	chapters := []model.ChapterInfo{
+		{URL: "/comic/Fiction/1", Name: "第1话", Number: 1},
+		{URL: "/comic/Fiction/extra", Name: "Extra", Number: -1, SourceOrder: 1, Scanlator: "Fiction Studio"},
+	}
+	res, err := e.db.SyncChapters(t.Context(), model.MangaID(manga), chapters)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extra := int64(res.IDs[1])
+	seedFinishedDownload(t, e.db, dir, extra, "private-file.cbz")
+	e.want(200, "POST", "/api/v1/downloads", reader, api.DownloadRequest{ChapterIDs: ch}, nil)
+	if _, err := e.db.SyncChapters(t.Context(), model.MangaID(manga), chapters[:1]); err != nil {
+		t.Fatal(err)
+	}
+	var raw json.RawMessage
+	e.want(200, "GET", completedPath+"?limit=200", reader, nil, &raw)
+	for _, private := range []string{"private-file.cbz", dir, "/comic/", `"file"`, `"url"`} {
+		if strings.Contains(string(raw), private) {
+			t.Fatalf("response contains %q", private)
+		}
+	}
+	var page api.CompletedDownloadPage
+	if err := json.Unmarshal(raw, &page); err != nil || len(page.Items) != 1 || page.Next != "" ||
+		page.Items[0].ChapterID != extra || !page.Items[0].Missing || page.Items[0].Cover != "" ||
+		page.Items[0].Number != -1 || page.Items[0].SourceOrder != 1 || page.Items[0].Scanlator != "Fiction Studio" {
+		t.Fatalf("withdrawn download outside library = %s, %v", raw, err)
+	}
+	var queue []api.Download
+	e.want(200, "GET", "/api/v1/downloads", admin, nil, &queue)
+	if len(queue) != 1 || queue[0].ChapterID != ch[0] {
+		t.Fatalf("active queue = %+v", queue)
+	}
+}
+
+func TestCompletedDownloadsVisibilityAndCursor(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newLocalBatchFixture(t, true, 1, 201)
+	// The queue refuses local originals. Seed an isolated copy with legacy
+	// rows to check that even the cursor reveals no hidden chapters.
+	path := filepath.Join(t.TempDir(), "catalog.db")
+	if err := f.env.db.Snapshot(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.ExecContext(ctx, `INSERT INTO download(chapter_id,state,position,file,queued_at,completed_at)
+		SELECT id, 'done', id, id || '.cbz', 1, CASE WHEN manga_id = ? THEN 1000 END FROM chapter`, f.localManga); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := server{Config: f.env.s.Config}
+	s.DB = db
+	get := func(user model.User, query string) api.CompletedDownloadPage {
+		t.Helper()
+		r := httptest.NewRequest("GET", completedPath+"?"+query, nil).WithContext(withUser(ctx, user))
+		w := httptest.NewRecorder()
+		if err := s.completedDownloads(w, r); err != nil {
+			t.Fatal(err)
+		}
+		var page api.CompletedDownloadPage
+		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		return page
+	}
+	if p := get(f.adminUser, "limit=1"); len(p.Items) != 1 || p.Items[0].MangaID != int64(f.localManga) || p.Next == "" {
+		t.Fatalf("admin page = %+v", p)
+	}
+	p := get(f.regularUser, "limit=200")
+	if len(p.Items) != 200 || p.Next == "" {
+		t.Fatalf("first page has %d entries, next = %q", len(p.Items), p.Next)
+	}
+	for i, d := range p.Items {
+		if d.ChapterID != int64(f.remoteChaps[200-i]) || !d.CompletedAt.IsZero() {
+			t.Fatalf("item %d = %+v", i, d)
+		}
+	}
+	p = get(f.regularUser, "limit=1&cursor="+url.QueryEscape(p.Next))
+	if len(p.Items) != 1 || p.Next != "" || p.Items[0].ChapterID != int64(f.remoteChaps[0]) {
+		t.Fatalf("last page = %+v", p)
+	}
+}
+
+func TestCompletedDownloadsIndividualFileAvailability(t *testing.T) {
+	t.Parallel()
+	e, dir := newDownloadsEnv(t)
+	_, reader := e.twoUsers()
+	mid, ids := e.seedManga("Harbor", 2)
+	e.want(204, "PUT", fmt.Sprintf("/api/v1/library/%d", mid), reader, nil, nil)
+	seedFinishedDownload(t, e.db, dir, ids[0], "first.cbz")
+	seedFinishedDownload(t, e.db, dir, ids[1], "second.cbz")
+	path := filepath.Join(dir, "first.cbz")
+	check := func(unavailable bool) {
+		t.Helper()
+		var p api.CompletedDownloadPage
+		e.want(200, "GET", completedPath, reader, nil, &p)
+		if len(p.Items) != 2 || e.s.Sources.DownloadsMissing() {
+			t.Fatalf("Files: %+v", p)
+		}
+		for _, d := range p.Items {
+			if d.Unavailable != (unavailable && d.ChapterID == ids[0]) {
+				t.Fatalf("Unexpected availability: %+v", d)
+			}
+		}
+		req := api.PreviewShelf{Match: "all", Rules: []api.ShelfRule{{Field: "downloaded", Op: "gte", Number: 2}}}
+		var preview api.ShelfPreview
+		e.want(200, "POST", "/api/v1/shelves/preview", reader, req, &preview)
+		if (len(preview.Matched) == 1) == unavailable {
+			t.Fatalf("Shelf with unavailable=%t: %+v", unavailable, preview)
+		}
+		req.DeviceChapterIDs = []int64{ids[0]}
+		e.want(200, "POST", "/api/v1/shelves/preview", reader, req, &preview)
+		if len(preview.Matched) != 1 {
+			t.Fatal("A device download must count even if a server file is missing")
+		}
+	}
+	check(false)
+	// Root and some non-POSIX systems can still open a mode-000 file.
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := os.Open(path); err == nil {
+		f.Close()
+	} else if errors.Is(err, os.ErrPermission) {
+		check(true)
+	} else {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if err := os.Rename(path, path+".away"); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	if err := os.WriteFile(path, []byte("short"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".away", path); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+}
+
+func TestShelfDownloadVolumeMissing(t *testing.T) {
+	t.Parallel()
+	e, dir := newDownloadsEnv(t)
+	_, reader := e.twoUsers()
+	mid, ids := e.seedManga("Archive", 2)
+	empty, _ := e.seedManga("Nothing downloaded", 1)
+	for _, id := range []int64{mid, empty} {
+		e.want(204, "PUT", fmt.Sprintf("/api/v1/library/%d", id), reader, nil, nil)
+	}
+	seedFinishedDownload(t, e.db, dir, ids[0], "archive.cbz")
+	zero := []api.ShelfRule{{Field: "downloaded", Op: "eq", Number: 0}}
+	var shelf api.Shelf
+	e.want(200, "POST", "/api/v1/shelves", reader, api.SaveShelf{Name: "Zero", Match: "all", Rules: zero}, &shelf)
+	if err := os.Rename(dir, dir+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Rename(dir+".offline", dir)
+	// A shelf can be opened before anyone visits the download queue.
+	check := func(rules []api.ShelfRule, device []int64, matched, unknown bool) {
+		t.Helper()
+		var p api.ShelfPreview
+		e.want(200, "POST", "/api/v1/shelves/preview", reader, api.PreviewShelf{Match: "all", Rules: rules, DeviceChapterIDs: device}, &p)
+		if slices.Contains(p.Matched, mid) != matched || slices.Contains(p.Unknown, mid) != unknown || slices.Contains(p.Unknown, empty) {
+			t.Errorf("rules %+v, device %v: matched %v, unknown %v", rules, device, p.Matched, p.Unknown)
+		}
+	}
+	check(zero, nil, false, true)
+	check([]api.ShelfRule{{Field: "downloadedUnread", Op: "eq"}}, nil, false, true)
+	check([]api.ShelfRule{{Field: "downloaded", Op: "gte", Number: 1}}, ids[1:], true, false)
+	check(zero, ids[1:], false, false)
+	check([]api.ShelfRule{{Field: "downloaded", Op: "eq", Number: 1}}, ids[:1], true, false)
+	var shelves []api.ShelfResult
+	e.want(200, "GET", "/api/v1/shelves", reader, nil, &shelves)
+	i := slices.IndexFunc(shelves, func(r api.ShelfResult) bool { return r.ID == shelf.ID })
+	if i < 0 || !slices.Equal(shelves[i].Matched, []int64{empty}) || !slices.Equal(shelves[i].Unknown, []int64{mid}) {
+		t.Fatalf("wrong missing volume membership: %+v", shelves)
+	}
+}
+
+func TestCompletedDownloadsMissingVolume(t *testing.T) {
+	t.Parallel()
+	e, dir := newDownloadsEnv(t)
+	_, reader := e.twoUsers()
+	_, ch := e.seedManga("Archive", 1)
+	seedFinishedDownload(t, e.db, dir, ch[0], "archive.cbz")
+	if err := os.Rename(dir, dir+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	// Listing an idle queue is the first access after the volume goes away.
+	e.want(409, "GET", completedPath, reader, nil, nil)
+	if !e.s.Sources.DownloadsMissing() {
+		t.Fatal("missing volume did not hold the queue")
+	}
+	if err := os.Rename(dir+".offline", dir); err != nil {
+		t.Fatal(err)
+	}
+	e.want(200, "PUT", "/api/v1/downloader", reader, api.DownloaderChange{}, nil)
+	var page api.CompletedDownloadPage
+	e.want(200, "GET", completedPath, reader, nil, &page)
+	if len(page.Items) != 1 || page.Items[0].ChapterID != ch[0] {
+		t.Fatalf("after remount = %+v", page)
+	}
+}

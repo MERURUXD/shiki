@@ -31,7 +31,7 @@ func (db *DB) readTx(ctx context.Context, fn func(*sql.Tx) error) error {
 
 // MangaSummary is what a list of manga shows of each one for a user.
 // Chapter counts and the latest chapter times leave out chapters the source
-// no longer lists. The last reading time includes all chapters, while the
+// no longer lists. EverRead and LastReadAt include all chapters, while the
 // last read chapter is from the current list.
 type MangaSummary struct {
 	Manga           model.Manga
@@ -39,7 +39,8 @@ type MangaSummary struct {
 	ChapterCount    int
 	UnreadCount     int
 	DownloadedCount int
-	LastReadAt      time.Time // zero if never read
+	EverRead        bool
+	LastReadAt      time.Time // zero without a recorded reading time
 	LastReadChapter *ChapterRef
 	// FirstUnreadChapter is the unread chapter last in source order, nil
 	// when every available chapter is read.
@@ -87,6 +88,8 @@ const downloadedCount = `(SELECT count(*) FROM chapter c CROSS JOIN download d O
 // instead of scanning the user's chapter_state and completed downloads globally.
 const summaryNarrowThreshold = 32
 
+const summaryEverRead = `count(*) FILTER (WHERE s.read != 0 OR s.last_page > 0 OR s.last_read_at IS NOT NULL) > 0`
+
 // summaryQuery builds a split-aggregate summary query for user ?1. If with is
 // non-empty it provides leading CTE definitions (without the WITH keyword).
 // targetSQL defines the materialized targets CTE and must select manga_id
@@ -110,6 +113,7 @@ func summaryQuery(with, targetSQL, cols, orderBy string) string {
 		st_agg AS MATERIALIZED (
 			SELECT c.manga_id,
 				count(*) FILTER (WHERE c.missing_since IS NULL AND s.read != 0) AS read_count,
+				` + summaryEverRead + ` AS ever_read,
 				max(s.last_read_at) AS last_read_at,
 				max(s.last_read_at) FILTER (WHERE c.missing_since IS NULL) AS lc_read_at
 			FROM chapter_state s
@@ -140,6 +144,7 @@ func summaryQuery(with, targetSQL, cols, orderBy string) string {
 			coalesce(ca.chapter_count, 0),
 			coalesce(ca.chapter_count, 0) - coalesce(sa.read_count, 0),
 			coalesce(da.downloaded_count, 0),
+			coalesce(sa.ever_read, 0),
 			sa.last_read_at,
 			lc.id, lc.name, lc.number,
 			fu.id, fu.name, fu.number, coalesce(fu.page_count, 0), coalesce(fs.bookmarked, 0), coalesce(fs.last_page, 0), fs.last_read_at,
@@ -181,6 +186,7 @@ func narrowSummaryQuery(with, targetSQL, cols, orderBy string) string {
 				count(c.id) FILTER (WHERE c.missing_since IS NULL) AS chapter_count,
 				count(c.id) FILTER (WHERE c.missing_since IS NULL AND coalesce(s.read, 0) = 0) AS unread_count,
 				count(d.chapter_id) FILTER (WHERE c.missing_since IS NULL) AS downloaded_count,
+				` + summaryEverRead + ` AS ever_read,
 				max(s.last_read_at) AS last_read_at,
 				max(c.fetched_at) FILTER (WHERE c.missing_since IS NULL) AS latest_fetched_at,
 				max(c.uploaded_at) FILTER (WHERE c.missing_since IS NULL) AS latest_uploaded_at,
@@ -202,6 +208,7 @@ func narrowSummaryQuery(with, targetSQL, cols, orderBy string) string {
 			coalesce(agg.chapter_count, 0),
 			coalesce(agg.unread_count, 0),
 			coalesce(agg.downloaded_count, 0),
+			coalesce(agg.ever_read, 0),
 			agg.last_read_at,
 			lc.id, lc.name, lc.number,
 			fu.id, fu.name, fu.number, coalesce(fu.page_count, 0), coalesce(fs.bookmarked, 0), coalesce(fs.last_page, 0), fs.last_read_at,
@@ -254,7 +261,7 @@ func scanSummary(row interface{ Scan(...any) error }, sum *MangaSummary, extra .
 	var lastName, firstName sql.NullString
 	var lastNumber, firstNumber sql.NullFloat64
 	var first UnreadChapter
-	dest := append([]any{&sum.InLibrary, &sum.ChapterCount, &sum.UnreadCount, &sum.DownloadedCount, &lastRead,
+	dest := append([]any{&sum.InLibrary, &sum.ChapterCount, &sum.UnreadCount, &sum.DownloadedCount, &sum.EverRead, &lastRead,
 		&lastID, &lastName, &lastNumber,
 		&firstID, &firstName, &firstNumber, &first.PageCount, &first.Bookmarked, &first.LastPage, &firstReadAt,
 		&fetched, &uploaded}, extra...)

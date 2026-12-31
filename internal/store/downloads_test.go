@@ -25,6 +25,50 @@ func downloadStates(t *testing.T, db *DB) map[model.ChapterID]DownloadState {
 	return out
 }
 
+func TestCompletedDownloadsPagination(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+	chapters := make([]model.ChapterInfo, 7)
+	for i := range chapters {
+		chapters[i] = model.ChapterInfo{URL: fmt.Sprintf("fiction/%d", i+1), Name: fmt.Sprintf("Chapter %d", i+1), Number: float64(i + 1)}
+	}
+	res, err := f.db.SyncChapters(ctx, f.manga, chapters)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := res.IDs
+	for i, stamp := range []any{2000, 1000, 2000, nil, nil, nil} {
+		if _, err := f.db.w.ExecContext(ctx, `INSERT INTO download(chapter_id,state,position,queued_at,completed_at,file)
+			VALUES (?, 'done', ?, 500, ?, ?)`, ids[i], i, stamp, fmt.Sprintf("file-%d.cbz", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var before DownloadCursor
+	for i, want := range []model.ChapterID{ids[2], ids[0], ids[1], ids[5], ids[4], ids[3]} {
+		page, next, err := f.db.CompletedDownloads(ctx, before, 1, 0)
+		if err != nil || len(page) != 1 || page[0].ChapterID != want || page[0].CompletedAt.IsZero() != (i >= 3) ||
+			(next == DownloadCursor{}) != (i == 5) {
+			t.Fatalf("page %d after %+v = %+v next %+v, %v, want chapter %d", i, before, page, next, err, want)
+		}
+		if i == 0 {
+			if _, err := f.db.w.ExecContext(ctx, `DELETE FROM download WHERE chapter_id = ?`, want); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if i == 1 {
+			if _, err := f.db.w.ExecContext(ctx, `INSERT INTO download(chapter_id,state,position,queued_at,completed_at,file)
+				VALUES (?, 'done', 7, 500, 3000, 'new.cbz')`, ids[6]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		before = next
+	}
+	if page, next, err := f.db.CompletedDownloads(ctx, DownloadCursor{}, 1, f.source); err != nil || len(page) != 0 || next != (DownloadCursor{}) {
+		t.Fatalf("excluded source = %+v next %+v, %v", page, next, err)
+	}
+}
+
 func TestDownloadLifecycle(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -170,23 +214,29 @@ func TestMergeMovesDownloads(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)
 	c1 := f.chapters[0] // "fiction/1", number 1
-	f.db.EnqueueDownloads(ctx, []model.ChapterID{c1})
+	tasks, err := f.db.QueueDownloads(ctx, []model.ChapterID{c1}, false)
+	if err != nil || len(tasks) != 1 || tasks[0].TaskID == "" {
+		t.Fatalf("queue task = %+v, %v", tasks, err)
+	}
 	f.db.StartDownload(ctx, c1)
 	f.db.FinishDownload(ctx, c1, "c1.cbz", 2, 20)
 	f.db.SyncChapters(ctx, f.manga, []model.ChapterInfo{{URL: "fiction/2", Name: "第2话", Number: 2}})
 	// A successor appears and is queued while the old chapter is missing.
 	f.db.SyncChapters(ctx, f.manga, []model.ChapterInfo{{URL: "fiction/2", Name: "第2话", Number: 2}, {URL: "new/1", Name: "第1话", Number: 1}})
 	chs := chaptersByURL(t, f.db, f.manga)
-	if d, err := f.db.Download(ctx, chs["new/1"].ID); err != nil || d.File != "c1.cbz" || d.State != DownloadDone {
+	if d, err := f.db.Download(ctx, chs["new/1"].ID); err != nil || d.TaskID != tasks[0].TaskID || d.File != "c1.cbz" || d.State != DownloadDone {
 		t.Fatalf("download after transfer = %+v, %v", d, err)
 	}
 
 	c2 := chs["fiction/2"].ID
-	f.db.EnqueueDownloads(ctx, []model.ChapterID{c2})
+	tasks, err = f.db.QueueDownloads(ctx, []model.ChapterID{c2}, false)
+	if err != nil || len(tasks) != 1 || tasks[0].TaskID == "" {
+		t.Fatalf("queue task = %+v, %v", tasks, err)
+	}
 	f.db.StartDownload(ctx, c2)
 	f.db.SyncChapters(ctx, f.manga, []model.ChapterInfo{{URL: "new/1", Name: "第1话", Number: 1}, {URL: "new/2", Name: "第2话", Number: 2}})
 	chs = chaptersByURL(t, f.db, f.manga)
-	if d, err := f.db.Download(ctx, chs["new/2"].ID); err != nil || d.State != DownloadQueued || d.Tries != 0 {
+	if d, err := f.db.Download(ctx, chs["new/2"].ID); err != nil || d.TaskID != tasks[0].TaskID || d.State != DownloadQueued || d.Tries != 0 {
 		t.Fatalf("running download after transfer = %+v, %v", d, err)
 	}
 }

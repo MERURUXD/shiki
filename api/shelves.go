@@ -55,12 +55,21 @@ type ShelfResult struct {
 	Excluded []int64 `json:"excluded,omitempty"`
 }
 
+// EvaluateShelves adds complete copies on this device to server downloads
+// for one evaluation. Supply up to MaxBatch chapter IDs from this instance
+// and account. They are neither saved nor used for automatic downloads.
+type EvaluateShelves struct {
+	DeviceChapterIDs []int64 `json:"deviceChapterIds,omitempty"`
+}
+
 // PreviewShelf evaluates draft rules without saving them. Match and Rules
-// have the same constraints as in SaveShelf.
+// have the same constraints as in SaveShelf. DeviceChapterIDs has the same
+// scope as in EvaluateShelves.
 type PreviewShelf struct {
-	ID    int64       `json:"id,omitempty"` // Apply this shelf's overrides. Omit for a new shelf.
-	Match string      `json:"match"`
-	Rules []ShelfRule `json:"rules"`
+	ID               int64       `json:"id,omitempty"` // Apply this shelf's overrides. Omit for a new shelf.
+	Match            string      `json:"match"`
+	Rules            []ShelfRule `json:"rules"`
+	DeviceChapterIDs []int64     `json:"deviceChapterIds,omitempty"`
 }
 
 // ShelfPreview lists primary manga IDs as in ShelfResult. A missing category

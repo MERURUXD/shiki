@@ -30,7 +30,9 @@ func TestImportOutOfRangeValues(t *testing.T) {
 		{URL: "/comic/moon/2", Name: "2", ChapterNumber: 2, DateUpload: math.MaxInt64, DateFetch: maxMillis},
 	}
 	b.Manga[0].History = []mihon.History{{URL: "/comic/moon/2", LastRead: math.MaxInt64}}
+	before := time.Now().Truncate(time.Millisecond)
 	rep := e.mustImport(t, e.alice, b)
+	after := time.Now()
 	if rep.Manga != 1 || rep.Chapters != 4 {
 		t.Fatalf("import report = %+v", rep)
 	}
@@ -58,7 +60,7 @@ func TestImportOutOfRangeValues(t *testing.T) {
 	if tr := tracks[0]; tr.LastChapterRead != 0 || tr.Score != 0 || !tr.StartedAt.IsZero() || !tr.FinishedAt.IsZero() {
 		t.Errorf("track = %+v, want progress, score and dates unset", tr)
 	}
-	if added := lib[0].AddedAt; added.Year() != time.Now().Year() {
+	if added := lib[0].AddedAt; added.Before(before) || added.After(after) {
 		t.Errorf("added at %v, want the import's time", added)
 	}
 	_, states, err := e.db.ChaptersOf(e.ctx, e.alice, []model.MangaID{lib[0].MangaID})
