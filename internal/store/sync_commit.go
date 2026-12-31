@@ -392,7 +392,7 @@ func (db *DB) CommitSync(ctx context.Context, r *SyncRound, res syncyomi.Respons
 			return err
 		}
 		// If syncyomi.state changed while this round was in flight (e.g. plugin
-		// installation normalized source keys and cleared Stamp.Value), abort
+		// installation normalized source keys and set Stamp.Emit), abort
 		// with a retryable conflict. Rolling back the transaction preserves the
 		// normalized state, old cursor, active=1, and pending=1 so the next
 		// round retries cleanly with Full=true, Cursor=0.

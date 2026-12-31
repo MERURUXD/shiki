@@ -563,9 +563,7 @@ func (s SyncTx) canonicalSyncKeys(ctx context.Context, b *mihon.SyncBackup, dirt
 							if !dirty["c"+ck] || !hasCanon {
 								continue
 							}
-							if cs.ver != 0 || cs.mod != 0 {
-								c.Unknown = mihon.SetSyncVersion(nil, "chapter", cs.ver, cs.mod, "")
-							}
+							c.Unknown = mihon.SetSyncVersion(nil, "chapter", cs.ver, cs.mod, "")
 						}
 					}
 					kept = append(kept, c)

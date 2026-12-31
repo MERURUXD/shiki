@@ -4068,3 +4068,183 @@ func TestSyncCommitDirtyChapterAndHistoryInheritRemoteVersionFloorWithTombstone(
 		t.Fatalf("Round 3 history = %+v, want only /ep/dirty at %d", m3.History, concurrentReadAt.UnixMilli())
 	}
 }
+
+func TestSyncCommitDirtyLegacyZeroStampCanonicalChapterDoesNotInheritAliasVersion(t *testing.T) {
+	t.Parallel()
+	const (
+		aliasModSec  = int64(1700002000)
+		aliasTombSec = int64(1700003000)
+		aliasChVer   = int64(7)
+		dirtyChKey   = "c100|/series/fictional-legacy-zero\x1f/ep/legacy"
+	)
+
+	for _, tc := range []struct {
+		name      string
+		canonLast bool
+	}{
+		{name: "canon_before_alias", canonLast: false},
+		{name: "alias_before_canon", canonLast: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			f := newFixture(t)
+			scope := []byte("scope-legacy-zero-canon-" + tc.name)
+			if _, err := f.db.SyncDevice(ctx, f.alice, scope, true); err != nil {
+				t.Fatal(err)
+			}
+
+			// Plugin owns canonical MihonID=100 and alias MihonID=200.
+			if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-legacy-zero", Version: "1.0.0"}, []PluginSource{{
+				Key:      "site-legacy-zero",
+				Name:     "Site Legacy Zero",
+				MihonIDs: []int64{100, 200},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			src100, err := f.db.ResolveMihonSource(ctx, 100, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			manga, err := f.db.AddBrowsedManga(ctx, src100, []model.MangaInfo{{URL: "/series/fictional-legacy-zero", Title: "Fictional Legacy Zero"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.db.AddToLibrary(ctx, f.alice, manga[0].ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.db.SyncChapters(ctx, manga[0].ID, []model.ChapterInfo{
+				{URL: "/ep/legacy", Name: "Legacy Episode", Number: 1},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			chs, err := f.db.Chapters(ctx, manga[0].ID)
+			if err != nil || len(chs) != 1 {
+				t.Fatalf("Chapters = %v, %v", chs, err)
+			}
+			legacyCh := chs[0]
+
+			// Initial local progress (Round 1 baseline).
+			readFalse, page2 := false, 2
+			if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{legacyCh.ID}, StatePatch{
+				Read:     &readFalse,
+				LastPage: &page2,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			r1, err := f.db.PrepareSync(ctx, f.alice, scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 1, Backup: &mihon.SyncBackup{}}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Round 2: prepare sync, then apply a real concurrent local edit in flight.
+			r2, err := f.db.PrepareSync(ctx, f.alice, scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			readTrue, bmTrue, page25 := true, true, 25
+			if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{legacyCh.ID}, StatePatch{
+				Read:       &readTrue,
+				Bookmarked: &bmTrue,
+				LastPage:   &page25,
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Remote Round 2 response contains:
+			// 1. Live legacy-client canonical chapter (100|) with NO sync stamp (ver=0, mod=0);
+			// 2. Live alias chapter (200|) with higher version (ver=7, mod=aliasModSec);
+			// 3. Newer alias chapter tombstone (200|, At=aliasTombSec >= aliasModSec).
+			canonManga := mihon.Manga{
+				Source:   100,
+				URL:      "/series/fictional-legacy-zero",
+				Title:    "Fictional Legacy Zero",
+				Favorite: true,
+				Unknown:  mihon.SetSyncVersion(nil, "manga", 1, aliasModSec, ""),
+				Chapters: []mihon.Chapter{{
+					URL:          "/ep/legacy",
+					Read:         false,
+					Bookmark:     false,
+					LastPageRead: 5,
+					Unknown:      nil, // Legacy client: no x-shiki version/modified stamp (0, 0).
+				}},
+			}
+			aliasManga := mihon.Manga{
+				Source:   200,
+				URL:      "/series/fictional-legacy-zero",
+				Title:    "Fictional Legacy Zero",
+				Favorite: true,
+				Unknown:  mihon.SetSyncVersion(nil, "manga", 1, aliasModSec, ""),
+				Chapters: []mihon.Chapter{{
+					URL:          "/ep/legacy",
+					Read:         true,
+					Bookmark:     false,
+					LastPageRead: 12,
+					Unknown:      mihon.SetSyncVersion(nil, "chapter", aliasChVer, aliasModSec, ""),
+				}},
+			}
+			remoteManga := []mihon.Manga{canonManga, aliasManga}
+			if tc.canonLast {
+				remoteManga = []mihon.Manga{aliasManga, canonManga}
+			}
+			reply := &mihon.SyncBackup{
+				Backup: mihon.Backup{Manga: remoteManga},
+				Deletions: []mihon.Deletion{
+					{Kind: "chapter", Key: "200|/series/fictional-legacy-zero\x1f/ep/legacy", At: aliasTombSec},
+				},
+			}
+			if err := f.db.CommitSync(ctx, r2, syncyomi.Response{Cursor: 2, Backup: reply}); err != nil {
+				t.Fatalf("Round 2 CommitSync: %v", err)
+			}
+
+			// Local DB must retain the real concurrent local edit.
+			states, err := f.db.ChapterStates(ctx, f.alice, manga[0].ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := states[legacyCh.ID]
+			if !got.Read || !got.Bookmarked || got.LastPage != 25 {
+				t.Fatalf("local state = %+v, want read=true bookmarked=true last_page=25", got)
+			}
+
+			// Persisted canonical baseline must NOT inherit the alias's (ver=7, mod=aliasModSec);
+			// it must stay at the canonical chapter's (0, 0) stamp.
+			var rawState []byte
+			if err := f.db.r.QueryRowContext(ctx, `SELECT state FROM syncyomi WHERE user_id = ? AND scope = ?`, f.alice, scope).Scan(&rawState); err != nil {
+				t.Fatal(err)
+			}
+			var idx syncIndex
+			if err := json.Unmarshal(rawState, &idx); err != nil {
+				t.Fatal(err)
+			}
+			if st := idx[dirtyChKey]; st.Version != 0 || st.Modified != 0 || st.Deleted {
+				t.Fatalf("persisted %s = %+v, want canonical baseline Version=0 Modified=0 Deleted=false (must not inherit alias Version=%d)",
+					dirtyChKey, st, aliasChVer)
+			}
+
+			// Round 3 PrepareSync: incremental delta must emit Version=1 (canonical 0+1),
+			// NOT aliasChVer+1 (8), with the real concurrent local edit.
+			r3, err := f.db.PrepareSync(ctx, f.alice, scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r3.Request.Full {
+				t.Fatalf("Round 3 expected incremental sync (Full=false), got Full=true")
+			}
+			if len(r3.Request.Backup.Manga) != 1 || len(r3.Request.Backup.Manga[0].Chapters) != 1 {
+				t.Fatalf("Round 3 payload = %+v, want 1 manga with 1 chapter", r3.Request.Backup.Manga)
+			}
+			ch3 := r3.Request.Backup.Manga[0].Chapters[0]
+			if ch3.URL != "/ep/legacy" || !ch3.Read || !ch3.Bookmark || ch3.LastPageRead != 25 {
+				t.Fatalf("Round 3 chapter = %+v, want /ep/legacy read=true bookmark=true page=25", ch3)
+			}
+			v3, _, _ := mihon.SyncVersion(ch3.Unknown, "chapter")
+			if v3 != 1 {
+				t.Fatalf("Round 3 /ep/legacy chapter version = %d, want 1 (canonical 0+1, not alias %d+1)", v3, aliasChVer)
+			}
+		})
+	}
+}
