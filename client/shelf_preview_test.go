@@ -35,7 +35,7 @@ func TestPreviewShelfOverAPI(t *testing.T) {
 			t.Fatalf("preview %+v = %+v, want %+v", req, got, want)
 		}
 	}
-	check(api.ShelfPreview{Matched: []int64{}, Unknown: []int64{}, Rules: []api.ShelfRulePreview{{}}})
+	check(api.ShelfPreview{UnverifiedDownloads: []int64{}, Matched: []int64{}, Unknown: []int64{}, Rules: []api.ShelfRulePreview{{}}})
 	if after := list(); !reflect.DeepEqual(before, after) {
 		t.Fatalf("new preview changed shelves: %+v", after)
 	}
@@ -53,7 +53,7 @@ func TestPreviewShelfOverAPI(t *testing.T) {
 	eventCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	events := must[<-chan api.Event](t)(c.Events(eventCtx))
-	want := api.ShelfPreview{Matched: []int64{a}, Unknown: []int64{}, Rules: []api.ShelfRulePreview{{Matched: 1}}}
+	want := api.ShelfPreview{UnverifiedDownloads: []int64{}, Matched: []int64{a}, Unknown: []int64{}, Rules: []api.ShelfRulePreview{{Matched: 1}}}
 	check(want)
 	req.ID = system.ID
 	want.Included, want.Excluded = []int64{a}, []int64{b}
@@ -77,7 +77,7 @@ func TestPreviewShelfOverAPI(t *testing.T) {
 		}
 	}
 	req = api.PreviewShelf{Match: "any", Rules: []api.ShelfRule{{Field: "favorite", Op: "isNot"}, system.Rules[0]}}
-	check(api.ShelfPreview{Matched: []int64{}, Unknown: []int64{min(a, b), max(a, b)}, Rules: []api.ShelfRulePreview{
+	check(api.ShelfPreview{UnverifiedDownloads: []int64{}, Matched: []int64{}, Unknown: []int64{min(a, b), max(a, b)}, Rules: []api.ShelfRulePreview{
 		{Unknown: 2, Missing: true, Without: ptr(1)}, {Matched: 1, Without: ptr(0)},
 	}})
 }

@@ -354,7 +354,7 @@ func TestShelvesForDevice(t *testing.T) {
 	}
 	req.ID = saved.ID
 	preview, err := c.PreviewShelf(ctx, req)
-	want := api.ShelfPreview{Matched: []int64{primary}, Unknown: []int64{empty}, Excluded: []int64{excluded},
+	want := api.ShelfPreview{UnverifiedDownloads: []int64{}, Matched: []int64{primary}, Unknown: []int64{empty}, Excluded: []int64{excluded},
 		Rules: []api.ShelfRulePreview{{Matched: 3, Unknown: 1, Without: ptr(1)}, {Matched: 2, Unknown: 1, Without: ptr(2)}}}
 	if err != nil || !reflect.DeepEqual(preview, want) {
 		t.Fatalf("edit preview: %+v, %v, want %+v", preview, err, want)
