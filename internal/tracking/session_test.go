@@ -124,3 +124,201 @@ func TestRenewalWaitEndsWithTheCall(t *testing.T) {
 		t.Fatalf("session = %v, want the call's deadline", err)
 	}
 }
+
+type stubRenewTracker struct {
+	Tracker
+	renewFn func(ctx context.Context, l model.TrackerLogin) (model.TrackerLogin, bool, error)
+}
+
+func (s *stubRenewTracker) Info() Info {
+	return Info{ID: model.TrackerMyAnimeList, Name: "MyAnimeList"}
+}
+
+func (s *stubRenewTracker) Renew(ctx context.Context, l model.TrackerLogin) (model.TrackerLogin, bool, error) {
+	return s.renewFn(ctx, l)
+}
+
+func TestRenewCancelBeforeRemoteCallSkipsRenewal(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db := storetest.Open(t)
+	u, err := db.CreateUser(ctx, "alice", model.RoleUser, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	due := model.TrackerLogin{
+		Tracker:      model.TrackerMyAnimeList,
+		RemoteUser:   "8001",
+		Username:     "fictional_reader",
+		AccessToken:  "old-access",
+		RefreshToken: "old-refresh",
+		ExpiresAt:    time.Now().Add(time.Minute),
+	}
+	if err := db.SaveTrackerLogin(ctx, u.ID, due); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls atomic.Int32
+	tr := &stubRenewTracker{
+		renewFn: func(context.Context, model.TrackerLogin) (model.TrackerLogin, bool, error) {
+			calls.Add(1)
+			return model.TrackerLogin{}, false, errors.New("unexpected renewal")
+		},
+	}
+	svc := New(db, nil, tr)
+
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := svc.renew(cctx, u.ID, tr, due.AccessToken); !errors.Is(err, context.Canceled) {
+		t.Fatalf("renew with canceled ctx = %v, want context.Canceled", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("Renew called %d times, want 0", calls.Load())
+	}
+}
+
+func TestRenewConcurrentWaiterReusesPersistedTokenAfterLeaderCancel(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db := storetest.Open(t)
+	u, err := db.CreateUser(ctx, "alice", model.RoleUser, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	due := model.TrackerLogin{
+		Tracker:      model.TrackerMyAnimeList,
+		RemoteUser:   "8001",
+		Username:     "fictional_reader",
+		AccessToken:  "old-access",
+		RefreshToken: "old-refresh",
+		ExpiresAt:    time.Now().Add(time.Minute),
+	}
+	if err := db.SaveTrackerLogin(ctx, u.ID, due); err != nil {
+		t.Fatal(err)
+	}
+
+	entered := make(chan struct{})
+	proceed := make(chan struct{})
+	var calls atomic.Int32
+	tr := &stubRenewTracker{
+		renewFn: func(rctx context.Context, _ model.TrackerLogin) (model.TrackerLogin, bool, error) {
+			if calls.Add(1) == 1 {
+				close(entered)
+				<-proceed
+			}
+			if err := rctx.Err(); err != nil {
+				return model.TrackerLogin{}, false, err
+			}
+			return model.TrackerLogin{
+				AccessToken:  "new-access",
+				RefreshToken: "new-refresh",
+				ExpiresAt:    time.Now().Add(24 * time.Hour),
+			}, true, nil
+		},
+	}
+	svc := New(db, nil, tr)
+
+	leaderCtx, cancelLeader := context.WithCancel(ctx)
+	leaderErr := make(chan error, 1)
+	go func() {
+		_, err := svc.renew(leaderCtx, u.ID, tr, due.AccessToken)
+		leaderErr <- err
+	}()
+
+	<-entered
+
+	waiterRes := make(chan model.TrackerLogin, 1)
+	waiterErr := make(chan error, 1)
+	go func() {
+		l, err := svc.renew(ctx, u.ID, tr, due.AccessToken)
+		waiterErr <- err
+		waiterRes <- l
+	}()
+
+	// Wait until waiter is queued on the turn lock.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		svc.mu.Lock()
+		tl := svc.turns[renewKey{u.ID, model.TrackerMyAnimeList}]
+		queued := tl != nil && tl.users >= 2
+		svc.mu.Unlock()
+		if queued {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("waiter did not queue on renewKey")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Cancel leader while remote renewal is in flight, then allow renewal to complete.
+	cancelLeader()
+	close(proceed)
+
+	if err := <-leaderErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("leader err = %v, want context.Canceled", err)
+	}
+	if err := <-waiterErr; err != nil {
+		t.Fatalf("waiter err = %v, want nil", err)
+	}
+	got := <-waiterRes
+	if got.AccessToken != "new-access" || got.RefreshToken != "new-refresh" {
+		t.Fatalf("waiter got login %+v, want new tokens", got)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("Renew called %d times, want 1", calls.Load())
+	}
+}
+
+func TestRenewDetachedContextHasBoundedTimeout(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db := storetest.Open(t)
+	u, err := db.CreateUser(ctx, "alice", model.RoleUser, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	due := model.TrackerLogin{
+		Tracker:      model.TrackerMyAnimeList,
+		RemoteUser:   "8001",
+		Username:     "fictional_reader",
+		AccessToken:  "old-access",
+		RefreshToken: "old-refresh",
+		ExpiresAt:    time.Now().Add(time.Minute),
+	}
+	if err := db.SaveTrackerLogin(ctx, u.ID, due); err != nil {
+		t.Fatal(err)
+	}
+
+	callerCtx, cancelCaller := context.WithCancel(ctx)
+	var gotHasDeadline bool
+	var gotRemaining time.Duration
+	var gotErrAfterCancel error
+	tr := &stubRenewTracker{
+		renewFn: func(rctx context.Context, _ model.TrackerLogin) (model.TrackerLogin, bool, error) {
+			cancelCaller()
+			gotErrAfterCancel = rctx.Err()
+			dl, ok := rctx.Deadline()
+			gotHasDeadline = ok
+			if ok {
+				gotRemaining = time.Until(dl)
+			}
+			return model.TrackerLogin{
+				AccessToken:  "new-access",
+				RefreshToken: "new-refresh",
+				ExpiresAt:    time.Now().Add(24 * time.Hour),
+			}, true, nil
+		},
+	}
+	svc := New(db, nil, tr)
+
+	if _, err := svc.renew(callerCtx, u.ID, tr, due.AccessToken); !errors.Is(err, context.Canceled) {
+		t.Fatalf("renew err = %v, want context.Canceled", err)
+	}
+	if gotErrAfterCancel != nil {
+		t.Fatalf("renewCtx.Err() after caller cancel = %v, want nil", gotErrAfterCancel)
+	}
+	if !gotHasDeadline || gotRemaining <= 0 || gotRemaining > renewTimeout {
+		t.Fatalf("renewCtx deadline ok=%v remaining=%v, want (0, %v]", gotHasDeadline, gotRemaining, renewTimeout)
+	}
+}
