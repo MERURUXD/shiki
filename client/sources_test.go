@@ -549,6 +549,99 @@ func TestDownloadsOverAPI(t *testing.T) {
 	}
 }
 
+func TestDeleteOnlyConfirmedDownload(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	admin, reader, _ := pluginServerOver(t, false)
+	if _, err := admin.UploadPlugin(ctx, plugintest.Fiction(t, nil)); err != nil {
+		t.Fatal(err)
+	}
+	sources := must[[]api.Source](t)(reader.Sources(ctx))
+	page := must[api.BrowsePage](t)(reader.Browse(ctx, sources[0].ID, api.BrowseRequest{Listing: api.ListingPopular, Page: 1}))
+	d := must[api.MangaDetail](t)(reader.RefreshManga(ctx, page.Manga[0].ID))
+	ch := d.Chapters[0].ID
+	events := must[<-chan api.Event](t)(admin.Events(ctx))
+	enqueue := func() api.DownloadTask {
+		t.Helper()
+		r := must[api.DownloadEnqueued](t)(reader.QueueDownloads(ctx, true, ch))
+		if len(r.Tasks) != 1 || r.Tasks[0].TaskID == "" {
+			t.Fatalf("enqueue = %+v", r)
+		}
+		return r.Tasks[0]
+	}
+	wait := func() {
+		t.Helper()
+		for {
+			select {
+			case ev, ok := <-events:
+				if !ok {
+					t.Fatal("stream closed before completion")
+				}
+				if ev.Type == api.EventDownload && ev.Download.ChapterID == ch && ev.Download.State == api.DownloadDone {
+					return
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		}
+	}
+	read := func() api.CompletedDownload {
+		t.Helper()
+		p := must[api.CompletedDownloadPage](t)(admin.CompletedDownloads(ctx, "", 1))
+		if len(p.Items) != 1 || p.Items[0].Unavailable {
+			t.Fatalf("expected one available file: %+v", p)
+		}
+		return p.Items[0]
+	}
+	if info := must[api.ServerInfo](t)(reader.Info(ctx)); info.APILevel < 30 {
+		t.Fatalf("conditional deletion requires API level 30, got %d", info.APILevel)
+	}
+	if _, err := admin.DeleteCompletedDownload(ctx, api.DownloadTask{}); !client.IsCode(err, api.CodeInvalid) {
+		t.Fatalf("empty task: %v", err)
+	}
+	first := enqueue()
+	wait()
+	if _, err := reader.DeleteCompletedDownload(ctx, first); !client.IsCode(err, api.CodeForbidden) {
+		t.Fatalf("non-admin deletion: %v", err)
+	}
+	if err := admin.SetDownloadsPaused(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.DeleteDownloads(ctx, ch); err != nil {
+		t.Fatal(err)
+	}
+	second := enqueue()
+	if first == second {
+		t.Fatal("requeue reused the first task")
+	}
+	for _, stale := range []api.DownloadTask{first, second} {
+		if _, err := admin.DeleteCompletedDownload(ctx, stale); !client.IsCode(err, api.CodeConflict) {
+			t.Fatalf("deleted a queued replacement: %v", err)
+		}
+	}
+	if q := must[[]api.Download](t)(reader.Downloads(ctx)); len(q) != 1 || q[0].TaskID != second.TaskID {
+		t.Fatalf("lost replacement: %+v", q)
+	}
+	if err := admin.SetDownloadsPaused(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	wait()
+	if _, err := admin.DeleteCompletedDownload(ctx, first); !client.IsCode(err, api.CodeConflict) {
+		t.Fatalf("stale confirmation after replacement: %v", err)
+	}
+	if got := read(); got.TaskID != second.TaskID {
+		t.Fatalf("wrong file retained: %+v", got)
+	}
+	gone := must[[]api.MangaDownloads](t)(admin.DeleteCompletedDownload(ctx, second))
+	if want := []api.MangaDownloads{{ID: d.Manga.ID, ChapterIDs: []int64{ch}}}; !reflect.DeepEqual(gone, want) {
+		t.Fatalf("deleted = %+v, want %+v", gone, want)
+	}
+	if _, err := admin.DeleteCompletedDownload(ctx, second); !client.IsCode(err, api.CodeConflict) {
+		t.Fatalf("replayed confirmation: %v", err)
+	}
+}
+
 // TestDeleteAfterReadOverAPI: finishing a chapter in a reader deletes its
 // download once every follower of the manga wants read downloads deleted
 // and has read it; marking chapters read by hand deletes nothing.

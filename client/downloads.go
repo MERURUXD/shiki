@@ -93,6 +93,15 @@ func (c *Client) DeleteDownloads(ctx context.Context, chapters ...int64) ([]api.
 	return v.Manga, err
 }
 
+// DeleteCompletedDownload (admin, level 30) deletes the confirmed file.
+// CodeConflict means the task changed, disappeared, or is not complete.
+// Never retry a conflict as an unconditional deletion by chapter.
+func (c *Client) DeleteCompletedDownload(ctx context.Context, task api.DownloadTask) ([]api.MangaDownloads, error) {
+	var v api.DownloadsDeleted
+	err := c.call(ctx, "POST", "/api/v1/downloads/completed/delete", jsonBody(task), &v)
+	return v.Manga, err
+}
+
 // EnqueueKeptDownloads protects shared downloads from automatic removal,
 // including chapters already queued or downloaded. Admin deletion still applies.
 func (c *Client) EnqueueKeptDownloads(ctx context.Context, chapters ...int64) (int, error) {

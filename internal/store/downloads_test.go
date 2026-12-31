@@ -69,6 +69,42 @@ func TestCompletedDownloadsPagination(t *testing.T) {
 	}
 }
 
+func TestDeleteCompletedDownloadLegacyTask(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+	ch := f.chapters[0]
+	if _, err := f.db.w.ExecContext(ctx, `INSERT INTO download(chapter_id,state,position,queued_at,file)
+		VALUES (?, 'done', 1, 500, 'legacy.cbz')`, ch); err != nil {
+		t.Fatal(err)
+	}
+	ids := []model.ChapterID{ch}
+	legacy := &DownloadTask{Chapter: ch}
+	removed, counts, err := f.db.DeleteDownloads(ctx, ids, legacy)
+	if err != nil || len(removed) != 1 || removed[0].File != "legacy.cbz" || len(counts) != 1 || counts[0].Downloaded != 0 {
+		t.Fatalf("legacy completion = %+v, %+v, %v", removed, counts, err)
+	}
+	tasks, err := f.db.QueueDownloads(ctx, ids, true)
+	if err != nil || len(tasks) != 1 || tasks[0].TaskID == "" {
+		t.Fatalf("new task = %+v, %v", tasks, err)
+	}
+	if ok, err := f.db.StartDownload(ctx, ch); !ok || err != nil {
+		t.Fatalf("start = %v, %v", ok, err)
+	}
+	if _, _, err := f.db.DeleteDownloads(ctx, ids, &tasks[0]); !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("active task: %v", err)
+	}
+	if ok, err := f.db.FinishDownload(ctx, ch, "new.cbz", 2, 20); !ok || err != nil {
+		t.Fatalf("finish = %v, %v", ok, err)
+	}
+	if gone, _, err := f.db.DeleteDownloads(ctx, ids, legacy); !errors.Is(err, model.ErrConflict) || len(gone) != 0 {
+		t.Fatalf("legacy ID acted as wildcard: %+v, %v", gone, err)
+	}
+	if d, err := f.db.Download(ctx, ch); err != nil || d.State != DownloadDone || d.File != "new.cbz" {
+		t.Fatalf("replacement after rollback = %+v, %v", d, err)
+	}
+}
+
 func TestDownloadLifecycle(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
