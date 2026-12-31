@@ -490,6 +490,44 @@ func (s SyncTx) canonicalSyncKeys(ctx context.Context, b *mihon.SyncBackup) erro
 		deduped = append(deduped, d)
 	}
 	b.Deletions = deduped
+
+	var chapterDel, historyDel map[string]int64
+	for _, d := range b.Deletions {
+		switch d.Kind {
+		case "chapter":
+			if chapterDel == nil {
+				chapterDel = map[string]int64{}
+			}
+			chapterDel[d.Key] = d.At
+		case "history":
+			if historyDel == nil {
+				historyDel = map[string]int64{}
+			}
+			historyDel[d.Key] = d.At
+		}
+	}
+	if len(chapterDel) > 0 || len(historyDel) > 0 {
+		for i := range b.Manga {
+			m := &b.Manga[i]
+			mk := mangaKey(*m)
+			if len(chapterDel) > 0 && len(m.Chapters) > 0 {
+				m.Chapters = slices.DeleteFunc(m.Chapters, func(c mihon.Chapter) bool {
+					at, ok := chapterDel[childKey(mk, c.URL)]
+					if !ok {
+						return false
+					}
+					_, mod, _ := mihon.SyncVersion(c.Unknown, "chapter")
+					return at >= mod
+				})
+			}
+			if len(historyDel) > 0 && len(m.History) > 0 {
+				m.History = slices.DeleteFunc(m.History, func(h mihon.History) bool {
+					at, ok := historyDel[childKey(mk, h.URL)]
+					return ok && at >= h.LastRead/1000
+				})
+			}
+		}
+	}
 	return nil
 }
 

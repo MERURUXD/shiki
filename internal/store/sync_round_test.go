@@ -3335,6 +3335,21 @@ func TestSyncInflightNormalizeReturnsConflictAndRecovers(t *testing.T) {
 	if !r3.Request.Full || r3.Request.Cursor != 0 {
 		t.Fatalf("retry PrepareSync Full=%v Cursor=%d, want true, 0", r3.Request.Full, r3.Request.Cursor)
 	}
+	// Verify unmodified remapped manga/chapter were NOT spuriously bumped to Version=2.
+	for _, m := range r3.Request.Backup.Manga {
+		if m.Source == 100 && m.URL == "/comic/progress" {
+			if mv, _, _ := mihon.SyncVersion(m.Unknown, "manga"); mv != 1 {
+				t.Fatalf("retry manga version = %d, want 1 (no spurious bump on remap)", mv)
+			}
+			for _, c := range m.Chapters {
+				if c.URL == "/ch/1" {
+					if cv, _, _ := mihon.SyncVersion(c.Unknown, "chapter"); cv != 1 {
+						t.Fatalf("retry chapter version = %d, want 1 (no spurious bump on remap)", cv)
+					}
+				}
+			}
+		}
+	}
 	if err := f.db.CommitSync(ctx, r3, remoteRes); err != nil {
 		t.Fatalf("retry CommitSync failed: %v", err)
 	}

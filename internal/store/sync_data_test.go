@@ -778,6 +778,45 @@ func TestSyncCanonicalKeysMergesMultiAliasAndGuardsWireDuplicates(t *testing.T) 
 			t.Fatal("expected ambiguous sync history error")
 		}
 	})
+
+	t.Run("filters stale alias chapter and history superseded by deletion tombstones", func(t *testing.T) {
+		b := &mihon.SyncBackup{
+			Backup: mihon.Backup{
+				Manga: []mihon.Manga{{
+					Source:   200,
+					URL:      "/comic/fiction",
+					Favorite: true,
+					Chapters: []mihon.Chapter{
+						{URL: chAlias, Read: true, LastPageRead: 12, Unknown: mihon.SetSyncVersion(nil, "chapter", 1, 500, "")},
+						{URL: "/comic/fiction/ch2", Read: true, LastPageRead: 8, Unknown: mihon.SetSyncVersion(nil, "chapter", 2, 900, "")},
+					},
+					History: []mihon.History{
+						{URL: chAlias, LastRead: 500_000},
+						{URL: "/comic/fiction/ch2", LastRead: 900_000},
+					},
+				}},
+			},
+			Deletions: []mihon.Deletion{
+				{Kind: "chapter", Key: "100|/comic/fiction\x1f" + chCanon, At: 600},
+				{Kind: "chapter", Key: "100|/comic/fiction\x1f/comic/fiction/ch2", At: 600},
+				{Kind: "history", Key: "100|/comic/fiction\x1f" + chCanon, At: 600},
+				{Kind: "history", Key: "100|/comic/fiction\x1f/comic/fiction/ch2", At: 600},
+			},
+		}
+		if err := s.canonicalSyncKeys(ctx, b); err != nil {
+			t.Fatalf("canonicalSyncKeys: %v", err)
+		}
+		if len(b.Manga) != 1 {
+			t.Fatalf("expected 1 manga, got %+v", b.Manga)
+		}
+		// Stale chCanon (mod=500 <= at=600) must be stripped; newer ch2 (mod=900 > at=600) must be kept.
+		if len(b.Manga[0].Chapters) != 1 || b.Manga[0].Chapters[0].URL != "/comic/fiction/ch2" {
+			t.Fatalf("chapters = %+v, want only /comic/fiction/ch2", b.Manga[0].Chapters)
+		}
+		if len(b.Manga[0].History) != 1 || b.Manga[0].History[0].URL != "/comic/fiction/ch2" {
+			t.Fatalf("history = %+v, want only /comic/fiction/ch2", b.Manga[0].History)
+		}
+	})
 }
 
 func TestSyncDataPreservesPromotedOutsideLibraryShelves(t *testing.T) {
