@@ -211,7 +211,12 @@ func (m *Manager) ForgetMissingDownloads(ctx context.Context) (int, []model.Mang
 		return 0, nil, err
 	}
 	m.holdChanged()
-	m.queueChanged()
+	ids := make([]model.ChapterID, len(gone))
+	for i, d := range gone {
+		ids[i] = d.ChapterID
+	}
+	m.invalidateAndReload(ids)
+	m.wakeDownloads()
 	return len(gone), downloadedMangaIDs(gone), nil
 }
 

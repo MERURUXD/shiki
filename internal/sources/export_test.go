@@ -44,6 +44,14 @@ func SetAfterDownloadStart(m *Manager, f func(model.ChapterID)) {
 	m.dl.mu.Unlock()
 }
 
+// SetBeforeDownloadReport sets a function that runs before a worker delivers a
+// per-chapter DownloadProgress event.
+func SetBeforeDownloadReport(m *Manager, f func(DownloadProgress)) {
+	m.dl.mu.Lock()
+	m.dl.beforeReport = f
+	m.dl.mu.Unlock()
+}
+
 // IsRunningDownload reports whether id currently has an active cancel handle
 // registered in the download manager.
 func IsRunningDownload(m *Manager, id model.ChapterID) bool {
