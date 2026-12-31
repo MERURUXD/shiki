@@ -95,10 +95,13 @@ func (m *Manager) VerifyDownloads(ctx context.Context, progress func(done, total
 func (m *Manager) requeueDamaged(ctx context.Context, d store.Download) (bool, error) {
 	m.dl.measure.Lock()
 	defer m.dl.measure.Unlock()
-	snap := m.snapshotDownloadReports()
+	m.dl.transitionMu.Lock()
 	ok, err := m.cfg.DB.RequeueDamagedDownload(ctx, d.ChapterID, d.File)
 	if ok {
-		m.invalidateDownloadReports([]model.ChapterID{d.ChapterID}, snap)
+		m.invalidateDownloadReports([]model.ChapterID{d.ChapterID})
+	}
+	m.dl.transitionMu.Unlock()
+	if ok {
 		m.removeFile(d)
 	}
 	return ok, err

@@ -61,8 +61,9 @@ func SetBeforeDownloadReport(m *Manager, f func(DownloadProgress)) {
 	m.dl.mu.Unlock()
 }
 
-// SetBeforeDownloadInvalidate sets a function that runs immediately before
-// invalidateAndReload updates active generations and broadcasts a reload.
+// SetBeforeDownloadInvalidate sets a function that runs after a download
+// mutation invalidates active generations and immediately before it broadcasts
+// a queue reload.
 func SetBeforeDownloadInvalidate(m *Manager, f func([]model.ChapterID)) {
 	m.dl.mu.Lock()
 	m.dl.beforeInvalidate = f

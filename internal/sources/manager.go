@@ -554,8 +554,12 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 		}
 		srcs = append(srcs, src)
 	}
-	snap := m.snapshotDownloadReports()
+	m.dl.transitionMu.Lock()
 	res, err := m.cfg.DB.InstallPlugin(ctx, rec, srcs)
+	if err == nil {
+		m.applyDownloadsAffectedLocked(res.AffectedDownloads, res.SourceRemaps)
+	}
+	m.dl.transitionMu.Unlock()
 	if err != nil {
 		if !reusesModule {
 			os.Remove(path)
@@ -569,7 +573,7 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 	m.loaded[man.ID] = p
 	m.mu.Unlock()
 	m.invalidatePageLists(res.AffectedSources...)
-	m.downloadsAffected(res.AffectedDownloads, res.SourceRemaps, snap)
+	m.notifyDownloadsAffected(res.AffectedDownloads, res.SourceRemaps)
 	if prev != nil {
 		prev.Close()
 	}
@@ -965,13 +969,12 @@ func (m *Manager) Refresh(ctx context.Context, id model.MangaID) (store.SyncResu
 	if err != nil {
 		return store.SyncResult{}, err
 	}
-	snap := m.snapshotDownloadReports()
 	res, synced, err := m.refresh(ctx, manga)
 	if !synced {
 		return res, err
 	}
 	if err == nil {
-		m.downloadsAffected(res.AffectedDownloads, nil, snap)
+		m.notifyDownloadsAffected(res.AffectedDownloads, nil)
 		m.downloadNew(ctx, id, res)
 	}
 	// The details are stored even when the chapter list is refused.
@@ -1087,11 +1090,16 @@ func (m *Manager) refresh(ctx context.Context, manga model.Manga) (res store.Syn
 	for i, c := range chs {
 		list[i] = model.ChapterInfo{URL: c.URL, Name: c.Name, Scanlator: c.Scanlator, Number: numbers[i], SourceOrder: i, UploadedAt: c.UploadedAt}
 	}
+	m.dl.transitionMu.Lock()
 	if len(sourceInfo.MihonImportAliases) > 0 {
 		res, err = m.cfg.DB.SyncChaptersByURL(ctx, manga.ID, list)
 	} else {
 		res, err = m.cfg.DB.SyncChapters(ctx, manga.ID, list)
 	}
+	if err == nil {
+		m.applyDownloadsAffectedLocked(res.AffectedDownloads, nil)
+	}
+	m.dl.transitionMu.Unlock()
 	return res, true, err
 }
 
