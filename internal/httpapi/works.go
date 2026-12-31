@@ -107,12 +107,17 @@ func (s *server) saveWork(w http.ResponseWriter, r *http.Request, id model.WorkI
 	if len(req.MangaIDs) > store.MaxWorkMembers {
 		return badRequest("too many members")
 	}
-	if currentUser(r).Role != model.RoleAdmin {
-		for _, mid := range req.MangaIDs {
-			if _, err := s.localMedia(r, model.MangaID(mid), 0); err != nil {
-				return err
-			}
+	mangaIDs := make([]model.MangaID, 0, len(req.MangaIDs)+1)
+	if req.PrimaryMangaID > 0 {
+		mangaIDs = append(mangaIDs, model.MangaID(req.PrimaryMangaID))
+	}
+	for _, mid := range req.MangaIDs {
+		if mid > 0 {
+			mangaIDs = append(mangaIDs, model.MangaID(mid))
 		}
+	}
+	if err := s.checkLocalManga(r, mangaIDs); err != nil {
+		return err
 	}
 	work, changed, err := s.DB.SaveWork(r.Context(), uid, id, req.Revision, model.MangaID(req.PrimaryMangaID), typed[model.MangaID](req.MangaIDs))
 	if err != nil {
@@ -273,17 +278,19 @@ func (s *server) editWorkLibrary(w http.ResponseWriter, r *http.Request) error {
 		Categories: typed[model.CategoryID](req.Categories),
 		Remove:     typed[model.CategoryID](req.Remove),
 	}
+	mangaIDs := make([]model.MangaID, 0, len(req.Targets))
 	for i, target := range req.Targets {
-		if target.MangaID > 0 && currentUser(r).Role != model.RoleAdmin {
-			if _, err := s.localMedia(r, model.MangaID(target.MangaID), 0); err != nil {
-				return err
-			}
+		if target.MangaID > 0 {
+			mangaIDs = append(mangaIDs, model.MangaID(target.MangaID))
 		}
 		edit.Targets[i] = store.WorkLibraryTarget{
 			MangaID:  model.MangaID(target.MangaID),
 			WorkID:   model.WorkID(target.WorkID),
 			Revision: target.Revision,
 		}
+	}
+	if err := s.checkLocalManga(r, mangaIDs); err != nil {
+		return err
 	}
 	uid := currentUser(r).ID
 	changed, metaChanged, err := s.DB.EditWorkLibraryWithMeta(r.Context(), uid, edit)
