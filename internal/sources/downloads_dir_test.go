@@ -234,6 +234,13 @@ func TestForgetMissingDownloads(t *testing.T) {
 
 func seedMergedOrphan(t *testing.T, e *imageEnv, orphanFile string, orphanSize int64) (keepChapter model.ChapterID, keepFile string) {
 	t.Helper()
+	// The fixture drives queued rows to completion itself. The real
+	// dispatcher can still wake from the initial download and claim one
+	// between EnqueueDownloads and StartDownload. Each test restarts the
+	// manager before checking recovery, which also resets this pause.
+	if err := e.m.PauseDownloads(); err != nil {
+		t.Fatal(err)
+	}
 	manga, err := e.db.Manga(e.ctx, e.manga)
 	if err != nil {
 		t.Fatal(err)
