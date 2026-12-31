@@ -131,9 +131,31 @@ func (m *Manager) allFilesGone(ctx context.Context) (bool, error) {
 	return len(done) > 0, nil
 }
 
-func (m *Manager) fileGone(d store.Download) bool {
-	_, err := os.Stat(filepath.Join(m.dl.dir, d.File))
+func (m *Manager) downloadFileGone(file string) bool {
+	stat := m.dl.statFile
+	if stat == nil {
+		stat = os.Stat
+	}
+	_, err := stat(filepath.Join(m.dl.dir, file))
 	return errors.Is(err, fs.ErrNotExist)
+}
+
+func (m *Manager) fileGone(d store.Download) bool {
+	return m.downloadFileGone(d.File)
+}
+
+func (m *Manager) missingOrphans(ctx context.Context) ([]string, error) {
+	orphans, err := m.cfg.DB.DownloadOrphans(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var lost []string
+	for file := range orphans {
+		if m.downloadFileGone(file) {
+			lost = append(lost, file)
+		}
+	}
+	return lost, nil
 }
 
 // claimDownloadsDir marks the directory as the one downloads are in. The
@@ -177,7 +199,8 @@ func (m *Manager) restoredFlag() string {
 }
 
 // recheckDownloadsDir ends the hold if any of the files is back. It forgets
-// nothing.
+// no finished download and removes no file, but clears stale orphan ledger
+// rows whose files are confirmed absent on disk.
 func (m *Manager) recheckDownloadsDir(ctx context.Context) error {
 	m.dl.claim.Lock()
 	defer m.dl.claim.Unlock()
@@ -191,6 +214,13 @@ func (m *Manager) recheckDownloadsDir(ctx context.Context) error {
 	if gone {
 		return errDownloadsMissing
 	}
+	lostOrphans, err := m.missingOrphans(ctx)
+	if err != nil {
+		return err
+	}
+	if err := m.cfg.DB.ClearDownloadOrphans(ctx, lostOrphans); err != nil {
+		return err
+	}
 	if err := m.claimDownloadsDir(ctx); err != nil {
 		return err
 	}
@@ -199,9 +229,9 @@ func (m *Manager) recheckDownloadsDir(ctx context.Context) error {
 }
 
 // ForgetMissingDownloads ends the hold once an admin has confirmed that the
-// files are gone: it forgets the finished downloads whose files are missing
-// and returns how many, with their manga. Without a hold it does nothing. It
-// removes no file.
+// files are gone: it forgets the finished downloads and orphan ledger entries
+// whose files are missing and returns how many downloads were forgotten, with
+// their manga. Without a hold it does nothing. It removes no file.
 func (m *Manager) ForgetMissingDownloads(ctx context.Context) (int, []model.MangaID, error) {
 	if err := m.downloadsEnabled(); err != nil {
 		return 0, nil, err
@@ -232,7 +262,11 @@ func (m *Manager) forgetMissing(ctx context.Context) ([]store.Download, error) {
 			lost = append(lost, d.ChapterID)
 		}
 	}
-	gone, err := m.cfg.DB.RemoveDownloads(ctx, lost, true)
+	lostOrphans, err := m.missingOrphans(ctx)
+	if err != nil {
+		return nil, err
+	}
+	gone, err := m.cfg.DB.ForgetMissingDownloads(ctx, lost, lostOrphans)
 	if err != nil {
 		return nil, err
 	}
@@ -240,7 +274,7 @@ func (m *Manager) forgetMissing(ctx context.Context) ([]store.Download, error) {
 	if err := m.claimDownloadsDir(m.ctx); err != nil {
 		m.log.Warn("claiming the downloads directory failed", "err", err)
 	}
-	m.log.Info("forgot downloads whose files are gone", "count", len(gone))
+	m.log.Info("forgot downloads whose files are gone", "count", len(gone), "orphans", len(lostOrphans))
 	m.setMissing(false)
 	return append([]store.Download{}, gone...), nil
 }

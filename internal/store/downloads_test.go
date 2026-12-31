@@ -839,3 +839,107 @@ func TestRemoveDownloadsBatch(t *testing.T) {
 		t.Fatalf("remaining downloads = %d, want 0", len(left))
 	}
 }
+
+func TestForgetMissingDownloadsAndClearDownloadOrphans(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newFixture(t)
+	c0, c1 := f.chapters[0], f.chapters[1]
+
+	// Empty inputs are no-ops.
+	if gone, err := f.db.ForgetMissingDownloads(ctx, nil, nil); err != nil || len(gone) != 0 {
+		t.Fatalf("empty ForgetMissingDownloads = %+v, %v", gone, err)
+	}
+	if err := f.db.ClearDownloadOrphans(ctx, nil); err != nil {
+		t.Fatalf("empty ClearDownloadOrphans: %v", err)
+	}
+
+	// Seed two done downloads and two orphan ledger rows.
+	if _, err := f.db.EnqueueDownloads(ctx, []model.ChapterID{c0, c1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		id   model.ChapterID
+		file string
+		size int64
+	}{
+		{c0, "c0.cbz", 100},
+		{c1, "c1.cbz", 200},
+	} {
+		if ok, err := f.db.StartDownload(ctx, c.id); !ok || err != nil {
+			t.Fatalf("start %d: %v, %v", c.id, ok, err)
+		}
+		if ok, err := f.db.FinishDownload(ctx, c.id, c.file, 2, c.size); !ok || err != nil {
+			t.Fatalf("finish %d: %v, %v", c.id, ok, err)
+		}
+	}
+	if _, err := f.db.w.ExecContext(ctx, `INSERT INTO download_orphan (file, size) VALUES ('orph-a.cbz', 300), ('orph-b.cbz', 400)`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cancelled context leaves both download and download_orphan untouched.
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if gone, err := f.db.ForgetMissingDownloads(cancelled, []model.ChapterID{c0}, []string{"orph-a.cbz"}); err == nil || gone != nil {
+		t.Fatalf("cancelled ForgetMissingDownloads = %+v, %v; want nil, error", gone, err)
+	}
+	if used, err := f.db.DownloadedBytes(ctx); err != nil || used != 1000 {
+		t.Fatalf("DownloadedBytes after cancelled forget = %d, %v; want 1000", used, err)
+	}
+
+	// Partial atomic removal: drop c0 and orph-a.cbz, keep c1 and orph-b.cbz.
+	gone, err := f.db.ForgetMissingDownloads(ctx, []model.ChapterID{c0, c0, 99999}, []string{"orph-a.cbz", "orph-a.cbz", "missing.cbz"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gone) != 1 || gone[0].ChapterID != c0 || gone[0].File != "c0.cbz" {
+		t.Fatalf("ForgetMissingDownloads removed %+v, want [c0]", gone)
+	}
+	if d, err := f.db.Download(ctx, c1); err != nil || d.State != DownloadDone {
+		t.Fatalf("c1 should remain: %+v, %v", d, err)
+	}
+	orphans, err := f.db.DownloadOrphans(ctx)
+	if err != nil || len(orphans) != 1 || orphans["orph-b.cbz"] != 400 {
+		t.Fatalf("remaining orphans = %v, %v; want map[orph-b.cbz:400]", orphans, err)
+	}
+	if used, err := f.db.DownloadedBytes(ctx); err != nil || used != 600 {
+		t.Fatalf("DownloadedBytes = %d, %v; want 600", used, err)
+	}
+
+	// Orphan-only ForgetMissingDownloads (no chapters) clears remaining orphan.
+	gone, err = f.db.ForgetMissingDownloads(ctx, nil, []string{"orph-b.cbz"})
+	if err != nil || len(gone) != 0 {
+		t.Fatalf("orphan-only ForgetMissingDownloads = %+v, %v", gone, err)
+	}
+	if orphans, err := f.db.DownloadOrphans(ctx); err != nil || len(orphans) != 0 {
+		t.Fatalf("orphans after orphan-only forget = %v, %v; want empty", orphans, err)
+	}
+	if used, err := f.db.DownloadedBytes(ctx); err != nil || used != 200 {
+		t.Fatalf("DownloadedBytes = %d, %v; want 200", used, err)
+	}
+
+	// Multi-batch (>500) ClearDownloadOrphans with duplicates and missing names.
+	const totalOrphans = 620
+	req := make([]string, 0, totalOrphans+30)
+	if err := f.db.tx(ctx, func(tx *sql.Tx) error {
+		for i := range totalOrphans {
+			name := fmt.Sprintf("batch-orphan-%04d.cbz", i)
+			if _, err := tx.ExecContext(ctx, `INSERT INTO download_orphan (file, size) VALUES (?, 10)`, name); err != nil {
+				return err
+			}
+			req = append(req, name)
+			if i%30 == 0 {
+				req = append(req, name, fmt.Sprintf("absent-%04d.cbz", i))
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.ClearDownloadOrphans(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if orphans, err := f.db.DownloadOrphans(ctx); err != nil || len(orphans) != 0 {
+		t.Fatalf("orphans after multi-batch clear = %d, %v; want 0", len(orphans), err)
+	}
+}

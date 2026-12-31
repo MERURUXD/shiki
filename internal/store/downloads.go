@@ -540,6 +540,69 @@ func (db *DB) ClearDownloadOrphan(ctx context.Context, file string) error {
 	return err
 }
 
+// ClearDownloadOrphans drops ledger rows for the given files in a single
+// transaction.
+func (db *DB) ClearDownloadOrphans(ctx context.Context, files []string) error {
+	if len(files) == 0 {
+		return nil
+	}
+	return db.tx(ctx, func(tx *sql.Tx) error {
+		return clearDownloadOrphans(ctx, tx, files)
+	})
+}
+
+// ForgetMissingDownloads removes the given downloads (including finished ones)
+// and clears the given orphan ledger rows in a single transaction.
+func (db *DB) ForgetMissingDownloads(ctx context.Context, chapters []model.ChapterID, orphanFiles []string) ([]Download, error) {
+	if len(chapters) == 0 && len(orphanFiles) == 0 {
+		return nil, nil
+	}
+	var out []Download
+	err := db.tx(ctx, func(tx *sql.Tx) error {
+		var err error
+		if len(chapters) > 0 {
+			out, err = removeDownloads(ctx, tx, chapters, true)
+			if err != nil {
+				return err
+			}
+		} else {
+			out = nil
+		}
+		return clearDownloadOrphans(ctx, tx, orphanFiles)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func clearDownloadOrphans(ctx context.Context, tx *sql.Tx, files []string) error {
+	if len(files) == 0 {
+		return nil
+	}
+	unique := make([]string, 0, len(files))
+	seen := make(map[string]struct{}, len(files))
+	for _, f := range files {
+		if _, ok := seen[f]; ok {
+			continue
+		}
+		seen[f] = struct{}{}
+		unique = append(unique, f)
+	}
+	for start := 0; start < len(unique); start += removeDownloadsBatchSize {
+		batch := unique[start:min(start+removeDownloadsBatchSize, len(unique))]
+		placeholders := `?` + strings.Repeat(`,?`, len(batch)-1)
+		args := make([]any, len(batch))
+		for i, f := range batch {
+			args[i] = f
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM download_orphan WHERE file IN (`+placeholders+`)`, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // readDownloadsQuery selects the downloads among chapters ?1 that ?3 and
 // every follower of the manga, with it in their library or as an edition of
 // a work in their library, can lose under setting ?2.

@@ -3,6 +3,7 @@ package sources
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"time"
@@ -22,6 +23,14 @@ func SetDownloadDirSync(m *Manager, f func(string) error) { m.dl.syncDir = f }
 // to. Set it before queueing.
 func SetDownloadCreate(m *Manager, f func(dir, pattern string) (*os.File, error)) {
 	m.dl.createTemp = f
+}
+
+// SetDownloadStat replaces os.Stat when checking whether downloaded or orphan
+// files exist on disk.
+func SetDownloadStat(m *Manager, f func(string) (fs.FileInfo, error)) {
+	m.dl.claim.Lock()
+	m.dl.statFile = f
+	m.dl.claim.Unlock()
 }
 
 // SetDownloadSettleRetry changes the wait between tries to store how a
