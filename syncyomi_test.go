@@ -402,39 +402,40 @@ func TestSyncYomiBoundedRetryOnPersistentConflict(t *testing.T) {
 }
 
 type v191Manga struct {
-	data      mihon.Manga
-	ver       int64
-	mod       int64
-	deleted   bool
-	deletedAt int64
-	seq       int64
+	data         mihon.Manga
+	ver          int64
+	mod          int64
+	deleted      bool
+	seq          int64
+	originDevice string
 }
 
 type v191Chapter struct {
-	mangaKey  string
-	data      mihon.Chapter
-	ver       int64
-	mod       int64
-	deleted   bool
-	deletedAt int64
-	seq       int64
+	mangaKey     string
+	data         mihon.Chapter
+	ver          int64
+	mod          int64
+	deleted      bool
+	seq          int64
+	originDevice string
 }
 
 type v191History struct {
-	mangaKey  string
-	data      mihon.History
-	deleted   bool
-	deletedAt int64
-	seq       int64
+	mangaKey     string
+	data         mihon.History
+	mod          int64
+	deleted      bool
+	seq          int64
+	originDevice string
 }
 
 type v191Category struct {
-	data      mihon.Category
-	ver       int64
-	mod       int64
-	deleted   bool
-	deletedAt int64
-	seq       int64
+	data         mihon.Category
+	ver          int64
+	mod          int64
+	deleted      bool
+	seq          int64
+	originDevice string
 }
 
 type v191MergeRecord struct {
@@ -443,13 +444,22 @@ type v191MergeRecord struct {
 	Backup *mihon.SyncBackup
 }
 
+type v191Outcome int
+
+const (
+	v191Keep v191Outcome = iota
+	v191Write
+	v191Return
+)
+
 // syncYomiV191Server is an in-memory SyncYomi v1.9.1-equivalent server for tests.
-// It resolves conflicts using (Version, Modified) ordering, merges history by
-// max LastRead, and soft-deletes entities while preserving tombstone version and
-// timestamp metadata.
+// It mirrors SyncYomi v1.9.1 per-kind merge rules (internal/merge/merge.go:34-46,
+// 81-166), tombstone writes (internal/database/syncstore.go:310-361), and Full vs
+// Delta response rendering (internal/sync/merge.go:336-355, 920-952).
 type syncYomiV191Server struct {
 	mu         sync.Mutex
 	cursor     int64
+	now        func() int64
 	manga      map[string]v191Manga
 	chapters   map[string]v191Chapter
 	history    map[string]v191History
@@ -461,6 +471,7 @@ type syncYomiV191Server struct {
 func newSyncYomiV191Server(t *testing.T) *syncYomiV191Server {
 	t.Helper()
 	srv := &syncYomiV191Server{
+		now:        func() int64 { return time.Now().Unix() },
 		manga:      map[string]v191Manga{},
 		chapters:   map[string]v191Chapter{},
 		history:    map[string]v191History{},
@@ -482,21 +493,94 @@ func newSyncYomiV191Server(t *testing.T) *syncYomiV191Server {
 	return srv
 }
 
-func v191ShouldReplace(inVer, inMod, curVer, curMod int64) bool {
-	if inVer != curVer {
-		return inVer > curVer
+func v191NormalizeTimestamp(ts int64) int64 {
+	const epochMilliThreshold = 100_000_000_000
+	if ts >= epochMilliThreshold {
+		return ts / 1000
 	}
-	return inMod > curMod
+	return ts
 }
 
-func v191CanReplace(inVer, inMod, curVer, curMod int64, deleted bool, deletedAt int64) bool {
-	if !deleted {
-		return v191ShouldReplace(inVer, inMod, curVer, curMod)
+func v191TombstoneTime(at, now int64) int64 {
+	if at == 0 {
+		return now
 	}
-	if inMod <= deletedAt {
-		return false
+	return min(at, now)
+}
+
+func v191Tiebreak(inMod, curMod int64, sameContent, returnFullTie bool) v191Outcome {
+	if sameContent {
+		return v191Keep
 	}
-	return v191ShouldReplace(inVer, inMod, curVer, max(curMod, deletedAt))
+	switch {
+	case inMod > curMod:
+		return v191Write
+	case inMod < curMod, returnFullTie:
+		return v191Return
+	default:
+		return v191Keep
+	}
+}
+
+// v191MergeVersioned mirrors SyncYomi v1.9.1 internal/merge/merge.go:127-152
+// (KindManga, KindChapter, KindHistory). For a deleted item, either a higher
+// Version OR a newer ModifiedAt allows writing (resurrection).
+func v191MergeVersioned(inVer, inMod int64, exists bool, curVer, curMod int64, curDeleted, sameContent bool) v191Outcome {
+	switch {
+	case !exists:
+		return v191Write
+	case curDeleted:
+		if inVer > curVer || inMod > curMod {
+			return v191Write
+		}
+		return v191Return
+	case inVer > curVer:
+		return v191Write
+	case inVer < curVer:
+		return v191Return
+	default:
+		return v191Tiebreak(inMod, curMod, sameContent, false)
+	}
+}
+
+// v191MergeByVersion mirrors SyncYomi v1.9.1 internal/merge/merge.go:100-118
+// (KindCategory with returnFullTie=false, custom kinds with returnFullTie=true).
+// For a deleted item, ONLY a strictly higher Version allows writing.
+func v191MergeByVersion(inVer, inMod int64, exists bool, curVer, curMod int64, curDeleted, sameContent, returnFullTie bool) v191Outcome {
+	switch {
+	case !exists:
+		return v191Write
+	case curDeleted:
+		if inVer > curVer {
+			return v191Write
+		}
+		return v191Return
+	case inVer > curVer:
+		return v191Write
+	case inVer < curVer:
+		return v191Return
+	default:
+		return v191Tiebreak(inMod, curMod, sameContent, returnFullTie)
+	}
+}
+
+func v191SameManga(a, b mihon.Manga) bool {
+	return a.Source == b.Source && a.URL == b.URL && a.Title == b.Title &&
+		a.Favorite == b.Favorite && a.DateAdded == b.DateAdded &&
+		slices.Equal(a.Categories, b.Categories)
+}
+
+func v191SameChapter(a, b mihon.Chapter) bool {
+	return a.URL == b.URL && a.Name == b.Name &&
+		a.Read == b.Read && a.Bookmark == b.Bookmark && a.LastPageRead == b.LastPageRead
+}
+
+func v191SameHistory(a, b mihon.History) bool {
+	return a.URL == b.URL && a.LastRead == b.LastRead && a.ReadDuration == b.ReadDuration
+}
+
+func v191SameCategory(a, b mihon.Category) bool {
+	return a.Name == b.Name && a.Order == b.Order && a.Flags == b.Flags
 }
 
 func v191MangaKey(source int64, url string) string {
@@ -507,121 +591,182 @@ func v191ChildKey(source int64, mangaURL, chapterURL string) string {
 	return v191MangaKey(source, mangaURL) + "\x1f" + chapterURL
 }
 
-func (srv *syncYomiV191Server) applyDeletionLocked(d mihon.Deletion) {
-	switch d.Kind {
-	case "manga":
-		cur, ok := srv.manga[d.Key]
-		if ok && !cur.deleted && d.At < cur.mod {
-			return
-		}
-		if ok && cur.deleted && d.At <= cur.deletedAt {
-			return
-		}
-		srv.cursor++
-		cur.deleted = true
-		cur.deletedAt = max(cur.deletedAt, d.At)
-		cur.seq = srv.cursor
-		srv.manga[d.Key] = cur
-	case "chapter":
-		cur, ok := srv.chapters[d.Key]
-		if ok && !cur.deleted && d.At < cur.mod {
-			return
-		}
-		if ok && cur.deleted && d.At <= cur.deletedAt {
-			return
-		}
-		if cur.mangaKey == "" {
-			cur.mangaKey, _, _ = strings.Cut(d.Key, "\x1f")
-		}
-		srv.cursor++
-		cur.deleted = true
-		cur.deletedAt = max(cur.deletedAt, d.At)
-		cur.seq = srv.cursor
-		srv.chapters[d.Key] = cur
-	case "history":
-		cur, ok := srv.history[d.Key]
-		if ok && !cur.deleted && d.At < cur.data.LastRead/1000 {
-			return
-		}
-		if ok && cur.deleted && d.At <= cur.deletedAt {
-			return
-		}
-		if cur.mangaKey == "" {
-			cur.mangaKey, _, _ = strings.Cut(d.Key, "\x1f")
-		}
-		srv.cursor++
-		cur.deleted = true
-		cur.deletedAt = max(cur.deletedAt, d.At)
-		cur.seq = srv.cursor
-		srv.history[d.Key] = cur
-	case "category":
-		cur, ok := srv.categories[d.Key]
-		if ok && !cur.deleted && d.At < cur.mod {
-			return
-		}
-		if ok && cur.deleted && d.At <= cur.deletedAt {
-			return
-		}
-		srv.cursor++
-		cur.deleted = true
-		cur.deletedAt = max(cur.deletedAt, d.At)
-		cur.seq = srv.cursor
-		srv.categories[d.Key] = cur
+type v191ReturnSet struct {
+	manga      map[string]bool
+	chapters   map[string]bool
+	history    map[string]bool
+	categories map[string]bool
+}
+
+func newV191ReturnSet() *v191ReturnSet {
+	return &v191ReturnSet{
+		manga:      map[string]bool{},
+		chapters:   map[string]bool{},
+		history:    map[string]bool{},
+		categories: map[string]bool{},
 	}
 }
 
-func (srv *syncYomiV191Server) mergeBackupLocked(b *mihon.SyncBackup) {
+func (srv *syncYomiV191Server) applyDeletionsLocked(items []mihon.Deletion, device string) int {
+	now := srv.now()
+	newSeq := srv.cursor + 1
+	applied := 0
+	for _, d := range items {
+		at := v191NormalizeTimestamp(d.At)
+		switch d.Kind {
+		case "manga":
+			cur, ok := srv.manga[d.Key]
+			if !ok || cur.deleted {
+				continue
+			}
+			tombAt := v191TombstoneTime(at, now)
+			if at != 0 && cur.mod > tombAt {
+				continue
+			}
+			cur.deleted = true
+			cur.mod = tombAt
+			cur.seq = newSeq
+			cur.originDevice = device
+			srv.manga[d.Key] = cur
+			applied++
+		case "chapter":
+			cur, ok := srv.chapters[d.Key]
+			if !ok || cur.deleted {
+				continue
+			}
+			tombAt := v191TombstoneTime(at, now)
+			if at != 0 && cur.mod > tombAt {
+				continue
+			}
+			cur.deleted = true
+			cur.mod = tombAt
+			cur.seq = newSeq
+			cur.originDevice = device
+			srv.chapters[d.Key] = cur
+			applied++
+		case "history":
+			cur, ok := srv.history[d.Key]
+			if !ok || cur.deleted {
+				continue
+			}
+			tombAt := v191TombstoneTime(at, now)
+			if at != 0 && cur.mod > tombAt {
+				continue
+			}
+			cur.deleted = true
+			cur.mod = tombAt
+			cur.seq = newSeq
+			cur.originDevice = device
+			srv.history[d.Key] = cur
+			applied++
+		case "category":
+			key := d.Key
+			cur, ok := srv.categories[key]
+			if !ok {
+				if name, cut := strings.CutPrefix(key, "name:"); cut {
+					for ck, sc := range srv.categories {
+						if sc.data.Name == name {
+							key, cur, ok = ck, sc, true
+							break
+						}
+					}
+				}
+			}
+			if !ok || cur.deleted {
+				continue
+			}
+			tombAt := v191TombstoneTime(at, now)
+			if at != 0 && cur.mod > tombAt {
+				continue
+			}
+			cur.deleted = true
+			cur.mod = tombAt
+			cur.seq = newSeq
+			cur.originDevice = device
+			srv.categories[key] = cur
+			applied++
+		}
+	}
+	if applied > 0 {
+		srv.cursor = newSeq
+	}
+	return applied
+}
+
+func (srv *syncYomiV191Server) mergeBackupLocked(b *mihon.SyncBackup, device string) *v191ReturnSet {
+	ret := newV191ReturnSet()
+	newSeq := srv.cursor + 1
+	wrote := false
+
 	for _, c := range b.Categories {
 		v, mod, uid := mihon.SyncVersion(c.Unknown, "category")
+		mod = v191NormalizeTimestamp(mod)
 		key := "name:" + c.Name
 		if uid != "" {
 			key = "uid:" + uid
 		}
-		if cur, ok := srv.categories[key]; !ok || v191CanReplace(v, mod, cur.ver, cur.mod, cur.deleted, cur.deletedAt) {
-			srv.cursor++
-			srv.categories[key] = v191Category{data: c, ver: v, mod: mod, seq: srv.cursor}
+		cur, ok := srv.categories[key]
+		if !ok && c.Name != "" {
+			for ck, sc := range srv.categories {
+				if sc.data.Name == c.Name {
+					key, cur, ok = ck, sc, true
+					break
+				}
+			}
+		}
+		switch v191MergeByVersion(v, mod, ok, cur.ver, cur.mod, cur.deleted, ok && v191SameCategory(c, cur.data), false) {
+		case v191Write:
+			srv.categories[key] = v191Category{data: c, ver: v, mod: mod, seq: newSeq, originDevice: device}
+			wrote = true
+		case v191Return:
+			ret.categories[key] = true
 		}
 	}
 	for _, m := range b.Manga {
 		mk := v191MangaKey(m.Source, m.URL)
 		mv, mmod, _ := mihon.SyncVersion(m.Unknown, "manga")
+		mmod = v191NormalizeTimestamp(mmod)
 		mCopy := m
 		mCopy.Chapters = nil
 		mCopy.History = nil
-		if cur, ok := srv.manga[mk]; !ok || v191CanReplace(mv, mmod, cur.ver, cur.mod, cur.deleted, cur.deletedAt) {
-			srv.cursor++
-			srv.manga[mk] = v191Manga{data: mCopy, ver: mv, mod: mmod, seq: srv.cursor}
+		curM, okM := srv.manga[mk]
+		switch v191MergeVersioned(mv, mmod, okM, curM.ver, curM.mod, curM.deleted, okM && v191SameManga(mCopy, curM.data)) {
+		case v191Write:
+			srv.manga[mk] = v191Manga{data: mCopy, ver: mv, mod: mmod, seq: newSeq, originDevice: device}
+			wrote = true
+		case v191Return:
+			ret.manga[mk] = true
 		}
 		for _, ch := range m.Chapters {
 			ck := v191ChildKey(m.Source, m.URL, ch.URL)
 			cv, cmod, _ := mihon.SyncVersion(ch.Unknown, "chapter")
-			if cur, ok := srv.chapters[ck]; !ok || v191CanReplace(cv, cmod, cur.ver, cur.mod, cur.deleted, cur.deletedAt) {
-				srv.cursor++
-				srv.chapters[ck] = v191Chapter{mangaKey: mk, data: ch, ver: cv, mod: cmod, seq: srv.cursor}
+			cmod = v191NormalizeTimestamp(cmod)
+			curC, okC := srv.chapters[ck]
+			switch v191MergeVersioned(cv, cmod, okC, curC.ver, curC.mod, curC.deleted, okC && v191SameChapter(ch, curC.data)) {
+			case v191Write:
+				srv.chapters[ck] = v191Chapter{mangaKey: mk, data: ch, ver: cv, mod: cmod, seq: newSeq, originDevice: device}
+				wrote = true
+			case v191Return:
+				ret.chapters[ck] = true
 			}
 		}
 		for _, h := range m.History {
 			hk := v191ChildKey(m.Source, m.URL, h.URL)
-			cur, ok := srv.history[hk]
-			if ok && cur.deleted {
-				if h.LastRead/1000 <= cur.deletedAt {
-					continue
-				}
-				srv.cursor++
-				srv.history[hk] = v191History{mangaKey: mk, data: h, seq: srv.cursor}
-				continue
-			}
-			if !ok || h.LastRead > cur.data.LastRead || h.ReadDuration > cur.data.ReadDuration {
-				merged := h
-				if ok {
-					merged.LastRead = max(cur.data.LastRead, h.LastRead)
-					merged.ReadDuration = max(cur.data.ReadDuration, h.ReadDuration)
-				}
-				srv.cursor++
-				srv.history[hk] = v191History{mangaKey: mk, data: merged, seq: srv.cursor}
+			hmod := v191NormalizeTimestamp(h.LastRead)
+			curH, okH := srv.history[hk]
+			switch v191MergeVersioned(0, hmod, okH, 0, curH.mod, curH.deleted, okH && v191SameHistory(h, curH.data)) {
+			case v191Write:
+				srv.history[hk] = v191History{mangaKey: mk, data: h, mod: hmod, seq: newSeq, originDevice: device}
+				wrote = true
+			case v191Return:
+				ret.history[hk] = true
 			}
 		}
 	}
+	if wrote {
+		srv.cursor = newSeq
+	}
+	return ret
 }
 
 func (srv *syncYomiV191Server) handleDeletions(t *testing.T, w http.ResponseWriter, r *http.Request) {
@@ -633,15 +778,15 @@ func (srv *syncYomiV191Server) handleDeletions(t *testing.T, w http.ResponseWrit
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	device := r.Header.Get("X-Device-ID")
 	srv.mu.Lock()
-	for _, d := range body.Items {
-		srv.applyDeletionLocked(d)
-	}
+	applied := srv.applyDeletionsLocked(body.Items, device)
 	srv.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(struct {
 		Acknowledged int `json:"acknowledged"`
-	}{Acknowledged: len(body.Items)})
+		Applied      int `json:"applied"`
+	}{Acknowledged: len(body.Items), Applied: applied})
 }
 
 func (srv *syncYomiV191Server) handleMerge(t *testing.T, w http.ResponseWriter, r *http.Request) {
@@ -652,6 +797,7 @@ func (srv *syncYomiV191Server) handleMerge(t *testing.T, w http.ResponseWriter, 
 		return
 	}
 	full := r.Header.Get("X-Sync-Full") == "true" || reqCursor == 0
+	device := r.Header.Get("X-Device-ID")
 	b, err := mihon.DecodeSync(r.Body, 4<<20)
 	if err != nil {
 		t.Errorf("decode merge body: %v", err)
@@ -663,78 +809,175 @@ func (srv *syncYomiV191Server) handleMerge(t *testing.T, w http.ResponseWriter, 
 	defer srv.mu.Unlock()
 
 	srv.merges = append(srv.merges, v191MergeRecord{Full: full, Cursor: reqCursor, Backup: b})
-	srv.mergeBackupLocked(b)
+	ret := srv.mergeBackupLocked(b, device)
 
 	resp := &mihon.SyncBackup{}
-	mangaByKey := map[string]*mihon.Manga{}
-	ensureManga := func(mk string) *mihon.Manga {
-		if m, ok := mangaByKey[mk]; ok {
-			return m
+	var dels []mihon.Deletion
+	if full {
+		// SyncYomi v1.9.1 internal/sync/merge.go:341-346: full sync renders all
+		// live items and includes ONLY returnedTombstones(applied) in Deletions.
+		mangaByKey := map[string]*mihon.Manga{}
+		for mk, sm := range srv.manga {
+			if !sm.deleted {
+				cp := sm.data
+				mangaByKey[mk] = &cp
+			}
 		}
-		if sm, ok := srv.manga[mk]; ok && !sm.deleted {
+		for _, sc := range srv.chapters {
+			if !sc.deleted {
+				if m, ok := mangaByKey[sc.mangaKey]; ok {
+					m.Chapters = append(m.Chapters, sc.data)
+				}
+			}
+		}
+		for _, sh := range srv.history {
+			if !sh.deleted {
+				if m, ok := mangaByKey[sh.mangaKey]; ok {
+					m.History = append(m.History, sh.data)
+				}
+			}
+		}
+		mangaKeys := make([]string, 0, len(mangaByKey))
+		for mk := range mangaByKey {
+			mangaKeys = append(mangaKeys, mk)
+		}
+		slices.Sort(mangaKeys)
+		for _, mk := range mangaKeys {
+			resp.Manga = append(resp.Manga, *mangaByKey[mk])
+		}
+		catKeys := make([]string, 0, len(srv.categories))
+		for ck, sc := range srv.categories {
+			if !sc.deleted {
+				catKeys = append(catKeys, ck)
+			}
+		}
+		slices.Sort(catKeys)
+		for _, ck := range catKeys {
+			resp.Categories = append(resp.Categories, srv.categories[ck].data)
+		}
+		for mk := range ret.manga {
+			if sm, ok := srv.manga[mk]; ok && sm.deleted {
+				dels = append(dels, mihon.Deletion{Kind: "manga", Key: mk, At: sm.mod})
+			}
+		}
+		for ck := range ret.chapters {
+			if sc, ok := srv.chapters[ck]; ok && sc.deleted {
+				dels = append(dels, mihon.Deletion{Kind: "chapter", Key: ck, At: sc.mod})
+			}
+		}
+		for hk := range ret.history {
+			if sh, ok := srv.history[hk]; ok && sh.deleted {
+				dels = append(dels, mihon.Deletion{Kind: "history", Key: hk, At: sh.mod})
+			}
+		}
+		for ck := range ret.categories {
+			if sc, ok := srv.categories[ck]; ok && sc.deleted {
+				dels = append(dels, mihon.Deletion{Kind: "category", Key: ck, At: sc.mod})
+			}
+		}
+	} else {
+		// SyncYomi v1.9.1 internal/sync/merge.go:920-952 & itemset.go:64-107:
+		// delta includes items with seq > reqCursor (origin_device != device,
+		// except categories) plus ReturnKeys, then completes manga families.
+		wantManga := map[string]bool{}
+		wantChapters := map[string]bool{}
+		wantHistory := map[string]bool{}
+		wantCategories := map[string]bool{}
+		for mk, sm := range srv.manga {
+			if (sm.seq > reqCursor && sm.originDevice != device) || ret.manga[mk] {
+				wantManga[mk] = true
+			}
+		}
+		for ck, sc := range srv.chapters {
+			if (sc.seq > reqCursor && sc.originDevice != device) || ret.chapters[ck] {
+				wantChapters[ck] = true
+				wantManga[sc.mangaKey] = true
+			}
+		}
+		for hk, sh := range srv.history {
+			if (sh.seq > reqCursor && sh.originDevice != device) || ret.history[hk] {
+				wantHistory[hk] = true
+				wantManga[sh.mangaKey] = true
+			}
+		}
+		for ck, sc := range srv.categories {
+			if sc.seq > reqCursor || ret.categories[ck] {
+				wantCategories[ck] = true
+			}
+		}
+		for ck, sc := range srv.chapters {
+			if wantManga[sc.mangaKey] {
+				wantChapters[ck] = true
+			}
+		}
+		for hk, sh := range srv.history {
+			if wantManga[sh.mangaKey] {
+				wantHistory[hk] = true
+			}
+		}
+
+		mangaByKey := map[string]*mihon.Manga{}
+		for mk := range wantManga {
+			sm, ok := srv.manga[mk]
+			if !ok {
+				continue
+			}
+			if sm.deleted {
+				dels = append(dels, mihon.Deletion{Kind: "manga", Key: mk, At: sm.mod})
+				continue
+			}
 			cp := sm.data
 			mangaByKey[mk] = &cp
-			return &cp
 		}
-		return nil
-	}
-
-	for mk, sm := range srv.manga {
-		if !sm.deleted && (full || sm.seq > reqCursor) {
-			ensureManga(mk)
-		}
-	}
-	for _, sc := range srv.chapters {
-		if !sc.deleted && (full || sc.seq > reqCursor) {
-			if m := ensureManga(sc.mangaKey); m != nil {
+		for ck := range wantChapters {
+			sc, ok := srv.chapters[ck]
+			if !ok {
+				continue
+			}
+			if sc.deleted {
+				dels = append(dels, mihon.Deletion{Kind: "chapter", Key: ck, At: sc.mod})
+				continue
+			}
+			if m, ok := mangaByKey[sc.mangaKey]; ok {
 				m.Chapters = append(m.Chapters, sc.data)
 			}
 		}
-	}
-	for _, sh := range srv.history {
-		if !sh.deleted && (full || sh.seq > reqCursor) {
-			if m := ensureManga(sh.mangaKey); m != nil {
+		for hk := range wantHistory {
+			sh, ok := srv.history[hk]
+			if !ok {
+				continue
+			}
+			if sh.deleted {
+				dels = append(dels, mihon.Deletion{Kind: "history", Key: hk, At: sh.mod})
+				continue
+			}
+			if m, ok := mangaByKey[sh.mangaKey]; ok {
 				m.History = append(m.History, sh.data)
 			}
 		}
-	}
-	mangaKeys := make([]string, 0, len(mangaByKey))
-	for mk := range mangaByKey {
-		mangaKeys = append(mangaKeys, mk)
-	}
-	slices.Sort(mangaKeys)
-	for _, mk := range mangaKeys {
-		resp.Manga = append(resp.Manga, *mangaByKey[mk])
-	}
-	catKeys := make([]string, 0, len(srv.categories))
-	for ck, sc := range srv.categories {
-		if !sc.deleted && (full || sc.seq > reqCursor || len(resp.Manga) > 0) {
+		mangaKeys := make([]string, 0, len(mangaByKey))
+		for mk := range mangaByKey {
+			mangaKeys = append(mangaKeys, mk)
+		}
+		slices.Sort(mangaKeys)
+		for _, mk := range mangaKeys {
+			resp.Manga = append(resp.Manga, *mangaByKey[mk])
+		}
+		catKeys := make([]string, 0, len(wantCategories))
+		for ck := range wantCategories {
+			sc, ok := srv.categories[ck]
+			if !ok {
+				continue
+			}
+			if sc.deleted {
+				dels = append(dels, mihon.Deletion{Kind: "category", Key: ck, At: sc.mod})
+				continue
+			}
 			catKeys = append(catKeys, ck)
 		}
-	}
-	slices.Sort(catKeys)
-	for _, ck := range catKeys {
-		resp.Categories = append(resp.Categories, srv.categories[ck].data)
-	}
-	var dels []mihon.Deletion
-	for mk, sm := range srv.manga {
-		if sm.deleted && (full || sm.seq > reqCursor) {
-			dels = append(dels, mihon.Deletion{Kind: "manga", Key: mk, At: sm.deletedAt})
-		}
-	}
-	for ck, sc := range srv.chapters {
-		if sc.deleted && (full || sc.seq > reqCursor) {
-			dels = append(dels, mihon.Deletion{Kind: "chapter", Key: ck, At: sc.deletedAt})
-		}
-	}
-	for hk, sh := range srv.history {
-		if sh.deleted && (full || sh.seq > reqCursor) {
-			dels = append(dels, mihon.Deletion{Kind: "history", Key: hk, At: sh.deletedAt})
-		}
-	}
-	for ck, sc := range srv.categories {
-		if sc.deleted && (full || sc.seq > reqCursor) {
-			dels = append(dels, mihon.Deletion{Kind: "category", Key: ck, At: sc.deletedAt})
+		slices.Sort(catKeys)
+		for _, ck := range catKeys {
+			resp.Categories = append(resp.Categories, srv.categories[ck].data)
 		}
 	}
 	slices.SortFunc(dels, func(a, b mihon.Deletion) int {
@@ -754,13 +997,26 @@ func (srv *syncYomiV191Server) handleMerge(t *testing.T, w http.ResponseWriter, 
 func (srv *syncYomiV191Server) seedRemoteManga(m mihon.Manga) {
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
-	srv.mergeBackupLocked(&mihon.SyncBackup{Backup: mihon.Backup{Manga: []mihon.Manga{m}}})
+	srv.mergeBackupLocked(&mihon.SyncBackup{Backup: mihon.Backup{Manga: []mihon.Manga{m}}}, "remote-seed")
+}
+
+func (srv *syncYomiV191Server) seedRemoteCategory(c mihon.Category) {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	srv.mergeBackupLocked(&mihon.SyncBackup{Backup: mihon.Backup{Categories: []mihon.Category{c}}}, "remote-seed")
 }
 
 func (srv *syncYomiV191Server) seedRemoteDeletion(d mihon.Deletion) {
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
-	srv.applyDeletionLocked(d)
+	srv.applyDeletionsLocked([]mihon.Deletion{d}, "remote-seed")
+}
+
+func (srv *syncYomiV191Server) categoryRecord(key string) (v191Category, bool) {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	c, ok := srv.categories[key]
+	return c, ok
 }
 
 func (srv *syncYomiV191Server) chapter(key string) (v191Chapter, bool) {
@@ -1240,7 +1496,8 @@ func TestSyncYomiV191InFlightRemapMergeSemantics(t *testing.T) {
 		chID := chs[0].ID
 
 		// First create the canonical entity 100|/fiction/eclipse\x1f/ch/1 at Version=2, Modified=baseSec-60,
-		// then delete it at At=baseSec-30 so the tombstone preserves (ver=2, mod=baseSec-60, deletedAt=baseSec-30).
+		// then delete it at At=baseSec-30. Per SyncYomi v1.9.1 syncstore.go:325-343, deletion sets
+		// deleted=true and ModifiedAt=baseSec-30 without incrementing Version (stays 2).
 		srv.seedRemoteManga(mihon.Manga{
 			Source:   100,
 			URL:      "/fiction/eclipse",
@@ -1262,8 +1519,8 @@ func TestSyncYomiV191InFlightRemapMergeSemantics(t *testing.T) {
 			At:   baseSec - 30,
 		})
 		tombBefore, ok := srv.chapterRecord(v191ChildKey(100, "/fiction/eclipse", "/ch/1"))
-		if !ok || !tombBefore.deleted || tombBefore.ver != 2 || tombBefore.mod != baseSec-60 || tombBefore.deletedAt != baseSec-30 {
-			t.Fatalf("tombstone before remap = %+v (ok=%v), want deleted=true ver=2 mod=%d deletedAt=%d", tombBefore, ok, baseSec-60, baseSec-30)
+		if !ok || !tombBefore.deleted || tombBefore.ver != 2 || tombBefore.mod != baseSec-30 {
+			t.Fatalf("tombstone before remap = %+v (ok=%v), want deleted=true ver=2 mod=%d", tombBefore, ok, baseSec-30)
 		}
 
 		// Round 2: in-flight remap with NO real local edit must NOT resurrect the tombstoned chapter.
@@ -1287,8 +1544,8 @@ func TestSyncYomiV191InFlightRemapMergeSemantics(t *testing.T) {
 			t.Fatalf("server chapter unexpectedly resurrected over deletion tombstone: %+v", ch)
 		}
 		tombAfter, _ := srv.chapterRecord(v191ChildKey(100, "/fiction/eclipse", "/ch/1"))
-		if !tombAfter.deleted || tombAfter.ver != 2 || tombAfter.deletedAt != baseSec-30 {
-			t.Fatalf("tombstone metadata mutated = %+v, want deleted=true ver=2 deletedAt=%d", tombAfter, baseSec-30)
+		if !tombAfter.deleted || tombAfter.ver != 2 || tombAfter.mod != baseSec-30 {
+			t.Fatalf("tombstone metadata mutated = %+v, want deleted=true ver=2 mod=%d", tombAfter, baseSec-30)
 		}
 		states, err := s.db.ChapterStates(ctx, uid, eclipseID)
 		if err != nil {
@@ -1321,10 +1578,13 @@ func TestSyncYomiV191InFlightRemapMergeSemantics(t *testing.T) {
 		}
 	})
 
-	t.Run("TombstoneCreateThenDeleteWithLatestLegitimateLocalEdit", func(t *testing.T) {
+	t.Run("TombstoneCrossVersionAndTimeOrderings", func(t *testing.T) {
 		ctx := t.Context()
-		srv := newSyncYomiV191Server(t)
 		baseSec := time.Now().Unix()
+		srv := newSyncYomiV191Server(t)
+		// Advance server clock slightly past baseSec so deletions at baseSec+30 are not
+		// clamped by tombstoneTime(at, now) while Shiki's local edits occur at ~baseSec.
+		srv.now = func() int64 { return baseSec + 60 }
 		s := syncServer(t, t.TempDir())
 		uid := s.syncHost.user
 		if _, err := s.db.InstallPlugin(ctx, store.PluginRecord{ID: "p-v191-tomb-edit", Version: "1.0.0"}, []store.PluginSource{{
@@ -1335,7 +1595,7 @@ func TestSyncYomiV191InFlightRemapMergeSemantics(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Seed foreign alias 200 baseline with two chapters at Version=1, Modified=baseSec-90.
+		// Seed foreign alias 200 baseline with three chapters at Version=1, Modified=baseSec-90.
 		srv.seedRemoteManga(mihon.Manga{
 			Source:   200,
 			URL:      "/fiction/solstice",
@@ -1359,6 +1619,14 @@ func TestSyncYomiV191InFlightRemapMergeSemantics(t *testing.T) {
 					LastPageRead: 12,
 					Unknown:      mihon.SetSyncVersion(nil, "chapter", 1, baseSec-90, ""),
 				},
+				{
+					URL:          "/ch/3",
+					Name:         "Chapter 3",
+					Read:         true,
+					Bookmark:     false,
+					LastPageRead: 14,
+					Unknown:      mihon.SetSyncVersion(nil, "chapter", 1, baseSec-90, ""),
+				},
 			},
 		})
 
@@ -1374,24 +1642,34 @@ func TestSyncYomiV191InFlightRemapMergeSemantics(t *testing.T) {
 		}
 		mangaID := lib[0].MangaID
 		chs, err := s.db.Chapters(ctx, mangaID)
-		if err != nil || len(chs) != 2 {
+		if err != nil || len(chs) != 3 {
 			t.Fatalf("Chapters = %+v, %v", chs, err)
 		}
-		var ch1ID, ch2ID model.ChapterID
+		var ch1ID, ch2ID, ch3ID model.ChapterID
 		for _, c := range chs {
 			switch c.URL {
 			case "/ch/1":
 				ch1ID = c.ID
 			case "/ch/2":
 				ch2ID = c.ID
+			case "/ch/3":
+				ch3ID = c.ID
 			}
 		}
 
-		// Create canonical chapters first, then delete both at At=baseSec-30:
-		// - /ch/1 tombstone preserves ver=2, mod=baseSec-60, deletedAt=baseSec-30
-		//   -> latest local edit bumps 1->2 with mod>=baseSec > baseSec-30 -> wins and resurrects.
-		// - /ch/2 tombstone preserves ver=3, mod=baseSec-60, deletedAt=baseSec-30
-		//   -> local edit bumps 1->2 with mod>=baseSec, which still loses to preserved ver=3 -> stays deleted.
+		// Create canonical chapters first, then delete all three (per SyncYomi v1.9.1
+		// merge.go:127-152 & syncstore.go:325-343, chapter deletion sets ModifiedAt=At
+		// without incrementing Version, and a deleted chapter allows writing if
+		// it.Version > cur.Version || it.ModifiedAt > cur.ModifiedAt):
+		// - /ch/1 (Cross A: lower version, newer ModifiedAt):
+		//     tombstone ver=3, mod=baseSec-30; local edit bumps 1->2 with mod>=baseSec > baseSec-30
+		//     -> ModifiedAt is newer -> MUST resurrect on server and converge locally.
+		// - /ch/2 (Cross B: higher version, older ModifiedAt):
+		//     tombstone ver=1, mod=baseSec+30; local edit bumps 1->2 with mod~baseSec < baseSec+30
+		//     -> Version is higher -> MUST resurrect on server and converge locally.
+		// - /ch/3 (Neither newer: inVer <= cur.ver && inMod <= cur.mod):
+		//     tombstone ver=2, mod=baseSec+30; local edit bumps 1->2 with mod~baseSec < baseSec+30
+		//     -> neither Version nor ModifiedAt is newer -> MUST stay deleted on server and clear locally.
 		srv.seedRemoteManga(mihon.Manga{
 			Source:   100,
 			URL:      "/fiction/solstice",
@@ -1404,27 +1682,35 @@ func TestSyncYomiV191InFlightRemapMergeSemantics(t *testing.T) {
 					Name:         "Chapter 1",
 					Read:         true,
 					LastPageRead: 11,
-					Unknown:      mihon.SetSyncVersion(nil, "chapter", 2, baseSec-60, ""),
+					Unknown:      mihon.SetSyncVersion(nil, "chapter", 3, baseSec-60, ""),
 				},
 				{
 					URL:          "/ch/2",
 					Name:         "Chapter 2",
 					Read:         true,
-					LastPageRead: 14,
-					Unknown:      mihon.SetSyncVersion(nil, "chapter", 3, baseSec-60, ""),
+					LastPageRead: 13,
+					Unknown:      mihon.SetSyncVersion(nil, "chapter", 1, baseSec-60, ""),
+				},
+				{
+					URL:          "/ch/3",
+					Name:         "Chapter 3",
+					Read:         true,
+					LastPageRead: 15,
+					Unknown:      mihon.SetSyncVersion(nil, "chapter", 2, baseSec-60, ""),
 				},
 			},
 		})
 		srv.seedRemoteDeletion(mihon.Deletion{Kind: "chapter", Key: v191ChildKey(100, "/fiction/solstice", "/ch/1"), At: baseSec - 30})
-		srv.seedRemoteDeletion(mihon.Deletion{Kind: "chapter", Key: v191ChildKey(100, "/fiction/solstice", "/ch/2"), At: baseSec - 30})
+		srv.seedRemoteDeletion(mihon.Deletion{Kind: "chapter", Key: v191ChildKey(100, "/fiction/solstice", "/ch/2"), At: baseSec + 30})
+		srv.seedRemoteDeletion(mihon.Deletion{Kind: "chapter", Key: v191ChildKey(100, "/fiction/solstice", "/ch/3"), At: baseSec + 30})
 
-		// Round 2: user makes latest local edits to both /ch/1 and /ch/2 during in-flight remap 200 -> 100.
+		// Round 2: user makes real local reading edits to all three chapters during in-flight remap 200 -> 100.
 		var triggered bool
 		if err := s.SyncYomi(ctx, cfg, func(phase string) {
 			if phase == "apply" && !triggered {
 				triggered = true
 				unread, bookmarked, page19 := false, true, 19
-				if e := s.db.PatchChapterStates(ctx, uid, []model.ChapterID{ch1ID, ch2ID}, store.StatePatch{
+				if e := s.db.PatchChapterStates(ctx, uid, []model.ChapterID{ch1ID, ch2ID, ch3ID}, store.StatePatch{
 					Read:       &unread,
 					Bookmarked: &bookmarked,
 					LastPage:   &page19,
@@ -1443,18 +1729,23 @@ func TestSyncYomiV191InFlightRemapMergeSemantics(t *testing.T) {
 			t.Fatalf("Round 2 SyncYomi failed: %v", err)
 		}
 
-		// /ch/1 (ver=2, mod>=baseSec > deletedAt=baseSec-30) must resurrect on server and converge locally.
+		// Cross A: /ch/1 (ver=2 < 3, mod>=baseSec > baseSec-30) must resurrect on server and converge locally.
 		srvCh1, ok := srv.chapter(v191ChildKey(100, "/fiction/solstice", "/ch/1"))
 		if !ok || srvCh1.data.Read || !srvCh1.data.Bookmark || srvCh1.data.LastPageRead != 19 || srvCh1.ver != 2 {
-			t.Fatalf("server /ch/1 = %+v (ok=%v), want resurrected Read=false Bookmark=true LastPageRead=19 ver=2", srvCh1, ok)
+			t.Fatalf("server /ch/1 (Cross A) = %+v (ok=%v), want resurrected Read=false Bookmark=true LastPageRead=19 ver=2", srvCh1, ok)
 		}
-		// /ch/2 (ver=2 < tombstone ver=3) must stay tombstoned on server and be cleared locally.
-		if ch2, exists := srv.chapter(v191ChildKey(100, "/fiction/solstice", "/ch/2")); exists {
-			t.Fatalf("server /ch/2 unexpectedly resurrected over ver=3 tombstone: %+v", ch2)
+		// Cross B: /ch/2 (ver=2 > 1, mod~baseSec < baseSec+30) must resurrect on server and converge locally.
+		srvCh2, ok := srv.chapter(v191ChildKey(100, "/fiction/solstice", "/ch/2"))
+		if !ok || srvCh2.data.Read || !srvCh2.data.Bookmark || srvCh2.data.LastPageRead != 19 || srvCh2.ver != 2 {
+			t.Fatalf("server /ch/2 (Cross B) = %+v (ok=%v), want resurrected Read=false Bookmark=true LastPageRead=19 ver=2", srvCh2, ok)
 		}
-		tombCh2, _ := srv.chapterRecord(v191ChildKey(100, "/fiction/solstice", "/ch/2"))
-		if !tombCh2.deleted || tombCh2.ver != 3 || tombCh2.deletedAt != baseSec-30 {
-			t.Fatalf("server /ch/2 tombstone = %+v, want deleted=true ver=3 deletedAt=%d", tombCh2, baseSec-30)
+		// Neither newer: /ch/3 (ver=2 <= 2, mod~baseSec < baseSec+30) must stay tombstoned on server and be cleared locally.
+		if ch3, exists := srv.chapter(v191ChildKey(100, "/fiction/solstice", "/ch/3")); exists {
+			t.Fatalf("server /ch/3 unexpectedly resurrected over ver=2 mod=%d tombstone: %+v", baseSec+30, ch3)
+		}
+		tombCh3, _ := srv.chapterRecord(v191ChildKey(100, "/fiction/solstice", "/ch/3"))
+		if !tombCh3.deleted || tombCh3.ver != 2 || tombCh3.mod != baseSec+30 {
+			t.Fatalf("server /ch/3 tombstone = %+v, want deleted=true ver=2 mod=%d", tombCh3, baseSec+30)
 		}
 
 		states, err := s.db.ChapterStates(ctx, uid, mangaID)
@@ -1462,13 +1753,16 @@ func TestSyncYomiV191InFlightRemapMergeSemantics(t *testing.T) {
 			t.Fatal(err)
 		}
 		if st := states[ch1ID]; st.Read || !st.Bookmarked || st.LastPage != 19 {
-			t.Fatalf("local /ch/1 = %+v, want Read=false Bookmarked=true LastPage=19", st)
+			t.Fatalf("local /ch/1 (Cross A) = %+v, want Read=false Bookmarked=true LastPage=19", st)
 		}
-		if st := states[ch2ID]; st.Read || st.Bookmarked || st.LastPage != 0 {
-			t.Fatalf("local /ch/2 = %+v, want cleared by ver=3 tombstone", st)
+		if st := states[ch2ID]; st.Read || !st.Bookmarked || st.LastPage != 19 {
+			t.Fatalf("local /ch/2 (Cross B) = %+v, want Read=false Bookmarked=true LastPage=19", st)
+		}
+		if st := states[ch3ID]; st.Read || st.Bookmarked || st.LastPage != 0 {
+			t.Fatalf("local /ch/3 (neither newer) = %+v, want cleared by tombstone", st)
 		}
 
-		// Round 3 incremental sync must be a clean no-op and must not resurrect /ch/2.
+		// Round 3 incremental sync must be a clean no-op and must not resurrect /ch/3.
 		if err := s.SyncYomi(ctx, cfg, nil); err != nil {
 			t.Fatalf("Round 3 SyncYomi failed: %v", err)
 		}
@@ -1478,8 +1772,67 @@ func TestSyncYomiV191InFlightRemapMergeSemantics(t *testing.T) {
 				t.Fatalf("Round 3 unexpectedly re-emitted chapters: %+v", m.Chapters)
 			}
 		}
-		if ch2, exists := srv.chapter(v191ChildKey(100, "/fiction/solstice", "/ch/2")); exists {
-			t.Fatalf("Round 3 resurrected /ch/2 on server: %+v", ch2)
+		if ch3, exists := srv.chapter(v191ChildKey(100, "/fiction/solstice", "/ch/3")); exists {
+			t.Fatalf("Round 3 resurrected /ch/3 on server: %+v", ch3)
+		}
+		srvCh1After, ok := srv.chapter(v191ChildKey(100, "/fiction/solstice", "/ch/1"))
+		if !ok || srvCh1After.data.Read || !srvCh1After.data.Bookmark || srvCh1After.data.LastPageRead != 19 || srvCh1After.ver != 2 {
+			t.Fatalf("server /ch/1 after Round 3 = %+v (ok=%v)", srvCh1After, ok)
+		}
+		srvCh2After, ok := srv.chapter(v191ChildKey(100, "/fiction/solstice", "/ch/2"))
+		if !ok || srvCh2After.data.Read || !srvCh2After.data.Bookmark || srvCh2After.data.LastPageRead != 19 || srvCh2After.ver != 2 {
+			t.Fatalf("server /ch/2 after Round 3 = %+v (ok=%v)", srvCh2After, ok)
+		}
+	})
+
+	t.Run("CategoryByVersionVsChapterVersionedTombstoneRule", func(t *testing.T) {
+		baseSec := time.Now().Unix()
+		srv := newSyncYomiV191Server(t)
+		srv.now = func() int64 { return baseSec + 60 }
+
+		// Seed and delete a category (ver=3, deleted at baseSec-30).
+		// Per SyncYomi v1.9.1 merge.go:81-118, category uses byVersion(), so a lower-version
+		// upload with a newer ModifiedAt MUST NOT resurrect it (only inVer > cur.ver does).
+		srv.seedRemoteCategory(mihon.Category{
+			Name:    "Fictional Shelf",
+			Order:   1,
+			Unknown: mihon.SetSyncVersion(nil, "category", 3, baseSec-60, "901"),
+		})
+		srv.seedRemoteDeletion(mihon.Deletion{Kind: "category", Key: "uid:901", At: baseSec - 30})
+
+		srv.mu.Lock()
+		ret := srv.mergeBackupLocked(&mihon.SyncBackup{Backup: mihon.Backup{
+			Categories: []mihon.Category{{
+				Name:    "Fictional Shelf",
+				Order:   1,
+				Unknown: mihon.SetSyncVersion(nil, "category", 2, baseSec, "901"),
+			}},
+		}}, "client-dev")
+		srv.mu.Unlock()
+		if !ret.categories["uid:901"] {
+			t.Fatalf("expected deleted category uid:901 to reject ver=2 mod=%d and enter ReturnKeys", baseSec)
+		}
+		catRec, ok := srv.categoryRecord("uid:901")
+		if !ok || !catRec.deleted || catRec.ver != 3 || catRec.mod != baseSec-30 {
+			t.Fatalf("category tombstone after lower-ver newer-mod = %+v, want deleted=true ver=3 mod=%d", catRec, baseSec-30)
+		}
+
+		// Higher version (ver=4) even with older ModifiedAt resurrects the deleted category.
+		srv.mu.Lock()
+		ret = srv.mergeBackupLocked(&mihon.SyncBackup{Backup: mihon.Backup{
+			Categories: []mihon.Category{{
+				Name:    "Fictional Shelf",
+				Order:   1,
+				Unknown: mihon.SetSyncVersion(nil, "category", 4, baseSec-40, "901"),
+			}},
+		}}, "client-dev")
+		srv.mu.Unlock()
+		if ret.categories["uid:901"] {
+			t.Fatalf("expected ver=4 to resurrect deleted category uid:901")
+		}
+		catRec, ok = srv.categoryRecord("uid:901")
+		if !ok || catRec.deleted || catRec.ver != 4 || catRec.mod != baseSec-40 {
+			t.Fatalf("category after ver=4 = %+v, want deleted=false ver=4 mod=%d", catRec, baseSec-40)
 		}
 	})
 
