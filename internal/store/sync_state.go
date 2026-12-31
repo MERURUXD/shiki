@@ -30,6 +30,7 @@ type syncStamp struct {
 	UID               string `json:",omitempty"`
 	Order             int64  `json:",omitempty"`
 	Deleted           bool   `json:",omitempty"`
+	Emit              bool   `json:",omitempty"`
 }
 type syncIndex map[string]syncStamp
 
@@ -123,6 +124,7 @@ func (idx syncIndex) stamp(key, value string, modified int64, uid string) (syncS
 		st.Version++
 		st.Modified = modified
 		st.Deleted = false
+		st.Emit = false
 		if !ok {
 			st.UID = uid
 		}
@@ -174,6 +176,7 @@ func (r *SyncRound) build(b *mihon.Backup, ids map[int64]string, removed map[str
 			modified = at
 		}
 		st, changed := r.sent.stamp("m"+key, r.mangaValue(m), modified, "")
+		emitManga := st.Emit
 		delete(removed, "m"+key)
 		deleted := st.Deleted
 		childEdit := false
@@ -184,6 +187,7 @@ func (r *SyncRound) build(b *mihon.Backup, ids map[int64]string, removed map[str
 		}
 		chapters, history := m.Chapters, m.History
 		m.Chapters, m.History = nil, nil
+		var clearEmit []string
 		for _, c := range chapters {
 			k := childKey(key, c.URL)
 			if !validSyncKey(k) || c.URL == "" {
@@ -198,18 +202,24 @@ func (r *SyncRound) build(b *mihon.Backup, ids map[int64]string, removed map[str
 				r.sent["c"+k] = stamp
 			}
 			childEdit = childEdit || (dirty && modified > 0)
-			if (dirty || r.Request.Full) && !stamp.Deleted {
+			if (dirty || stamp.Emit || r.Request.Full) && !stamp.Deleted {
 				c.Unknown = mihon.SetSyncVersion(nil, "chapter", stamp.Version, stamp.Modified, "")
 				m.Chapters = append(m.Chapters, c)
+				if stamp.Emit {
+					clearEmit = append(clearEmit, "c"+k)
+				}
 			}
 		}
 		for _, h := range history {
 			k := childKey(key, h.URL)
 			delete(removed, "h"+k)
-			_, dirty := r.sent.stamp("h"+k, strconv.FormatInt(h.LastRead, 10), h.LastRead/1000, "")
+			stamp, dirty := r.sent.stamp("h"+k, strconv.FormatInt(h.LastRead, 10), h.LastRead/1000, "")
 			childEdit = childEdit || dirty
-			if dirty || r.Request.Full {
+			if dirty || stamp.Emit || r.Request.Full {
 				m.History = append(m.History, h)
+				if stamp.Emit {
+					clearEmit = append(clearEmit, "h"+k)
+				}
 			}
 		}
 		if deleted {
@@ -222,7 +232,16 @@ func (r *SyncRound) build(b *mihon.Backup, ids map[int64]string, removed map[str
 			r.sent["m"+key] = st
 			m.Unknown = mihon.SetSyncVersion(nil, "manga", st.Version, st.Modified, "")
 		}
-		if changed || r.Request.Full || len(m.Chapters)+len(m.History) > 0 {
+		if changed || emitManga || r.Request.Full || len(m.Chapters)+len(m.History) > 0 {
+			if emitManga {
+				st.Emit = false
+				r.sent["m"+key] = st
+			}
+			for _, k := range clearEmit {
+				s := r.sent[k]
+				s.Emit = false
+				r.sent[k] = s
+			}
 			out.Manga = append(out.Manga, m)
 		}
 	}
@@ -247,6 +266,10 @@ func (r *SyncRound) build(b *mihon.Backup, ids map[int64]string, removed map[str
 			}
 			m := mihon.Manga{Source: id, URL: url}
 			st, _ = r.sent.stamp(k, r.mangaValue(m), at, "")
+			if st.Emit {
+				st.Emit = false
+				r.sent[k] = st
+			}
 			m.Unknown = mihon.SetSyncVersion(nil, "manga", st.Version, st.Modified, "")
 			out.Manga = append(out.Manga, m)
 		case 'k':
@@ -338,7 +361,7 @@ func (db *DB) PrepareSync(ctx context.Context, user model.UserID, scope []byte) 
 		return nil, err
 	}
 	if n == 0 {
-		return nil, errSyncConflict
+		return nil, ErrSyncConflict
 	}
 	r.prepared = data
 	return r, nil

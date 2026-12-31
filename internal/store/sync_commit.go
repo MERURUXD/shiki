@@ -15,7 +15,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/syncyomi"
 )
 
-var errSyncConflict = errors.New("syncyomi: library changed during sync, retry required")
+var ErrSyncConflict = errors.New("syncyomi: library changed during sync, retry required")
 
 // Compare with the preflight projection, not the last acknowledged cursor.
 // A concurrent edit retains its local value and inherits the winning remote
@@ -59,7 +59,7 @@ func (r *SyncRound) categories(ctx context.Context, s SyncTx, local, remote *mih
 	}
 	r.ids = ids
 	if len(local.Categories) != len(r.Request.Backup.Categories) {
-		return errSyncConflict
+		return ErrSyncConflict
 	}
 
 	type localCat struct {
@@ -80,7 +80,7 @@ func (r *SyncRound) categories(ctx context.Context, s SyncTx, local, remote *mih
 		c.Order = int64(i)
 		stamp := r.sent["k"+ids[id]]
 		if stamp.Value != categoryValue(c) {
-			return errSyncConflict
+			return ErrSyncConflict
 		}
 		locals[i] = localCat{id: id, name: c.Name, flags: c.Flags, uid: stamp.UID, deleted: stamp.Deleted}
 		if stamp.UID != "" {
@@ -343,11 +343,11 @@ func (r *SyncRound) remove(ctx context.Context, s SyncTx, d mihon.Deletion, dirt
 	}
 	if !child {
 		if dirty["m"+key] {
-			return errSyncConflict
+			return ErrSyncConflict
 		}
 		for k, changed := range dirty {
 			if changed && strings.HasPrefix(k[1:], key+"\x1f") {
-				return errSyncConflict
+				return ErrSyncConflict
 			}
 		}
 		if _, err = s.tx.ExecContext(ctx, "DELETE FROM library_entry WHERE user_id=? AND manga_id=?", s.userID, mid); err != nil {
@@ -391,17 +391,13 @@ func (db *DB) CommitSync(ctx context.Context, r *SyncRound, res syncyomi.Respons
 		if err := tx.QueryRowContext(ctx, "UPDATE syncyomi SET active=0 WHERE user_id=? AND scope=? AND active RETURNING pending, state", r.user, r.scope).Scan(&active, &curState); err != nil {
 			return err
 		}
-		// If plugin installation normalized syncyomi.state while this round was
-		// in flight, adopt the normalized index so CommitSync never resurrects
-		// pre-normalization non-canonical keys.
+		// If syncyomi.state changed while this round was in flight (e.g. plugin
+		// installation normalized source keys and set Stamp.Emit), abort
+		// with a retryable conflict. Rolling back the transaction preserves the
+		// normalized state, old cursor, active=1, and pending=1 so the next
+		// round retries cleanly with Full=true, Cursor=0.
 		if len(r.prepared) > 0 && !bytes.Equal(curState, r.prepared) {
-			reloaded := syncIndex{}
-			if len(curState) > 0 {
-				if err := json.Unmarshal(curState, &reloaded); err != nil {
-					return err
-				}
-			}
-			r.sent = reloaded
+			return ErrSyncConflict
 		}
 		local, _, err := s.Snapshot(ctx)
 		if err != nil {
@@ -412,15 +408,15 @@ func (db *DB) CommitSync(ctx context.Context, r *SyncRound, res syncyomi.Respons
 			return err
 		}
 		if removed {
-			return errSyncConflict
-		}
-		if err = s.canonicalSyncKeys(ctx, res.Backup); err != nil {
-			return err
+			return ErrSyncConflict
 		}
 		for _, k := range r.evict {
 			delete(r.sent, k)
 		}
 		dirty := r.concurrent(local)
+		if err = s.canonicalSyncKeys(ctx, res.Backup, dirty); err != nil {
+			return err
+		}
 		for _, d := range res.Backup.Deletions {
 			if err = r.remove(ctx, s, d, dirty); err != nil {
 				return err

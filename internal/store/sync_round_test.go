@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1741,17 +1742,30 @@ func TestSyncMergeMangaInFlightCommitAndMultiUser(t *testing.T) {
 		t.Fatalf("pre-existing legitimate tombstone count = %d, want 1", legitBeforeCommit)
 	}
 
-	// CommitSync for the in-flight round must NOT fail with errSyncConflict.
-	if err := f.db.CommitSync(ctx, r2, syncyomi.Response{Cursor: 2, Backup: &mihon.SyncBackup{}}); err != nil {
-		t.Fatalf("in-flight CommitSync failed (expected nil, not errSyncConflict): %v", err)
+	// Verify mergeManga did NOT create any spurious removal row after r2.high.
+	var spuriousAfterHigh int
+	if err := f.db.r.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM syncyomi_removal WHERE user_id=? AND scope=? AND id>?",
+		f.alice, aliceScopeActive, r2.high).Scan(&spuriousAfterHigh); err != nil {
+		t.Fatal(err)
+	}
+	if spuriousAfterHigh != 0 {
+		t.Fatalf("mergeManga created %d spurious syncyomi_removal rows after r2.high", spuriousAfterHigh)
 	}
 
-	// Verify exact syncyomi.active states across all users and scopes.
-	var aliceOldActive, aliceCurActive, bobActive, charlieRows int
+	// CommitSync for the stale in-flight round must fail with ErrSyncConflict
+	// because normalizeSyncIndex rewrote syncyomi.state while r2 was in flight.
+	if err := f.db.CommitSync(ctx, r2, syncyomi.Response{Cursor: 2, Backup: &mihon.SyncBackup{}}); !errors.Is(err, ErrSyncConflict) {
+		t.Fatalf("in-flight CommitSync = %v, want ErrSyncConflict", err)
+	}
+
+	// Verify exact syncyomi.active states across all users and scopes after rollback.
+	var aliceOldActive, aliceCurActive, aliceCurPending, bobActive, charlieRows int
+	var aliceCurCursor int64
 	if err := f.db.r.QueryRowContext(ctx, "SELECT active FROM syncyomi WHERE user_id=? AND scope=?", f.alice, aliceScopeOld).Scan(&aliceOldActive); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.db.r.QueryRowContext(ctx, "SELECT active FROM syncyomi WHERE user_id=? AND scope=?", f.alice, aliceScopeActive).Scan(&aliceCurActive); err != nil {
+	if err := f.db.r.QueryRowContext(ctx, "SELECT active, cursor, pending FROM syncyomi WHERE user_id=? AND scope=?", f.alice, aliceScopeActive).Scan(&aliceCurActive, &aliceCurCursor, &aliceCurPending); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.db.r.QueryRowContext(ctx, "SELECT active FROM syncyomi WHERE user_id=? AND scope=?", f.bob, bobScopeInactive).Scan(&bobActive); err != nil {
@@ -1763,6 +1777,21 @@ func TestSyncMergeMangaInFlightCommitAndMultiUser(t *testing.T) {
 	if aliceOldActive != 0 || aliceCurActive != 1 || bobActive != 0 || charlieRows != 0 {
 		t.Fatalf("unexpected syncyomi active states: aliceOld=%d aliceCur=%d bob=%d charlieRows=%d; want 0,1,0,0",
 			aliceOldActive, aliceCurActive, bobActive, charlieRows)
+	}
+	if aliceCurCursor != 1 || aliceCurPending != 1 {
+		t.Fatalf("after conflict rollback: cursor=%d pending=%d; want 1,1", aliceCurCursor, aliceCurPending)
+	}
+
+	// Retry round must succeed with Full=true, Cursor=0 and advance cursor cleanly.
+	r3, err := f.db.PrepareSync(ctx, f.alice, aliceScopeActive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r3.Request.Full || r3.Request.Cursor != 0 {
+		t.Fatalf("retry PrepareSync Full=%v Cursor=%d; want true, 0", r3.Request.Full, r3.Request.Cursor)
+	}
+	if err := f.db.CommitSync(ctx, r3, syncyomi.Response{Cursor: 2, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatalf("retry CommitSync failed: %v", err)
 	}
 
 	// All three users must still have the merged manga in their library.
@@ -2665,14 +2694,20 @@ func TestSyncCommitPreservesNormalizedStateAfterInFlightPluginUpgrade(t *testing
 		t.Fatal(err)
 	}
 
-	// CommitSync must succeed and must NOT overwrite normalized syncyomi.state with stale 200| keys.
-	if err := f.db.CommitSync(ctx, r2, syncyomi.Response{Cursor: 2, Backup: &mihon.SyncBackup{}}); err != nil {
-		t.Fatalf("in-flight CommitSync failed: %v", err)
+	// CommitSync must reject the stale in-flight round with ErrSyncConflict and
+	// preserve normalized syncyomi.state, cursor=1, pending=1, active=1.
+	if err := f.db.CommitSync(ctx, r2, syncyomi.Response{Cursor: 2, Backup: &mihon.SyncBackup{}}); !errors.Is(err, ErrSyncConflict) {
+		t.Fatalf("in-flight CommitSync = %v, want ErrSyncConflict", err)
 	}
 
 	var rawState []byte
-	if err := f.db.r.QueryRowContext(ctx, `SELECT state FROM syncyomi WHERE user_id = ? AND scope = ?`, f.alice, scope).Scan(&rawState); err != nil {
+	var cursor int64
+	var pending, active int
+	if err := f.db.r.QueryRowContext(ctx, `SELECT state, cursor, pending, active FROM syncyomi WHERE user_id = ? AND scope = ?`, f.alice, scope).Scan(&rawState, &cursor, &pending, &active); err != nil {
 		t.Fatal(err)
+	}
+	if cursor != 1 || pending != 1 || active != 1 {
+		t.Fatalf("after conflict rollback: cursor=%d pending=%d active=%d; want 1,1,1", cursor, pending, active)
 	}
 	var idx syncIndex
 	if err := json.Unmarshal(rawState, &idx); err != nil {
@@ -2690,10 +2725,13 @@ func TestSyncCommitPreservesNormalizedStateAfterInFlightPluginUpgrade(t *testing
 		t.Fatalf("syncyomi.state missing retained old key m200|/comic/inflight: %+v", idx)
 	}
 
-	// Round 3 must emit canonical 100|/comic/inflight (and never 200|).
+	// Round 3 retry must request Full=true, Cursor=0, emit canonical 100|/comic/inflight (and never 200|), and commit cleanly.
 	r3, err := f.db.PrepareSync(ctx, f.alice, scope)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !r3.Request.Full || r3.Request.Cursor != 0 {
+		t.Fatalf("Round 3 PrepareSync Full=%v Cursor=%d; want true, 0", r3.Request.Full, r3.Request.Cursor)
 	}
 	var foundCanon, foundOld bool
 	for _, m := range r3.Request.Backup.Manga {
@@ -2706,6 +2744,15 @@ func TestSyncCommitPreservesNormalizedStateAfterInFlightPluginUpgrade(t *testing
 	}
 	if !foundCanon || foundOld {
 		t.Fatalf("Round 3 PrepareSync manga=%+v; want 100|/comic/inflight Favorite=true and no 200", r3.Request.Backup.Manga)
+	}
+	if err := f.db.CommitSync(ctx, r3, syncyomi.Response{Cursor: 2, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatalf("Round 3 CommitSync failed: %v", err)
+	}
+	if err := f.db.r.QueryRowContext(ctx, `SELECT cursor, pending FROM syncyomi WHERE user_id = ? AND scope = ?`, f.alice, scope).Scan(&cursor, &pending); err != nil {
+		t.Fatal(err)
+	}
+	if cursor != 2 || pending != 0 {
+		t.Fatalf("after Round 3 commit: cursor=%d pending=%d; want 2, 0", cursor, pending)
 	}
 }
 
@@ -3150,5 +3197,1054 @@ func TestSyncInstallPluginSinglePassMultiSourceNoOpRepeat(t *testing.T) {
 	}
 	if updatesAfterRepeat != 1 {
 		t.Fatalf("repeat no-op InstallPlugin wrote syncyomi.state %d additional times, want 0", updatesAfterRepeat-1)
+	}
+}
+
+func TestSyncInflightNormalizeReturnsConflictAndRecovers(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+	scope := []byte("scope-inflight-norm-remote")
+	if _, err := f.db.SyncDevice(ctx, f.alice, scope, true); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-inflight-remote", Version: "1.0.0"}, []PluginSource{{
+		Key:      "site-inflight-remote",
+		Name:     "Site Inflight Remote",
+		MihonIDs: []int64{100},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	foreignSrc, err := f.db.ResolveMihonSource(ctx, 200, "Foreign 200")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreignManga, err := f.db.AddBrowsedManga(ctx, foreignSrc, []model.MangaInfo{{URL: "/comic/progress", Title: "Progress"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.AddToLibrary(ctx, f.alice, foreignManga[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.SyncChapters(ctx, foreignManga[0].ID, []model.ChapterInfo{
+		{URL: "/ch/1", Name: "Chapter 1", Number: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chs, err := f.db.Chapters(ctx, foreignManga[0].ID)
+	if err != nil || len(chs) != 1 {
+		t.Fatalf("Chapters = %v, %v", chs, err)
+	}
+	// Touch chapter state so Round 1 establishes a Version=1 baseline under 200|.
+	unread, unbookmarked, page0 := false, false, 0
+	if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{chs[0].ID}, StatePatch{
+		Read:       &unread,
+		Bookmarked: &unbookmarked,
+		LastPage:   &page0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 1 establishes baseline under 200|/comic/progress (Version=1, Read=false, LastPage=0, Cursor=1).
+	r1, err := f.db.PrepareSync(ctx, f.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 1, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 2 starts while 200| is still non-canonical.
+	r2, err := f.db.PrepareSync(ctx, f.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// While r2 is in flight, plugin v2 claims 200 under 100 and normalizes syncyomi.state.
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-inflight-remote", Version: "2.0.0"}, []PluginSource{{
+		Key:      "site-inflight-remote",
+		Name:     "Site Inflight Remote",
+		MihonIDs: []int64{100, 200},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	remoteRes := syncyomi.Response{
+		Cursor: 2,
+		Backup: &mihon.SyncBackup{
+			Backup: mihon.Backup{
+				Manga: []mihon.Manga{{
+					Source:   100,
+					URL:      "/comic/progress",
+					Title:    "Progress",
+					Favorite: true,
+					Unknown:  mihon.SetSyncVersion(nil, "manga", 1, 1700000000, ""),
+					Chapters: []mihon.Chapter{{
+						URL:          "/ch/1",
+						Name:         "Chapter 1",
+						Read:         true,
+						Bookmark:     true,
+						LastPageRead: 25,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", 2, 1700000100, ""),
+					}},
+					History: []mihon.History{{
+						URL:      "/ch/1",
+						LastRead: 1700000100000,
+					}},
+				}},
+			},
+		},
+	}
+
+	// CommitSync must reject the stale in-flight round with ErrSyncConflict.
+	err = f.db.CommitSync(ctx, r2, remoteRes)
+	if !errors.Is(err, ErrSyncConflict) {
+		t.Fatalf("in-flight CommitSync after normalize = %v, want ErrSyncConflict", err)
+	}
+
+	// Verify transaction rollback preserved cursor=1, pending=1, active=1, and normalized state without c200| keys.
+	var cursor int64
+	var pending, active int
+	var rawState []byte
+	if err := f.db.r.QueryRowContext(ctx,
+		`SELECT cursor, pending, active, state FROM syncyomi WHERE user_id = ? AND scope = ?`,
+		f.alice, scope).Scan(&cursor, &pending, &active, &rawState); err != nil {
+		t.Fatal(err)
+	}
+	if cursor != 1 || pending != 1 || active != 1 {
+		t.Fatalf("after conflict: cursor=%d pending=%d active=%d, want 1,1,1", cursor, pending, active)
+	}
+	var idx syncIndex
+	if err := json.Unmarshal(rawState, &idx); err != nil {
+		t.Fatal(err)
+	}
+	for k := range idx {
+		if strings.HasPrefix(k, "c200|") {
+			t.Fatalf("conflict rollback resurrected non-canonical key %q: %+v", k, idx)
+		}
+	}
+	if _, ok := idx["c100|/comic/progress\x1f/ch/1"]; !ok {
+		t.Fatalf("normalized canonical chapter key missing after conflict: %+v", idx)
+	}
+
+	// Retry Round 3: must request Full=true, Cursor=0 and cleanly persist remote Version=2 progress.
+	r3, err := f.db.PrepareSync(ctx, f.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r3.Request.Full || r3.Request.Cursor != 0 {
+		t.Fatalf("retry PrepareSync Full=%v Cursor=%d, want true, 0", r3.Request.Full, r3.Request.Cursor)
+	}
+	// Verify unmodified remapped manga/chapter were NOT spuriously bumped to Version=2.
+	for _, m := range r3.Request.Backup.Manga {
+		if m.Source == 100 && m.URL == "/comic/progress" {
+			if mv, _, _ := mihon.SyncVersion(m.Unknown, "manga"); mv != 1 {
+				t.Fatalf("retry manga version = %d, want 1 (no spurious bump on remap)", mv)
+			}
+			for _, c := range m.Chapters {
+				if c.URL == "/ch/1" {
+					if cv, _, _ := mihon.SyncVersion(c.Unknown, "chapter"); cv != 1 {
+						t.Fatalf("retry chapter version = %d, want 1 (no spurious bump on remap)", cv)
+					}
+				}
+			}
+		}
+	}
+	if err := f.db.CommitSync(ctx, r3, remoteRes); err != nil {
+		t.Fatalf("retry CommitSync failed: %v", err)
+	}
+
+	// Verify remote progress was persisted locally.
+	states, err := f.db.ChapterStates(ctx, f.alice, foreignManga[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, ok := states[chs[0].ID]
+	if !ok || !st.Read || !st.Bookmarked || st.LastPage != 25 || st.LastReadAt.UnixMilli() != 1700000100000 {
+		t.Fatalf("local chapter state after retry = %+v (ok=%v), want Read=true Bookmarked=true LastPage=25 LastReadAt=1700000100000", st, ok)
+	}
+
+	// Round 4 must NOT emit a rollback (Version=3 with Read=false/LastPage=0).
+	r4, err := f.db.PrepareSync(ctx, f.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range r4.Request.Backup.Manga {
+		for _, c := range m.Chapters {
+			v, _, _ := mihon.SyncVersion(c.Unknown, "chapter")
+			t.Fatalf("Round 4 unexpectedly re-emitted chapter %+v (version=%d)", c, v)
+		}
+	}
+}
+
+func TestSyncInflightNormalizePreservesConcurrentEditAndDeletionTombstone(t *testing.T) {
+	t.Parallel()
+
+	t.Run("real_local_edit_during_retry_is_preserved", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		f := newFixture(t)
+		scope := []byte("scope-inflight-norm-edit")
+		if _, err := f.db.SyncDevice(ctx, f.alice, scope, true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-edit", Version: "1.0.0"}, []PluginSource{{
+			Key:      "site-edit",
+			Name:     "Site Edit",
+			MihonIDs: []int64{100},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		foreignSrc, err := f.db.ResolveMihonSource(ctx, 200, "Foreign 200")
+		if err != nil {
+			t.Fatal(err)
+		}
+		manga, err := f.db.AddBrowsedManga(ctx, foreignSrc, []model.MangaInfo{{URL: "/comic/edit", Title: "Edit"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.AddToLibrary(ctx, f.alice, manga[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.SyncChapters(ctx, manga[0].ID, []model.ChapterInfo{{URL: "/ch/1", Name: "Ch 1", Number: 1}}); err != nil {
+			t.Fatal(err)
+		}
+		chs, err := f.db.Chapters(ctx, manga[0].ID)
+		if err != nil || len(chs) != 1 {
+			t.Fatalf("Chapters = %v, %v", chs, err)
+		}
+		page0 := 0
+		if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{chs[0].ID}, StatePatch{LastPage: &page0}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Round 1 baseline under 200|.
+		r1, err := f.db.PrepareSync(ctx, f.alice, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 1, Backup: &mihon.SyncBackup{}}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Round 2 in-flight when plugin upgrades and normalizes 200 -> 100.
+		r2, err := f.db.PrepareSync(ctx, f.alice, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-edit", Version: "2.0.0"}, []PluginSource{{
+			Key:      "site-edit",
+			Name:     "Site Edit",
+			MihonIDs: []int64{100, 200},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		remoteRes := syncyomi.Response{
+			Cursor: 2,
+			Backup: &mihon.SyncBackup{
+				Backup: mihon.Backup{
+					Manga: []mihon.Manga{{
+						Source:   100,
+						URL:      "/comic/edit",
+						Title:    "Edit",
+						Favorite: true,
+						Unknown:  mihon.SetSyncVersion(nil, "manga", 1, 1700000000, ""),
+						Chapters: []mihon.Chapter{{
+							URL:          "/ch/1",
+							Name:         "Ch 1",
+							Read:         true,
+							LastPageRead: 25,
+							Unknown:      mihon.SetSyncVersion(nil, "chapter", 2, 1700000100, ""),
+						}},
+					}},
+				},
+			},
+		}
+		if err := f.db.CommitSync(ctx, r2, remoteRes); !errors.Is(err, ErrSyncConflict) {
+			t.Fatalf("r2 CommitSync = %v, want ErrSyncConflict", err)
+		}
+
+		// Retry Round 3: while r3 is in flight, user makes a genuine local edit (LastPage=10).
+		r3, err := f.db.PrepareSync(ctx, f.alice, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		page10 := 10
+		if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{chs[0].ID}, StatePatch{LastPage: &page10}); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.CommitSync(ctx, r3, remoteRes); err != nil {
+			t.Fatalf("r3 CommitSync failed: %v", err)
+		}
+
+		// Genuine concurrent local edit must be retained locally and emitted on Round 4 at Version=3.
+		states, err := f.db.ChapterStates(ctx, f.alice, manga[0].ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st := states[chs[0].ID]; st.LastPage != 10 || st.Read {
+			t.Fatalf("local state after concurrent edit = %+v, want LastPage=10 Read=false", st)
+		}
+		r4, err := f.db.PrepareSync(ctx, f.alice, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var emitted bool
+		for _, m := range r4.Request.Backup.Manga {
+			for _, c := range m.Chapters {
+				if c.URL == "/ch/1" {
+					v, _, _ := mihon.SyncVersion(c.Unknown, "chapter")
+					if c.LastPageRead != 10 || v != 3 {
+						t.Fatalf("Round 4 emitted chapter page=%d ver=%d, want 10, 3", c.LastPageRead, v)
+					}
+					emitted = true
+				}
+			}
+		}
+		if !emitted {
+			t.Fatalf("Round 4 did not emit local concurrent edit")
+		}
+	})
+
+	t.Run("remote_deletion_tombstone_applied_after_retry", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		f := newFixture(t)
+		scope := []byte("scope-inflight-norm-del")
+		if _, err := f.db.SyncDevice(ctx, f.alice, scope, true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-del", Version: "1.0.0"}, []PluginSource{{
+			Key:      "site-del",
+			Name:     "Site Del",
+			MihonIDs: []int64{100},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		foreignSrc, err := f.db.ResolveMihonSource(ctx, 200, "Foreign 200")
+		if err != nil {
+			t.Fatal(err)
+		}
+		manga, err := f.db.AddBrowsedManga(ctx, foreignSrc, []model.MangaInfo{{URL: "/comic/del", Title: "Del"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.AddToLibrary(ctx, f.alice, manga[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.SyncChapters(ctx, manga[0].ID, []model.ChapterInfo{{URL: "/ch/1", Name: "Ch 1", Number: 1}}); err != nil {
+			t.Fatal(err)
+		}
+		chs, err := f.db.Chapters(ctx, manga[0].ID)
+		if err != nil || len(chs) != 1 {
+			t.Fatalf("Chapters = %v, %v", chs, err)
+		}
+		read, page15 := true, 15
+		if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{chs[0].ID}, StatePatch{Read: &read, LastPage: &page15}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Round 1 baseline under 200|.
+		r1, err := f.db.PrepareSync(ctx, f.alice, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 1, Backup: &mihon.SyncBackup{}}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Round 2 in-flight when plugin upgrades and normalizes 200 -> 100.
+		r2, err := f.db.PrepareSync(ctx, f.alice, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-del", Version: "2.0.0"}, []PluginSource{{
+			Key:      "site-del",
+			Name:     "Site Del",
+			MihonIDs: []int64{100, 200},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+
+		delRes := syncyomi.Response{
+			Cursor: 2,
+			Backup: &mihon.SyncBackup{
+				Deletions: []mihon.Deletion{{
+					Kind: "chapter",
+					Key:  "100|/comic/del\x1f/ch/1",
+					At:   1700000200,
+				}},
+			},
+		}
+		if err := f.db.CommitSync(ctx, r2, delRes); !errors.Is(err, ErrSyncConflict) {
+			t.Fatalf("r2 CommitSync with deletion = %v, want ErrSyncConflict", err)
+		}
+
+		// Retry Round 3 must apply the remote chapter deletion tombstone cleanly.
+		r3, err := f.db.PrepareSync(ctx, f.alice, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.CommitSync(ctx, r3, delRes); err != nil {
+			t.Fatalf("r3 CommitSync with deletion failed: %v", err)
+		}
+		states, err := f.db.ChapterStates(ctx, f.alice, manga[0].ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st := states[chs[0].ID]; st.Read || st.Bookmarked || st.LastPage != 0 {
+			t.Fatalf("local chapter state after remote deletion tombstone = %+v, want cleared", st)
+		}
+	})
+}
+
+func TestSyncDeletedMangaNormalizePreservesEmitUntilEmitted(t *testing.T) {
+	t.Parallel()
+
+	loadState := func(t *testing.T, f fixture, scope []byte) syncIndex {
+		t.Helper()
+		var raw []byte
+		if err := f.db.r.QueryRowContext(t.Context(),
+			`SELECT state FROM syncyomi WHERE user_id = ? AND scope = ?`,
+			f.alice, scope).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		var idx syncIndex
+		if err := json.Unmarshal(raw, &idx); err != nil {
+			t.Fatal(err)
+		}
+		return idx
+	}
+
+	setupSkippedDeletedNormalize := func(t *testing.T, scope []byte, pluginID string) (fixture, model.MangaID, []model.Chapter) {
+		t.Helper()
+		ctx := t.Context()
+		f := newFixture(t)
+		if _, err := f.db.SyncDevice(ctx, f.alice, scope, true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: pluginID, Version: "1.0.0"}, []PluginSource{{
+			Key:      "site-" + pluginID,
+			Name:     "Site " + pluginID,
+			MihonIDs: []int64{100},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		foreignSrc, err := f.db.ResolveMihonSource(ctx, 200, "Foreign Fictional 200")
+		if err != nil {
+			t.Fatal(err)
+		}
+		manga, err := f.db.AddBrowsedManga(ctx, foreignSrc, []model.MangaInfo{{URL: "/series/ghost-archive", Title: "Ghost Archive"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.AddToLibrary(ctx, f.alice, manga[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.SyncChapters(ctx, manga[0].ID, []model.ChapterInfo{
+			{URL: "/ep/1", Name: "Episode 1", Number: 1},
+			{URL: "/ep/2", Name: "Episode 2", Number: 2},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		chs, err := f.db.Chapters(ctx, manga[0].ID)
+		if err != nil || len(chs) != 2 {
+			t.Fatalf("Chapters = %v, %v", chs, err)
+		}
+		read, page12 := true, 12
+		readAt := time.Unix(1700001000, 0)
+		if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{chs[0].ID}, StatePatch{
+			Read:     &read,
+			LastPage: &page12,
+			ReadAt:   readAt,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Round 1: establish baseline under 200|/series/ghost-archive.
+		r1, err := f.db.PrepareSync(ctx, f.alice, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 1, Backup: &mihon.SyncBackup{}}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Round 2: remote manga deletion tombstone leaves local chapter/history intact
+		// while marking m200|/series/ghost-archive as Deleted=true.
+		r2, err := f.db.PrepareSync(ctx, f.alice, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.CommitSync(ctx, r2, syncyomi.Response{
+			Cursor: 2,
+			Backup: &mihon.SyncBackup{
+				Deletions: []mihon.Deletion{{Kind: "manga", Key: "200|/series/ghost-archive", At: 1700002000}},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Plugin v2 claims 200 under canonical 100, normalizing syncyomi.state with Emit=true.
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: pluginID, Version: "2.0.0"}, []PluginSource{{
+			Key:      "site-" + pluginID,
+			Name:     "Site " + pluginID,
+			MihonIDs: []int64{100, 200},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+
+		const (
+			mKey = "m100|/series/ghost-archive"
+			cKey = "c100|/series/ghost-archive\x1f/ep/1"
+			hKey = "h100|/series/ghost-archive\x1f/ep/1"
+		)
+		idxBefore := loadState(t, f, scope)
+		if !idxBefore[mKey].Deleted || !idxBefore[mKey].Emit || !idxBefore[cKey].Emit || !idxBefore[hKey].Emit {
+			t.Fatalf("state after normalize = m:%+v c:%+v h:%+v, want m.Deleted=true and Emit=true on all",
+				idxBefore[mKey], idxBefore[cKey], idxBefore[hKey])
+		}
+
+		// Round 3: childEdit is false, so SyncRound.build must skip the deleted manga
+		// without consuming Emit on m/c/h.
+		r3, err := f.db.PrepareSync(ctx, f.alice, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range r3.Request.Backup.Manga {
+			if m.Source == 100 && m.URL == "/series/ghost-archive" {
+				t.Fatalf("Round 3 unexpectedly emitted deleted manga: %+v", m)
+			}
+		}
+		idxPrepared := loadState(t, f, scope)
+		if !idxPrepared[mKey].Emit || !idxPrepared[cKey].Emit || !idxPrepared[hKey].Emit {
+			t.Fatalf("PrepareSync consumed Emit on skipped deleted manga: m:%+v c:%+v h:%+v",
+				idxPrepared[mKey], idxPrepared[cKey], idxPrepared[hKey])
+		}
+		if err := f.db.CommitSync(ctx, r3, syncyomi.Response{Cursor: 3, Backup: &mihon.SyncBackup{}}); err != nil {
+			t.Fatal(err)
+		}
+		idxCommitted := loadState(t, f, scope)
+		if !idxCommitted[mKey].Deleted || !idxCommitted[mKey].Emit || !idxCommitted[cKey].Emit || !idxCommitted[hKey].Emit {
+			t.Fatalf("CommitSync lost Emit on skipped deleted manga: m:%+v c:%+v h:%+v",
+				idxCommitted[mKey], idxCommitted[cKey], idxCommitted[hKey])
+		}
+		return f, manga[0].ID, chs
+	}
+
+	const (
+		mKey = "m100|/series/ghost-archive"
+		cKey = "c100|/series/ghost-archive\x1f/ep/1"
+		hKey = "h100|/series/ghost-archive\x1f/ep/1"
+	)
+
+	t.Run("emits_preserved_children_on_refavorite", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		scope := []byte("scope-deleted-emit-refav")
+		f, mangaID, _ := setupSkippedDeletedNormalize(t, scope, "p-del-emit-refav")
+
+		if err := f.db.AddToLibrary(ctx, f.alice, mangaID); err != nil {
+			t.Fatal(err)
+		}
+		r4, err := f.db.PrepareSync(ctx, f.alice, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r4.Request.Full {
+			t.Fatalf("Round 4 expected incremental sync (Full=false), got Full=true")
+		}
+		var gotManga *mihon.Manga
+		for i := range r4.Request.Backup.Manga {
+			m := &r4.Request.Backup.Manga[i]
+			if m.Source == 100 && m.URL == "/series/ghost-archive" {
+				gotManga = m
+				break
+			}
+		}
+		if gotManga == nil || !gotManga.Favorite {
+			t.Fatalf("Round 4 missing refavorited canonical manga: %+v", r4.Request.Backup.Manga)
+		}
+		var gotEp1 bool
+		for _, c := range gotManga.Chapters {
+			if c.URL == "/ep/1" {
+				v, _, _ := mihon.SyncVersion(c.Unknown, "chapter")
+				if !c.Read || c.LastPageRead != 12 || v != 1 {
+					t.Fatalf("Round 4 /ep/1 = (read=%v page=%d ver=%d), want true, 12, 1", c.Read, c.LastPageRead, v)
+				}
+				gotEp1 = true
+			}
+		}
+		if !gotEp1 {
+			t.Fatalf("Round 4 did not emit preserved /ep/1 chapter: %+v", gotManga.Chapters)
+		}
+		var gotHist bool
+		for _, h := range gotManga.History {
+			if h.URL == "/ep/1" && h.LastRead == 1700001000000 {
+				gotHist = true
+			}
+		}
+		if !gotHist {
+			t.Fatalf("Round 4 did not emit preserved /ep/1 history: %+v", gotManga.History)
+		}
+
+		idxAfter := loadState(t, f, scope)
+		if idxAfter[mKey].Emit || idxAfter[cKey].Emit || idxAfter[hKey].Emit {
+			t.Fatalf("Round 4 did not clear Emit after emitting manga: m:%+v c:%+v h:%+v",
+				idxAfter[mKey], idxAfter[cKey], idxAfter[hKey])
+		}
+		if err := f.db.CommitSync(ctx, r4, syncyomi.Response{Cursor: 4, Backup: &mihon.SyncBackup{}}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("emits_preserved_children_on_other_child_edit", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		scope := []byte("scope-deleted-emit-child")
+		f, _, chs := setupSkippedDeletedNormalize(t, scope, "p-del-emit-child")
+
+		page5 := 5
+		if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{chs[1].ID}, StatePatch{LastPage: &page5}); err != nil {
+			t.Fatal(err)
+		}
+		r4, err := f.db.PrepareSync(ctx, f.alice, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r4.Request.Full {
+			t.Fatalf("Round 4 expected incremental sync (Full=false), got Full=true")
+		}
+		var gotManga *mihon.Manga
+		for i := range r4.Request.Backup.Manga {
+			m := &r4.Request.Backup.Manga[i]
+			if m.Source == 100 && m.URL == "/series/ghost-archive" {
+				gotManga = m
+				break
+			}
+		}
+		if gotManga == nil {
+			t.Fatalf("Round 4 missing canonical manga after child edit: %+v", r4.Request.Backup.Manga)
+		}
+		var gotEp1, gotEp2 bool
+		for _, c := range gotManga.Chapters {
+			switch c.URL {
+			case "/ep/1":
+				gotEp1 = c.Read && c.LastPageRead == 12
+			case "/ep/2":
+				gotEp2 = c.LastPageRead == 5
+			}
+		}
+		if !gotEp1 || !gotEp2 {
+			t.Fatalf("Round 4 chapters = %+v, want both /ep/1 and /ep/2 emitted", gotManga.Chapters)
+		}
+		if len(gotManga.History) != 1 || gotManga.History[0].URL != "/ep/1" {
+			t.Fatalf("Round 4 history = %+v, want /ep/1 history emitted", gotManga.History)
+		}
+
+		idxAfter := loadState(t, f, scope)
+		if idxAfter[mKey].Deleted || idxAfter[mKey].Emit || idxAfter[cKey].Emit || idxAfter[hKey].Emit {
+			t.Fatalf("Round 4 state after emit = m:%+v c:%+v h:%+v, want Deleted=false and Emit=false on all",
+				idxAfter[mKey], idxAfter[cKey], idxAfter[hKey])
+		}
+		if err := f.db.CommitSync(ctx, r4, syncyomi.Response{Cursor: 4, Backup: &mihon.SyncBackup{}}); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestSyncCommitDirtyChapterAndHistoryInheritRemoteVersionFloorWithTombstone(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+	scope := []byte("scope-dirty-tombstone-floor")
+	if _, err := f.db.SyncDevice(ctx, f.alice, scope, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plugin owns canonical MihonID=100 and alias MihonID=200.
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-dirty-tombstone", Version: "1.0.0"}, []PluginSource{{
+		Key:      "site-dirty-tombstone",
+		Name:     "Site Dirty Tombstone",
+		MihonIDs: []int64{100, 200},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	src100, err := f.db.ResolveMihonSource(ctx, 100, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manga, err := f.db.AddBrowsedManga(ctx, src100, []model.MangaInfo{{URL: "/series/fictional-lantern", Title: "Fictional Lantern"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.AddToLibrary(ctx, f.alice, manga[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.SyncChapters(ctx, manga[0].ID, []model.ChapterInfo{
+		{URL: "/ep/dirty", Name: "Dirty Episode", Number: 1},
+		{URL: "/ep/clean", Name: "Clean Episode", Number: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chs, err := f.db.Chapters(ctx, manga[0].ID)
+	if err != nil || len(chs) != 2 {
+		t.Fatalf("Chapters = %v, %v", chs, err)
+	}
+	var dirtyCh, cleanCh model.Chapter
+	for _, c := range chs {
+		switch c.URL {
+		case "/ep/dirty":
+			dirtyCh = c
+		case "/ep/clean":
+			cleanCh = c
+		}
+	}
+
+	// Initial local progress on both chapters (baseline Version=1 in Round 1).
+	readFalse, page3 := false, 3
+	readTrue, page9 := true, 9
+	baseReadAt := time.Unix(1700001000, 0)
+	if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{dirtyCh.ID}, StatePatch{
+		Read:     &readFalse,
+		LastPage: &page3,
+		ReadAt:   baseReadAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{cleanCh.ID}, StatePatch{
+		Read:     &readTrue,
+		LastPage: &page9,
+		ReadAt:   baseReadAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 1: establish baseline at Version=1 for both chapters and histories.
+	r1, err := f.db.PrepareSync(ctx, f.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 1, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 2: prepare sync, then perform concurrent local edits on /ep/dirty
+	// (both chapter progress and reading history) while Round 2 is in flight.
+	r2, err := f.db.PrepareSync(ctx, f.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bmTrue, page22 := true, 22
+	concurrentReadAt := time.Unix(1700005000, 0)
+	if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{dirtyCh.ID}, StatePatch{
+		Read:       &readTrue,
+		Bookmarked: &bmTrue,
+		LastPage:   &page22,
+		ReadAt:     concurrentReadAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Remote Round 2 response contains live canonical 100 entries with higher remote Version=5
+	// (chapter) and older Modified=1700002000 (chapter & history) alongside newer alias 200
+	// deletion tombstones with At=1700003000 (>= remote mod) for both /ep/dirty and /ep/clean.
+	const (
+		remoteModSec  = int64(1700002000)
+		remoteTombSec = int64(1700003000)
+		remoteChVer   = int64(5)
+		dirtyChKey    = "c100|/series/fictional-lantern\x1f/ep/dirty"
+		dirtyHistKey  = "h100|/series/fictional-lantern\x1f/ep/dirty"
+		cleanChKey    = "c100|/series/fictional-lantern\x1f/ep/clean"
+		cleanHistKey  = "h100|/series/fictional-lantern\x1f/ep/clean"
+	)
+	reply := &mihon.SyncBackup{
+		Backup: mihon.Backup{
+			Manga: []mihon.Manga{{
+				Source:   100,
+				URL:      "/series/fictional-lantern",
+				Title:    "Fictional Lantern",
+				Favorite: true,
+				Unknown:  mihon.SetSyncVersion(nil, "manga", 1, remoteModSec, ""),
+				Chapters: []mihon.Chapter{
+					{
+						URL:          "/ep/dirty",
+						Read:         true,
+						Bookmark:     false,
+						LastPageRead: 11,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", remoteChVer, remoteModSec, ""),
+					},
+					{
+						URL:          "/ep/clean",
+						Read:         true,
+						Bookmark:     true,
+						LastPageRead: 14,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", 4, remoteModSec, ""),
+					},
+				},
+				History: []mihon.History{
+					{URL: "/ep/dirty", LastRead: remoteModSec * 1000, ReadDuration: 300},
+					{URL: "/ep/clean", LastRead: remoteModSec * 1000, ReadDuration: 300},
+				},
+			}},
+		},
+		Deletions: []mihon.Deletion{
+			{Kind: "chapter", Key: "200|/series/fictional-lantern\x1f/ep/dirty", At: remoteTombSec},
+			{Kind: "history", Key: "200|/series/fictional-lantern\x1f/ep/dirty", At: remoteTombSec},
+			{Kind: "chapter", Key: "200|/series/fictional-lantern\x1f/ep/clean", At: remoteTombSec},
+			{Kind: "history", Key: "200|/series/fictional-lantern\x1f/ep/clean", At: remoteTombSec},
+		},
+	}
+	if err := f.db.CommitSync(ctx, r2, syncyomi.Response{Cursor: 2, Backup: reply}); err != nil {
+		t.Fatalf("Round 2 CommitSync: %v", err)
+	}
+
+	// Verify local DB:
+	// - /ep/dirty retains concurrent local edits (not overwritten by remote or cleared by tombstone).
+	// - /ep/clean (non-dirty) IS cleared by the remote chapter & history tombstones.
+	states, err := f.db.ChapterStates(ctx, f.alice, manga[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotDirty := states[dirtyCh.ID]
+	if !gotDirty.Read || !gotDirty.Bookmarked || gotDirty.LastPage != 22 || gotDirty.LastReadAt.UnixMilli() != concurrentReadAt.UnixMilli() {
+		t.Fatalf("dirty local state = %+v, want read=true bookmarked=true last_page=22 last_read=%d", gotDirty, concurrentReadAt.UnixMilli())
+	}
+	gotClean := states[cleanCh.ID]
+	if gotClean.Read || gotClean.Bookmarked || gotClean.LastPage != 0 || !gotClean.LastReadAt.IsZero() {
+		t.Fatalf("clean local state = %+v, want cleared by remote tombstones", gotClean)
+	}
+
+	// Verify persisted syncyomi.state:
+	// - dirty canonical chapter inherited remote Version=5 and Modified=remoteModSec floor.
+	// - dirty history kept its preflight stamp (baseReadAt) so Round 3 unconditionally emits concurrentReadAt.
+	// - non-dirty chapter is marked Deleted=true; non-dirty history is removed from r.sent.
+	var rawState []byte
+	if err := f.db.r.QueryRowContext(ctx, `SELECT state FROM syncyomi WHERE user_id = ? AND scope = ?`, f.alice, scope).Scan(&rawState); err != nil {
+		t.Fatal(err)
+	}
+	var idx syncIndex
+	if err := json.Unmarshal(rawState, &idx); err != nil {
+		t.Fatal(err)
+	}
+	if st := idx[dirtyChKey]; st.Version != remoteChVer || st.Modified != remoteModSec || st.Deleted {
+		t.Fatalf("persisted %s = %+v, want Version=%d Modified=%d Deleted=false", dirtyChKey, st, remoteChVer, remoteModSec)
+	}
+	if st := idx[dirtyHistKey]; st.Value != strconv.FormatInt(baseReadAt.UnixMilli(), 10) || st.Modified != baseReadAt.Unix() {
+		t.Fatalf("persisted %s = %+v, want preflight Value=%d Modified=%d", dirtyHistKey, st, baseReadAt.UnixMilli(), baseReadAt.Unix())
+	}
+	if st := idx[cleanChKey]; !st.Deleted {
+		t.Fatalf("persisted %s = %+v, want Deleted=true", cleanChKey, st)
+	}
+	if _, exists := idx[cleanHistKey]; exists {
+		t.Fatalf("persisted %s should be deleted from syncyomi.state, got %+v", cleanHistKey, idx[cleanHistKey])
+	}
+
+	// Round 3 PrepareSync: incremental delta must emit /ep/dirty chapter at Version=6 (> remoteChVer=5)
+	// and /ep/dirty history at concurrentReadAt, while NOT re-emitting /ep/clean.
+	r3, err := f.db.PrepareSync(ctx, f.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r3.Request.Full {
+		t.Fatalf("Round 3 expected incremental sync (Full=false), got Full=true")
+	}
+	if len(r3.Request.Backup.Manga) != 1 {
+		t.Fatalf("Round 3 manga count = %d, want 1", len(r3.Request.Backup.Manga))
+	}
+	m3 := r3.Request.Backup.Manga[0]
+	if len(m3.Chapters) != 1 || m3.Chapters[0].URL != "/ep/dirty" {
+		t.Fatalf("Round 3 chapters = %+v, want only /ep/dirty", m3.Chapters)
+	}
+	v3, _, _ := mihon.SyncVersion(m3.Chapters[0].Unknown, "chapter")
+	if v3 != remoteChVer+1 {
+		t.Fatalf("Round 3 /ep/dirty chapter version = %d, want %d (> remote floor %d)", v3, remoteChVer+1, remoteChVer)
+	}
+	if !m3.Chapters[0].Read || !m3.Chapters[0].Bookmark || m3.Chapters[0].LastPageRead != 22 {
+		t.Fatalf("Round 3 /ep/dirty chapter payload = %+v, want read=true bookmark=true page=22", m3.Chapters[0])
+	}
+	if len(m3.History) != 1 || m3.History[0].URL != "/ep/dirty" || m3.History[0].LastRead != concurrentReadAt.UnixMilli() {
+		t.Fatalf("Round 3 history = %+v, want only /ep/dirty at %d", m3.History, concurrentReadAt.UnixMilli())
+	}
+}
+
+func TestSyncCommitDirtyLegacyZeroStampCanonicalChapterDoesNotInheritAliasVersion(t *testing.T) {
+	t.Parallel()
+	const (
+		aliasModSec  = int64(1700002000)
+		aliasTombSec = int64(1700003000)
+		aliasChVer   = int64(7)
+		dirtyChKey   = "c100|/series/fictional-legacy-zero\x1f/ep/legacy"
+	)
+
+	for _, tc := range []struct {
+		name      string
+		canonLast bool
+	}{
+		{name: "canon_before_alias", canonLast: false},
+		{name: "alias_before_canon", canonLast: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			f := newFixture(t)
+			scope := []byte("scope-legacy-zero-canon-" + tc.name)
+			if _, err := f.db.SyncDevice(ctx, f.alice, scope, true); err != nil {
+				t.Fatal(err)
+			}
+
+			// Plugin owns canonical MihonID=100 and alias MihonID=200.
+			if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-legacy-zero", Version: "1.0.0"}, []PluginSource{{
+				Key:      "site-legacy-zero",
+				Name:     "Site Legacy Zero",
+				MihonIDs: []int64{100, 200},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			src100, err := f.db.ResolveMihonSource(ctx, 100, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			manga, err := f.db.AddBrowsedManga(ctx, src100, []model.MangaInfo{{URL: "/series/fictional-legacy-zero", Title: "Fictional Legacy Zero"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.db.AddToLibrary(ctx, f.alice, manga[0].ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.db.SyncChapters(ctx, manga[0].ID, []model.ChapterInfo{
+				{URL: "/ep/legacy", Name: "Legacy Episode", Number: 1},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			chs, err := f.db.Chapters(ctx, manga[0].ID)
+			if err != nil || len(chs) != 1 {
+				t.Fatalf("Chapters = %v, %v", chs, err)
+			}
+			legacyCh := chs[0]
+
+			// Initial local progress (Round 1 baseline).
+			readFalse, page2 := false, 2
+			if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{legacyCh.ID}, StatePatch{
+				Read:     &readFalse,
+				LastPage: &page2,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			r1, err := f.db.PrepareSync(ctx, f.alice, scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 1, Backup: &mihon.SyncBackup{}}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Round 2: prepare sync, then apply a real concurrent local edit in flight.
+			r2, err := f.db.PrepareSync(ctx, f.alice, scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			readTrue, bmTrue, page25 := true, true, 25
+			if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{legacyCh.ID}, StatePatch{
+				Read:       &readTrue,
+				Bookmarked: &bmTrue,
+				LastPage:   &page25,
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Remote Round 2 response contains:
+			// 1. Live legacy-client canonical chapter (100|) with NO sync stamp (ver=0, mod=0);
+			// 2. Live alias chapter (200|) with higher version (ver=7, mod=aliasModSec);
+			// 3. Newer alias chapter tombstone (200|, At=aliasTombSec >= aliasModSec).
+			canonManga := mihon.Manga{
+				Source:   100,
+				URL:      "/series/fictional-legacy-zero",
+				Title:    "Fictional Legacy Zero",
+				Favorite: true,
+				Unknown:  mihon.SetSyncVersion(nil, "manga", 1, aliasModSec, ""),
+				Chapters: []mihon.Chapter{{
+					URL:          "/ep/legacy",
+					Read:         false,
+					Bookmark:     false,
+					LastPageRead: 5,
+					Unknown:      nil, // Legacy client: no x-shiki version/modified stamp (0, 0).
+				}},
+			}
+			aliasManga := mihon.Manga{
+				Source:   200,
+				URL:      "/series/fictional-legacy-zero",
+				Title:    "Fictional Legacy Zero",
+				Favorite: true,
+				Unknown:  mihon.SetSyncVersion(nil, "manga", 1, aliasModSec, ""),
+				Chapters: []mihon.Chapter{{
+					URL:          "/ep/legacy",
+					Read:         true,
+					Bookmark:     false,
+					LastPageRead: 12,
+					Unknown:      mihon.SetSyncVersion(nil, "chapter", aliasChVer, aliasModSec, ""),
+				}},
+			}
+			remoteManga := []mihon.Manga{canonManga, aliasManga}
+			if tc.canonLast {
+				remoteManga = []mihon.Manga{aliasManga, canonManga}
+			}
+			reply := &mihon.SyncBackup{
+				Backup: mihon.Backup{Manga: remoteManga},
+				Deletions: []mihon.Deletion{
+					{Kind: "chapter", Key: "200|/series/fictional-legacy-zero\x1f/ep/legacy", At: aliasTombSec},
+				},
+			}
+			if err := f.db.CommitSync(ctx, r2, syncyomi.Response{Cursor: 2, Backup: reply}); err != nil {
+				t.Fatalf("Round 2 CommitSync: %v", err)
+			}
+
+			// Local DB must retain the real concurrent local edit.
+			states, err := f.db.ChapterStates(ctx, f.alice, manga[0].ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := states[legacyCh.ID]
+			if !got.Read || !got.Bookmarked || got.LastPage != 25 {
+				t.Fatalf("local state = %+v, want read=true bookmarked=true last_page=25", got)
+			}
+
+			// Persisted canonical baseline must NOT inherit the alias's (ver=7, mod=aliasModSec);
+			// it must stay at the canonical chapter's (0, 0) stamp.
+			var rawState []byte
+			if err := f.db.r.QueryRowContext(ctx, `SELECT state FROM syncyomi WHERE user_id = ? AND scope = ?`, f.alice, scope).Scan(&rawState); err != nil {
+				t.Fatal(err)
+			}
+			var idx syncIndex
+			if err := json.Unmarshal(rawState, &idx); err != nil {
+				t.Fatal(err)
+			}
+			if st := idx[dirtyChKey]; st.Version != 0 || st.Modified != 0 || st.Deleted {
+				t.Fatalf("persisted %s = %+v, want canonical baseline Version=0 Modified=0 Deleted=false (must not inherit alias Version=%d)",
+					dirtyChKey, st, aliasChVer)
+			}
+
+			// Round 3 PrepareSync: incremental delta must emit Version=1 (canonical 0+1),
+			// NOT aliasChVer+1 (8), with the real concurrent local edit.
+			r3, err := f.db.PrepareSync(ctx, f.alice, scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r3.Request.Full {
+				t.Fatalf("Round 3 expected incremental sync (Full=false), got Full=true")
+			}
+			if len(r3.Request.Backup.Manga) != 1 || len(r3.Request.Backup.Manga[0].Chapters) != 1 {
+				t.Fatalf("Round 3 payload = %+v, want 1 manga with 1 chapter", r3.Request.Backup.Manga)
+			}
+			ch3 := r3.Request.Backup.Manga[0].Chapters[0]
+			if ch3.URL != "/ep/legacy" || !ch3.Read || !ch3.Bookmark || ch3.LastPageRead != 25 {
+				t.Fatalf("Round 3 chapter = %+v, want /ep/legacy read=true bookmark=true page=25", ch3)
+			}
+			v3, _, _ := mihon.SyncVersion(ch3.Unknown, "chapter")
+			if v3 != 1 {
+				t.Fatalf("Round 3 /ep/legacy chapter version = %d, want 1 (canonical 0+1, not alias %d+1)", v3, aliasChVer)
+			}
+		})
 	}
 }

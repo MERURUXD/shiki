@@ -364,9 +364,12 @@ func (s SyncTx) syncHistory(ctx context.Context, cid model.ChapterID, h mihon.Hi
 	return err
 }
 
-// Resolve import dialects before checking for racing local edits. A device
+// Resolve import dialects before applying remote changes. A device
 // may use a different source id and chapter spelling for the same row.
-func (s SyncTx) canonicalSyncKeys(ctx context.Context, b *mihon.SyncBackup) error {
+// Dirty chapters whose canonical server key is live in this response are spared
+// from tombstone pruning so accept() inherits the canonical version floor
+// without overwriting local DB or mixing versions across distinct server keys.
+func (s SyncTx) canonicalSyncKeys(ctx context.Context, b *mihon.SyncBackup, dirty map[string]bool) error {
 	type alias struct {
 		id   int64
 		rule string
@@ -392,10 +395,23 @@ func (s SyncTx) canonicalSyncKeys(ctx context.Context, b *mihon.SyncBackup) erro
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	hasChapterDeletion := false
+	for _, d := range b.Deletions {
+		if d.Kind == "chapter" {
+			hasChapterDeletion = true
+			break
+		}
+	}
+	type canonChapterStamp struct {
+		ver int64
+		mod int64
+	}
 	rawSeen := map[string]bool{}
 	canonIndex := map[string]int{}
+	var canonChapters map[string]canonChapterStamp
 	merged := make([]mihon.Manga, 0, len(b.Manga))
 	mergedCanon := make([]bool, 0, len(b.Manga))
+	var mergedChapters map[int]*aliasChapterGroup
 	for i := range b.Manga {
 		m := b.Manga[i]
 		rawKey := mangaKey(m)
@@ -437,13 +453,35 @@ func (s SyncTx) canonicalSyncKeys(ctx context.Context, b *mihon.SyncBackup) erro
 		if !validSyncKey(k) {
 			return fmt.Errorf("ambiguous sync identity")
 		}
+		if hasChapterDeletion && !aliased && len(m.Chapters) > 0 {
+			if canonChapters == nil {
+				canonChapters = make(map[string]canonChapterStamp, len(m.Chapters))
+			}
+			for _, c := range m.Chapters {
+				cv, ct, _ := mihon.SyncVersion(c.Unknown, "chapter")
+				canonChapters[childKey(k, c.URL)] = canonChapterStamp{ver: cv, mod: ct}
+			}
+		}
 		if idx, ok := canonIndex[k]; ok {
+			g := mergedChapters[idx]
+			if g == nil {
+				if mergedChapters == nil {
+					mergedChapters = map[int]*aliasChapterGroup{}
+				}
+				g = &aliasChapterGroup{}
+				g.add(merged[idx].Chapters, mergedCanon[idx])
+				mergedChapters[idx] = g
+			}
+			g.add(m.Chapters, !aliased)
 			mergedCanon[idx] = mergeAliasManga(&merged[idx], mergedCanon[idx], m, !aliased)
 			continue
 		}
 		canonIndex[k] = len(merged)
 		merged = append(merged, m)
 		mergedCanon = append(mergedCanon, !aliased)
+	}
+	for idx, g := range mergedChapters {
+		merged[idx].Chapters = g.merge()
 	}
 	b.Manga = merged
 
@@ -490,6 +528,62 @@ func (s SyncTx) canonicalSyncKeys(ctx context.Context, b *mihon.SyncBackup) erro
 		deduped = append(deduped, d)
 	}
 	b.Deletions = deduped
+
+	var chapterDel, historyDel map[string]int64
+	for _, d := range b.Deletions {
+		switch d.Kind {
+		case "chapter":
+			if chapterDel == nil {
+				chapterDel = map[string]int64{}
+			}
+			chapterDel[d.Key] = d.At
+		case "history":
+			if historyDel == nil {
+				historyDel = map[string]int64{}
+			}
+			historyDel[d.Key] = d.At
+		}
+	}
+	if len(chapterDel) > 0 || len(historyDel) > 0 {
+		for i := range b.Manga {
+			m := &b.Manga[i]
+			mk := mangaKey(*m)
+			if len(chapterDel) > 0 && len(m.Chapters) > 0 {
+				kept := m.Chapters[:0]
+				for _, c := range m.Chapters {
+					ck := childKey(mk, c.URL)
+					at, ok := chapterDel[ck]
+					if ok {
+						_, mod, _ := mihon.SyncVersion(c.Unknown, "chapter")
+						if at >= mod {
+							// Only spare a dirty chapter when the canonical server key
+							// itself was present and live in this response; never inherit
+							// a version floor or value from a stale alias key.
+							cs, hasCanon := canonChapters[ck]
+							if !dirty["c"+ck] || !hasCanon {
+								continue
+							}
+							c.Unknown = mihon.SetSyncVersion(nil, "chapter", cs.ver, cs.mod, "")
+						}
+					}
+					kept = append(kept, c)
+				}
+				clear(m.Chapters[len(kept):])
+				m.Chapters = kept
+			}
+			if len(historyDel) > 0 && len(m.History) > 0 {
+				// SyncYomi v1.9.1 history carries no wire Version (always 0) and resolves
+				// purely by LastRead timestamp. For dirty history, remove() skips clearing
+				// local state and preserves preflight r.sent, so the next delta always sends
+				// the concurrent local LastRead; pruning stale entries avoids overwriting
+				// r.sent with an alias value that could suppress convergence.
+				m.History = slices.DeleteFunc(m.History, func(h mihon.History) bool {
+					at, ok := historyDel[childKey(mk, h.URL)]
+					return ok && at >= h.LastRead/1000
+				})
+			}
+		}
+	}
 	return nil
 }
 
@@ -546,6 +640,107 @@ func fillMangaCatalogDefaults(dst *mihon.Manga, src mihon.Manga) {
 	}
 }
 
+type aliasChapterGroup struct {
+	order   []string
+	seen    map[string]bool
+	canon   map[string]mihon.Chapter
+	aliases map[string][]mihon.Chapter
+}
+
+func (g *aliasChapterGroup) add(chapters []mihon.Chapter, isCanon bool) {
+	if len(chapters) == 0 {
+		return
+	}
+	if g.seen == nil {
+		g.seen = make(map[string]bool, len(chapters))
+	}
+	for _, c := range chapters {
+		if !g.seen[c.URL] {
+			g.seen[c.URL] = true
+			g.order = append(g.order, c.URL)
+		}
+		if isCanon {
+			if g.canon == nil {
+				g.canon = make(map[string]mihon.Chapter, len(chapters))
+			}
+			g.canon[c.URL] = c
+		} else {
+			if g.aliases == nil {
+				g.aliases = make(map[string][]mihon.Chapter, len(chapters))
+			}
+			g.aliases[c.URL] = append(g.aliases[c.URL], c)
+		}
+	}
+}
+
+func fillChapterCatalogDefaults(dst *mihon.Chapter, src mihon.Chapter) {
+	if dst.Name == "" {
+		dst.Name = src.Name
+	}
+	if dst.Scanlator == "" {
+		dst.Scanlator = src.Scanlator
+	}
+	if dst.DateFetch == 0 {
+		dst.DateFetch = src.DateFetch
+	}
+	if dst.DateUpload == 0 {
+		dst.DateUpload = src.DateUpload
+	}
+}
+
+func (g *aliasChapterGroup) merge() []mihon.Chapter {
+	if len(g.order) == 0 {
+		return nil
+	}
+	out := make([]mihon.Chapter, 0, len(g.order))
+	for _, url := range g.order {
+		aliases := g.aliases[url]
+		if canon, ok := g.canon[url]; ok {
+			merged := canon
+			// Version is a per-key monotonic counter and is not comparable across
+			// distinct mihon_id keys; judge each non-canonical alias independently
+			// against the immutable original canonical chapter Modified timestamp so
+			// arrival order cannot resurrect revoked canonical state or drop a newer alias.
+			cv, canonMod, _ := mihon.SyncVersion(canon.Unknown, "chapter")
+			ct := canonMod
+			unioned := false
+			for _, ac := range aliases {
+				acv, act, _ := mihon.SyncVersion(ac.Unknown, "chapter")
+				if act >= canonMod {
+					unioned = true
+					merged.Read = merged.Read || ac.Read
+					merged.Bookmark = merged.Bookmark || ac.Bookmark
+					merged.LastPageRead = max(merged.LastPageRead, ac.LastPageRead)
+					cv = max(cv, acv)
+					ct = max(ct, act)
+				}
+				fillChapterCatalogDefaults(&merged, ac)
+			}
+			if unioned && (cv != 0 || ct != 0) {
+				merged.Unknown = mihon.SetSyncVersion(nil, "chapter", cv, ct, "")
+			}
+			out = append(out, merged)
+			continue
+		}
+		merged := aliases[0]
+		cv, ct, _ := mihon.SyncVersion(merged.Unknown, "chapter")
+		for _, ac := range aliases[1:] {
+			acv, act, _ := mihon.SyncVersion(ac.Unknown, "chapter")
+			merged.Read = merged.Read || ac.Read
+			merged.Bookmark = merged.Bookmark || ac.Bookmark
+			merged.LastPageRead = max(merged.LastPageRead, ac.LastPageRead)
+			cv = max(cv, acv)
+			ct = max(ct, act)
+			fillChapterCatalogDefaults(&merged, ac)
+		}
+		if len(aliases) > 1 && (cv != 0 || ct != 0) {
+			merged.Unknown = mihon.SetSyncVersion(nil, "chapter", cv, ct, "")
+		}
+		out = append(out, merged)
+	}
+	return out
+}
+
 func mergeAliasManga(dst *mihon.Manga, dstCanon bool, src mihon.Manga, srcCanon bool) bool {
 	// Always anchor catalog metadata on the canonical source copy so the
 	// merged result does not depend on remote array arrival order.
@@ -593,43 +788,6 @@ func mergeAliasManga(dst *mihon.Manga, dstCanon bool, src mihon.Manga, srcCanon 
 	}
 	if mv != 0 || mt != 0 {
 		dst.Unknown = mihon.SetSyncVersion(nil, "manga", mv, mt, "")
-	}
-
-	if len(src.Chapters) > 0 {
-		chIdx := make(map[string]int, len(dst.Chapters))
-		for i, c := range dst.Chapters {
-			chIdx[c.URL] = i
-		}
-		for _, sc := range src.Chapters {
-			i, ok := chIdx[sc.URL]
-			if !ok {
-				chIdx[sc.URL] = len(dst.Chapters)
-				dst.Chapters = append(dst.Chapters, sc)
-				continue
-			}
-			dc := &dst.Chapters[i]
-			dc.Read = dc.Read || sc.Read
-			dc.Bookmark = dc.Bookmark || sc.Bookmark
-			dc.LastPageRead = max(dc.LastPageRead, sc.LastPageRead)
-			dcv, dct, _ := mihon.SyncVersion(dc.Unknown, "chapter")
-			scv, sct, _ := mihon.SyncVersion(sc.Unknown, "chapter")
-			cv, ct := max(dcv, scv), max(dct, sct)
-			if cv != 0 || ct != 0 {
-				dc.Unknown = mihon.SetSyncVersion(nil, "chapter", cv, ct, "")
-			}
-			if dc.Name == "" {
-				dc.Name = sc.Name
-			}
-			if dc.Scanlator == "" {
-				dc.Scanlator = sc.Scanlator
-			}
-			if dc.DateFetch == 0 {
-				dc.DateFetch = sc.DateFetch
-			}
-			if dc.DateUpload == 0 {
-				dc.DateUpload = sc.DateUpload
-			}
-		}
 	}
 
 	if len(src.History) > 0 {

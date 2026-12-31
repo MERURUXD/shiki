@@ -836,9 +836,11 @@ func normalizeSyncIndex(ctx context.Context, tx *sql.Tx, nonCanon map[int64]sync
 				}
 			} else {
 				// The remote server has not acknowledged newKey yet. Keep its
-				// version floor and presence (for rewritten removals) while
-				// clearing Value so the next incremental sync emits newKey.
-				incoming.Value = ""
+				// Value, Version, and Modified intact so an unmodified local
+				// entity does not spuriously bump Version/Modified and overwrite
+				// winning remote state, while marking Emit so the next sync
+				// still publishes newKey.
+				incoming.Emit = true
 				idx[newKey] = incoming
 				changed = true
 			}
