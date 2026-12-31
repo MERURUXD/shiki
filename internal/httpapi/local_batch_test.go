@@ -915,6 +915,259 @@ func TestLocalBatchPermissionCheckNoNPlusOne(t *testing.T) {
 			t.Fatalf("chaptersOf(200) local permission check triggered N+1 overhead: extra=%.0f allocs/op (want <= %d)", extra, maxChaptersOfExtraAllocs)
 		}
 	})
+
+	t.Run("saveWork", func(t *testing.T) {
+		workFix := newLocalBatchFixture(t, false, store.MaxWorkMembers, 1)
+		mangaIDs := make([]int64, len(workFix.remoteManga))
+		for i, id := range workFix.remoteManga {
+			mangaIDs[i] = int64(id)
+		}
+		payload, err := json.Marshal(api.SaveWork{
+			PrimaryMangaID: mangaIDs[0],
+			MangaIDs:       mangaIDs,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runOnce := func(token string) {
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/works", bytes.NewReader(payload))
+			req.Header.Set("Authorization", "Bearer "+token)
+			rec := httptest.NewRecorder()
+			workFix.env.h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("saveWork(%d): status=%d want=%d body=%s", len(mangaIDs), rec.Code, http.StatusOK, rec.Body.String())
+			}
+		}
+		runOnce(workFix.adminToken)
+		runOnce(workFix.userToken)
+		lowest := func(token string, runs int, enough func(float64) bool) float64 {
+			low := math.Inf(1)
+			for range runs {
+				low = min(low, testing.AllocsPerRun(1, func() { runOnce(token) }))
+				if enough(low) {
+					break
+				}
+			}
+			return low
+		}
+		adminAllocs := lowest(workFix.adminToken, 5, func(float64) bool { return false })
+		userAllocs := lowest(workFix.userToken, 20, func(n float64) bool { return n-adminAllocs <= maxExtraAllocs })
+		extra := userAllocs - adminAllocs
+		t.Logf("saveWork(%d): admin=%.0f allocs/op, user=%.0f allocs/op, extra=%.0f allocs/op", len(mangaIDs), adminAllocs, userAllocs, extra)
+		if extra > maxExtraAllocs {
+			t.Fatalf("saveWork(%d) local permission check triggered N+1 overhead: extra=%.0f allocs/op (want <= %d)", len(mangaIDs), extra, maxExtraAllocs)
+		}
+	})
+
+	t.Run("editWorkLibrary", func(t *testing.T) {
+		libFix := newLocalBatchFixture(t, false, 200, 1)
+		targets := make([]api.WorkLibraryTarget, len(libFix.remoteManga))
+		for i, id := range libFix.remoteManga {
+			targets[i] = api.WorkLibraryTarget{MangaID: int64(id)}
+		}
+		payload, err := json.Marshal(api.WorkLibraryEdit{
+			Action:  "remove",
+			Targets: targets,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runOnce := func(token string) {
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/library/works", bytes.NewReader(payload))
+			req.Header.Set("Authorization", "Bearer "+token)
+			rec := httptest.NewRecorder()
+			libFix.env.h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusNoContent {
+				t.Fatalf("editWorkLibrary(%d): status=%d want=%d body=%s", len(targets), rec.Code, http.StatusNoContent, rec.Body.String())
+			}
+		}
+		runOnce(libFix.adminToken)
+		runOnce(libFix.userToken)
+		lowest := func(token string, runs int, enough func(float64) bool) float64 {
+			low := math.Inf(1)
+			for range runs {
+				low = min(low, testing.AllocsPerRun(1, func() { runOnce(token) }))
+				if enough(low) {
+					break
+				}
+			}
+			return low
+		}
+		adminAllocs := lowest(libFix.adminToken, 5, func(float64) bool { return false })
+		userAllocs := lowest(libFix.userToken, 20, func(n float64) bool { return n-adminAllocs <= maxExtraAllocs })
+		extra := userAllocs - adminAllocs
+		t.Logf("editWorkLibrary(%d): admin=%.0f allocs/op, user=%.0f allocs/op, extra=%.0f allocs/op", len(targets), adminAllocs, userAllocs, extra)
+		if extra > maxExtraAllocs {
+			t.Fatalf("editWorkLibrary(%d) local permission check triggered N+1 overhead: extra=%.0f allocs/op (want <= %d)", len(targets), extra, maxExtraAllocs)
+		}
+	})
+}
+
+func TestLocalBatchWorksAndLibraryContract(t *testing.T) {
+	fix := newLocalBatchFixture(t, false, 3, 1)
+	r1 := int64(fix.remoteManga[0])
+	r2 := int64(fix.remoteManga[1])
+	r3 := int64(fix.remoteManga[2])
+	loc := int64(fix.localManga)
+	const unknownID int64 = 999999
+
+	want := func(t *testing.T, status int, method, path, token string, body, out any) {
+		t.Helper()
+		var buf bytes.Buffer
+		if body != nil {
+			if err := json.NewEncoder(&buf).Encode(body); err != nil {
+				t.Fatal(err)
+			}
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		fix.env.h.ServeHTTP(rec, req)
+		if rec.Code != status {
+			t.Fatalf("%s %s: status %d, want %d: %s", method, path, rec.Code, status, rec.Body.String())
+		}
+		if out != nil {
+			if err := json.Unmarshal(rec.Body.Bytes(), out); err != nil {
+				t.Fatalf("decode %s %s: %v (body=%s)", method, path, err, rec.Body.String())
+			}
+		}
+	}
+
+	t.Run("editWorkLibrary_contract_parity", func(t *testing.T) {
+		for _, role := range []struct {
+			name  string
+			token string
+		}{
+			{"admin", fix.adminToken},
+			{"user", fix.userToken},
+		} {
+			t.Run(role.name, func(t *testing.T) {
+				// Idempotent remove on unknown manga ID returns 204 for both admin and non-admin.
+				want(t, http.StatusNoContent, http.MethodPost, "/api/v1/library/works", role.token, api.WorkLibraryEdit{
+					Action:  "remove",
+					Targets: []api.WorkLibraryTarget{{MangaID: unknownID}},
+				}, nil)
+
+				// Invalid action with unknown manga ID returns 400 invalid for both admin and non-admin.
+				var apiErr api.Error
+				want(t, http.StatusBadRequest, http.MethodPost, "/api/v1/library/works", role.token, api.WorkLibraryEdit{
+					Action:  "invalid-action",
+					Targets: []api.WorkLibraryTarget{{MangaID: unknownID}},
+				}, &apiErr)
+				if apiErr.Code != api.CodeInvalid {
+					t.Fatalf("invalid action code = %q, want %q", apiErr.Code, api.CodeInvalid)
+				}
+
+				// Non-positive manga ID returns 400 invalid for both admin and non-admin.
+				apiErr = api.Error{}
+				want(t, http.StatusBadRequest, http.MethodPost, "/api/v1/library/works", role.token, api.WorkLibraryEdit{
+					Action:  "remove",
+					Targets: []api.WorkLibraryTarget{{MangaID: 0}},
+				}, &apiErr)
+				if apiErr.Code != api.CodeInvalid {
+					t.Fatalf("non-positive target code = %q, want %q", apiErr.Code, api.CodeInvalid)
+				}
+			})
+		}
+
+		// Mixed batch containing a hidden local manga must be rejected with 404 for non-admin,
+		// while admin succeeds.
+		mixed := api.WorkLibraryEdit{
+			Action: "remove",
+			Targets: []api.WorkLibraryTarget{
+				{MangaID: r1},
+				{MangaID: unknownID},
+				{MangaID: loc},
+			},
+		}
+		var apiErr api.Error
+		want(t, http.StatusNotFound, http.MethodPost, "/api/v1/library/works", fix.userToken, mixed, &apiErr)
+		if apiErr.Code != api.CodeNotFound {
+			t.Fatalf("user mixed local remove code = %q, want %q", apiErr.Code, api.CodeNotFound)
+		}
+		want(t, http.StatusNoContent, http.MethodPost, "/api/v1/library/works", fix.adminToken, mixed, nil)
+	})
+
+	t.Run("saveWork_contract_parity", func(t *testing.T) {
+		for _, role := range []struct {
+			name  string
+			token string
+		}{
+			{"admin", fix.adminToken},
+			{"user", fix.userToken},
+		} {
+			t.Run(role.name, func(t *testing.T) {
+				// Non-positive member in create returns 400 invalid.
+				var apiErr api.Error
+				want(t, http.StatusBadRequest, http.MethodPost, "/api/v1/works", role.token, api.SaveWork{
+					PrimaryMangaID: r1,
+					MangaIDs:       []int64{0, r1},
+				}, &apiErr)
+				if apiErr.Code != api.CodeInvalid {
+					t.Fatalf("create non-positive member code = %q, want %q", apiErr.Code, api.CodeInvalid)
+				}
+
+				// Single unknown member in create returns 400 invalid.
+				apiErr = api.Error{}
+				want(t, http.StatusBadRequest, http.MethodPost, "/api/v1/works", role.token, api.SaveWork{
+					PrimaryMangaID: unknownID,
+					MangaIDs:       []int64{unknownID},
+				}, &apiErr)
+				if apiErr.Code != api.CodeInvalid {
+					t.Fatalf("create unknown single member code = %q, want %q", apiErr.Code, api.CodeInvalid)
+				}
+
+				// Create a valid work, then test PUT /api/v1/works/{id} with non-positive member -> 400 invalid.
+				var created api.Work
+				want(t, http.StatusOK, http.MethodPost, "/api/v1/works", role.token, api.SaveWork{
+					PrimaryMangaID: r1,
+					MangaIDs:       []int64{r1, r2},
+				}, &created)
+
+				apiErr = api.Error{}
+				want(t, http.StatusBadRequest, http.MethodPut, fmt.Sprintf("/api/v1/works/%d", created.ID), role.token, api.SaveWork{
+					Revision:       created.Revision,
+					PrimaryMangaID: r1,
+					MangaIDs:       []int64{0, r1},
+				}, &apiErr)
+				if apiErr.Code != api.CodeInvalid {
+					t.Fatalf("replace non-positive member code = %q, want %q", apiErr.Code, api.CodeInvalid)
+				}
+			})
+		}
+
+		// Non-admin including hidden local manga in mangaIds (mixed with remote and unknown) gets 404.
+		var apiErr api.Error
+		want(t, http.StatusNotFound, http.MethodPost, "/api/v1/works", fix.userToken, api.SaveWork{
+			PrimaryMangaID: r3,
+			MangaIDs:       []int64{r3, unknownID, loc},
+		}, &apiErr)
+		if apiErr.Code != api.CodeNotFound {
+			t.Fatalf("user create with local member code = %q, want %q", apiErr.Code, api.CodeNotFound)
+		}
+
+		// Non-admin including hidden local manga only in primaryMangaId also gets 404.
+		apiErr = api.Error{}
+		want(t, http.StatusNotFound, http.MethodPost, "/api/v1/works", fix.userToken, api.SaveWork{
+			PrimaryMangaID: loc,
+			MangaIDs:       []int64{r1, r2},
+		}, &apiErr)
+		if apiErr.Code != api.CodeNotFound {
+			t.Fatalf("user create with local primary code = %q, want %q", apiErr.Code, api.CodeNotFound)
+		}
+
+		// Admin can still create a work containing local manga.
+		var adminWork api.Work
+		want(t, http.StatusOK, http.MethodPost, "/api/v1/works", fix.adminToken, api.SaveWork{
+			PrimaryMangaID: loc,
+			MangaIDs:       []int64{loc, r3},
+		}, &adminWork)
+		if adminWork.PrimaryMangaID != loc || len(adminWork.MangaIDs) != 2 {
+			t.Fatalf("admin local work = %+v, want primary=%d with 2 members", adminWork, loc)
+		}
+	})
 }
 
 func TestLocalBatchChaptersOfVisibility(t *testing.T) {
