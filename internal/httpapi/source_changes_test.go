@@ -576,3 +576,102 @@ func TestForgetMissingDownloadsOverAPI(t *testing.T) {
 		}
 	}
 }
+
+func TestForgetMissingDownloadsOverAPIOrphanQuota(t *testing.T) {
+	t.Parallel()
+	const orphanSize = 1024
+	e, dlDir := newDownloadsEnv(t)
+	admin, reader := e.twoUsers()
+	mangaID, _ := e.seedManga("Synthetic Orphan Quota Manga", 0)
+
+	old := model.ChapterInfo{URL: "/api-orphan-old", Name: "Chapter 1", Number: 1}
+	keep := model.ChapterInfo{URL: "/api-orphan-keep", Name: "Chapter 1", Number: 1}
+	res, err := e.db.SyncChapters(t.Context(), model.MangaID(mangaID), []model.ChapterInfo{old, keep})
+	if err != nil || len(res.IDs) != 2 {
+		t.Fatalf("sync chapters: %+v, %v", res, err)
+	}
+	if _, err := e.db.EnqueueDownloads(t.Context(), res.IDs); err != nil {
+		t.Fatal(err)
+	}
+	for i, f := range []struct {
+		name string
+		size int64
+	}{
+		{"api-orphan.cbz", orphanSize},
+		{"api-keep.cbz", 64},
+	} {
+		if err := os.WriteFile(filepath.Join(dlDir, f.name), make([]byte, f.size), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := e.db.StartDownload(t.Context(), res.IDs[i]); !ok || err != nil {
+			t.Fatalf("start %s: %v, %v", f.name, ok, err)
+		}
+		if ok, err := e.db.FinishDownload(t.Context(), res.IDs[i], f.name, 1, f.size); !ok || err != nil {
+			t.Fatalf("finish %s: %v, %v", f.name, ok, err)
+		}
+	}
+	if res, err := e.db.SyncChapters(t.Context(), model.MangaID(mangaID), []model.ChapterInfo{keep}); err != nil || res.Transferred != 1 {
+		t.Fatalf("merge chapters: %+v, %v", res, err)
+	}
+
+	e.s.Sources.SetDownloadsMax(orphanSize)
+	deadline := time.Now().Add(5 * time.Second)
+	for !e.s.Sources.DownloadsFull() {
+		if time.Now().After(deadline) {
+			t.Fatal("downloader did not become full")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if err := os.RemoveAll(dlDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dlDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.Sources.VerifyDownloads(t.Context(), func(int, int) {}); err == nil {
+		t.Fatal("verified without files")
+	}
+
+	var st api.Downloader
+	e.want(200, "GET", "/api/v1/downloader", reader, nil, &st)
+	if !st.FilesMissing || !st.Paused || !st.Full {
+		t.Fatalf("state before forget = %+v; want FilesMissing=true, Paused=true, Full=true", st)
+	}
+
+	events, drop := e.s.bus.Subscribe(99)
+	defer drop()
+	var out api.DownloadsForgotten
+	e.want(200, "POST", "/api/v1/downloads/forget-missing", admin, struct{}{}, &out)
+	if out.Forgotten != 1 {
+		t.Fatalf("forgot = %+v; want 1", out)
+	}
+
+	timeout := time.After(10 * time.Second)
+	for {
+		select {
+		case ev := <-events:
+			if ev.Type != api.EventDownloader || ev.Downloader == nil {
+				continue
+			}
+			if ev.Downloader.FilesMissing || ev.Downloader.Paused {
+				t.Fatalf("unexpected held downloader event = %+v", ev.Downloader)
+			}
+			if !ev.Downloader.Full {
+				if orphans, err := e.db.DownloadOrphans(t.Context()); err != nil || len(orphans) != 0 {
+					t.Fatalf("orphans after forget = %v, %v; want empty", orphans, err)
+				}
+				if used, err := e.db.DownloadedBytes(t.Context()); err != nil || used != 0 {
+					t.Fatalf("DownloadedBytes after forget = %d, %v; want 0", used, err)
+				}
+				e.want(200, "GET", "/api/v1/downloader", reader, nil, &st)
+				if st.FilesMissing || st.Paused || st.Full {
+					t.Fatalf("state after forget = %+v; want all false", st)
+				}
+				return
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for EventDownloader with Full=false")
+		}
+	}
+}
