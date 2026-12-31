@@ -24,6 +24,10 @@ type ShelfRulePreview struct {
 // PreviewShelf evaluates a draft against one library snapshot, retaining
 // only the overrides of the shelf being edited.
 func (db *DB) PreviewShelf(ctx context.Context, uid model.UserID, id int64, match string, rules []ShelfRule) (ShelfPreview, error) {
+	return db.PreviewShelfForDevice(ctx, uid, id, match, rules, ShelfScope{})
+}
+
+func (db *DB) PreviewShelfForDevice(ctx context.Context, uid model.UserID, id int64, match string, rules []ShelfRule, scope ShelfScope) (ShelfPreview, error) {
 	if id < 0 {
 		return ShelfPreview{}, fmt.Errorf("%w: negative shelf ID", model.ErrInvalid)
 	}
@@ -54,7 +58,10 @@ func (db *DB) PreviewShelf(ctx context.Context, uid model.UserID, id int64, matc
 			return err
 		}
 		s.InvalidCategory = len(missing) != 0
-		facts, err := loadShelfFactsForShelves(ctx, tx, uid, shelfRulesChapterMode(rules))
+		if !needsDownloadFiles(rules) {
+			scope.CheckFile = nil
+		}
+		facts, err := scope.loadFacts(ctx, tx, uid, shelfRulesChapterMode(rules))
 		if err != nil {
 			return err
 		}

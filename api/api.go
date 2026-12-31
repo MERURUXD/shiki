@@ -113,7 +113,8 @@ const (
 //	27: GET /server-backups/status; installing the installed version of a
 //	    plugin again repairs its module file
 //	28: ImportPreferParam; without it an import keeps the caller's own values
-const Level = 28
+//	29: GET /downloads/completed, device downloads in shelf evaluation, and MangaSummary.EverRead
+const Level = 29
 
 type ServerInfo struct {
 	Name    string `json:"name"`

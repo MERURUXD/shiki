@@ -13,6 +13,17 @@ func (c *Client) Shelves(ctx context.Context) ([]api.ShelfResult, error) {
 	return v, c.get(ctx, "/api/v1/shelves", &v)
 }
 
+// ShelvesForDevice also counts complete device copies from the current
+// account and instance. An empty list works with older servers.
+func (c *Client) ShelvesForDevice(ctx context.Context, chapterIDs []int64) ([]api.ShelfResult, error) {
+	if len(chapterIDs) == 0 {
+		return c.Shelves(ctx)
+	}
+	var v []api.ShelfResult
+	req := api.EvaluateShelves{DeviceChapterIDs: chapterIDs}
+	return v, c.call(ctx, "POST", "/api/v1/shelves/evaluate", jsonBody(req), &v)
+}
+
 // PreviewShelf evaluates draft rules and their effect on membership without saving.
 func (c *Client) PreviewShelf(ctx context.Context, req api.PreviewShelf) (api.ShelfPreview, error) {
 	var v api.ShelfPreview

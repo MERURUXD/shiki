@@ -3,10 +3,13 @@ package httpapi
 import (
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"testing"
 
 	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/client"
+	"github.com/MERURUXD/shiki/internal/model"
 )
 
 func TestSetShelfOverridesBatchContract(t *testing.T) {
@@ -224,5 +227,156 @@ func TestPresetRestoreRevalidatesShelvesHTTP(t *testing.T) {
 	h.e.want(http.StatusOK, "PUT", fmt.Sprintf("/api/v1/shelves/%d", favShelf.ID), h.reader, freshReq, &saved)
 	if saved.Revision != gotFav.Revision+1 {
 		t.Fatalf("saved revision = %d, want %d", saved.Revision, gotFav.Revision+1)
+	}
+}
+
+func TestShelfDeviceRequest(t *testing.T) {
+	t.Parallel()
+	f := newLocalBatchFixture(t, false, 1, 1)
+	e := f.env
+	remote := int64(f.remoteChaps[0])
+	hidden := int64(f.localChapters[0])
+	rules := []api.ShelfRule{{Field: "downloaded", Op: "gte", Number: 1}}
+	for _, path := range []string{"/api/v1/shelves/evaluate", "/api/v1/shelves/preview"} {
+		t.Run(path, func(t *testing.T) {
+			body := map[string]any{}
+			if path == "/api/v1/shelves/preview" {
+				body["match"], body["rules"] = "all", rules
+			}
+			request := func(status int, token string, chapters []int64) {
+				t.Helper()
+				body["deviceChapterIds"] = chapters
+				if got := e.call("POST", path, token, body, nil); got != status {
+					t.Fatalf("%s with %d chapters: status=%d, want %d", path, len(chapters), got, status)
+				}
+			}
+			request(401, "", []int64{remote})
+			request(200, f.userToken, nil)
+			request(200, f.userToken, []int64{})
+			request(400, f.userToken, []int64{remote, 0})
+			request(400, f.userToken, []int64{-1})
+			request(200, f.userToken, slices.Repeat([]int64{remote}, api.MaxBatch))
+			request(400, f.userToken, slices.Repeat([]int64{remote}, api.MaxBatch+1))
+			request(404, f.userToken, []int64{remote, hidden})
+			request(200, f.adminToken, []int64{remote, hidden})
+		})
+	}
+	e.want(400, "POST", "/api/v1/shelves", f.userToken, map[string]any{
+		"name": "No device state", "match": "all", "rules": rules, "deviceChapterIds": []int64{remote},
+	}, nil)
+}
+
+func TestShelfDeviceHiddenMembers(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newLocalBatchFixture(t, false, 1, 1)
+	e := f.env
+	uid, remote := f.regularUser.ID, f.remoteManga[0]
+	// Simulate membership saved before the local source became hidden.
+	for _, mid := range []model.MangaID{remote, f.localManga} {
+		if err := e.db.AddToLibrary(ctx, uid, mid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := api.PreviewShelf{Match: "all", Rules: []api.ShelfRule{{Field: "downloaded", Op: "eq", Number: 1}},
+		DeviceChapterIDs: []int64{int64(f.remoteChaps[0])}}
+	var saved api.Shelf
+	e.want(200, "POST", "/api/v1/shelves", f.userToken, api.SaveShelf{Name: "Visible", Match: req.Match, Rules: req.Rules}, &saved)
+	check := func(want []int64) {
+		t.Helper()
+		var draft api.ShelfPreview
+		e.want(200, "POST", "/api/v1/shelves/preview", f.userToken, req, &draft)
+		if !slices.Equal(draft.Matched, want) || len(draft.Unknown) != 0 || draft.Rules[0].Matched != len(want) {
+			t.Fatalf("preview = %+v, want %v", draft, want)
+		}
+		var results []api.ShelfResult
+		e.want(200, "POST", "/api/v1/shelves/evaluate", f.userToken, api.EvaluateShelves{DeviceChapterIDs: req.DeviceChapterIDs}, &results)
+		i := slices.IndexFunc(results, func(r api.ShelfResult) bool { return r.ID == saved.ID })
+		if i < 0 || !slices.Equal(results[i].Matched, want) || len(results[i].Unknown) != 0 {
+			t.Fatalf("shelves = %+v, want %v", results, want)
+		}
+	}
+	members := []model.MangaID{remote, f.localManga}
+	w, _, err := e.db.SaveWork(ctx, uid, 0, 0, remote, members)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check([]int64{int64(remote)})
+	if _, _, err := e.db.SaveWork(ctx, uid, w.ID, w.Revision, f.localManga, members); err != nil {
+		t.Fatal(err)
+	}
+	check(nil)
+}
+
+func TestShelvesForDevice(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	e := newEnv(t, nil)
+	admin, _ := e.twoUsers()
+	login := func() *client.Client {
+		t.Helper()
+		c := client.NewInProcess(e.h)
+		if _, err := c.Login(ctx, "reader", "reader-pass"); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	c, peer := login(), login()
+	primary, _ := e.seedManga("primary", 1)
+	alt, versions := e.seedManga("alternate", 1)
+	started, read := e.seedManga("started", 1)
+	excluded, blocked := e.seedManga("excluded", 1)
+	empty, _ := e.seedManga("empty", 0)
+	for _, mid := range []int64{primary, started, excluded, empty} {
+		if err := c.AddToLibrary(ctx, mid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := c.CreateWork(ctx, api.SaveWork{PrimaryMangaID: primary, MangaIDs: []int64{primary, alt}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.PatchChapters(ctx, api.PatchChapters{ChapterIDs: read, Read: ptr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	req := api.PreviewShelf{Match: "all", Rules: []api.ShelfRule{
+		{Field: "downloaded", Op: "gte", Number: 1}, {Field: "started", Op: "isNot"},
+	}, DeviceChapterIDs: []int64{versions[0], read[0], blocked[0], 999999}}
+	draft, err := c.PreviewShelf(ctx, req)
+	if err != nil || !slices.Equal(draft.Matched, []int64{excluded, primary}) || !slices.Equal(draft.Unknown, []int64{empty}) {
+		t.Fatalf("new shelf: %+v, %v", draft, err)
+	}
+	saved, err := c.CreateShelf(ctx, api.SaveShelf{Name: "Device", Match: req.Match, Rules: req.Rules})
+	if err != nil || saved.BackgroundBlock != "downloadDependent" {
+		t.Fatalf("save: %+v, %v", saved, err)
+	}
+	if err := c.SetShelfOverrides(ctx, saved.ID, api.ShelfOverrides{Mode: "exclude", MangaIDs: []int64{excluded}}); err != nil {
+		t.Fatal(err)
+	}
+	req.ID = saved.ID
+	preview, err := c.PreviewShelf(ctx, req)
+	want := api.ShelfPreview{Matched: []int64{primary}, Unknown: []int64{empty}, Excluded: []int64{excluded},
+		Rules: []api.ShelfRulePreview{{Matched: 3, Unknown: 1, Without: ptr(1)}, {Matched: 2, Unknown: 1, Without: ptr(2)}}}
+	if err != nil || !reflect.DeepEqual(preview, want) {
+		t.Fatalf("edit preview: %+v, %v, want %+v", preview, err, want)
+	}
+	check := func(session *client.Client, chapters, matched []int64) {
+		t.Helper()
+		results, err := session.ShelvesForDevice(ctx, chapters)
+		if err != nil {
+			t.Fatal(err)
+		}
+		i := slices.IndexFunc(results, func(r api.ShelfResult) bool { return r.ID == saved.ID })
+		if i < 0 || !slices.Equal(results[i].Matched, matched) || !slices.Equal(results[i].Unknown, want.Unknown) ||
+			!slices.Equal(results[i].Excluded, want.Excluded) || results[i].Revision != saved.Revision {
+			t.Fatalf("device %v: %+v, want matched=%v unknown=%v", chapters, results, matched, want.Unknown)
+		}
+	}
+	check(c, req.DeviceChapterIDs, want.Matched)
+	check(peer, blocked, nil)
+	check(c, nil, nil)
+	check(peer, []int64{}, nil)
+	e.want(404, "POST", "/api/v1/shelves/preview", admin, req, nil)
+	if downloads, err := e.db.Downloads(ctx); err != nil || len(downloads) != 0 {
+		t.Fatalf("evaluation persisted downloads: %+v, %v", downloads, err)
 	}
 }

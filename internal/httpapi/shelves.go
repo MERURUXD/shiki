@@ -16,8 +16,38 @@ func toAPIShelf(s store.Shelf) api.Shelf {
 	return api.Shelf{SaveShelf: req, ID: s.ID, System: s.System, BackgroundBlock: s.BackgroundBlock()}
 }
 
+func (s *server) shelfScope(r *http.Request, deviceIDs []int64) (store.ShelfScope, error) {
+	if len(deviceIDs) > maxBatch {
+		return store.ShelfScope{}, badRequest("deviceChapterIds must list at most %d chapters", maxBatch)
+	}
+	for _, id := range deviceIDs {
+		if id <= 0 {
+			return store.ShelfScope{}, badRequest("device chapter IDs must be positive")
+		}
+	}
+	chapters := typed[model.ChapterID](deviceIDs)
+	if err := s.checkLocalChapters(r, chapters); err != nil {
+		return store.ShelfScope{}, err
+	}
+	scope := store.ShelfScope{DeviceChapterIDs: chapters, ExcludeSource: s.excludedSource(r)}
+	if s.Sources != nil {
+		scope.CheckFile = s.Sources.DownloadFileAvailable
+	}
+	return scope, nil
+}
+
 func (s *server) shelves(w http.ResponseWriter, r *http.Request) error {
-	entries, err := s.DB.Shelves(r.Context(), currentUser(r).ID)
+	var req api.EvaluateShelves
+	if r.Method == http.MethodPost {
+		if err := decodeJSON(w, r, &req); err != nil {
+			return err
+		}
+	}
+	scope, err := s.shelfScope(r, req.DeviceChapterIDs)
+	if err != nil {
+		return err
+	}
+	entries, err := s.DB.ShelvesForDevice(r.Context(), currentUser(r).ID, scope)
 	if err != nil {
 		return err
 	}
@@ -42,7 +72,11 @@ func (s *server) previewShelf(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
 	}
-	result, err := s.DB.PreviewShelf(r.Context(), currentUser(r).ID, req.ID, req.Match, shelfRules(req.Rules))
+	scope, err := s.shelfScope(r, req.DeviceChapterIDs)
+	if err != nil {
+		return err
+	}
+	result, err := s.DB.PreviewShelfForDevice(r.Context(), currentUser(r).ID, req.ID, req.Match, shelfRules(req.Rules), scope)
 	if err != nil {
 		return err
 	}

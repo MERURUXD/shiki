@@ -142,16 +142,26 @@ func (r ShelfRule) test(f *shelfFacts, at time.Time) shelfMatch {
 				return shelfUnknown
 			}
 			n = max(0, int64(at.Sub(t)/(24*time.Hour)))
-		case "unread", "downloaded", "downloadedUnread":
+		case "unread":
 			if !f.Complete {
 				return shelfUnknown
 			}
 			n = int64(f.Unread)
-			if r.Field == "downloaded" {
-				n = int64(f.Downloaded)
-			}
+		case "downloaded", "downloadedUnread":
+			n = int64(f.Downloaded)
 			if r.Field == "downloadedUnread" {
+				if !f.Complete {
+					return shelfUnknown
+				}
 				n = int64(f.DownloadedUnread)
+			} else if f.HasDownload {
+				n = max(1, n)
+			}
+			if !f.Complete || f.HasWithdrawnDownload {
+				// Only comparisons decided by a positive lower bound are safe.
+				if n == 0 || r.Number > n || r.Number == n && r.Op != "gte" {
+					return shelfUnknown
+				}
 			}
 		default:
 			return shelfUnknown
@@ -195,6 +205,15 @@ func shelfRuleChapterMode(field string) shelfChapterMode {
 	default:
 		return shelfChaptersCounts
 	}
+}
+
+func needsDownloadFiles(rules []ShelfRule) bool {
+	for _, r := range rules {
+		if r.Field == "downloaded" || r.Field == "downloadedUnread" {
+			return true
+		}
+	}
+	return false
 }
 
 func shelfRulesChapterMode(rules []ShelfRule) shelfChapterMode {
@@ -243,13 +262,20 @@ func shelvesNeedChapters(shelves []Shelf) bool {
 // Shelves evaluates all rules against one account snapshot. A primary manga
 // identifies a card even when that card has no work ID.
 func (db *DB) Shelves(ctx context.Context, uid model.UserID) ([]ShelfResult, error) {
+	return db.ShelvesForDevice(ctx, uid, ShelfScope{})
+}
+
+func (db *DB) ShelvesForDevice(ctx context.Context, uid model.UserID, scope ShelfScope) ([]ShelfResult, error) {
 	var out []ShelfResult
 	err := db.readTx(ctx, func(tx *sql.Tx) error {
 		shelves, err := listShelves(ctx, tx, uid)
 		if err != nil || len(shelves) == 0 {
 			return err
 		}
-		facts, err := loadShelfFactsForShelves(ctx, tx, uid, shelvesChapterMode(shelves))
+		if !slices.ContainsFunc(shelves, func(s Shelf) bool { return needsDownloadFiles(s.Rules) }) {
+			scope.CheckFile = nil
+		}
+		facts, err := scope.loadFacts(ctx, tx, uid, shelvesChapterMode(shelves))
 		if err != nil {
 			return err
 		}
