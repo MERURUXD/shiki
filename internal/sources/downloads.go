@@ -1314,7 +1314,10 @@ func (m *Manager) downloadedPage(d store.Download, index int) (*images.Image, er
 		return nil, err
 	}
 	defer zr.Close()
-	files := zr.File // in page order, as written
+	return readDownloadedPage(d, zr.File, index)
+}
+
+func readDownloadedPage(d store.Download, files []*zip.File, index int) (*images.Image, error) {
 	if index >= len(files) {
 		return nil, fmt.Errorf("%w: chapter %d has %d pages", model.ErrNotFound, d.ChapterID, len(files))
 	}

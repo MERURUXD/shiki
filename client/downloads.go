@@ -30,6 +30,16 @@ func (c *Client) CompletedDownloads(ctx context.Context, before string, limit in
 	return page, c.get(ctx, "/api/v1/downloads/completed?"+q.Encode(), &page)
 }
 
+// CompletedDownloadPages lists pages of a confirmed download (API level 31).
+// Pass each URL unchanged to Open. CodeDownloadChanged requires a fresh
+// selection. CodeConflict indicates an offline volume and CodeDownloadUnreadable
+// a problem with the file. Never fall back to Pages or mix lists on retry.
+func (c *Client) CompletedDownloadPages(ctx context.Context, task api.DownloadTask) ([]api.Page, error) {
+	path := "/api/v1/downloads/completed/" + strconv.FormatInt(task.ChapterID, 10) + "/pages?taskId=" + url.QueryEscape(task.TaskID)
+	var pages []api.Page
+	return pages, c.get(ctx, path, &pages)
+}
+
 // QueueDownloads returns the newly queued count and, at API level 29,
 // the identities of those tasks. Keep protects chapters from automatic
 // removal and requires server support for EnqueueKeptDownloads.

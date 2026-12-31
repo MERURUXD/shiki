@@ -299,6 +299,11 @@ func TestDamagedDownloadReadsFromSource(t *testing.T) {
 			t.Fatal(err)
 		}
 		d := e.waitState(t, store.DownloadDone)
+		task := store.DownloadTask{Chapter: e.chapter, TaskID: d.TaskID}
+		n, snapshot, err := e.m.CompletedDownloadPages(e.ctx, task)
+		if err != nil || n != 3 {
+			t.Fatalf("download pages = %d, %v", n, err)
+		}
 		file := filepath.Join(e.cfg.Downloads, d.File)
 		data, err := os.ReadFile(file)
 		if err != nil {
@@ -309,12 +314,26 @@ func TestDamagedDownloadReadsFromSource(t *testing.T) {
 			t.Fatal(err)
 		}
 		before := e.site.hit("p0.png")
+		if _, err := e.m.CompletedDownloadPage(e.ctx, task, 0, snapshot); err == nil || e.site.hit("p0.png") != before {
+			t.Fatalf("%s: transfer of damaged page fell back to the source: %v", name, err)
+		}
 		body, ct := readImage(t)(e.m.PageImage(e.ctx, e.chapter, 0))
 		if body != string(png("p0.png")) || ct != "image/png" {
 			t.Fatalf("%s: page 0 = %q %s", name, body, ct)
 		}
 		if e.site.hit("p0.png") == before {
 			t.Fatalf("%s: page not fetched from the source", name)
+		}
+		if name == "bad entry" {
+			// The directory still parses. CRC failure while reading the entry
+			// must fail the transfer even with the reader cache now populated.
+			_, current, err := e.m.CompletedDownloadPages(e.ctx, task)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.m.CompletedDownloadPage(e.ctx, task, 0, current); !errors.Is(err, model.ErrUnavailable) {
+				t.Fatalf("damaged entry with warm cache: %v", err)
+			}
 		}
 		if got, err := os.ReadFile(file); err != nil || string(got) != string(damaged) {
 			t.Fatalf("%s: the damaged file changed: %v", name, err)

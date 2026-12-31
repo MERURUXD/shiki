@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/md5"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -454,7 +456,8 @@ func TestImagesOverTransports(t *testing.T) {
 func TestDownloadsOverAPI(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	admin, reader, _ := pluginServerOver(t, false)
+	dir := t.TempDir()
+	admin, reader, _, _ := pluginHandlerLogging(t, false, dir, nil)
 	if _, err := admin.UploadPlugin(ctx, plugintest.Fiction(t, nil)); err != nil {
 		t.Fatal(err)
 	}
@@ -487,8 +490,8 @@ func TestDownloadsOverAPI(t *testing.T) {
 	if q := must[[]api.Download](t)(reader.Downloads(ctx)); len(q) != 0 {
 		t.Fatalf("queue = %+v", q)
 	}
-	if info := must[api.ServerInfo](t)(reader.Info(ctx)); info.APILevel < 29 {
-		t.Fatalf("completed downloads require API level 29, got %d", info.APILevel)
+	if info := must[api.ServerInfo](t)(reader.Info(ctx)); info.APILevel < 31 {
+		t.Fatalf("completed download pages require API level 31, got %d", info.APILevel)
 	}
 	saved := must[api.CompletedDownloadPage](t)(admin.CompletedDownloads(ctx, "", 200))
 	if len(saved.Items) != 1 || saved.Next != "" {
@@ -527,6 +530,26 @@ func TestDownloadsOverAPI(t *testing.T) {
 	}
 	if _, body := readAll(t)(reader.Open(ctx, pages[0].URL, "")); body != "\x89PNG\r\n\x1a\n1.png" {
 		t.Fatalf("downloaded page %q", body)
+	}
+	// Model opaque IDs and a pre-receipt row with the plugin gone.
+	db := must[*sql.DB](t)(sql.Open("sqlite", filepath.Join(dir, "shiki.db")))
+	defer db.Close()
+	for _, id := range []string{"a+/b&taskId=x?#%", ""} {
+		if _, err := db.ExecContext(ctx, "UPDATE download SET task_id = ? WHERE chapter_id = ?", id, ch); err != nil {
+			t.Fatal(err)
+		}
+		task := api.DownloadTask{ChapterID: ch, TaskID: id}
+		saved := must[[]api.Page](t)(reader.CompletedDownloadPages(ctx, task))
+		if len(saved) != 1 || !strings.Contains(saved[0].URL, "taskId="+url.QueryEscape(id)) {
+			t.Fatalf("task %q pages = %+v", id, saved)
+		}
+		resp, body := readAll(t)(admin.Open(ctx, saved[0].URL, ""))
+		if body != "\x89PNG\r\n\x1a\n1.png" || resp.Header.Get("Cache-Control") != "private, no-store" || resp.Header.Get("ETag") == "" {
+			t.Fatalf("task %q image = %q, %v", id, body, resp.Header)
+		}
+		if _, err := reader.CompletedDownloadPages(ctx, queued.Tasks[0]); !client.IsCode(err, api.CodeDownloadChanged) {
+			t.Fatalf("wrong task ID: %v", err)
+		}
 	}
 	if _, err := reader.DeleteDownloads(ctx, ch); !client.IsCode(err, api.CodeForbidden) {
 		t.Fatalf("reader deleted a download: %v", err)
@@ -602,6 +625,21 @@ func TestDeleteOnlyConfirmedDownload(t *testing.T) {
 	}
 	first := enqueue()
 	wait()
+	pages := must[[]api.Page](t)(reader.CompletedDownloadPages(ctx, first))
+	if len(pages) != 1 {
+		t.Fatalf("confirmed pages = %+v", pages)
+	}
+	resp, _ := readAll(t)(reader.Open(ctx, pages[0].URL, ""))
+	ordinary := must[[]api.Page](t)(reader.Pages(ctx, ch))
+	staleRead := func() {
+		t.Helper()
+		if _, err := reader.CompletedDownloadPages(ctx, first); !client.IsCode(err, api.CodeDownloadChanged) {
+			t.Fatalf("listed a removed download: %v", err)
+		}
+		if _, err := reader.Open(ctx, pages[0].URL, resp.Header.Get("ETag")); !client.IsCode(err, api.CodeDownloadChanged) {
+			t.Fatalf("opened a removed download: %v", err)
+		}
+	}
 	if _, err := reader.DeleteCompletedDownload(ctx, first); !client.IsCode(err, api.CodeForbidden) {
 		t.Fatalf("non-admin deletion: %v", err)
 	}
@@ -611,7 +649,14 @@ func TestDeleteOnlyConfirmedDownload(t *testing.T) {
 	if _, err := admin.DeleteDownloads(ctx, ch); err != nil {
 		t.Fatal(err)
 	}
+	// Ordinary reading still works and warms the cache. Neither that cache
+	// nor the replacement (even with the same ETag) can satisfy the old URL.
+	if _, body := readAll(t)(reader.Open(ctx, ordinary[0].URL, "")); body != "\x89PNG\r\n\x1a\n1.png" {
+		t.Fatalf("ordinary page after removal = %q", body)
+	}
+	staleRead()
 	second := enqueue()
+	staleRead()
 	if first == second {
 		t.Fatal("requeue reused the first task")
 	}
@@ -627,6 +672,11 @@ func TestDeleteOnlyConfirmedDownload(t *testing.T) {
 		t.Fatal(err)
 	}
 	wait()
+	staleRead()
+	replacement := must[[]api.Page](t)(reader.CompletedDownloadPages(ctx, second))
+	if _, body := readAll(t)(reader.Open(ctx, replacement[0].URL, "")); body != "\x89PNG\r\n\x1a\n1.png" {
+		t.Fatalf("replacement page = %q", body)
+	}
 	if _, err := admin.DeleteCompletedDownload(ctx, first); !client.IsCode(err, api.CodeConflict) {
 		t.Fatalf("stale confirmation after replacement: %v", err)
 	}

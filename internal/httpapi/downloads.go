@@ -2,8 +2,14 @@ package httpapi
 
 import (
 	"context"
+	"encoding/hex"
+	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/MERURUXD/shiki/api"
 	"github.com/MERURUXD/shiki/internal/jobs"
@@ -19,6 +25,8 @@ import (
 func (s *server) downloadRoutes(user, admin route) {
 	user("GET /api/v1/downloads", s.downloadQueue)
 	user("GET /api/v1/downloads/completed", s.completedDownloads)
+	user("GET /api/v1/downloads/completed/{id}/pages", s.completedDownloadPages)
+	user("GET /api/v1/downloads/completed/{id}/pages/{index}", s.completedDownloadPages)
 	user("POST /api/v1/downloads", s.enqueueDownloads)
 	user("POST /api/v1/downloads/keep", s.keepDownloads)
 	user("PUT /api/v1/downloads/ahead", s.downloadAhead)
@@ -210,6 +218,72 @@ func (s *server) completedDownloads(w http.ResponseWriter, r *http.Request) erro
 			TaskID: d.TaskID, CompletedAt: d.CompletedAt, FetchedAt: d.FetchedAt, Retained: d.Retained, Missing: d.Missing,
 			Unavailable: !m.DownloadFileAvailable(d.File, d.Size),
 		})
+	}
+	return writeJSON(w, http.StatusOK, out)
+}
+
+func (s *server) completedDownloadPages(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || len(q["taskId"]) != 1 {
+		return badRequest("expected one taskId")
+	}
+	// ParseQuery treats a bare key as an empty value. Only an explicit
+	// taskId= may select a download that predates task receipts.
+	for pair := range strings.SplitSeq(r.URL.RawQuery, "&") {
+		if !strings.Contains(pair, "=") {
+			return badRequest("missing download parameter value")
+		}
+	}
+	task := store.DownloadTask{Chapter: model.ChapterID(id), TaskID: q.Get("taskId")}
+	if !utf8.ValidString(task.TaskID) || strings.IndexFunc(task.TaskID, unicode.IsControl) >= 0 || strings.TrimSpace(task.TaskID) != task.TaskID {
+		return badRequest("invalid taskId")
+	}
+	page := r.PathValue("index")
+	var index int
+	var snapshot sources.DownloadSnapshot
+	if page != "" {
+		index, err = strconv.Atoi(page)
+		if err != nil || index < 0 {
+			return badRequest("bad page index")
+		}
+		if len(q) != 2 || len(q["snapshot"]) != 1 || len(q.Get("snapshot")) != hex.EncodedLen(len(snapshot)) {
+			return badRequest("expected one download snapshot")
+		}
+		if _, err := hex.Decode(snapshot[:], []byte(q.Get("snapshot"))); err != nil {
+			return badRequest("invalid download snapshot")
+		}
+	} else if len(q) != 1 {
+		return badRequest("unexpected download parameter")
+	}
+	if err := s.checkLocalState(r, 0, task.Chapter); err != nil {
+		return err
+	}
+	m, err := s.manager()
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	if page != "" {
+		im, err := m.CompletedDownloadPage(r.Context(), task, index, snapshot)
+		if err != nil {
+			return err
+		}
+		w.Header().Set("ETag", im.ETag)
+		serveLocalImage(w, r, im)
+		return nil
+	}
+	n, snapshot, err := m.CompletedDownloadPages(r.Context(), task)
+	if err != nil {
+		return err
+	}
+	out := make([]api.Page, n)
+	query := "?taskId=" + url.QueryEscape(task.TaskID) + "&snapshot=" + hex.EncodeToString(snapshot[:])
+	for i := range out {
+		out[i] = api.Page{Index: i, URL: fmt.Sprintf("/api/v1/downloads/completed/%d/pages/%d%s", id, i, query)}
 	}
 	return writeJSON(w, http.StatusOK, out)
 }

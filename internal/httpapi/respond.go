@@ -155,6 +155,10 @@ func (s *server) handle(fn func(http.ResponseWriter, *http.Request) error) http.
 			}})
 		case errors.Is(err, model.ErrNotFound):
 			writeError(w, http.StatusNotFound, api.CodeNotFound, err.Error())
+		case errors.Is(err, sources.ErrDownloadChanged):
+			writeError(w, http.StatusConflict, api.CodeDownloadChanged, err.Error())
+		case errors.Is(err, sources.ErrDownloadUnreadable):
+			writeError(w, http.StatusServiceUnavailable, api.CodeDownloadUnreadable, err.Error())
 		case errors.Is(err, model.ErrConflict):
 			writeError(w, http.StatusConflict, api.CodeConflict, err.Error())
 		case errors.Is(err, model.ErrInvalid), errors.Is(err, plugin.ErrUnsupported):
