@@ -59,6 +59,11 @@ const (
 	CodeForbidden    = "forbidden"
 	CodeTooLarge     = "too_large"
 	CodeInternal     = "internal"
+	// A transfer (level 31) needs a new selection if the task or snapshot
+	// changed. CodeConflict means the download volume is unavailable.
+	CodeDownloadChanged = "download_changed"
+	// CodeDownloadUnreadable: a specific archive cannot be read.
+	CodeDownloadUnreadable = "download_unreadable"
 	// CodeUnavailable: the source has no installed plugin that serves it.
 	CodeUnavailable = "unavailable"
 	// CodeUpstream: a source site, its plugin or a plugin repository
@@ -115,7 +120,9 @@ const (
 //	28: ImportPreferParam; without it an import keeps the caller's own values
 //	29: GET /downloads/completed, queue receipts, device downloads in shelf evaluation, and MangaSummary.EverRead
 //	30: POST /downloads/completed/delete checks the confirmed task before deletion
-const Level = 30
+//	31: GET /downloads/completed/{id}/pages?taskId=… and its image URLs
+//	    read only the confirmed download, without cache or source fallback
+const Level = 31
 
 type ServerInfo struct {
 	Name    string `json:"name"`
@@ -1257,8 +1264,8 @@ type DownloadMove struct {
 
 // DownloadTask identifies a newly queued chapter. A later request after
 // cancellation gets a different TaskID, even for the same chapter.
-// POST /downloads/completed/delete accepts the chapter and task ID from
-// CompletedDownload. An empty ID matches only a legacy task without an ID.
+// Reading or deleting a completed download takes the chapter and task ID
+// from CompletedDownload. An empty ID matches only a legacy task without an ID.
 type DownloadTask struct {
 	ChapterID int64  `json:"chapterId"`
 	TaskID    string `json:"taskId"`

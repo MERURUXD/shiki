@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"archive/zip"
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -19,6 +21,149 @@ import (
 )
 
 const completedPath = "/api/v1/downloads/completed"
+
+func TestCompletedDownloadPages(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	e, dir := newDownloadsEnv(t)
+	admin, reader := e.twoUsers()
+	if err := e.s.Sources.PauseDownloads(); err != nil {
+		t.Fatal(err)
+	}
+	_, ids := e.seedManga("Coast", 2)
+	ch := model.ChapterID(ids[0])
+	tasks, err := e.db.QueueDownloads(ctx, []model.ChapterID{ch, model.ChapterID(ids[1])}, true)
+	if err != nil || len(tasks) != 2 {
+		t.Fatalf("queue = %+v, %v", tasks, err)
+	}
+	base := fmt.Sprintf("%s/%d/pages", completedPath, ch)
+	query := "?taskId=" + url.QueryEscape(tasks[0].TaskID)
+	list := base + query
+	e.want(401, "GET", list, "", nil, nil)
+	e.want(409, "GET", list, reader, nil, nil)
+
+	archive := func(text string) []byte {
+		t.Helper()
+		var b bytes.Buffer
+		w := zip.NewWriter(&b)
+		for i := range 2 {
+			f, err := w.CreateHeader(&zip.FileHeader{Name: fmt.Sprintf("%d.png", i), Method: zip.Store})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fmt.Fprintf(f, "\x89PNG\r\n\x1a\n%s%d", text, i); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return b.Bytes()
+	}
+	data := archive("first")
+	finish := func(file string) []api.Page {
+		t.Helper()
+		if ok, err := e.db.StartDownload(ctx, ch); err != nil || !ok {
+			t.Fatalf("start = %t, %v", ok, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, file), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := e.db.FinishDownload(ctx, ch, file, 2, int64(len(data))); err != nil || !ok {
+			t.Fatalf("finish = %t, %v", ok, err)
+		}
+		var pages []api.Page
+		e.want(200, "GET", list, reader, nil, &pages)
+		if len(pages) != 2 {
+			t.Fatalf("pages = %+v", pages)
+		}
+		for i, p := range pages {
+			u, err := url.Parse(p.URL)
+			if err != nil || p.Index != i || u.Path != fmt.Sprintf("%s/%d", base, i) ||
+				u.Query().Get("taskId") != tasks[0].TaskID || u.Query().Get("snapshot") == "" || strings.Contains(p.URL, file) {
+				t.Fatalf("page %d = %+v, %v", i, p, err)
+			}
+			r := httptest.NewRequest("GET", p.URL, nil)
+			r.Header.Set("Authorization", "Bearer "+admin)
+			w := httptest.NewRecorder()
+			e.h.ServeHTTP(w, r)
+			if w.Code != 200 || w.Body.String() != fmt.Sprintf("\x89PNG\r\n\x1a\nfirst%d", i) {
+				t.Fatalf("page %d: status %d, body %q", i, w.Code, w.Body.String())
+			}
+		}
+		return pages
+	}
+	first := finish("initial.cbz")
+	page := first[0].URL
+	e.want(401, "GET", page, "", nil, nil)
+	other := fmt.Sprintf("%s/%d/pages", completedPath, ids[1])
+	for _, path := range []string{list, page} {
+		e.want(409, "GET", strings.Replace(path, base, other, 1), reader, nil, nil)
+		for _, task := range []string{"", tasks[1].TaskID} {
+			e.want(409, "GET", strings.Replace(path, tasks[0].TaskID, task, 1), reader, nil, nil)
+		}
+		for _, suffix := range []string{"&taskId=", "&taskId=%zz", "&extra=1", "&taskId=other"} {
+			e.want(400, "GET", path+suffix, reader, nil, nil)
+		}
+	}
+	for _, path := range []string{
+		base, base + "?taskId", base + "?taskId=%zz", base + "?taskId=%00", base + "?taskId=%ff",
+		base + "/0", base + "/0" + query, base + "/0" + query + "&snapshot=" + strings.Repeat("z", 64),
+		page + "&snapshot=other", strings.Replace(page, "taskId=", "other=", 1),
+		strings.Replace(page, "/pages/0", "/pages/-1", 1), completedPath + "/0/pages" + query,
+	} {
+		e.want(400, "GET", path, reader, nil, nil)
+	}
+	e.want(404, "GET", strings.Replace(page, "/pages/0", "/pages/2", 1), reader, nil, nil)
+
+	// Verification reuses the task ID. Even an identical repair has a new file.
+	if ok, err := e.db.RequeueDamagedDownload(ctx, ch, "initial.cbz"); err != nil || !ok {
+		t.Fatalf("repair = %t, %v", ok, err)
+	}
+	e.want(409, "GET", page, reader, nil, nil)
+	second := finish("repaired.cbz")
+	e.want(409, "GET", first[1].URL, reader, nil, nil)
+	path := filepath.Join(dir, "repaired.cbz")
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, archive("other"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	e.want(409, "GET", second[1].URL, reader, nil, nil)
+	for _, broken := range [][]byte{make([]byte, len(data)), data[:10], nil} {
+		if broken == nil {
+			err = os.Remove(path)
+		} else {
+			err = os.WriteFile(path, broken, 0o600)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, target := range []string{list, second[0].URL} {
+			var problem api.Error
+			e.want(503, "GET", target, reader, nil, &problem)
+			if problem.Code != api.CodeDownloadUnreadable {
+				t.Fatalf("unreadable file: %v", &problem)
+			}
+		}
+		e.want(409, "GET", first[0].URL, reader, nil, nil)
+	}
+	if err := os.Rename(dir, dir+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{list, second[0].URL} {
+		var problem api.Error
+		e.want(409, "GET", target, reader, nil, &problem)
+		if problem.Code != api.CodeConflict {
+			t.Fatalf("missing volume: %v", &problem)
+		}
+	}
+}
 
 func TestDownloadTaskMatchesOnlyItsOwnCompletion(t *testing.T) {
 	t.Parallel()
@@ -118,6 +263,13 @@ func TestCompletedDownloadsVisibilityAndCursor(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	f := newLocalBatchFixture(t, true, 1, 201)
+	// A local original is readable by the admin, but cannot substitute for
+	// a missing CBZ. Other users must not even learn the chapter exists.
+	base := fmt.Sprintf("%s/%d/pages", completedPath, f.localChapters[0])
+	for _, path := range []string{base + "?taskId=", base + "/0?taskId=&snapshot=" + strings.Repeat("0", 64)} {
+		f.env.want(404, "GET", path, f.userToken, nil, nil)
+		f.env.want(409, "GET", path, f.adminToken, nil, nil)
+	}
 	// The queue refuses local originals. Seed an isolated copy with legacy
 	// rows to check that even the cursor reveals no hidden chapters.
 	path := filepath.Join(t.TempDir(), "catalog.db")
