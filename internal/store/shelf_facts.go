@@ -28,7 +28,7 @@ type shelfFacts struct {
 	Complete                                    bool // The live chapters form one unambiguous sequence.
 	HasDownload, HasWithdrawnDownload           bool
 	HasWithdrawnRead                            bool
-	HasUnverifiedDownload                       bool // A server file lives on an unavailable volume.
+	unverifiedVersions                          map[int]bool // Server chapter IDs not yet covered by a device copy.
 	// Overrides maps a shelf ID to the card's include or exclude.
 	Overrides map[int64]string
 }
@@ -522,7 +522,11 @@ func (q shelfQuery) loadShelfDoneDownloads(ctx context.Context, tx *sql.Tx, fact
 			if q.downloadsMissing {
 				// The device row in the union already proves this chapter.
 				if !device[cid] {
-					facts[i].HasUnverifiedDownload = true
+					f := &facts[i]
+					if f.unverifiedVersions == nil {
+						f.unverifiedVersions = make(map[int]bool)
+					}
+					f.unverifiedVersions[cid] = true
 				}
 				continue
 			}
@@ -777,7 +781,7 @@ type shelfCounts struct {
 	total, unread, downloaded, downloadedUnread int
 }
 
-func (c *shelfCounts) add(refs []workch.Ref, versions map[int]shelfVersion) {
+func (c *shelfCounts) add(refs []workch.Ref, versions map[int]shelfVersion, unverified map[int]bool) {
 	if versions == nil {
 		return
 	}
@@ -794,6 +798,13 @@ func (c *shelfCounts) add(refs []workch.Ref, versions map[int]shelfVersion) {
 	}
 	if downloaded {
 		c.downloaded++
+		// Only aligned live versions reach this point. A device copy settles
+		// the entire logical chapter, even if the server has a different ID.
+		if len(unverified) != 0 && len(refs) > 1 {
+			for _, ref := range refs {
+				delete(unverified, ref.Chapter)
+			}
+		}
 	}
 	if !read {
 		c.unread++
@@ -822,7 +833,7 @@ func (f *shelfFacts) countSingleSource(src workch.Source, versions map[int]shelf
 			complete = false
 			continue
 		}
-		c.add(e.Versions, versions)
+		c.add(e.Versions, versions, f.unverifiedVersions)
 	}
 	f.recordCounts(c, complete)
 }
@@ -844,7 +855,7 @@ func (f *shelfFacts) countChapters(sources []workch.Source, versions map[int]she
 				complete = false
 				continue
 			}
-			c.add(e.Versions, versions)
+			c.add(e.Versions, versions, f.unverifiedVersions)
 		}
 		f.recordCounts(c, complete)
 	}
