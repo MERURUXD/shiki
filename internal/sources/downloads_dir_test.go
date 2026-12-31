@@ -416,6 +416,88 @@ func TestForgetMissingDownloadsRecheckClearsStaleOrphans(t *testing.T) {
 	waitFor(t, "downloads no longer full after recheck", func() bool { return !e.m.DownloadsFull() })
 }
 
+// TestForgetMissingDownloadsRecheckKeepsOrphansWithoutVolumeProof verifies
+// that when all finished download rows are deleted during a missing-volume
+// hold, ResumeDownloads does not clear download_orphan ledger rows while the
+// volume is still unmounted, but still clears stale orphan rows once the real
+// volume (proved by its current marker) is mounted back.
+func TestForgetMissingDownloadsRecheckKeepsOrphansWithoutVolumeProof(t *testing.T) {
+	t.Parallel()
+	t.Run("unmounted", func(t *testing.T) {
+		t.Parallel()
+		const orphanSize = 512
+		e, d, unmount, _ := newVolumeEnv(t)
+		keepChapter, _ := seedMergedOrphan(t, e, "unmounted-orphan.cbz", orphanSize)
+
+		e.m.Close()
+		unmount()
+		e.restart(t)
+		e.wantHeld(t, d)
+
+		if _, _, err := e.m.DeleteDownloads(e.ctx, []model.ChapterID{e.chapter, keepChapter}); err != nil {
+			t.Fatalf("DeleteDownloads: %v", err)
+		}
+		if done, err := e.db.Downloads(e.ctx, store.DownloadDone); err != nil || len(done) != 0 {
+			t.Fatalf("done downloads after delete = %v, %v; want empty", done, err)
+		}
+
+		// Volume is still unmounted: ResumeDownloads keeps its existing unhold
+		// semantics when no done rows remain, but must not drop orphan ledger rows.
+		if err := e.m.ResumeDownloads(); err != nil {
+			t.Fatalf("ResumeDownloads: %v", err)
+		}
+		if e.m.DownloadsMissing() {
+			t.Fatal("still held after ResumeDownloads with no done downloads")
+		}
+		orphans, err := e.db.DownloadOrphans(e.ctx)
+		if err != nil || len(orphans) != 1 || orphans["unmounted-orphan.cbz"] != orphanSize {
+			t.Fatalf("orphans after unmounted recheck = %v, %v; want unmounted-orphan.cbz=%d preserved", orphans, err, orphanSize)
+		}
+		used, err := e.db.DownloadedBytes(e.ctx)
+		if err != nil || used != orphanSize {
+			t.Fatalf("DownloadedBytes = %d, %v; want %d", used, err, orphanSize)
+		}
+	})
+
+	t.Run("remounted_with_marker", func(t *testing.T) {
+		t.Parallel()
+		e, d, unmount, mount := newVolumeEnv(t)
+		keepStale, _ := seedMergedOrphan(t, e, "stale-orphan.cbz", 1024)
+		keepLive, _ := seedMergedOrphan(t, e, "live-orphan.cbz", 128)
+		if err := os.Remove(filepath.Join(e.cfg.Downloads, "stale-orphan.cbz")); err != nil {
+			t.Fatal(err)
+		}
+
+		e.m.Close()
+		unmount()
+		e.restart(t)
+		e.wantHeld(t, d)
+
+		if _, _, err := e.m.DeleteDownloads(e.ctx, []model.ChapterID{e.chapter, keepStale, keepLive}); err != nil {
+			t.Fatalf("DeleteDownloads: %v", err)
+		}
+
+		mount()
+		if err := e.m.ResumeDownloads(); err != nil {
+			t.Fatalf("ResumeDownloads: %v", err)
+		}
+		if e.m.DownloadsMissing() {
+			t.Fatal("still held after remounted ResumeDownloads")
+		}
+		orphans, err := e.db.DownloadOrphans(e.ctx)
+		if err != nil || len(orphans) != 1 || orphans["live-orphan.cbz"] != 128 {
+			t.Fatalf("orphans after remounted recheck = %v, %v; want only live-orphan.cbz=128", orphans, err)
+		}
+		if _, err := os.Stat(filepath.Join(e.cfg.Downloads, "live-orphan.cbz")); err != nil {
+			t.Fatalf("live-orphan.cbz removed from disk: %v", err)
+		}
+		used, err := e.db.DownloadedBytes(e.ctx)
+		if err != nil || used != 128 {
+			t.Fatalf("DownloadedBytes = %d, %v; want 128", used, err)
+		}
+	})
+}
+
 // TestForgetMissingDownloadsPreservesOrphanOnStatError verifies that a
 // non-ErrNotExist stat error preserves orphan ledger rows in both
 // ForgetMissingDownloads and recheckDownloadsDir (ResumeDownloads).

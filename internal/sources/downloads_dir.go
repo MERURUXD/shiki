@@ -95,17 +95,14 @@ func (m *Manager) checkClaimLocked(ctx context.Context) (bool, error) {
 	if m.DownloadsMissing() {
 		return false, errDownloadsMissing
 	}
-	at, claimed, err := m.cfg.DB.TaskRun(ctx, downloadsClaim)
+	hasMarker, err := m.hasCurrentMarker(ctx)
 	if err != nil {
 		return false, err
 	}
-	if claimed {
-		b, err := os.ReadFile(filepath.Join(m.dl.dir, downloadsMarker))
-		if err == nil && strings.TrimSpace(string(b)) == strconv.FormatInt(at.UnixMilli(), 10) {
-			return false, nil
-		}
+	if hasMarker {
+		return false, nil
 	}
-	gone, err := m.allFilesGone(ctx)
+	gone, _, err := m.checkDoneFiles(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -116,28 +113,54 @@ func (m *Manager) checkClaimLocked(ctx context.Context) (bool, error) {
 	return false, m.claimDownloadsDir(ctx)
 }
 
-// allFilesGone reports whether there are finished downloads and none of
-// their files is there. A file that cannot be checked is not gone.
-func (m *Manager) allFilesGone(ctx context.Context) (bool, error) {
-	done, err := m.cfg.DB.Downloads(ctx, store.DownloadDone)
-	if err != nil {
+func (m *Manager) hasCurrentMarker(ctx context.Context) (bool, error) {
+	at, claimed, err := m.cfg.DB.TaskRun(ctx, downloadsClaim)
+	if err != nil || !claimed {
 		return false, err
 	}
-	for _, d := range done {
-		if !m.fileGone(d) {
-			return false, nil
-		}
+	b, err := os.ReadFile(filepath.Join(m.dl.dir, downloadsMarker))
+	if err != nil {
+		return false, nil
 	}
-	return len(done) > 0, nil
+	return strings.TrimSpace(string(b)) == strconv.FormatInt(at.UnixMilli(), 10), nil
 }
 
-func (m *Manager) downloadFileGone(file string) bool {
+// checkDoneFiles inspects finished downloads on disk. gone is true when there
+// are finished downloads and every one of their files is missing (a file that
+// cannot be checked is not gone). found is true when at least one finished
+// download file is confirmed present on disk.
+func (m *Manager) checkDoneFiles(ctx context.Context) (gone, found bool, err error) {
+	done, err := m.cfg.DB.Downloads(ctx, store.DownloadDone)
+	if err != nil {
+		return false, false, err
+	}
+	if len(done) == 0 {
+		return false, false, nil
+	}
+	allGone := true
+	for _, d := range done {
+		err := m.statDownloadFile(d.File)
+		if err == nil {
+			return false, true, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			allGone = false
+		}
+	}
+	return allGone, false, nil
+}
+
+func (m *Manager) statDownloadFile(file string) error {
 	stat := m.dl.statFile
 	if stat == nil {
 		stat = os.Stat
 	}
 	_, err := stat(filepath.Join(m.dl.dir, file))
-	return errors.Is(err, fs.ErrNotExist)
+	return err
+}
+
+func (m *Manager) downloadFileGone(file string) bool {
+	return errors.Is(m.statDownloadFile(file), fs.ErrNotExist)
 }
 
 func (m *Manager) fileGone(d store.Download) bool {
@@ -199,27 +222,38 @@ func (m *Manager) restoredFlag() string {
 }
 
 // recheckDownloadsDir ends the hold if any of the files is back. It forgets
-// no finished download and removes no file, but clears stale orphan ledger
-// rows whose files are confirmed absent on disk.
+// no finished download and removes no file, and only clears stale orphan
+// ledger rows when the directory is confirmed to be the real downloads volume
+// (either a finished download file is present on disk or the current marker
+// matches).
 func (m *Manager) recheckDownloadsDir(ctx context.Context) error {
 	m.dl.claim.Lock()
 	defer m.dl.claim.Unlock()
 	if !m.DownloadsMissing() {
 		return nil
 	}
-	gone, err := m.allFilesGone(ctx)
+	gone, found, err := m.checkDoneFiles(ctx)
 	if err != nil {
 		return err
 	}
 	if gone {
 		return errDownloadsMissing
 	}
-	lostOrphans, err := m.missingOrphans(ctx)
-	if err != nil {
-		return err
+	confirmedVolume := found
+	if !confirmedVolume {
+		confirmedVolume, err = m.hasCurrentMarker(ctx)
+		if err != nil {
+			return err
+		}
 	}
-	if err := m.cfg.DB.ClearDownloadOrphans(ctx, lostOrphans); err != nil {
-		return err
+	if confirmedVolume {
+		lostOrphans, err := m.missingOrphans(ctx)
+		if err != nil {
+			return err
+		}
+		if err := m.cfg.DB.ClearDownloadOrphans(ctx, lostOrphans); err != nil {
+			return err
+		}
 	}
 	if err := m.claimDownloadsDir(ctx); err != nil {
 		return err
