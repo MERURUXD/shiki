@@ -1005,6 +1005,138 @@ func TestSyncCanonicalKeysMergesMultiAliasAndGuardsWireDuplicates(t *testing.T) 
 			t.Fatalf("equal-Modified tie chapter = %+v, want monotonic union Read=true Bookmark=true LastPageRead=20", chTie)
 		}
 	})
+
+	t.Run("three mihon_ids OR-union non-canonical aliases for chapter missing from canonical", func(t *testing.T) {
+		if _, err := s.tx.ExecContext(ctx, `INSERT INTO source_alias(mihon_id,source_id,chapter_url_rule) VALUES(300,?1,'comic-uuid-path')`, f.source); err != nil {
+			t.Fatal(err)
+		}
+		const chMissingCanon = "fiction/chapter/1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+		const chMissingAlias = "/comic/" + chMissingCanon
+
+		canonEntry := mihon.Manga{
+			Source:   100,
+			URL:      "/comic/fiction",
+			Title:    "Canon Title",
+			Favorite: true,
+			Unknown:  mihon.SetSyncVersion(nil, "manga", 2, 500, ""),
+			Chapters: []mihon.Chapter{{
+				URL:          chCanon,
+				Name:         "Canon Ch 1",
+				Read:         false,
+				Bookmark:     false,
+				LastPageRead: 3,
+				Unknown:      mihon.SetSyncVersion(nil, "chapter", 2, 500, ""),
+			}},
+		}
+		aliasA := mihon.Manga{
+			Source:   200,
+			URL:      "/comic/fiction",
+			Title:    "Alias A Title",
+			Favorite: true,
+			Unknown:  mihon.SetSyncVersion(nil, "manga", 1, 200, ""),
+			Chapters: []mihon.Chapter{
+				{
+					URL:          chAlias,
+					Name:         "Alias A Ch 1",
+					Read:         true,
+					Bookmark:     true,
+					LastPageRead: 20,
+					Unknown:      mihon.SetSyncVersion(nil, "chapter", 8, 200, ""),
+				},
+				{
+					URL:          chMissingAlias,
+					Name:         "Alias A Ch 2",
+					Read:         false,
+					Bookmark:     true,
+					LastPageRead: 18,
+					Unknown:      mihon.SetSyncVersion(nil, "chapter", 5, 400, ""),
+				},
+			},
+		}
+		aliasB := mihon.Manga{
+			Source:   300,
+			URL:      "/comic/fiction",
+			Title:    "Alias B Title",
+			Favorite: true,
+			Unknown:  mihon.SetSyncVersion(nil, "manga", 1, 300, ""),
+			Chapters: []mihon.Chapter{
+				{
+					URL:          chAlias,
+					Name:         "Alias B Ch 1",
+					Read:         true,
+					Bookmark:     false,
+					LastPageRead: 15,
+					Unknown:      mihon.SetSyncVersion(nil, "chapter", 9, 300, ""),
+				},
+				{
+					URL:          chMissingAlias,
+					Name:         "Alias B Ch 2",
+					Read:         true,
+					Bookmark:     false,
+					LastPageRead: 10,
+					Unknown:      mihon.SetSyncVersion(nil, "chapter", 6, 300, ""),
+				},
+			},
+		}
+
+		perms := [][]mihon.Manga{
+			{canonEntry, aliasA, aliasB},
+			{canonEntry, aliasB, aliasA},
+			{aliasA, canonEntry, aliasB},
+			{aliasA, aliasB, canonEntry},
+			{aliasB, canonEntry, aliasA},
+			{aliasB, aliasA, canonEntry},
+		}
+		for pi, order := range perms {
+			b := &mihon.SyncBackup{Backup: mihon.Backup{Manga: slices.Clone(order)}}
+			if err := s.canonicalSyncKeys(ctx, b, nil); err != nil {
+				t.Fatalf("perm %d canonicalSyncKeys: %v", pi, err)
+			}
+			if len(b.Manga) != 1 || len(b.Manga[0].Chapters) != 2 {
+				t.Fatalf("perm %d unexpected merged backup: %+v", pi, b.Manga)
+			}
+			byURL := make(map[string]mihon.Chapter, 2)
+			for _, ch := range b.Manga[0].Chapters {
+				byURL[ch.URL] = ch
+			}
+			ch1, ok := byURL[chCanon]
+			if !ok {
+				t.Fatalf("perm %d missing canonical chapter %s", pi, chCanon)
+			}
+			if ch1.Read || ch1.Bookmark || ch1.LastPageRead != 3 {
+				t.Fatalf("perm %d canonical chapter = %+v, want Read=false Bookmark=false LastPageRead=3", pi, ch1)
+			}
+			if v, mod, _ := mihon.SyncVersion(ch1.Unknown, "chapter"); v != 2 || mod != 500 {
+				t.Fatalf("perm %d canonical chapter version = (%d, %d), want (2, 500)", pi, v, mod)
+			}
+			ch2, ok := byURL[chMissingCanon]
+			if !ok {
+				t.Fatalf("perm %d missing alias-only chapter %s", pi, chMissingCanon)
+			}
+			if !ch2.Read || !ch2.Bookmark || ch2.LastPageRead != 18 {
+				t.Fatalf("perm %d alias-only chapter = %+v, want OR-union Read=true Bookmark=true LastPageRead=18", pi, ch2)
+			}
+			if v, mod, _ := mihon.SyncVersion(ch2.Unknown, "chapter"); v != 6 || mod != 400 {
+				t.Fatalf("perm %d alias-only chapter version = (%d, %d), want (6, 400)", pi, v, mod)
+			}
+		}
+
+		// Canonical entry with zero chapters must still OR-union subsequent non-canonical aliases.
+		emptyCanon := canonEntry
+		emptyCanon.Chapters = nil
+		bEmpty := &mihon.SyncBackup{Backup: mihon.Backup{Manga: []mihon.Manga{emptyCanon, aliasA, aliasB}}}
+		if err := s.canonicalSyncKeys(ctx, bEmpty, nil); err != nil {
+			t.Fatalf("empty canonical canonicalSyncKeys: %v", err)
+		}
+		byURL := make(map[string]mihon.Chapter, len(bEmpty.Manga[0].Chapters))
+		for _, ch := range bEmpty.Manga[0].Chapters {
+			byURL[ch.URL] = ch
+		}
+		ch2 := byURL[chMissingCanon]
+		if !ch2.Read || !ch2.Bookmark || ch2.LastPageRead != 18 {
+			t.Fatalf("empty canonical alias-only chapter = %+v, want OR-union Read=true Bookmark=true LastPageRead=18", ch2)
+		}
+	})
 }
 
 func TestSyncDataPreservesPromotedOutsideLibraryShelves(t *testing.T) {
