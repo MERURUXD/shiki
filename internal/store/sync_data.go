@@ -366,8 +366,9 @@ func (s SyncTx) syncHistory(ctx context.Context, cid model.ChapterID, h mihon.Hi
 
 // Resolve import dialects before applying remote changes. A device
 // may use a different source id and chapter spelling for the same row.
-// Dirty chapter/history keys are spared from tombstone pruning so accept()
-// still inherits the remote version/modified floor without overwriting local DB.
+// Dirty chapters whose canonical server key is live in this response are spared
+// from tombstone pruning so accept() inherits the canonical version floor
+// without overwriting local DB or mixing versions across distinct server keys.
 func (s SyncTx) canonicalSyncKeys(ctx context.Context, b *mihon.SyncBackup, dirty map[string]bool) error {
 	type alias struct {
 		id   int64
@@ -394,8 +395,13 @@ func (s SyncTx) canonicalSyncKeys(ctx context.Context, b *mihon.SyncBackup, dirt
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	type canonChapterStamp struct {
+		ver int64
+		mod int64
+	}
 	rawSeen := map[string]bool{}
 	canonIndex := map[string]int{}
+	var canonChapters map[string]canonChapterStamp
 	merged := make([]mihon.Manga, 0, len(b.Manga))
 	mergedCanon := make([]bool, 0, len(b.Manga))
 	for i := range b.Manga {
@@ -438,6 +444,15 @@ func (s SyncTx) canonicalSyncKeys(ctx context.Context, b *mihon.SyncBackup, dirt
 		k := mangaKey(m)
 		if !validSyncKey(k) {
 			return fmt.Errorf("ambiguous sync identity")
+		}
+		if !aliased && len(m.Chapters) > 0 {
+			if canonChapters == nil {
+				canonChapters = make(map[string]canonChapterStamp, len(m.Chapters))
+			}
+			for _, c := range m.Chapters {
+				cv, ct, _ := mihon.SyncVersion(c.Unknown, "chapter")
+				canonChapters[childKey(k, c.URL)] = canonChapterStamp{ver: cv, mod: ct}
+			}
 		}
 		if idx, ok := canonIndex[k]; ok {
 			mergedCanon[idx] = mergeAliasManga(&merged[idx], mergedCanon[idx], m, !aliased)
@@ -513,26 +528,38 @@ func (s SyncTx) canonicalSyncKeys(ctx context.Context, b *mihon.SyncBackup, dirt
 			m := &b.Manga[i]
 			mk := mangaKey(*m)
 			if len(chapterDel) > 0 && len(m.Chapters) > 0 {
-				m.Chapters = slices.DeleteFunc(m.Chapters, func(c mihon.Chapter) bool {
+				kept := m.Chapters[:0]
+				for _, c := range m.Chapters {
 					ck := childKey(mk, c.URL)
-					if dirty["c"+ck] {
-						return false
-					}
 					at, ok := chapterDel[ck]
-					if !ok {
-						return false
+					if ok {
+						_, mod, _ := mihon.SyncVersion(c.Unknown, "chapter")
+						if at >= mod {
+							// Only spare a dirty chapter when the canonical server key
+							// itself was present and live in this response; never inherit
+							// a version floor or value from a stale alias key.
+							cs, hasCanon := canonChapters[ck]
+							if !dirty["c"+ck] || !hasCanon {
+								continue
+							}
+							if cs.ver != 0 || cs.mod != 0 {
+								c.Unknown = mihon.SetSyncVersion(nil, "chapter", cs.ver, cs.mod, "")
+							}
+						}
 					}
-					_, mod, _ := mihon.SyncVersion(c.Unknown, "chapter")
-					return at >= mod
-				})
+					kept = append(kept, c)
+				}
+				clear(m.Chapters[len(kept):])
+				m.Chapters = kept
 			}
 			if len(historyDel) > 0 && len(m.History) > 0 {
+				// SyncYomi v1.9.1 history carries no wire Version (always 0) and resolves
+				// purely by LastRead timestamp. For dirty history, remove() skips clearing
+				// local state and preserves preflight r.sent, so the next delta always sends
+				// the concurrent local LastRead; pruning stale entries avoids overwriting
+				// r.sent with an alias value that could suppress convergence.
 				m.History = slices.DeleteFunc(m.History, func(h mihon.History) bool {
-					hk := childKey(mk, h.URL)
-					if dirty["h"+hk] {
-						return false
-					}
-					at, ok := historyDel[hk]
+					at, ok := historyDel[childKey(mk, h.URL)]
 					return ok && at >= h.LastRead/1000
 				})
 			}

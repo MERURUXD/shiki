@@ -1033,6 +1033,13 @@ func (srv *syncYomiV191Server) chapterRecord(key string) (v191Chapter, bool) {
 	return c, ok
 }
 
+func (srv *syncYomiV191Server) historyRecord(key string) (v191History, bool) {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	h, ok := srv.history[key]
+	return h, ok
+}
+
 func (srv *syncYomiV191Server) mangaState(key string) (v191Manga, bool) {
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
@@ -1952,6 +1959,375 @@ func TestSyncYomiV191InFlightRemapMergeSemantics(t *testing.T) {
 		}
 		if st := statesAfter[chID]; st.Read || st.Bookmarked || st.LastPage != 3 {
 			t.Fatalf("local chapter after Round 3 = %+v, want Read=false Bookmarked=false LastPage=3", st)
+		}
+	})
+
+	t.Run("DeltaLiveCanonicalHighVerWithNewerAliasTombstoneAndDirtyLocalEdit", func(t *testing.T) {
+		ctx := t.Context()
+		srv := newSyncYomiV191Server(t)
+		baseSec := time.Now().Unix()
+		srv.now = func() int64 { return baseSec + 60 }
+
+		s := syncServer(t, t.TempDir())
+		uid := s.syncHost.user
+		if _, err := s.db.InstallPlugin(ctx, store.PluginRecord{ID: "p-v191-delta-dirty", Version: "1.0.0"}, []store.PluginSource{{
+			Key:      "site-p-v191-delta-dirty",
+			Name:     "Fictional Site Delta Dirty",
+			MihonIDs: []int64{100, 200},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		src100, err := s.db.ResolveMihonSource(ctx, 100, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		manga, err := s.db.AddBrowsedManga(ctx, src100, []model.MangaInfo{{URL: "/fiction/cobalt", Title: "Fictional Cobalt"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mangaID := manga[0].ID
+		if err := s.db.AddToLibrary(ctx, uid, mangaID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.SyncChapters(ctx, mangaID, []model.ChapterInfo{
+			{URL: "/ch/dirty", Name: "Dirty Chapter", Number: 1},
+			{URL: "/ch/clean", Name: "Clean Chapter", Number: 2},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		chs, err := s.db.Chapters(ctx, mangaID)
+		if err != nil || len(chs) != 2 {
+			t.Fatalf("Chapters = %v, %v", chs, err)
+		}
+		var dirtyChID, cleanChID model.ChapterID
+		for _, c := range chs {
+			switch c.URL {
+			case "/ch/dirty":
+				dirtyChID = c.ID
+			case "/ch/clean":
+				cleanChID = c.ID
+			}
+		}
+
+		readFalse, readTrue, page3, page9 := false, true, 3, 9
+		baseReadAt := time.Unix(baseSec-120, 0)
+		if err := s.db.PatchChapterStates(ctx, uid, []model.ChapterID{dirtyChID}, store.StatePatch{
+			Read:     &readFalse,
+			LastPage: &page3,
+			ReadAt:   baseReadAt,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.db.PatchChapterStates(ctx, uid, []model.ChapterID{cleanChID}, store.StatePatch{
+			Read:     &readTrue,
+			LastPage: &page9,
+			ReadAt:   baseReadAt,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Round 1: establish baseline at Version=1 for canonical 100| chapters & histories.
+		cfg := SyncYomiConfig{URL: srv.httpServer.URL, Token: "fictional-v191-delta-dirty", Confirm: true}
+		if err := s.SyncYomi(ctx, cfg, nil); err != nil {
+			t.Fatalf("Round 1 SyncYomi failed: %v", err)
+		}
+		cfg.Confirm = false
+
+		// Remote changes between Round 1 and Round 2:
+		// 1) Canonical 100| chapters advance to older timestamp (baseSec-60) with HIGH version (ver=5 for /ch/dirty).
+		// 2) Legacy alias 200| chapters & histories are deleted at NEWER timestamp (baseSec-30).
+		// Round 2 delta response carries BOTH live canonical 100| (older mod, high ver) and newer alias 200| tombstones.
+		remoteModSec := baseSec - 60
+		aliasTombSec := baseSec - 30
+		srv.seedRemoteManga(mihon.Manga{
+			Source:   100,
+			URL:      "/fiction/cobalt",
+			Title:    "Fictional Cobalt",
+			Favorite: true,
+			Unknown:  mihon.SetSyncVersion(nil, "manga", 1, remoteModSec, ""),
+			Chapters: []mihon.Chapter{
+				{
+					URL:          "/ch/dirty",
+					Name:         "Dirty Chapter",
+					Read:         false,
+					Bookmark:     false,
+					LastPageRead: 10,
+					Unknown:      mihon.SetSyncVersion(nil, "chapter", 5, remoteModSec, ""),
+				},
+				{
+					URL:          "/ch/clean",
+					Name:         "Clean Chapter",
+					Read:         true,
+					Bookmark:     true,
+					LastPageRead: 14,
+					Unknown:      mihon.SetSyncVersion(nil, "chapter", 4, remoteModSec, ""),
+				},
+			},
+			History: []mihon.History{
+				{URL: "/ch/dirty", LastRead: remoteModSec * 1000, ReadDuration: 200},
+				{URL: "/ch/clean", LastRead: remoteModSec * 1000, ReadDuration: 200},
+			},
+		})
+		srv.seedRemoteManga(mihon.Manga{
+			Source:   200,
+			URL:      "/fiction/cobalt",
+			Title:    "Fictional Cobalt Alias",
+			Favorite: true,
+			Unknown:  mihon.SetSyncVersion(nil, "manga", 1, remoteModSec, ""),
+			Chapters: []mihon.Chapter{
+				{URL: "/ch/dirty", Name: "Dirty Chapter", Read: false, LastPageRead: 1, Unknown: mihon.SetSyncVersion(nil, "chapter", 1, remoteModSec, "")},
+				{URL: "/ch/clean", Name: "Clean Chapter", Read: true, LastPageRead: 9, Unknown: mihon.SetSyncVersion(nil, "chapter", 1, remoteModSec, "")},
+			},
+			History: []mihon.History{
+				{URL: "/ch/dirty", LastRead: remoteModSec * 1000, ReadDuration: 100},
+				{URL: "/ch/clean", LastRead: remoteModSec * 1000, ReadDuration: 100},
+			},
+		})
+		srv.seedRemoteDeletion(mihon.Deletion{Kind: "chapter", Key: v191ChildKey(200, "/fiction/cobalt", "/ch/dirty"), At: aliasTombSec})
+		srv.seedRemoteDeletion(mihon.Deletion{Kind: "history", Key: v191ChildKey(200, "/fiction/cobalt", "/ch/dirty"), At: aliasTombSec})
+		srv.seedRemoteDeletion(mihon.Deletion{Kind: "chapter", Key: v191ChildKey(200, "/fiction/cobalt", "/ch/clean"), At: aliasTombSec})
+		srv.seedRemoteDeletion(mihon.Deletion{Kind: "history", Key: v191ChildKey(200, "/fiction/cobalt", "/ch/clean"), At: aliasTombSec})
+
+		// Round 2: after PrepareSync and before CommitSync ("apply"), user edits local /ch/dirty page & history.
+		bmTrue, page22 := true, 22
+		concurrentReadAt := time.Unix(baseSec, 0)
+		var edited bool
+		if err := s.SyncYomi(ctx, cfg, func(phase string) {
+			if phase == "apply" && !edited {
+				edited = true
+				if e := s.db.PatchChapterStates(ctx, uid, []model.ChapterID{dirtyChID}, store.StatePatch{
+					Read:       &readTrue,
+					Bookmarked: &bmTrue,
+					LastPage:   &page22,
+					ReadAt:     concurrentReadAt,
+				}); e != nil {
+					t.Fatal(e)
+				}
+			}
+		}); err != nil {
+			t.Fatalf("Round 2 SyncYomi failed: %v", err)
+		}
+
+		// After Round 2: local /ch/dirty keeps concurrent edit, while non-dirty /ch/clean is cleared by tombstone.
+		states2, err := s.db.ChapterStates(ctx, uid, mangaID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st := states2[dirtyChID]; !st.Read || !st.Bookmarked || st.LastPage != 22 || st.LastReadAt.UnixMilli() != concurrentReadAt.UnixMilli() {
+			t.Fatalf("Round 2 local /ch/dirty = %+v, want Read=true Bookmarked=true LastPage=22 LastReadAt=%d", st, concurrentReadAt.UnixMilli())
+		}
+		if st := states2[cleanChID]; st.Read || st.Bookmarked || st.LastPage != 0 || !st.LastReadAt.IsZero() {
+			t.Fatalf("Round 2 local /ch/clean = %+v, want cleared by tombstone", st)
+		}
+
+		// Round 3 incremental delta: must emit /ch/dirty at Version=6 (> canonical ver=5) & LastRead=concurrentReadAt
+		// so both client and server converge, while NOT re-emitting /ch/clean or restoring alias 200|.
+		if err := s.SyncYomi(ctx, cfg, nil); err != nil {
+			t.Fatalf("Round 3 SyncYomi failed: %v", err)
+		}
+		merges := srv.mergeRecords()
+		r3Req := merges[len(merges)-1]
+		if r3Req.Full {
+			t.Fatalf("Round 3 expected incremental delta (Full=false), got Full=true")
+		}
+		if len(r3Req.Backup.Manga) != 1 || len(r3Req.Backup.Manga[0].Chapters) != 1 || r3Req.Backup.Manga[0].Chapters[0].URL != "/ch/dirty" {
+			t.Fatalf("Round 3 request manga = %+v, want only /ch/dirty chapter", r3Req.Backup.Manga)
+		}
+		if v3, _, _ := mihon.SyncVersion(r3Req.Backup.Manga[0].Chapters[0].Unknown, "chapter"); v3 != 6 {
+			t.Fatalf("Round 3 /ch/dirty chapter version = %d, want 6 (> canonical remote floor 5)", v3)
+		}
+		if len(r3Req.Backup.Manga[0].History) != 1 || r3Req.Backup.Manga[0].History[0].URL != "/ch/dirty" || r3Req.Backup.Manga[0].History[0].LastRead != concurrentReadAt.UnixMilli() {
+			t.Fatalf("Round 3 request history = %+v, want only /ch/dirty at %d", r3Req.Backup.Manga[0].History, concurrentReadAt.UnixMilli())
+		}
+
+		// Server canonical 100| must converge to local concurrent edit; stale alias 200| must remain deleted.
+		srvCanonCh, ok := srv.chapter(v191ChildKey(100, "/fiction/cobalt", "/ch/dirty"))
+		if !ok || srvCanonCh.ver != 6 || !srvCanonCh.data.Read || !srvCanonCh.data.Bookmark || srvCanonCh.data.LastPageRead != 22 {
+			t.Fatalf("server canonical /ch/dirty = %+v (ok=%v), want ver=6 Read=true Bookmark=true LastPageRead=22", srvCanonCh, ok)
+		}
+		srvCanonHist, ok := srv.historyRecord(v191ChildKey(100, "/fiction/cobalt", "/ch/dirty"))
+		if !ok || srvCanonHist.deleted || srvCanonHist.data.LastRead != concurrentReadAt.UnixMilli() {
+			t.Fatalf("server canonical /ch/dirty history = %+v (ok=%v), want live LastRead=%d", srvCanonHist, ok, concurrentReadAt.UnixMilli())
+		}
+		if srvAliasCh, ok := srv.chapterRecord(v191ChildKey(200, "/fiction/cobalt", "/ch/dirty")); !ok || !srvAliasCh.deleted {
+			t.Fatalf("stale alias 200| /ch/dirty = %+v (ok=%v), must remain deleted", srvAliasCh, ok)
+		}
+		if srvAliasHist, ok := srv.historyRecord(v191ChildKey(200, "/fiction/cobalt", "/ch/dirty")); !ok || !srvAliasHist.deleted {
+			t.Fatalf("stale alias 200| /ch/dirty history = %+v (ok=%v), must remain deleted", srvAliasHist, ok)
+		}
+
+		// Local DB must still hold the converged state.
+		states3, err := s.db.ChapterStates(ctx, uid, mangaID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st := states3[dirtyChID]; !st.Read || !st.Bookmarked || st.LastPage != 22 || st.LastReadAt.UnixMilli() != concurrentReadAt.UnixMilli() {
+			t.Fatalf("Round 3 local /ch/dirty = %+v, want Read=true Bookmarked=true LastPage=22 LastReadAt=%d", st, concurrentReadAt.UnixMilli())
+		}
+
+		// Round 4 incremental delta must be a clean no-op on both sides.
+		if err := s.SyncYomi(ctx, cfg, nil); err != nil {
+			t.Fatalf("Round 4 SyncYomi failed: %v", err)
+		}
+		merges4 := srv.mergeRecords()
+		for _, m := range merges4[len(merges4)-1].Backup.Manga {
+			if len(m.Chapters) > 0 || len(m.History) > 0 {
+				t.Fatalf("Round 4 unexpectedly re-emitted chapters/history: %+v", m)
+			}
+		}
+	})
+
+	t.Run("DeltaStaleAliasLiveWithCanonicalTombstoneAndDirtyLocalEdit", func(t *testing.T) {
+		ctx := t.Context()
+		srv := newSyncYomiV191Server(t)
+		baseSec := time.Now().Unix()
+		srv.now = func() int64 { return baseSec + 60 }
+
+		s := syncServer(t, t.TempDir())
+		uid := s.syncHost.user
+		if _, err := s.db.InstallPlugin(ctx, store.PluginRecord{ID: "p-v191-alias-tomb", Version: "1.0.0"}, []store.PluginSource{{
+			Key:      "site-p-v191-alias-tomb",
+			Name:     "Fictional Site Alias Tombstone",
+			MihonIDs: []int64{100, 200},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		src100, err := s.db.ResolveMihonSource(ctx, 100, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		manga, err := s.db.AddBrowsedManga(ctx, src100, []model.MangaInfo{{URL: "/fiction/amber", Title: "Fictional Amber"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mangaID := manga[0].ID
+		if err := s.db.AddToLibrary(ctx, uid, mangaID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.SyncChapters(ctx, mangaID, []model.ChapterInfo{
+			{URL: "/ch/dirty", Name: "Dirty Chapter", Number: 1},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		chs, err := s.db.Chapters(ctx, mangaID)
+		if err != nil || len(chs) != 1 {
+			t.Fatalf("Chapters = %v, %v", chs, err)
+		}
+		dirtyChID := chs[0].ID
+
+		readFalse, readTrue, page3 := false, true, 3
+		baseReadAt := time.Unix(baseSec-120, 0)
+		if err := s.db.PatchChapterStates(ctx, uid, []model.ChapterID{dirtyChID}, store.StatePatch{
+			Read:     &readFalse,
+			LastPage: &page3,
+			ReadAt:   baseReadAt,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Round 1: baseline at Version=1 for canonical 100|.
+		cfg := SyncYomiConfig{URL: srv.httpServer.URL, Token: "fictional-v191-alias-tomb", Confirm: true}
+		if err := s.SyncYomi(ctx, cfg, nil); err != nil {
+			t.Fatalf("Round 1 SyncYomi failed: %v", err)
+		}
+		cfg.Confirm = false
+
+		// Between Round 1 and Round 2:
+		// 1) Canonical 100| is deleted at baseSec-30 (ver=2 tombstone).
+		// 2) Stale alias 200| is LIVE at ver=9, mod=baseSec-60 with Read=true, LastPageRead=22
+		//    (deliberately matching the concurrent local edit below).
+		remoteModSec := baseSec - 60
+		canonTombSec := baseSec - 30
+		srv.seedRemoteManga(mihon.Manga{
+			Source:   100,
+			URL:      "/fiction/amber",
+			Title:    "Fictional Amber",
+			Favorite: true,
+			Unknown:  mihon.SetSyncVersion(nil, "manga", 1, remoteModSec, ""),
+			Chapters: []mihon.Chapter{{
+				URL:          "/ch/dirty",
+				Name:         "Dirty Chapter",
+				Read:         false,
+				LastPageRead: 5,
+				Unknown:      mihon.SetSyncVersion(nil, "chapter", 2, remoteModSec, ""),
+			}},
+			History: []mihon.History{{URL: "/ch/dirty", LastRead: remoteModSec * 1000, ReadDuration: 100}},
+		})
+		srv.seedRemoteDeletion(mihon.Deletion{Kind: "chapter", Key: v191ChildKey(100, "/fiction/amber", "/ch/dirty"), At: canonTombSec})
+		srv.seedRemoteDeletion(mihon.Deletion{Kind: "history", Key: v191ChildKey(100, "/fiction/amber", "/ch/dirty"), At: canonTombSec})
+		srv.seedRemoteManga(mihon.Manga{
+			Source:   200,
+			URL:      "/fiction/amber",
+			Title:    "Fictional Amber Alias",
+			Favorite: true,
+			Unknown:  mihon.SetSyncVersion(nil, "manga", 1, remoteModSec, ""),
+			Chapters: []mihon.Chapter{{
+				URL:          "/ch/dirty",
+				Name:         "Dirty Chapter",
+				Read:         true,
+				Bookmark:     false,
+				LastPageRead: 22,
+				Unknown:      mihon.SetSyncVersion(nil, "chapter", 9, remoteModSec, ""),
+			}},
+			History: []mihon.History{{URL: "/ch/dirty", LastRead: remoteModSec * 1000, ReadDuration: 100}},
+		})
+
+		// Round 2: in-flight concurrent local edit sets Read=true, LastPage=22 (same value as stale alias 200|)
+		// and ReadAt=baseSec (> canonTombSec).
+		page22 := 22
+		concurrentReadAt := time.Unix(baseSec, 0)
+		var edited bool
+		if err := s.SyncYomi(ctx, cfg, func(phase string) {
+			if phase == "apply" && !edited {
+				edited = true
+				if e := s.db.PatchChapterStates(ctx, uid, []model.ChapterID{dirtyChID}, store.StatePatch{
+					Read:     &readTrue,
+					LastPage: &page22,
+					ReadAt:   concurrentReadAt,
+				}); e != nil {
+					t.Fatal(e)
+				}
+			}
+		}); err != nil {
+			t.Fatalf("Round 2 SyncYomi failed: %v", err)
+		}
+
+		// Round 3 incremental delta: because stale alias 200| was pruned (not spared), r.sent
+		// kept canonical Version=1 and old Value, so Round 3 emits Version=2 (NOT 10 from alias 200|)
+		// with Modified >= baseSec > canonTombSec, cleanly resurrecting canonical 100| on SyncYomi v1.9.1.
+		if err := s.SyncYomi(ctx, cfg, nil); err != nil {
+			t.Fatalf("Round 3 SyncYomi failed: %v", err)
+		}
+		merges := srv.mergeRecords()
+		r3Req := merges[len(merges)-1]
+		if r3Req.Full {
+			t.Fatalf("Round 3 expected incremental delta (Full=false), got Full=true")
+		}
+		if len(r3Req.Backup.Manga) != 1 || len(r3Req.Backup.Manga[0].Chapters) != 1 {
+			t.Fatalf("Round 3 request manga = %+v, want /ch/dirty emitted (not suppressed by stale alias value)", r3Req.Backup.Manga)
+		}
+		if v3, _, _ := mihon.SyncVersion(r3Req.Backup.Manga[0].Chapters[0].Unknown, "chapter"); v3 != 2 {
+			t.Fatalf("Round 3 /ch/dirty chapter version = %d, want 2 (must not mix alias 200| ver=9)", v3)
+		}
+
+		srvCanonCh, ok := srv.chapter(v191ChildKey(100, "/fiction/amber", "/ch/dirty"))
+		if !ok || srvCanonCh.ver != 2 || !srvCanonCh.data.Read || srvCanonCh.data.LastPageRead != 22 {
+			t.Fatalf("server canonical /ch/dirty = %+v (ok=%v), want live ver=2 Read=true LastPageRead=22", srvCanonCh, ok)
+		}
+		srvCanonHist, ok := srv.historyRecord(v191ChildKey(100, "/fiction/amber", "/ch/dirty"))
+		if !ok || srvCanonHist.deleted || srvCanonHist.data.LastRead != concurrentReadAt.UnixMilli() {
+			t.Fatalf("server canonical /ch/dirty history = %+v (ok=%v), want live LastRead=%d", srvCanonHist, ok, concurrentReadAt.UnixMilli())
+		}
+
+		// Round 4 incremental delta must be a clean no-op.
+		if err := s.SyncYomi(ctx, cfg, nil); err != nil {
+			t.Fatalf("Round 4 SyncYomi failed: %v", err)
+		}
+		merges4 := srv.mergeRecords()
+		for _, m := range merges4[len(merges4)-1].Backup.Manga {
+			if len(m.Chapters) > 0 || len(m.History) > 0 {
+				t.Fatalf("Round 4 unexpectedly re-emitted chapters/history: %+v", m)
+			}
 		}
 	})
 }

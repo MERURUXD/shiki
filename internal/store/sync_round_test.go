@@ -3947,8 +3947,8 @@ func TestSyncCommitDirtyChapterAndHistoryInheritRemoteVersionFloorWithTombstone(
 		t.Fatal(err)
 	}
 
-	// Remote Round 2 response contains alias 200 entries with higher remote Version=5
-	// (chapter) and Modified=1700002000 (chapter & history) alongside canonical 100
+	// Remote Round 2 response contains live canonical 100 entries with higher remote Version=5
+	// (chapter) and older Modified=1700002000 (chapter & history) alongside newer alias 200
 	// deletion tombstones with At=1700003000 (>= remote mod) for both /ep/dirty and /ep/clean.
 	const (
 		remoteModSec  = int64(1700002000)
@@ -3962,9 +3962,9 @@ func TestSyncCommitDirtyChapterAndHistoryInheritRemoteVersionFloorWithTombstone(
 	reply := &mihon.SyncBackup{
 		Backup: mihon.Backup{
 			Manga: []mihon.Manga{{
-				Source:   200,
+				Source:   100,
 				URL:      "/series/fictional-lantern",
-				Title:    "Fictional Lantern Alias",
+				Title:    "Fictional Lantern",
 				Favorite: true,
 				Unknown:  mihon.SetSyncVersion(nil, "manga", 1, remoteModSec, ""),
 				Chapters: []mihon.Chapter{
@@ -3990,10 +3990,10 @@ func TestSyncCommitDirtyChapterAndHistoryInheritRemoteVersionFloorWithTombstone(
 			}},
 		},
 		Deletions: []mihon.Deletion{
-			{Kind: "chapter", Key: "100|/series/fictional-lantern\x1f/ep/dirty", At: remoteTombSec},
-			{Kind: "history", Key: "100|/series/fictional-lantern\x1f/ep/dirty", At: remoteTombSec},
-			{Kind: "chapter", Key: "100|/series/fictional-lantern\x1f/ep/clean", At: remoteTombSec},
-			{Kind: "history", Key: "100|/series/fictional-lantern\x1f/ep/clean", At: remoteTombSec},
+			{Kind: "chapter", Key: "200|/series/fictional-lantern\x1f/ep/dirty", At: remoteTombSec},
+			{Kind: "history", Key: "200|/series/fictional-lantern\x1f/ep/dirty", At: remoteTombSec},
+			{Kind: "chapter", Key: "200|/series/fictional-lantern\x1f/ep/clean", At: remoteTombSec},
+			{Kind: "history", Key: "200|/series/fictional-lantern\x1f/ep/clean", At: remoteTombSec},
 		},
 	}
 	if err := f.db.CommitSync(ctx, r2, syncyomi.Response{Cursor: 2, Backup: reply}); err != nil {
@@ -4001,7 +4001,7 @@ func TestSyncCommitDirtyChapterAndHistoryInheritRemoteVersionFloorWithTombstone(
 	}
 
 	// Verify local DB:
-	// - /ep/dirty retains concurrent local edits (not overwritten by remote alias or cleared by tombstone).
+	// - /ep/dirty retains concurrent local edits (not overwritten by remote or cleared by tombstone).
 	// - /ep/clean (non-dirty) IS cleared by the remote chapter & history tombstones.
 	states, err := f.db.ChapterStates(ctx, f.alice, manga[0].ID)
 	if err != nil {
@@ -4017,8 +4017,8 @@ func TestSyncCommitDirtyChapterAndHistoryInheritRemoteVersionFloorWithTombstone(
 	}
 
 	// Verify persisted syncyomi.state:
-	// - dirty chapter inherited remote Version=5 and Modified=remoteModSec floor.
-	// - dirty history inherited remote Modified=remoteModSec floor and remote LastRead value.
+	// - dirty canonical chapter inherited remote Version=5 and Modified=remoteModSec floor.
+	// - dirty history kept its preflight stamp (baseReadAt) so Round 3 unconditionally emits concurrentReadAt.
 	// - non-dirty chapter is marked Deleted=true; non-dirty history is removed from r.sent.
 	var rawState []byte
 	if err := f.db.r.QueryRowContext(ctx, `SELECT state FROM syncyomi WHERE user_id = ? AND scope = ?`, f.alice, scope).Scan(&rawState); err != nil {
@@ -4031,8 +4031,8 @@ func TestSyncCommitDirtyChapterAndHistoryInheritRemoteVersionFloorWithTombstone(
 	if st := idx[dirtyChKey]; st.Version != remoteChVer || st.Modified != remoteModSec || st.Deleted {
 		t.Fatalf("persisted %s = %+v, want Version=%d Modified=%d Deleted=false", dirtyChKey, st, remoteChVer, remoteModSec)
 	}
-	if st := idx[dirtyHistKey]; st.Value != strconv.FormatInt(remoteModSec*1000, 10) || st.Modified != remoteModSec {
-		t.Fatalf("persisted %s = %+v, want Value=%d Modified=%d", dirtyHistKey, st, remoteModSec*1000, remoteModSec)
+	if st := idx[dirtyHistKey]; st.Value != strconv.FormatInt(baseReadAt.UnixMilli(), 10) || st.Modified != baseReadAt.Unix() {
+		t.Fatalf("persisted %s = %+v, want preflight Value=%d Modified=%d", dirtyHistKey, st, baseReadAt.UnixMilli(), baseReadAt.Unix())
 	}
 	if st := idx[cleanChKey]; !st.Deleted {
 		t.Fatalf("persisted %s = %+v, want Deleted=true", cleanChKey, st)

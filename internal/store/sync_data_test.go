@@ -817,43 +817,117 @@ func TestSyncCanonicalKeysMergesMultiAliasAndGuardsWireDuplicates(t *testing.T) 
 			t.Fatalf("history = %+v, want only /comic/fiction/ch2", b.Manga[0].History)
 		}
 
-		// When chCanon is concurrently edited locally (dirty), tombstone pruning must spare it
-		// so accept() still inherits its remote version/modified floor while non-dirty entries remain pruned.
-		bDirty := &mihon.SyncBackup{
+		// Live canonical chapter (100|, older mod=500, high ver=7) + newer alias deletion (200|, at=600):
+		// dirty canonical chapter must be spared so accept() inherits the canonical version floor,
+		// non-dirty chapter remains pruned, and history is always pruned (no wire Version; remove()
+		// already preserves dirty local history and preflight r.sent guarantees next-round emission).
+		bDirtyCanon := &mihon.SyncBackup{
 			Backup: mihon.Backup{
 				Manga: []mihon.Manga{{
-					Source:   200,
+					Source:   100,
 					URL:      "/comic/fiction",
 					Favorite: true,
 					Chapters: []mihon.Chapter{
-						{URL: chAlias, Read: true, LastPageRead: 12, Unknown: mihon.SetSyncVersion(nil, "chapter", 7, 500, "")},
+						{URL: chCanon, Read: true, LastPageRead: 12, Unknown: mihon.SetSyncVersion(nil, "chapter", 7, 500, "")},
 						{URL: "/comic/fiction/ch3", Read: true, LastPageRead: 4, Unknown: mihon.SetSyncVersion(nil, "chapter", 2, 500, "")},
 					},
 					History: []mihon.History{
-						{URL: chAlias, LastRead: 500_000},
+						{URL: chCanon, LastRead: 500_000},
 						{URL: "/comic/fiction/ch3", LastRead: 500_000},
 					},
 				}},
 			},
 			Deletions: []mihon.Deletion{
-				{Kind: "chapter", Key: "100|/comic/fiction\x1f" + chCanon, At: 600},
-				{Kind: "chapter", Key: "100|/comic/fiction\x1f/comic/fiction/ch3", At: 600},
-				{Kind: "history", Key: "100|/comic/fiction\x1f" + chCanon, At: 600},
-				{Kind: "history", Key: "100|/comic/fiction\x1f/comic/fiction/ch3", At: 600},
+				{Kind: "chapter", Key: "200|/comic/fiction\x1f" + chAlias, At: 600},
+				{Kind: "chapter", Key: "200|/comic/fiction\x1f/comic/fiction/ch3", At: 600},
+				{Kind: "history", Key: "200|/comic/fiction\x1f" + chAlias, At: 600},
+				{Kind: "history", Key: "200|/comic/fiction\x1f/comic/fiction/ch3", At: 600},
 			},
 		}
 		dirty := map[string]bool{
 			"c100|/comic/fiction\x1f" + chCanon: true,
 			"h100|/comic/fiction\x1f" + chCanon: true,
 		}
-		if err := s.canonicalSyncKeys(ctx, bDirty, dirty); err != nil {
-			t.Fatalf("canonicalSyncKeys dirty: %v", err)
+		if err := s.canonicalSyncKeys(ctx, bDirtyCanon, dirty); err != nil {
+			t.Fatalf("canonicalSyncKeys dirty canonical: %v", err)
 		}
-		if len(bDirty.Manga[0].Chapters) != 1 || bDirty.Manga[0].Chapters[0].URL != chCanon {
-			t.Fatalf("dirty chapters = %+v, want only %s preserved", bDirty.Manga[0].Chapters, chCanon)
+		if len(bDirtyCanon.Manga[0].Chapters) != 1 || bDirtyCanon.Manga[0].Chapters[0].URL != chCanon {
+			t.Fatalf("dirty canonical chapters = %+v, want only %s preserved", bDirtyCanon.Manga[0].Chapters, chCanon)
 		}
-		if len(bDirty.Manga[0].History) != 1 || bDirty.Manga[0].History[0].URL != chCanon {
-			t.Fatalf("dirty history = %+v, want only %s preserved", bDirty.Manga[0].History, chCanon)
+		if v, mod, _ := mihon.SyncVersion(bDirtyCanon.Manga[0].Chapters[0].Unknown, "chapter"); v != 7 || mod != 500 {
+			t.Fatalf("dirty canonical chapter version = (%d, %d), want (7, 500)", v, mod)
+		}
+		if len(bDirtyCanon.Manga[0].History) != 0 {
+			t.Fatalf("dirty history = %+v, want pruned (history has no wire Version)", bDirtyCanon.Manga[0].History)
+		}
+
+		// Stale alias-only chapter (200|, ver=9, mod=500) + canonical deletion (100|, at=600):
+		// must be pruned even when dirty so alias 200|'s Version=9 and Value never pollute canonical 100|.
+		bDirtyAliasOnly := &mihon.SyncBackup{
+			Backup: mihon.Backup{
+				Manga: []mihon.Manga{{
+					Source:   200,
+					URL:      "/comic/fiction",
+					Favorite: true,
+					Chapters: []mihon.Chapter{
+						{URL: chAlias, Read: true, LastPageRead: 12, Unknown: mihon.SetSyncVersion(nil, "chapter", 9, 500, "")},
+					},
+					History: []mihon.History{
+						{URL: chAlias, LastRead: 500_000},
+					},
+				}},
+			},
+			Deletions: []mihon.Deletion{
+				{Kind: "chapter", Key: "100|/comic/fiction\x1f" + chCanon, At: 600},
+				{Kind: "history", Key: "100|/comic/fiction\x1f" + chCanon, At: 600},
+			},
+		}
+		if err := s.canonicalSyncKeys(ctx, bDirtyAliasOnly, dirty); err != nil {
+			t.Fatalf("canonicalSyncKeys dirty alias-only: %v", err)
+		}
+		if len(bDirtyAliasOnly.Manga[0].Chapters) != 0 {
+			t.Fatalf("dirty alias-only chapters = %+v, want pruned", bDirtyAliasOnly.Manga[0].Chapters)
+		}
+		if len(bDirtyAliasOnly.Manga[0].History) != 0 {
+			t.Fatalf("dirty alias-only history = %+v, want pruned", bDirtyAliasOnly.Manga[0].History)
+		}
+
+		// When both live canonical (100|, ver=5, mod=500) and stale alias (200|, ver=9, mod=500)
+		// coexist with a newer deletion (at=600) and dirty=true, the spared chapter must keep
+		// canonical ver=5 rather than mixing alias ver=9.
+		bDirtyBoth := &mihon.SyncBackup{
+			Backup: mihon.Backup{
+				Manga: []mihon.Manga{
+					{
+						Source:   100,
+						URL:      "/comic/fiction",
+						Favorite: true,
+						Chapters: []mihon.Chapter{
+							{URL: chCanon, Read: false, LastPageRead: 10, Unknown: mihon.SetSyncVersion(nil, "chapter", 5, 500, "")},
+						},
+					},
+					{
+						Source:   200,
+						URL:      "/comic/fiction",
+						Favorite: true,
+						Chapters: []mihon.Chapter{
+							{URL: chAlias, Read: true, LastPageRead: 15, Unknown: mihon.SetSyncVersion(nil, "chapter", 9, 500, "")},
+						},
+					},
+				},
+			},
+			Deletions: []mihon.Deletion{
+				{Kind: "chapter", Key: "200|/comic/fiction\x1f" + chAlias, At: 600},
+			},
+		}
+		if err := s.canonicalSyncKeys(ctx, bDirtyBoth, dirty); err != nil {
+			t.Fatalf("canonicalSyncKeys dirty both: %v", err)
+		}
+		if len(bDirtyBoth.Manga) != 1 || len(bDirtyBoth.Manga[0].Chapters) != 1 {
+			t.Fatalf("dirty both chapters = %+v, want 1 spared canonical chapter", bDirtyBoth.Manga)
+		}
+		if v, mod, _ := mihon.SyncVersion(bDirtyBoth.Manga[0].Chapters[0].Unknown, "chapter"); v != 5 || mod != 500 {
+			t.Fatalf("dirty both spared version = (%d, %d), want canonical (5, 500) without alias ver=9", v, mod)
 		}
 	})
 
