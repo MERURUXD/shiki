@@ -872,6 +872,12 @@ func (m *Manager) dispatch() {
 					// If that was not stored, download below, which stops at
 					// once for its cancelled ctx, keeps trying.
 					if err == nil || m.ctx.Err() != nil {
+						switch tr {
+						case store.DownloadUpdated:
+							m.reportChapter(d.ChapterID, dlGen, DownloadProgress{ChapterID: d.ChapterID, State: store.DownloadQueued}, true)
+						case store.DownloadRemoved:
+							m.reportReload()
+						}
 						m.endDownloadReport(d.ChapterID, dlGen)
 						m.dl.mu.Lock()
 						stopped = m.dl.paused || m.dl.missing
@@ -879,9 +885,6 @@ func (m *Manager) dispatch() {
 						delete(m.dl.runningSource, d.ChapterID)
 						m.dl.mu.Unlock()
 						cancel()
-						if tr == store.DownloadRemoved {
-							m.reportReload()
-						}
 						if stopped || m.ctx.Err() != nil {
 							break
 						}

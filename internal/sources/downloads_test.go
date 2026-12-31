@@ -4115,6 +4115,207 @@ func TestDownloadReportOrdering(t *testing.T) {
 		}
 	})
 
+	t.Run("CancelBeforeWorkerLaunchConvergesToQueued", func(t *testing.T) {
+		t.Parallel()
+		e := newImageEnv(t, 2, false)
+		var rep reports
+		e.m.OnDownload(rep.add)
+
+		// Hold dispatch in afterStart (after StartDownload committed
+		// 'downloading' to DB, before the worker goroutine is launched).
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		sources.SetAfterDownloadStart(e.m, func(id model.ChapterID) {
+			if id != e.chapter {
+				return
+			}
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		})
+		t.Cleanup(func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		})
+
+		if n, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil || n != 1 {
+			t.Fatalf("enqueue = %d, %v", n, err)
+		}
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("dispatch did not reach afterStart")
+		}
+
+		// Confirm DB is already 'downloading' when cancel/pause occurs.
+		if d, err := e.db.Download(e.ctx, e.chapter); err != nil || d.State != store.DownloadDownloading {
+			t.Fatalf("DB state while held in afterStart = %+v, %v; want downloading", d, err)
+		}
+
+		// CancelRunningDownloads invalidates activeGen and emits reload #1
+		// while DB still shows 'downloading'; PauseDownloads then prevents
+		// immediate re-dispatch after RequeueDownload.
+		e.m.CancelRunningDownloads([]model.ChapterID{e.chapter})
+		reloadAfterCancel := lastReloadIndex(snapshot(&rep))
+		if reloadAfterCancel < 0 {
+			t.Fatalf("missing reload event after CancelRunningDownloads: %+v", snapshot(&rep))
+		}
+		if err := e.m.PauseDownloads(); err != nil {
+			t.Fatalf("PauseDownloads: %v", err)
+		}
+
+		close(release)
+		waitFor(t, "pre-launch cancel cleanup finishes", func() bool {
+			return !sources.IsRunningDownload(e.m, e.chapter)
+		})
+
+		// DB must be back to queued with tries == 0 and zero page fetches.
+		d, err := e.db.Download(e.ctx, e.chapter)
+		if err != nil || d.State != store.DownloadQueued || d.Tries != 0 {
+			t.Fatalf("DB download after pre-launch cancel+pause = %+v, %v; want queued tries=0", d, err)
+		}
+		if hits := e.site.hit("p0.png") + e.site.hit("p1.png"); hits != 0 {
+			t.Fatalf("upstream page hits while paused = %d, want 0", hits)
+		}
+
+		// UI must have received a final refresh AFTER reloadAfterCancel so
+		// clients converge to queued rather than staying stuck on downloading.
+		events := snapshot(&rep)
+		if states := rep.states(e.chapter); slices.Contains(states, store.DownloadDownloading) {
+			t.Fatalf("unexpected DownloadDownloading emitted before worker launch: %+v", events)
+		}
+		finalReloadIdx := lastReloadIndex(events)
+		if finalReloadIdx <= reloadAfterCancel {
+			t.Fatalf("no final refresh emitted after pre-launch RequeueDownload(DownloadUpdated); reloadAfterCancel=%d finalReloadIdx=%d events=%+v", reloadAfterCancel, finalReloadIdx, events)
+		}
+
+		// Resume downloads and verify a legitimate new run is unaffected by
+		// the old cancellation and broadcasts Downloading -> Done normally.
+		markBeforeResume := len(events)
+		if err := e.m.ResumeDownloads(); err != nil {
+			t.Fatalf("ResumeDownloads: %v", err)
+		}
+		done := e.waitState(t, store.DownloadDone)
+		if done.Tries != 1 {
+			t.Fatalf("resumed download tries = %d, want 1", done.Tries)
+		}
+		waitFor(t, "resumed worker exits", func() bool {
+			return !sources.IsRunningDownload(e.m, e.chapter)
+		})
+
+		postEvents := snapshot(&rep)[markBeforeResume:]
+		downloadingIdx, doneIdx := -1, -1
+		for i, ev := range postEvents {
+			if ev.ChapterID != e.chapter {
+				continue
+			}
+			if ev.State == store.DownloadDownloading && downloadingIdx < 0 {
+				downloadingIdx = i
+			}
+			if ev.State == store.DownloadDone {
+				doneIdx = i
+			}
+		}
+		if downloadingIdx < 0 || doneIdx < 0 || doneIdx <= downloadingIdx {
+			t.Fatalf("resumed legitimate task did not broadcast Downloading -> Done cleanly: downloadingIdx=%d doneIdx=%d postEvents=%+v", downloadingIdx, doneIdx, postEvents)
+		}
+	})
+
+	t.Run("PauseBeforeWorkerLaunchConvergesToQueued", func(t *testing.T) {
+		t.Parallel()
+		e := newImageEnv(t, 2, false)
+		var rep reports
+		e.m.OnDownload(rep.add)
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		sources.SetAfterDownloadStart(e.m, func(id model.ChapterID) {
+			if id != e.chapter {
+				return
+			}
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		})
+		t.Cleanup(func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		})
+
+		if n, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil || n != 1 {
+			t.Fatalf("enqueue = %d, %v", n, err)
+		}
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("dispatch did not reach afterStart")
+		}
+		if d, err := e.db.Download(e.ctx, e.chapter); err != nil || d.State != store.DownloadDownloading {
+			t.Fatalf("DB state while held in afterStart = %+v, %v; want downloading", d, err)
+		}
+
+		// PauseDownloads cancels ctx without invalidating activeGen; releasing
+		// afterStart must requeue in DB and emit DownloadQueued directly.
+		if err := e.m.PauseDownloads(); err != nil {
+			t.Fatalf("PauseDownloads: %v", err)
+		}
+		close(release)
+		waitFor(t, "pre-launch pause cleanup finishes", func() bool {
+			return !sources.IsRunningDownload(e.m, e.chapter)
+		})
+
+		d, err := e.db.Download(e.ctx, e.chapter)
+		if err != nil || d.State != store.DownloadQueued || d.Tries != 0 {
+			t.Fatalf("DB download after pre-launch pause = %+v, %v; want queued tries=0", d, err)
+		}
+		events := snapshot(&rep)
+		if len(events) == 0 || events[len(events)-1].ChapterID != e.chapter || events[len(events)-1].State != store.DownloadQueued {
+			t.Fatalf("last notification after pre-launch pause = %+v, want ChapterID=%d State=queued", events, e.chapter)
+		}
+		if states := rep.states(e.chapter); slices.Contains(states, store.DownloadDownloading) {
+			t.Fatalf("unexpected DownloadDownloading emitted before worker launch: %+v", events)
+		}
+
+		// Resume and verify the legitimate new task completes cleanly.
+		markBeforeResume := len(events)
+		if err := e.m.ResumeDownloads(); err != nil {
+			t.Fatalf("ResumeDownloads: %v", err)
+		}
+		done := e.waitState(t, store.DownloadDone)
+		if done.Tries != 1 {
+			t.Fatalf("resumed download tries = %d, want 1", done.Tries)
+		}
+		waitFor(t, "resumed worker exits", func() bool {
+			return !sources.IsRunningDownload(e.m, e.chapter)
+		})
+		postEvents := snapshot(&rep)[markBeforeResume:]
+		downloadingIdx, doneIdx := -1, -1
+		for i, ev := range postEvents {
+			if ev.ChapterID != e.chapter {
+				continue
+			}
+			if ev.State == store.DownloadDownloading && downloadingIdx < 0 {
+				downloadingIdx = i
+			}
+			if ev.State == store.DownloadDone {
+				doneIdx = i
+			}
+		}
+		if downloadingIdx < 0 || doneIdx < 0 || doneIdx <= downloadingIdx {
+			t.Fatalf("resumed legitimate task did not broadcast Downloading -> Done cleanly: downloadingIdx=%d doneIdx=%d postEvents=%+v", downloadingIdx, doneIdx, postEvents)
+		}
+	})
+
 	t.Run("ReentrantCallbackNoDeadlock", func(t *testing.T) {
 		t.Parallel()
 		e := newImageEnv(t, 2, true)
