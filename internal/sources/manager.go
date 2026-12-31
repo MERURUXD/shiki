@@ -554,12 +554,15 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 		}
 		srcs = append(srcs, src)
 	}
-	m.dl.transitionMu.Lock()
-	res, err := m.cfg.DB.InstallPlugin(ctx, rec, srcs)
-	if err == nil {
-		m.applyDownloadsAffectedLocked(res.AffectedDownloads, res.SourceRemaps)
-	}
-	m.dl.transitionMu.Unlock()
+	var res store.InstallResult
+	func() {
+		m.dl.transitionMu.Lock()
+		defer m.dl.transitionMu.Unlock()
+		res, err = m.cfg.DB.InstallPlugin(ctx, rec, srcs)
+		if err == nil {
+			m.applyDownloadsAffectedLocked(res.AffectedDownloads, res.SourceRemaps)
+		}
+	}()
 	if err != nil {
 		if !reusesModule {
 			os.Remove(path)
@@ -1090,16 +1093,18 @@ func (m *Manager) refresh(ctx context.Context, manga model.Manga) (res store.Syn
 	for i, c := range chs {
 		list[i] = model.ChapterInfo{URL: c.URL, Name: c.Name, Scanlator: c.Scanlator, Number: numbers[i], SourceOrder: i, UploadedAt: c.UploadedAt}
 	}
-	m.dl.transitionMu.Lock()
-	if len(sourceInfo.MihonImportAliases) > 0 {
-		res, err = m.cfg.DB.SyncChaptersByURL(ctx, manga.ID, list)
-	} else {
-		res, err = m.cfg.DB.SyncChapters(ctx, manga.ID, list)
-	}
-	if err == nil {
-		m.applyDownloadsAffectedLocked(res.AffectedDownloads, nil)
-	}
-	m.dl.transitionMu.Unlock()
+	func() {
+		m.dl.transitionMu.Lock()
+		defer m.dl.transitionMu.Unlock()
+		if len(sourceInfo.MihonImportAliases) > 0 {
+			res, err = m.cfg.DB.SyncChaptersByURL(ctx, manga.ID, list)
+		} else {
+			res, err = m.cfg.DB.SyncChapters(ctx, manga.ID, list)
+		}
+		if err == nil {
+			m.applyDownloadsAffectedLocked(res.AffectedDownloads, nil)
+		}
+	}()
 	return res, true, err
 }
 

@@ -305,16 +305,19 @@ func (m *Manager) forgetMissing(ctx context.Context) ([]store.Download, error) {
 	if err != nil {
 		return nil, err
 	}
-	m.dl.transitionMu.Lock()
-	gone, err := m.cfg.DB.ForgetMissingDownloads(ctx, lost, lostOrphans)
-	if err == nil && len(gone) > 0 {
-		ids := make([]model.ChapterID, len(gone))
-		for i, d := range gone {
-			ids[i] = d.ChapterID
+	var gone []store.Download
+	func() {
+		m.dl.transitionMu.Lock()
+		defer m.dl.transitionMu.Unlock()
+		gone, err = m.cfg.DB.ForgetMissingDownloads(ctx, lost, lostOrphans)
+		if err == nil && len(gone) > 0 {
+			ids := make([]model.ChapterID, len(gone))
+			for i, d := range gone {
+				ids[i] = d.ChapterID
+			}
+			m.invalidateDownloadReports(ids)
 		}
-		m.invalidateDownloadReports(ids)
-	}
-	m.dl.transitionMu.Unlock()
+	}()
 	if err != nil {
 		return nil, err
 	}

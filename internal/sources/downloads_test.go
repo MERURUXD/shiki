@@ -4387,4 +4387,387 @@ func TestDownloadReportOrdering(t *testing.T) {
 			t.Fatal("Manager.Close hung after reentrant OnDownload callback")
 		}
 	})
+
+	t.Run("SpeculativeSettleQueuedReleasedBeforeReport", func(t *testing.T) {
+		t.Parallel()
+		e := newImageEnv(t, 2, false)
+		u, err := e.db.CreateUser(e.ctx, "alice", model.RoleUser, "hash")
+		if err != nil {
+			t.Fatalf("CreateUser: %v", err)
+		}
+		var rep reports
+		e.m.OnDownload(rep.add)
+		e.site.gated.Store(true)
+		t.Cleanup(func() {
+			e.site.gated.Store(false)
+			select {
+			case <-e.site.gate:
+			default:
+				close(e.site.gate)
+			}
+		})
+
+		blocked := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		sources.SetBeforeDownloadReport(e.m, func(p sources.DownloadProgress) {
+			if p.ChapterID == e.chapter && p.State == store.DownloadQueued {
+				once.Do(func() {
+					close(blocked)
+					<-release
+				})
+			}
+		})
+		t.Cleanup(func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		})
+
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
+			t.Fatalf("SetDownloadAhead: %v", err)
+		}
+		waitFor(t, "page request in flight", func() bool { return e.site.hit("p0.png") > 0 })
+		if err := e.m.PauseDownloads(); err != nil {
+			t.Fatalf("PauseDownloads: %v", err)
+		}
+		select {
+		case <-blocked:
+		case <-time.After(5 * time.Second):
+			t.Fatal("worker did not reach beforeReport(DownloadQueued)")
+		}
+
+		// Confirm settle has committed queued while the reference still exists.
+		if d, err := e.db.Download(e.ctx, e.chapter); err != nil || d.State != store.DownloadQueued {
+			t.Fatalf("download before release = %+v, %v; want queued", d, err)
+		}
+
+		// Release the last speculative reference; migration 0037's
+		// download_ahead_release trigger deletes the queued row.
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, nil); err != nil {
+			t.Fatalf("SetDownloadAhead(release): %v", err)
+		}
+		if _, err := e.db.Download(e.ctx, e.chapter); !errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("download after release = %v, want ErrNotFound", err)
+		}
+		reloadIdx := lastReloadIndex(snapshot(&rep))
+		if reloadIdx < 0 {
+			t.Fatalf("missing reload event after SetDownloadAhead release: %+v", snapshot(&rep))
+		}
+
+		close(release)
+		waitFor(t, "worker exits", func() bool {
+			return !sources.IsRunningDownload(e.m, e.chapter)
+		})
+
+		if _, err := e.db.Download(e.ctx, e.chapter); !errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("download after worker exit = %v, want ErrNotFound", err)
+		}
+		events := snapshot(&rep)
+		assertNoChapterEventAfterReload(t, events, reloadIdx, e.chapter, store.DownloadQueued)
+		if last := events[len(events)-1]; last.ChapterID != 0 {
+			t.Fatalf("final event after release = %+v, want reload (ChapterID=0); events=%+v", last, events)
+		}
+
+		// Re-enqueuing the same chapter ID must run and broadcast normally.
+		e.site.gated.Store(false)
+		select {
+		case <-e.site.gate:
+		default:
+			close(e.site.gate)
+		}
+		mark := len(snapshot(&rep))
+		if n, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil || n != 1 {
+			t.Fatalf("re-enqueue = %d, %v", n, err)
+		}
+		if err := e.m.ResumeDownloads(); err != nil {
+			t.Fatalf("ResumeDownloads: %v", err)
+		}
+		waitFor(t, "re-enqueued download done", func() bool {
+			d, err := e.db.Download(e.ctx, e.chapter)
+			return err == nil && d.State == store.DownloadDone && !sources.IsRunningDownload(e.m, e.chapter)
+		})
+		postEvents := snapshot(&rep)[mark:]
+		downloadingIdx, doneIdx := -1, -1
+		for i, ev := range postEvents {
+			if ev.ChapterID != e.chapter {
+				continue
+			}
+			if ev.State == store.DownloadDownloading && downloadingIdx < 0 {
+				downloadingIdx = i
+			}
+			if ev.State == store.DownloadDone {
+				doneIdx = i
+			}
+		}
+		if downloadingIdx < 0 || doneIdx < 0 || doneIdx <= downloadingIdx {
+			t.Fatalf("re-enqueued chapter did not broadcast Downloading -> Done cleanly: downloadingIdx=%d doneIdx=%d postEvents=%+v", downloadingIdx, doneIdx, postEvents)
+		}
+	})
+
+	t.Run("SpeculativeSettleFailedReleasedBeforeReport", func(t *testing.T) {
+		t.Parallel()
+		e := newImageEnv(t, 2, true)
+		e.cfg.DownloadRetries = []time.Duration{} // fail permanently on first error
+		e.restart(t)
+		u, err := e.db.CreateUser(e.ctx, "alice", model.RoleUser, "hash")
+		if err != nil {
+			t.Fatalf("CreateUser: %v", err)
+		}
+		var rep reports
+		e.m.OnDownload(rep.add)
+
+		var failWrite atomic.Bool
+		failWrite.Store(true)
+		sources.SetDownloadCreate(e.m, func(dir, pattern string) (*os.File, error) {
+			if failWrite.Load() {
+				return nil, &os.PathError{Op: "open", Path: filepath.Join(dir, pattern), Err: errors.New("synthetic write failure")}
+			}
+			return os.CreateTemp(dir, pattern)
+		})
+
+		blocked := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		sources.SetBeforeDownloadReport(e.m, func(p sources.DownloadProgress) {
+			if p.ChapterID == e.chapter && p.State == store.DownloadFailed {
+				once.Do(func() {
+					close(blocked)
+					<-release
+				})
+			}
+		})
+		t.Cleanup(func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		})
+
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
+			t.Fatalf("SetDownloadAhead: %v", err)
+		}
+		select {
+		case <-blocked:
+		case <-time.After(5 * time.Second):
+			t.Fatal("worker did not reach beforeReport(DownloadFailed)")
+		}
+
+		// Confirm settle has committed failed while the reference still exists.
+		if d, err := e.db.Download(e.ctx, e.chapter); err != nil || d.State != store.DownloadFailed {
+			t.Fatalf("download before release = %+v, %v; want failed", d, err)
+		}
+
+		// Release the last speculative reference; download_ahead_release deletes the failed row.
+		if _, _, err := e.m.SetDownloadAhead(e.ctx, u.ID, 0, nil); err != nil {
+			t.Fatalf("SetDownloadAhead(release): %v", err)
+		}
+		if _, err := e.db.Download(e.ctx, e.chapter); !errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("download after release = %v, want ErrNotFound", err)
+		}
+		reloadIdx := lastReloadIndex(snapshot(&rep))
+		if reloadIdx < 0 {
+			t.Fatalf("missing reload event after SetDownloadAhead release: %+v", snapshot(&rep))
+		}
+
+		close(release)
+		waitFor(t, "worker exits", func() bool {
+			return !sources.IsRunningDownload(e.m, e.chapter)
+		})
+
+		if _, err := e.db.Download(e.ctx, e.chapter); !errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("download after worker exit = %v, want ErrNotFound", err)
+		}
+		events := snapshot(&rep)
+		assertNoChapterEventAfterReload(t, events, reloadIdx, e.chapter, store.DownloadFailed)
+		if last := events[len(events)-1]; last.ChapterID != 0 {
+			t.Fatalf("final event after release = %+v, want reload (ChapterID=0); events=%+v", last, events)
+		}
+
+		// Re-enqueuing the same chapter ID must run and broadcast normally.
+		failWrite.Store(false)
+		mark := len(snapshot(&rep))
+		if n, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil || n != 1 {
+			t.Fatalf("re-enqueue = %d, %v", n, err)
+		}
+		waitFor(t, "re-enqueued download done", func() bool {
+			d, err := e.db.Download(e.ctx, e.chapter)
+			return err == nil && d.State == store.DownloadDone && !sources.IsRunningDownload(e.m, e.chapter)
+		})
+		postEvents := snapshot(&rep)[mark:]
+		downloadingIdx, doneIdx := -1, -1
+		for i, ev := range postEvents {
+			if ev.ChapterID != e.chapter {
+				continue
+			}
+			if ev.State == store.DownloadDownloading && downloadingIdx < 0 {
+				downloadingIdx = i
+			}
+			if ev.State == store.DownloadDone {
+				doneIdx = i
+			}
+		}
+		if downloadingIdx < 0 || doneIdx < 0 || doneIdx <= downloadingIdx {
+			t.Fatalf("re-enqueued chapter did not broadcast Downloading -> Done cleanly: downloadingIdx=%d doneIdx=%d postEvents=%+v", downloadingIdx, doneIdx, postEvents)
+		}
+	})
+
+	t.Run("SpeculativeSettleSharedAndRetainedNotDeleted", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("shared_ref", func(t *testing.T) {
+			t.Parallel()
+			e := newImageEnv(t, 2, true)
+			e.cfg.DownloadRetries = []time.Duration{}
+			e.restart(t)
+			alice, err := e.db.CreateUser(e.ctx, "alice", model.RoleUser, "hash")
+			if err != nil {
+				t.Fatalf("CreateUser(alice): %v", err)
+			}
+			bob, err := e.db.CreateUser(e.ctx, "bob", model.RoleUser, "hash")
+			if err != nil {
+				t.Fatalf("CreateUser(bob): %v", err)
+			}
+			var rep reports
+			e.m.OnDownload(rep.add)
+			sources.SetDownloadCreate(e.m, func(dir, pattern string) (*os.File, error) {
+				return nil, &os.PathError{Op: "open", Path: filepath.Join(dir, pattern), Err: errors.New("synthetic write failure")}
+			})
+
+			blocked := make(chan struct{})
+			release := make(chan struct{})
+			var once sync.Once
+			sources.SetBeforeDownloadReport(e.m, func(p sources.DownloadProgress) {
+				if p.ChapterID == e.chapter && p.State == store.DownloadFailed {
+					once.Do(func() {
+						close(blocked)
+						<-release
+					})
+				}
+			})
+			t.Cleanup(func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			})
+
+			// Both alice and bob hold download_ahead on the chapter.
+			if _, _, err := e.m.SetDownloadAhead(e.ctx, alice.ID, 0, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
+				t.Fatalf("SetDownloadAhead(alice): %v", err)
+			}
+			if _, _, err := e.m.SetDownloadAhead(e.ctx, bob.ID, 0, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
+				t.Fatalf("SetDownloadAhead(bob): %v", err)
+			}
+			select {
+			case <-blocked:
+			case <-time.After(5 * time.Second):
+				t.Fatal("worker did not reach beforeReport(DownloadFailed)")
+			}
+
+			// Alice releases her window while bob still holds a reference.
+			if _, _, err := e.m.SetDownloadAhead(e.ctx, alice.ID, 0, nil); err != nil {
+				t.Fatalf("SetDownloadAhead(alice release): %v", err)
+			}
+			if d, err := e.db.Download(e.ctx, e.chapter); err != nil || d.State != store.DownloadFailed {
+				t.Fatalf("shared download after alice release = %+v, %v; want failed", d, err)
+			}
+
+			close(release)
+			waitFor(t, "worker exits", func() bool {
+				return !sources.IsRunningDownload(e.m, e.chapter)
+			})
+			if d, err := e.db.Download(e.ctx, e.chapter); err != nil || d.State != store.DownloadFailed {
+				t.Fatalf("shared download after worker exit = %+v, %v; want failed", d, err)
+			}
+			events := snapshot(&rep)
+			sawFailed := false
+			for _, ev := range events {
+				if ev.ChapterID == e.chapter && ev.State == store.DownloadFailed {
+					sawFailed = true
+				}
+			}
+			if !sawFailed {
+				t.Fatalf("expected DownloadFailed report for shared chapter, got %+v", events)
+			}
+		})
+
+		t.Run("retained_download", func(t *testing.T) {
+			t.Parallel()
+			e := newImageEnv(t, 2, true)
+			e.cfg.DownloadRetries = []time.Duration{}
+			e.restart(t)
+			alice, err := e.db.CreateUser(e.ctx, "alice", model.RoleUser, "hash")
+			if err != nil {
+				t.Fatalf("CreateUser(alice): %v", err)
+			}
+			var rep reports
+			e.m.OnDownload(rep.add)
+			sources.SetDownloadCreate(e.m, func(dir, pattern string) (*os.File, error) {
+				return nil, &os.PathError{Op: "open", Path: filepath.Join(dir, pattern), Err: errors.New("synthetic write failure")}
+			})
+
+			blocked := make(chan struct{})
+			release := make(chan struct{})
+			var once sync.Once
+			sources.SetBeforeDownloadReport(e.m, func(p sources.DownloadProgress) {
+				if p.ChapterID == e.chapter && p.State == store.DownloadFailed {
+					once.Do(func() {
+						close(blocked)
+						<-release
+					})
+				}
+			})
+			t.Cleanup(func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			})
+
+			if _, _, err := e.m.SetDownloadAhead(e.ctx, alice.ID, 0, []store.DownloadChoice{{Chapter: e.chapter}}); err != nil {
+				t.Fatalf("SetDownloadAhead(alice): %v", err)
+			}
+			// Promote the chapter to a kept download (retention = 2).
+			if _, err := e.m.EnqueueKeptDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil {
+				t.Fatalf("EnqueueKeptDownloads: %v", err)
+			}
+			select {
+			case <-blocked:
+			case <-time.After(5 * time.Second):
+				t.Fatal("worker did not reach beforeReport(DownloadFailed)")
+			}
+
+			// Alice releases her window; retained row must NOT be deleted.
+			if _, _, err := e.m.SetDownloadAhead(e.ctx, alice.ID, 0, nil); err != nil {
+				t.Fatalf("SetDownloadAhead(alice release): %v", err)
+			}
+			if d, err := e.db.Download(e.ctx, e.chapter); err != nil || d.State != store.DownloadFailed {
+				t.Fatalf("retained download after alice release = %+v, %v; want failed", d, err)
+			}
+
+			close(release)
+			waitFor(t, "worker exits", func() bool {
+				return !sources.IsRunningDownload(e.m, e.chapter)
+			})
+			if d, err := e.db.Download(e.ctx, e.chapter); err != nil || d.State != store.DownloadFailed {
+				t.Fatalf("retained download after worker exit = %+v, %v; want failed", d, err)
+			}
+			events := snapshot(&rep)
+			sawFailed := false
+			for _, ev := range events {
+				if ev.ChapterID == e.chapter && ev.State == store.DownloadFailed {
+					sawFailed = true
+				}
+			}
+			if !sawFailed {
+				t.Fatalf("expected DownloadFailed report for retained chapter, got %+v", events)
+			}
+		})
+	})
 }

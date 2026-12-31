@@ -16,7 +16,7 @@ func setAhead(t *testing.T, db *DB, uid model.UserID, want int, choices ...Downl
 	if err != nil || n != want {
 		t.Fatalf("ahead = %d, %v, want %d", n, err, want)
 	}
-	return released
+	return released.Running
 }
 
 func TestDownloadAheadSharedWindow(t *testing.T) {
@@ -63,8 +63,8 @@ func TestDownloadAheadSharedWindow(t *testing.T) {
 	if d, err := db.Download(ctx, b); err != nil || d.State != DownloadQueued || d.Tries != 0 {
 		t.Fatal(d, err)
 	}
-	if released, err := db.DeleteUser(ctx, f.alice); err != nil || len(released) != 0 {
-		t.Fatalf("DeleteUser = %v, %v", released, err)
+	if released, err := db.DeleteUser(ctx, f.alice); err != nil || len(released.Running) != 0 || !slices.Equal(released.Removed, []model.ChapterID{b}) {
+		t.Fatalf("DeleteUser = %+v, %v, want Running=[] Removed=[%d]", released, err, b)
 	}
 	if got := downloadStates(t, db); len(got) != 0 {
 		t.Fatal(got)
@@ -224,8 +224,8 @@ func TestDeleteUserReturnsUnreferencedRunningDownloadAhead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(released, []model.ChapterID{a}) {
-		t.Fatalf("DeleteUser released = %v, want [%d]", released, a)
+	if !slices.Equal(released.Running, []model.ChapterID{a}) || len(released.Removed) != 0 {
+		t.Fatalf("DeleteUser released = %+v, want Running=[%d] Removed=[]", released, a)
 	}
 	// a lost its last reference: FinishDownload rejects and deletes the row.
 	if ok, err := f.db.FinishDownload(ctx, a, "a.cbz", 1, 1); ok || err != nil {
@@ -397,8 +397,8 @@ func TestDownloadAheadPreservesRunningAnchor(t *testing.T) {
 	if err != nil || n != 0 || len(selected) != 0 {
 		t.Fatalf("SetDownloadAhead(anchor=a) = %d, %v, %v", n, selected, err)
 	}
-	if !slices.Equal(released, []model.ChapterID{b}) {
-		t.Fatalf("released = %v, want [%d]", released, b)
+	if !slices.Equal(released.Running, []model.ChapterID{b}) || len(released.Removed) != 0 {
+		t.Fatalf("released = %+v, want Running=[%d] Removed=[]", released, b)
 	}
 	// b lost its reference: FinishDownload rejects and deletes b.
 	if ok, err := f.db.FinishDownload(ctx, b, "b.cbz", 1, 1); ok || err != nil {
@@ -419,12 +419,12 @@ func TestDownloadAheadPreservesRunningAnchor(t *testing.T) {
 		t.Fatal(ok, err)
 	}
 	// Open b while b is downloading: b stays referenced.
-	if _, _, rel, err := f.db.SetDownloadAhead(ctx, f.alice, b, nil); err != nil || len(rel) != 0 {
-		t.Fatalf("open b = %v, %v, want empty", rel, err)
+	if _, _, rel, err := f.db.SetDownloadAhead(ctx, f.alice, b, nil); err != nil || len(rel.Running) != 0 || len(rel.Removed) != 0 {
+		t.Fatalf("open b = %+v, %v, want empty", rel, err)
 	}
 	// Move window to a different anchor (a) while b is still downloading: b is now released.
-	if _, _, rel, err := f.db.SetDownloadAhead(ctx, f.alice, a, nil); err != nil || !slices.Equal(rel, []model.ChapterID{b}) {
-		t.Fatalf("move away from b = %v, %v, want [%d]", rel, err, b)
+	if _, _, rel, err := f.db.SetDownloadAhead(ctx, f.alice, a, nil); err != nil || !slices.Equal(rel.Running, []model.ChapterID{b}) || len(rel.Removed) != 0 {
+		t.Fatalf("move away from b = %+v, %v, want Running=[%d]", rel, err, b)
 	}
 	if ok, err := f.db.FinishDownload(ctx, b, "b.cbz", 1, 1); ok || err != nil {
 		t.Fatalf("FinishDownload(b after move) = %v, %v, want false, nil", ok, err)
@@ -435,11 +435,11 @@ func TestDownloadAheadPreservesRunningAnchor(t *testing.T) {
 	if ok, err := f.db.StartDownload(ctx, b); !ok || err != nil {
 		t.Fatal(ok, err)
 	}
-	if _, _, rel, err := f.db.SetDownloadAhead(ctx, f.alice, b, nil); err != nil || len(rel) != 0 {
-		t.Fatalf("open b again = %v, %v, want empty", rel, err)
+	if _, _, rel, err := f.db.SetDownloadAhead(ctx, f.alice, b, nil); err != nil || len(rel.Running) != 0 || len(rel.Removed) != 0 {
+		t.Fatalf("open b again = %+v, %v, want empty", rel, err)
 	}
-	if _, _, rel, err := f.db.SetDownloadAhead(ctx, f.alice, 0, nil); err != nil || !slices.Equal(rel, []model.ChapterID{b}) {
-		t.Fatalf("close reader = %v, %v, want [%d]", rel, err, b)
+	if _, _, rel, err := f.db.SetDownloadAhead(ctx, f.alice, 0, nil); err != nil || !slices.Equal(rel.Running, []model.ChapterID{b}) || len(rel.Removed) != 0 {
+		t.Fatalf("close reader = %+v, %v, want Running=[%d]", rel, err, b)
 	}
 	if ok, err := f.db.FinishDownload(ctx, b, "b.cbz", 1, 1); ok || err != nil {
 		t.Fatalf("FinishDownload(b after close) = %v, %v, want false, nil", ok, err)
@@ -447,8 +447,8 @@ func TestDownloadAheadPreservesRunningAnchor(t *testing.T) {
 
 	// A queued (not yet downloading) chapter at anchor is still released as before.
 	setAhead(t, f.db, f.alice, 1, DownloadChoice{Chapter: b})
-	if _, _, rel, err := f.db.SetDownloadAhead(ctx, f.alice, b, nil); err != nil || len(rel) != 0 {
-		t.Fatalf("open queued b = %v, %v", rel, err)
+	if _, _, rel, err := f.db.SetDownloadAhead(ctx, f.alice, b, nil); err != nil || len(rel.Running) != 0 || !slices.Equal(rel.Removed, []model.ChapterID{b}) {
+		t.Fatalf("open queued b = %+v, %v, want Running=[] Removed=[%d]", rel, err, b)
 	}
 	if _, err := f.db.Download(ctx, b); !errors.Is(err, model.ErrNotFound) {
 		t.Fatalf("queued anchor b should be removed on release, got %v", err)
@@ -514,5 +514,65 @@ func TestRequeueDamagedDownloadAheadPromotesRetention(t *testing.T) {
 	}
 	if ret != int(keptDownload) {
 		t.Fatalf("requeued kept retention = %d, want %d", ret, keptDownload)
+	}
+}
+
+func TestDownloadAheadReleaseReportsRemoved(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+	a, b := f.chapters[0], f.chapters[1]
+
+	// a: speculative failed (only alice) -> Removed on release.
+	// b: speculative queued shared by alice and bob -> NOT removed when alice releases.
+	setAhead(t, f.db, f.alice, 2, DownloadChoice{Chapter: a}, DownloadChoice{Chapter: b})
+	setAhead(t, f.db, f.bob, 0, DownloadChoice{Chapter: b})
+	if ok, err := f.db.StartDownload(ctx, a); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if tr, err := f.db.FailDownload(ctx, a, "boom", time.Time{}); err != nil || tr != DownloadUpdated {
+		t.Fatalf("FailDownload(a) = %v, %v", tr, err)
+	}
+
+	_, _, rel, err := f.db.SetDownloadAhead(ctx, f.alice, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rel.Running) != 0 || !slices.Equal(rel.Removed, []model.ChapterID{a}) {
+		t.Fatalf("alice release = %+v, want Running=[] Removed=[%d]", rel, a)
+	}
+	if _, err := f.db.Download(ctx, a); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("a after release = %v, want ErrNotFound", err)
+	}
+	if d, err := f.db.Download(ctx, b); err != nil || d.State != DownloadQueued {
+		t.Fatalf("shared b after alice release = %+v, %v, want queued", d, err)
+	}
+
+	// Kept download (retention = 2) also in alice's window -> NOT removed when alice releases.
+	setAhead(t, f.db, f.alice, 1, DownloadChoice{Chapter: a})
+	if _, err := f.db.EnqueueKeptDownloads(ctx, []model.ChapterID{a}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, keptRel, err := f.db.SetDownloadAhead(ctx, f.alice, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keptRel.Running) != 0 || len(keptRel.Removed) != 0 {
+		t.Fatalf("kept release = %+v, want empty", keptRel)
+	}
+	if d, err := f.db.Download(ctx, a); err != nil || d.State != DownloadQueued {
+		t.Fatalf("kept a after alice release = %+v, %v, want queued", d, err)
+	}
+
+	// Deleting bob cascades his download_ahead reference to b and reports b in Removed.
+	delRel, err := f.db.DeleteUser(ctx, f.bob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(delRel.Running) != 0 || !slices.Equal(delRel.Removed, []model.ChapterID{b}) {
+		t.Fatalf("DeleteUser(bob) = %+v, want Running=[] Removed=[%d]", delRel, b)
+	}
+	if _, err := f.db.Download(ctx, b); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("b after DeleteUser(bob) = %v, want ErrNotFound", err)
 	}
 }

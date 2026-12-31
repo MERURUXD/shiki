@@ -538,27 +538,35 @@ func downloadedMangaIDs(gone []store.Download) []model.MangaID {
 // dl.transitionMu across deletion + generation invalidation/cancellation, and
 // broadcasting outside all locks.
 func (m *Manager) deleteDownloads(del func() ([]store.Download, error)) error {
-	m.dl.measure.Lock()
-	m.dl.transitionMu.Lock()
-	gone, err := del()
 	var ids []model.ChapterID
-	if err == nil && len(gone) > 0 {
-		ids = make([]model.ChapterID, len(gone))
-		for i, d := range gone {
-			ids[i] = d.ChapterID
+	var err error
+	func() {
+		m.dl.measure.Lock()
+		defer m.dl.measure.Unlock()
+		var gone []store.Download
+		func() {
+			m.dl.transitionMu.Lock()
+			defer m.dl.transitionMu.Unlock()
+			gone, err = del()
+			if err == nil && len(gone) > 0 {
+				ids = make([]model.ChapterID, len(gone))
+				for i, d := range gone {
+					ids[i] = d.ChapterID
+				}
+				m.invalidateDownloadReports(ids)
+				m.cancelRunning(ids)
+			}
+		}()
+		if err != nil {
+			return
 		}
-		m.invalidateDownloadReports(ids)
-		m.cancelRunning(ids)
-	}
-	m.dl.transitionMu.Unlock()
+		for _, d := range gone {
+			m.removeFile(d)
+		}
+	}()
 	if err != nil {
-		m.dl.measure.Unlock()
 		return err
 	}
-	for _, d := range gone {
-		m.removeFile(d)
-	}
-	m.dl.measure.Unlock()
 	if len(ids) > 0 {
 		m.reportReloadFor(ids)
 		m.wakeDownloads() // space for the queue, perhaps
@@ -831,13 +839,17 @@ func (m *Manager) dispatch() {
 				if beforeStart != nil {
 					beforeStart(d.ChapterID)
 				}
-				m.dl.transitionMu.Lock()
-				ok, err := m.cfg.DB.StartDownload(m.ctx, d.ChapterID)
+				var ok bool
+				var err error
 				var dlGen uint64
-				if ok {
-					dlGen = m.beginDownloadReport(d.ChapterID)
-				}
-				m.dl.transitionMu.Unlock()
+				func() {
+					m.dl.transitionMu.Lock()
+					defer m.dl.transitionMu.Unlock()
+					ok, err = m.cfg.DB.StartDownload(m.ctx, d.ChapterID)
+					if ok {
+						dlGen = m.beginDownloadReport(d.ChapterID)
+					}
+				}()
 				if err != nil && m.ctx.Err() == nil {
 					m.log.Error("starting a download failed", "chapter", d.ChapterID, "err", err)
 					retry = time.After(retryAfter)
@@ -1419,29 +1431,82 @@ func (m *Manager) CancelRunningDownloads(ids []model.ChapterID) {
 	if m.dl.dir == "" || len(ids) == 0 {
 		return
 	}
-	m.dl.transitionMu.Lock()
-	m.invalidateDownloadReports(ids)
-	m.cancelRunning(ids)
-	m.dl.transitionMu.Unlock()
+	func() {
+		m.dl.transitionMu.Lock()
+		defer m.dl.transitionMu.Unlock()
+		m.invalidateDownloadReports(ids)
+		m.cancelRunning(ids)
+	}()
 	m.reportReloadFor(ids)
 	m.wakeDownloads()
+}
+
+// ReleaseDownloadAhead runs fn (which releases download_ahead references in
+// the database, such as deleting a user) under transitionMu so active report
+// generations for both unreferenced running downloads and trigger-deleted
+// queued/failed downloads are invalidated atomically with the DB mutation,
+// cancels running workers, and broadcasts a reload outside all locks.
+func (m *Manager) ReleaseDownloadAhead(fn func() (store.DownloadAheadRelease, error)) error {
+	if m.dl.dir == "" {
+		_, err := fn()
+		return err
+	}
+	var affected []model.ChapterID
+	var err error
+	func() {
+		m.dl.transitionMu.Lock()
+		defer m.dl.transitionMu.Unlock()
+		var rel store.DownloadAheadRelease
+		rel, err = fn()
+		if err != nil {
+			return
+		}
+		affected = rel.Affected()
+		if len(affected) > 0 {
+			m.invalidateDownloadReports(affected)
+		}
+		if len(rel.Running) > 0 {
+			m.cancelRunning(rel.Running)
+		}
+	}()
+	if err != nil {
+		return err
+	}
+	if len(affected) > 0 {
+		m.reportReloadFor(affected)
+		m.wakeDownloads()
+	}
+	return nil
 }
 
 func (m *Manager) SetDownloadAhead(ctx context.Context, uid model.UserID, anchor model.ChapterID, choices []store.DownloadChoice) (int, []model.ChapterID, error) {
 	if err := m.downloadsEnabled(); err != nil {
 		return 0, nil, err
 	}
-	m.dl.transitionMu.Lock()
-	n, selected, released, err := m.cfg.DB.SetDownloadAhead(ctx, uid, anchor, choices)
-	if err == nil && len(released) > 0 {
-		m.invalidateDownloadReports(released)
-		m.cancelRunning(released)
-	}
-	m.dl.transitionMu.Unlock()
+	var n int
+	var selected []model.ChapterID
+	var affected []model.ChapterID
+	var err error
+	func() {
+		m.dl.transitionMu.Lock()
+		defer m.dl.transitionMu.Unlock()
+		var rel store.DownloadAheadRelease
+		n, selected, rel, err = m.cfg.DB.SetDownloadAhead(ctx, uid, anchor, choices)
+		if err != nil {
+			return
+		}
+		affected = rel.Affected()
+		if len(affected) > 0 {
+			m.invalidateDownloadReports(affected)
+		}
+		if len(rel.Running) > 0 {
+			m.cancelRunning(rel.Running)
+		}
+	}()
 	// A replacement may remove pending work without adding a chapter.
 	if err == nil {
-		if len(released) > 0 {
-			m.reportReloadFor(released)
+		if len(affected) > 0 {
+			m.reportReloadFor(affected)
 			m.wakeDownloads()
 		} else {
 			m.queueChanged()

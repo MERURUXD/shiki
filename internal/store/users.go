@@ -77,13 +77,18 @@ func (db *DB) User(ctx context.Context, id model.UserID) (model.User, error) {
 }
 
 // DeleteUser removes an account and all of its personal data. The local
-// user is not an account and cannot be deleted. It returns any running
-// speculative (retention = 0) download chapters that lost their last
-// download_ahead reference due to the cascaded deletion.
-func (db *DB) DeleteUser(ctx context.Context, id model.UserID) ([]model.ChapterID, error) {
-	var released []model.ChapterID
+// user is not an account and cannot be deleted. It returns any speculative
+// (retention = 0) download chapters that lost their last download_ahead
+// reference due to the cascaded deletion (both in-flight ones to cancel and
+// queued/failed ones deleted by the download_ahead_release trigger).
+func (db *DB) DeleteUser(ctx context.Context, id model.UserID) (DownloadAheadRelease, error) {
+	var released DownloadAheadRelease
 	err := db.tx(ctx, func(tx *sql.Tx) error {
-		released = nil
+		released = DownloadAheadRelease{}
+		dropped, err := userDownloadAheadChapters(ctx, tx, id)
+		if err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(ctx, `DELETE FROM users WHERE id = ? AND is_local = 0`, id)
 		if err != nil {
 			return err
@@ -91,11 +96,15 @@ func (db *DB) DeleteUser(ctx context.Context, id model.UserID) ([]model.ChapterI
 		if err := requireAffected(res); err != nil {
 			return err
 		}
-		released, err = unreferencedRunningDownloads(ctx, tx)
+		released.Running, err = unreferencedRunningDownloads(ctx, tx)
+		if err != nil {
+			return err
+		}
+		released.Removed, err = removedAheadDownloads(ctx, tx, dropped)
 		return err
 	})
 	if err != nil {
-		return nil, err
+		return DownloadAheadRelease{}, err
 	}
 	return released, nil
 }
