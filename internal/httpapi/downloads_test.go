@@ -259,6 +259,9 @@ func TestShelfDownloadVolumeMissing(t *testing.T) {
 		t.Helper()
 		var p api.ShelfPreview
 		e.want(200, "POST", "/api/v1/shelves/preview", reader, api.PreviewShelf{Match: "all", Rules: rules, DeviceChapterIDs: device}, &p)
+		if p.UnverifiedDownloads == nil || !slices.Equal(p.UnverifiedDownloads, p.Unknown) {
+			t.Errorf("rules %+v, device %v: unverified %v, unknown %v", rules, device, p.UnverifiedDownloads, p.Unknown)
+		}
 		if slices.Contains(p.Matched, mid) != matched || slices.Contains(p.Unknown, mid) != unknown || slices.Contains(p.Unknown, empty) {
 			t.Errorf("rules %+v, device %v: matched %v, unknown %v", rules, device, p.Matched, p.Unknown)
 		}
@@ -273,6 +276,31 @@ func TestShelfDownloadVolumeMissing(t *testing.T) {
 	i := slices.IndexFunc(shelves, func(r api.ShelfResult) bool { return r.ID == shelf.ID })
 	if i < 0 || !slices.Equal(shelves[i].Matched, []int64{empty}) || !slices.Equal(shelves[i].Unknown, []int64{mid}) {
 		t.Fatalf("wrong missing volume membership: %+v", shelves)
+	}
+	if !slices.Equal(shelves[i].UnverifiedDownloads, []int64{mid}) {
+		t.Fatalf("missing volume was indistinguishable from other unknowns: %+v", shelves[i])
+	}
+	e.want(200, "POST", "/api/v1/shelves/evaluate", reader, api.EvaluateShelves{DeviceChapterIDs: ids[:1]}, &shelves)
+	i = slices.IndexFunc(shelves, func(r api.ShelfResult) bool { return r.ID == shelf.ID })
+	if i < 0 || shelves[i].UnverifiedDownloads == nil || len(shelves[i].UnverifiedDownloads) != 0 || len(shelves[i].Unknown) != 0 {
+		t.Fatalf("the device confirmed the chapter: %+v", shelves)
+	}
+	// The device settles the download rule. An unknown reading date
+	// must not be reported as an inaccessible download.
+	var mixed api.ShelfPreview
+	e.want(200, "POST", "/api/v1/shelves/preview", reader, api.PreviewShelf{
+		Match: "all", DeviceChapterIDs: ids[1:],
+		Rules: []api.ShelfRule{{Field: "downloaded", Op: "gte", Number: 1}, {Field: "lastReadDays", Op: "gte", Number: 1}},
+	}, &mixed)
+	if !slices.Contains(mixed.Unknown, mid) || mixed.UnverifiedDownloads == nil || len(mixed.UnverifiedDownloads) != 0 {
+		t.Fatalf("missing reading date mistaken for a missing file: %+v", mixed)
+	}
+	e.want(204, "PUT", fmt.Sprintf("/api/v1/shelves/%d/overrides", shelf.ID), reader, api.ShelfOverrides{MangaIDs: []int64{mid}, Mode: "include"}, nil)
+	shelves = nil
+	e.want(200, "GET", "/api/v1/shelves", reader, nil, &shelves)
+	i = slices.IndexFunc(shelves, func(r api.ShelfResult) bool { return r.ID == shelf.ID })
+	if i < 0 || !slices.Contains(shelves[i].Matched, mid) || len(shelves[i].UnverifiedDownloads) != 0 {
+		t.Fatalf("a manual override must settle the membership: %+v", shelves)
 	}
 }
 

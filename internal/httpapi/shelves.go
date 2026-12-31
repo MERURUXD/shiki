@@ -57,7 +57,7 @@ func (s *server) shelves(w http.ResponseWriter, r *http.Request) error {
 	out := make([]api.ShelfResult, len(entries))
 	for i, e := range entries {
 		out[i] = api.ShelfResult{Shelf: toAPIShelf(e.Shelf), Matched: ids(e.Matched), Unknown: ids(e.Unknown),
-			Included: ids(e.Included), Excluded: ids(e.Excluded)}
+			UnverifiedDownloads: ids(e.UnverifiedDownloads), Included: ids(e.Included), Excluded: ids(e.Excluded)}
 	}
 	return writeJSON(w, http.StatusOK, out)
 }
@@ -84,7 +84,8 @@ func (s *server) previewShelf(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	out := api.ShelfPreview{Matched: ids(result.Matched), Unknown: ids(result.Unknown),
-		Included: ids(result.Included), Excluded: ids(result.Excluded), Rules: make([]api.ShelfRulePreview, len(result.Rules))}
+		UnverifiedDownloads: ids(result.UnverifiedDownloads),
+		Included:            ids(result.Included), Excluded: ids(result.Excluded), Rules: make([]api.ShelfRulePreview, len(result.Rules))}
 	for i, rule := range result.Rules {
 		out.Rules[i] = api.ShelfRulePreview(rule)
 	}

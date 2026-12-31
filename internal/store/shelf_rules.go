@@ -182,8 +182,9 @@ func (r ShelfRule) test(f *shelfFacts, at time.Time) shelfMatch {
 // cards an override puts on or keeps off the shelf; Included are in Matched.
 type ShelfResult struct {
 	Shelf
-	Matched, Unknown   []model.MangaID
-	Included, Excluded []model.MangaID
+	Matched, Unknown    []model.MangaID
+	Included, Excluded  []model.MangaID
+	UnverifiedDownloads []model.MangaID
 }
 
 type shelfChapterMode uint8
@@ -208,13 +209,12 @@ func shelfRuleChapterMode(field string) shelfChapterMode {
 	}
 }
 
+func (r ShelfRule) dependsOnDownloads() bool {
+	return r.Field == "downloaded" || r.Field == "downloadedUnread"
+}
+
 func needsDownloadFiles(rules []ShelfRule) bool {
-	for _, r := range rules {
-		if r.Field == "downloaded" || r.Field == "downloadedUnread" {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(rules, ShelfRule.dependsOnDownloads)
 }
 
 func shelfRulesChapterMode(rules []ShelfRule) shelfChapterMode {
@@ -309,6 +309,13 @@ func (s Shelf) evaluate(facts []shelfFacts, at time.Time, valid bool) ShelfResul
 			result.Matched = append(result.Matched, f.Primary)
 		case shelfUnknown:
 			result.Unknown = append(result.Unknown, f.Primary)
+			// A device copy can settle the download condition even when
+			// a different rule (for example a missing date) is undecided.
+			if valid && !s.InvalidCategory && f.HasUnverifiedDownload && slices.ContainsFunc(s.Rules, func(r ShelfRule) bool {
+				return r.dependsOnDownloads() && r.test(f, at) == shelfUnknown
+			}) {
+				result.UnverifiedDownloads = append(result.UnverifiedDownloads, f.Primary)
+			}
 		}
 	}
 	return result

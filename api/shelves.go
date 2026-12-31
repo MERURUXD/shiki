@@ -49,10 +49,13 @@ type Shelf struct {
 // off the shelf, whatever its rules say; Included cards are also in Matched.
 type ShelfResult struct {
 	Shelf
-	Matched  []int64 `json:"matched"`
-	Unknown  []int64 `json:"unknown"`
-	Included []int64 `json:"included,omitempty"`
-	Excluded []int64 `json:"excluded,omitempty"`
+	Matched []int64 `json:"matched"`
+	Unknown []int64 `json:"unknown"`
+	// Subset of Unknown where a download rule is undecided while the
+	// server volume is unavailable. Older servers omit this field.
+	UnverifiedDownloads []int64 `json:"unverifiedDownloads"`
+	Included            []int64 `json:"included,omitempty"`
+	Excluded            []int64 `json:"excluded,omitempty"`
 }
 
 // EvaluateShelves adds complete copies on this device to server downloads
@@ -75,11 +78,12 @@ type PreviewShelf struct {
 // ShelfPreview lists primary manga IDs as in ShelfResult. A missing category
 // or preset leaves every card without an override unknown.
 type ShelfPreview struct {
-	Matched  []int64            `json:"matched"`
-	Unknown  []int64            `json:"unknown"`
-	Included []int64            `json:"included,omitempty"`
-	Excluded []int64            `json:"excluded,omitempty"`
-	Rules    []ShelfRulePreview `json:"rules"` // Same order as the request.
+	Matched             []int64            `json:"matched"`
+	Unknown             []int64            `json:"unknown"`
+	UnverifiedDownloads []int64            `json:"unverifiedDownloads"` // Same meaning as in ShelfResult.
+	Included            []int64            `json:"included,omitempty"`
+	Excluded            []int64            `json:"excluded,omitempty"`
+	Rules               []ShelfRulePreview `json:"rules"` // Same order as the request.
 }
 
 // ShelfRulePreview counts cards for one rule and for the remaining rules.
