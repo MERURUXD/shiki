@@ -158,7 +158,7 @@ func (r ShelfRule) test(f *shelfFacts, at time.Time) shelfMatch {
 				n = max(1, n)
 			}
 			uncertainUnread := r.Field == "downloadedUnread" && f.DownloadedUnreadUncertain
-			if !f.Complete || f.HasWithdrawnDownload || f.HasUnverifiedDownload || uncertainUnread {
+			if !f.Complete || f.HasWithdrawnDownload || len(f.unverifiedVersions) != 0 || uncertainUnread {
 				// Only comparisons decided by a positive lower bound are safe.
 				if n == 0 || r.Number > n || r.Number == n && r.Op != "gte" {
 					return shelfUnknown
@@ -311,7 +311,7 @@ func (s Shelf) evaluate(facts []shelfFacts, at time.Time, valid bool) ShelfResul
 			result.Unknown = append(result.Unknown, f.Primary)
 			// A device copy can settle the download condition even when
 			// a different rule (for example a missing date) is undecided.
-			if valid && !s.InvalidCategory && f.HasUnverifiedDownload && slices.ContainsFunc(s.Rules, func(r ShelfRule) bool {
+			if valid && !s.InvalidCategory && len(f.unverifiedVersions) != 0 && slices.ContainsFunc(s.Rules, func(r ShelfRule) bool {
 				return r.dependsOnDownloads() && r.test(f, at) == shelfUnknown
 			}) {
 				result.UnverifiedDownloads = append(result.UnverifiedDownloads, f.Primary)
