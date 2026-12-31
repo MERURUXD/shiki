@@ -83,7 +83,7 @@ func TestMangaSummaries(t *testing.T) {
 	if err != nil || len(lib) != 1 {
 		t.Fatalf("bob's library = %+v, %v", lib, err)
 	}
-	if b := lib[0]; b.MangaID != f.manga || b.UnreadCount != 2 || b.DownloadedCount != 1 || b.LastReadChapter != nil || !b.LastReadAt.IsZero() {
+	if b := lib[0]; b.MangaID != f.manga || b.UnreadCount != 2 || b.DownloadedCount != 1 || b.EverRead || b.LastReadChapter != nil || !b.LastReadAt.IsZero() {
 		t.Fatalf("bob's entry = %+v", b)
 	}
 	if u := lib[0].FirstUnreadChapter; u == nil || u.ID != c1 || u.Name != "第1话" || u.Number != 1 || !u.LastReadAt.IsZero() {
@@ -91,6 +91,56 @@ func TestMangaSummaries(t *testing.T) {
 	}
 	if none, err := f.db.MangaSummaries(ctx, f.alice, nil); err != nil || len(none) != 0 {
 		t.Fatalf("no ids = %+v, %v", none, err)
+	}
+}
+
+func TestSummaryEverRead(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		patch  StatePatch
+		want   bool
+		unread int
+	}{
+		{"page only", StatePatch{LastPage: ptr(5)}, true, 2},
+		{"read flag only", StatePatch{Read: ptr(true)}, true, 1},
+		{"history only", StatePatch{ReadAt: time.Unix(1700000000, 0)}, true, 2},
+		{"bookmark only", StatePatch{Bookmarked: ptr(true)}, false, 2},
+		{"page zero", StatePatch{LastPage: ptr(0)}, false, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			ctx := t.Context()
+			if err := f.db.PatchChapterStates(ctx, f.alice, f.chapters[1:], tc.patch); err != nil {
+				t.Fatal(err)
+			}
+			check := func(total, unread int) {
+				t.Helper()
+				sums, err := f.db.MangaSummaries(ctx, f.alice, []model.MangaID{f.manga})
+				if err != nil || len(sums) != 1 {
+					t.Fatalf("summaries = %+v, %v", sums, err)
+				}
+				items, err := f.db.LibraryItems(ctx, f.alice)
+				if err != nil || len(items) != 1 {
+					t.Fatalf("library = %+v, %v", items, err)
+				}
+				facts := readShelfFacts(t, f.db, f.alice)
+				if len(facts) != 1 || facts[0].Started != tc.want {
+					t.Fatalf("shelf facts = %+v, want started=%t", facts, tc.want)
+				}
+				for name, s := range map[string]MangaSummary{"batch": sums[0], "library": items[0].MangaSummary} {
+					if s.EverRead != tc.want || s.ChapterCount != total || s.UnreadCount != unread || !s.LastReadAt.Equal(tc.patch.ReadAt) ||
+						s.FirstUnreadChapter == nil || s.FirstUnreadChapter.ID != f.chapters[0] || s.FirstUnreadChapter.LastPage != 0 {
+						t.Errorf("%s summary = %+v, want everRead=%t, %d of %d unread", name, s, tc.want, unread, total)
+					}
+				}
+			}
+			check(2, tc.unread)
+			if _, err := f.db.SyncChapters(ctx, f.manga, []model.ChapterInfo{{URL: "fiction/1", Name: "第1话", Number: 1}}); err != nil {
+				t.Fatal(err)
+			}
+			check(1, 1)
+		})
 	}
 }
 
@@ -267,7 +317,7 @@ func TestSummaryQueryEdgeCases(t *testing.T) {
 
 		// Zero-chapter manga.
 		se := byID[mEmpty]
-		if se.ChapterCount != 0 || se.UnreadCount != 0 || se.DownloadedCount != 0 ||
+		if se.ChapterCount != 0 || se.UnreadCount != 0 || se.DownloadedCount != 0 || se.EverRead ||
 			!se.LastReadAt.IsZero() || !se.LatestFetchedAt.IsZero() || !se.LatestUploadedAt.IsZero() ||
 			se.LastReadChapter != nil || se.FirstUnreadChapter != nil {
 			t.Errorf("%s zero-chapter summary = %+v", tag, se)

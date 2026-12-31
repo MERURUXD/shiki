@@ -132,6 +132,7 @@ func toAPISummary(sum store.MangaSummary) api.MangaSummary {
 		ChapterCount:     sum.ChapterCount,
 		UnreadCount:      sum.UnreadCount,
 		DownloadedCount:  sum.DownloadedCount,
+		EverRead:         sum.EverRead,
 		LastReadAt:       optTime(sum.LastReadAt),
 		LatestFetchedAt:  optTime(sum.LatestFetchedAt),
 		LatestUploadedAt: optTime(sum.LatestUploadedAt),

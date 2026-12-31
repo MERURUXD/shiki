@@ -51,6 +51,37 @@ func (e *env) twoUsers() (admin, reader string) {
 
 func ptr[T any](v T) *T { return &v }
 
+func TestSummaryEverRead(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, nil)
+	admin, reader := e.twoUsers()
+	manga, chapters := e.seedManga("Blue Harbor", 2)
+	// The last chapter in source order stays the first unread chapter.
+	e.want(200, "PATCH", "/api/v1/chapters/state", reader, api.PatchChapters{ChapterIDs: chapters[:1], LastPage: ptr(5)}, nil)
+	e.want(200, "PATCH", "/api/v1/chapters/state", admin, api.PatchChapters{ChapterIDs: chapters[:1], Bookmarked: ptr(true)}, nil)
+	check := func(token string, want bool) {
+		t.Helper()
+		var sums []struct {
+			EverRead *bool `json:"everRead"`
+		}
+		e.want(200, "POST", "/api/v1/manga/summaries", token, api.MangaSummariesRequest{IDs: []int64{manga}}, &sums)
+		if len(sums) != 1 || sums[0].EverRead == nil {
+			t.Errorf("missing everRead, want %t", want)
+		} else if *sums[0].EverRead != want {
+			t.Errorf("everRead = %t, want %t", *sums[0].EverRead, want)
+		}
+	}
+	check(reader, true)
+	check(admin, false)
+
+	e.want(204, "PUT", fmt.Sprintf("/api/v1/library/%d", manga), reader, nil, nil)
+	var lib api.Library
+	e.want(200, "GET", "/api/v1/library", reader, nil, &lib)
+	if len(lib.Entries) != 1 || !lib.Entries[0].EverRead || lib.Entries[0].LastReadAt != nil || lib.Entries[0].UnreadCount != 2 {
+		t.Fatalf("library after undated progress: %+v", lib.Entries)
+	}
+}
+
 func TestWithdrawnChaptersStayInHistoryAndOutOfBulkListing(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t, nil)

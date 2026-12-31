@@ -449,16 +449,18 @@ type CategoryOrder struct {
 
 // MangaSummary is what a list of manga shows of each one for the caller.
 // Chapter counts and the latest chapter times leave out chapters the source
-// no longer lists. LastReadAt includes them.
+// no longer lists. EverRead and LastReadAt include them. A read flag,
+// a positive page position or a recorded reading time sets EverRead.
 type MangaSummary struct {
 	Manga           Manga      `json:"manga"`
 	InLibrary       bool       `json:"inLibrary"`
 	ChapterCount    int        `json:"chapterCount"`
 	UnreadCount     int        `json:"unreadCount"`
 	DownloadedCount int        `json:"downloadedCount"`
+	EverRead        bool       `json:"everRead"`
 	LastReadAt      *time.Time `json:"lastReadAt"`
-	// LastReadChapter is the most recently read chapter still listed by the
-	// source, nil if none of the available chapters has been read.
+	// LastReadChapter is the listed chapter with the latest recorded
+	// reading time, nil if no listed chapter has one.
 	LastReadChapter *ChapterRef `json:"lastReadChapter"`
 	// FirstUnreadChapter is where reading goes on: the first chapter in
 	// reading order (the last in source order) still listed by the source
