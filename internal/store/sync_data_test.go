@@ -817,6 +817,81 @@ func TestSyncCanonicalKeysMergesMultiAliasAndGuardsWireDuplicates(t *testing.T) 
 			t.Fatalf("history = %+v, want only /comic/fiction/ch2", b.Manga[0].History)
 		}
 	})
+
+	t.Run("canonical newer chapter state supersedes stale alias read bookmark and page", func(t *testing.T) {
+		aliasEntry := mihon.Manga{
+			Source:   200,
+			URL:      "/comic/fiction",
+			Title:    "Alias Title",
+			Favorite: true,
+			Unknown:  mihon.SetSyncVersion(nil, "manga", 1, 200, ""),
+			Chapters: []mihon.Chapter{{
+				URL:          chAlias,
+				Name:         "Alias Ch 1",
+				Scanlator:    "Alias Scan",
+				Read:         true,
+				Bookmark:     true,
+				LastPageRead: 20,
+				Unknown:      mihon.SetSyncVersion(nil, "chapter", 9, 200, ""),
+			}},
+		}
+		canonEntry := mihon.Manga{
+			Source:   100,
+			URL:      "/comic/fiction",
+			Title:    "Canon Title",
+			Favorite: true,
+			Unknown:  mihon.SetSyncVersion(nil, "manga", 2, 500, ""),
+			Chapters: []mihon.Chapter{{
+				URL:          chCanon,
+				Name:         "Canon Ch 1",
+				Read:         false,
+				Bookmark:     false,
+				LastPageRead: 3,
+				Unknown:      mihon.SetSyncVersion(nil, "chapter", 2, 500, ""),
+			}},
+		}
+		for _, order := range [][]mihon.Manga{
+			{aliasEntry, canonEntry},
+			{canonEntry, aliasEntry},
+		} {
+			b := &mihon.SyncBackup{Backup: mihon.Backup{Manga: slices.Clone(order)}}
+			if err := s.canonicalSyncKeys(ctx, b); err != nil {
+				t.Fatalf("canonicalSyncKeys: %v", err)
+			}
+			if len(b.Manga) != 1 || len(b.Manga[0].Chapters) != 1 {
+				t.Fatalf("unexpected merged backup: %+v", b.Manga)
+			}
+			ch := b.Manga[0].Chapters[0]
+			if ch.URL != chCanon || ch.Read || ch.Bookmark || ch.LastPageRead != 3 {
+				t.Fatalf("merged chapter = %+v, want Read=false Bookmark=false LastPageRead=3", ch)
+			}
+			if ch.Name != "Canon Ch 1" || ch.Scanlator != "Alias Scan" {
+				t.Fatalf("merged chapter catalog = (Name=%q Scanlator=%q), want Canon Ch 1 / Alias Scan", ch.Name, ch.Scanlator)
+			}
+			if v, mod, _ := mihon.SyncVersion(ch.Unknown, "chapter"); v != 2 || mod != 500 {
+				t.Fatalf("merged chapter version = (%d, %d), want (2, 500)", v, mod)
+			}
+		}
+
+		// Equal Modified keeps monotonic union so same-second concurrent progress is never dropped.
+		tieCanon := canonEntry
+		tieCanon.Chapters = []mihon.Chapter{{
+			URL:          chCanon,
+			Name:         "Canon Ch 1",
+			Read:         false,
+			Bookmark:     false,
+			LastPageRead: 3,
+			Unknown:      mihon.SetSyncVersion(nil, "chapter", 2, 200, ""),
+		}}
+		bTie := &mihon.SyncBackup{Backup: mihon.Backup{Manga: []mihon.Manga{aliasEntry, tieCanon}}}
+		if err := s.canonicalSyncKeys(ctx, bTie); err != nil {
+			t.Fatalf("canonicalSyncKeys tie: %v", err)
+		}
+		chTie := bTie.Manga[0].Chapters[0]
+		if !chTie.Read || !chTie.Bookmark || chTie.LastPageRead != 20 {
+			t.Fatalf("equal-Modified tie chapter = %+v, want monotonic union Read=true Bookmark=true LastPageRead=20", chTie)
+		}
+	})
 }
 
 func TestSyncDataPreservesPromotedOutsideLibraryShelves(t *testing.T) {

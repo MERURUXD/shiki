@@ -646,14 +646,22 @@ func mergeAliasManga(dst *mihon.Manga, dstCanon bool, src mihon.Manga, srcCanon 
 				continue
 			}
 			dc := &dst.Chapters[i]
-			dc.Read = dc.Read || sc.Read
-			dc.Bookmark = dc.Bookmark || sc.Bookmark
-			dc.LastPageRead = max(dc.LastPageRead, sc.LastPageRead)
 			dcv, dct, _ := mihon.SyncVersion(dc.Unknown, "chapter")
 			scv, sct, _ := mihon.SyncVersion(sc.Unknown, "chapter")
-			cv, ct := max(dcv, scv), max(dct, sct)
-			if cv != 0 || ct != 0 {
-				dc.Unknown = mihon.SetSyncVersion(nil, "chapter", cv, ct, "")
+			if dstCanon && dct > sct {
+				// Version is a per-key monotonic counter and is not comparable across
+				// distinct mihon_id keys; when the canonical chapter copy has a
+				// strictly newer Modified timestamp than the non-canonical alias, keep
+				// the canonical personal state (allowing explicit unread/unbookmark/
+				// page-rewind edits to survive) rather than OR-ing stale alias progress.
+			} else {
+				dc.Read = dc.Read || sc.Read
+				dc.Bookmark = dc.Bookmark || sc.Bookmark
+				dc.LastPageRead = max(dc.LastPageRead, sc.LastPageRead)
+				cv, ct := max(dcv, scv), max(dct, sct)
+				if cv != 0 || ct != 0 {
+					dc.Unknown = mihon.SetSyncVersion(nil, "chapter", cv, ct, "")
+				}
 			}
 			if dc.Name == "" {
 				dc.Name = sc.Name
