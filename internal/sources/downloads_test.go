@@ -4771,3 +4771,77 @@ func TestDownloadReportOrdering(t *testing.T) {
 		})
 	})
 }
+
+// The last image can be in transit when the user pauses. The chapter
+// must remain resumable and must not count as an available file yet.
+func TestPauseBeforeFinalPageKeepsPendingChapter(t *testing.T) {
+	t.Parallel()
+	e := newImageEnv(t, 3, false)
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	e.site.latency = func(file string) time.Duration {
+		if file == "p2.png" {
+			<-release
+		}
+		return 0
+	}
+	if n, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); n != 1 || err != nil {
+		t.Fatalf("enqueue: %d %v", n, err)
+	}
+	waitFor(t, "last image", func() bool { return e.site.hit("p2.png") > 0 })
+	if err := e.m.PauseDownloads(); err != nil {
+		t.Fatal(err)
+	}
+	e.waitState(t, store.DownloadQueued)
+	unblock()
+	q, err := e.m.Queue(e.ctx)
+	if err != nil || len(q) != 1 || q[0].ChapterID != e.chapter || q[0].State != store.DownloadQueued {
+		t.Fatalf("queue after pause: %+v %v", q, err)
+	}
+	if rows, _, err := e.db.CompletedDownloads(e.ctx, store.DownloadCursor{}, 10, 0); err != nil || len(rows) != 0 {
+		t.Fatalf("incomplete download counted as available: %+v %v", rows, err)
+	}
+	if err := e.m.ResumeDownloads(); err != nil {
+		t.Fatal(err)
+	}
+	e.waitState(t, store.DownloadDone)
+	if rows, _, err := e.db.CompletedDownloads(e.ctx, store.DownloadCursor{}, 10, 0); err != nil || len(rows) != 1 || rows[0].ChapterID != e.chapter {
+		t.Fatalf("missing resumed file: %+v %v", rows, err)
+	}
+}
+
+// At directory sync the archive has already been moved into its final
+// location. This is past the last cancellation check on the commit path.
+func TestPauseDuringCommitLeavesOneAvailableChapter(t *testing.T) {
+	t.Parallel()
+	e := newImageEnv(t, 3, false)
+	var paused atomic.Bool
+	sources.SetDownloadDirSync(e.m, func(string) error {
+		if err := e.m.PauseDownloads(); err != nil {
+			t.Errorf("pause: %v", err)
+		}
+		paused.Store(true)
+		return nil
+	})
+	if n, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); n != 1 || err != nil {
+		t.Fatalf("enqueue: %d %v", n, err)
+	}
+	d := e.waitState(t, store.DownloadDone)
+	if !paused.Load() || !e.m.DownloadsPaused() {
+		t.Fatal("download committed without the pause")
+	}
+	if q, err := e.m.Queue(e.ctx); err != nil || len(q) != 0 {
+		t.Fatalf("phantom queue: %+v %v", q, err)
+	}
+	rows, _, err := e.db.CompletedDownloads(e.ctx, store.DownloadCursor{}, 10, 0)
+	if err != nil || len(rows) != 1 || rows[0].ChapterID != e.chapter || !e.m.DownloadFileAvailable(d.File, d.Size) {
+		t.Fatalf("committed chapter unavailable: %+v %v", rows, err)
+	}
+	if err := e.m.ResumeDownloads(); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.download(t); got.State != store.DownloadDone || got.File != d.File || got.Tries != d.Tries {
+		t.Fatalf("resume replaced committed file: %+v", got)
+	}
+}

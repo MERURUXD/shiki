@@ -2,6 +2,8 @@ package client
 
 import (
 	"context"
+	"net/url"
+	"strconv"
 
 	"github.com/MERURUXD/shiki/api"
 )
@@ -11,6 +13,21 @@ import (
 func (c *Client) Downloads(ctx context.Context) ([]api.Download, error) {
 	var v []api.Download
 	return v, c.get(ctx, "/api/v1/downloads", &v)
+}
+
+// CompletedDownloads lists saved chapters (API level 29). Start with an
+// empty before, then pass the previous page's Next. Limit 0 uses the server
+// default. CodeConflict indicates that the downloads volume is missing.
+func (c *Client) CompletedDownloads(ctx context.Context, before string, limit int) (api.CompletedDownloadPage, error) {
+	q := url.Values{}
+	if before != "" {
+		q.Set("cursor", before)
+	}
+	if limit != 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	var page api.CompletedDownloadPage
+	return page, c.get(ctx, "/api/v1/downloads/completed?"+q.Encode(), &page)
 }
 
 // EnqueueDownloads queues chapters and reports how many were newly queued.

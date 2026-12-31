@@ -25,6 +25,50 @@ func downloadStates(t *testing.T, db *DB) map[model.ChapterID]DownloadState {
 	return out
 }
 
+func TestCompletedDownloadsPagination(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+	chapters := make([]model.ChapterInfo, 7)
+	for i := range chapters {
+		chapters[i] = model.ChapterInfo{URL: fmt.Sprintf("fiction/%d", i+1), Name: fmt.Sprintf("Chapter %d", i+1), Number: float64(i + 1)}
+	}
+	res, err := f.db.SyncChapters(ctx, f.manga, chapters)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := res.IDs
+	for i, stamp := range []any{2000, 1000, 2000, nil, nil, nil} {
+		if _, err := f.db.w.ExecContext(ctx, `INSERT INTO download(chapter_id,state,position,queued_at,completed_at,file)
+			VALUES (?, 'done', ?, 500, ?, ?)`, ids[i], i, stamp, fmt.Sprintf("file-%d.cbz", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var before DownloadCursor
+	for i, want := range []model.ChapterID{ids[2], ids[0], ids[1], ids[5], ids[4], ids[3]} {
+		page, next, err := f.db.CompletedDownloads(ctx, before, 1, 0)
+		if err != nil || len(page) != 1 || page[0].ChapterID != want || page[0].CompletedAt.IsZero() != (i >= 3) ||
+			(next == DownloadCursor{}) != (i == 5) {
+			t.Fatalf("page %d after %+v = %+v next %+v, %v, want chapter %d", i, before, page, next, err, want)
+		}
+		if i == 0 {
+			if _, err := f.db.w.ExecContext(ctx, `DELETE FROM download WHERE chapter_id = ?`, want); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if i == 1 {
+			if _, err := f.db.w.ExecContext(ctx, `INSERT INTO download(chapter_id,state,position,queued_at,completed_at,file)
+				VALUES (?, 'done', 7, 500, 3000, 'new.cbz')`, ids[6]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		before = next
+	}
+	if page, next, err := f.db.CompletedDownloads(ctx, DownloadCursor{}, 1, f.source); err != nil || len(page) != 0 || next != (DownloadCursor{}) {
+		t.Fatalf("excluded source = %+v next %+v, %v", page, next, err)
+	}
+}
+
 func TestDownloadLifecycle(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

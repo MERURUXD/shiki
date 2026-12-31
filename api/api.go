@@ -11,10 +11,11 @@
 //
 // Limits: a JSON request body is at most 1 MiB, and a batch lists at most
 // MaxBatch items, except chapter listings (MaxChaptersOf manga)
-// and reading samples (MaxSampleManga manga). Feeds (history, updates) take a
-// limit of 1 to 500, 50 by default; stats rank 0 to 100 entries, 10 by
-// default. Other bounds are on the type they apply to. A value out of
-// bounds is CodeInvalid, a body too large CodeTooLarge.
+// and reading samples (MaxSampleManga manga). Feeds (history, updates,
+// completed downloads) take a limit of 1 to 500, 50 by default.
+// Stats rank 0 to 100 entries, 10 by default. Other bounds are on the
+// type they apply to. A value out of bounds is CodeInvalid, a body too
+// large CodeTooLarge.
 package api
 
 import (
@@ -1179,6 +1180,34 @@ type Download struct {
 	Error    string     `json:"error,omitempty"`
 	RetryAt  *time.Time `json:"retryAt,omitempty"`
 	QueuedAt time.Time  `json:"queuedAt"`
+}
+
+// CompletedDownload is a saved chapter, including editions outside the
+// library and chapters withdrawn by their source.
+type CompletedDownload struct {
+	ChapterID   int64     `json:"chapterId"`
+	MangaID     int64     `json:"mangaId"`
+	SourceID    int64     `json:"sourceId"`
+	MangaTitle  string    `json:"mangaTitle"`
+	Cover       string    `json:"cover"` // same opaque path as Manga.Cover, or empty
+	ChapterName string    `json:"chapterName"`
+	Scanlator   string    `json:"scanlator"`
+	Number      float64   `json:"number"` // -1 when unknown
+	SourceOrder int       `json:"sourceOrder"`
+	Pages       int       `json:"pages"`
+	Size        int64     `json:"size"`        // bytes
+	CompletedAt time.Time `json:"completedAt"` // zero when unknown
+	FetchedAt   time.Time `json:"fetchedAt"`
+	Retained    bool      `json:"retained"`              // protected from automatic deletion
+	Missing     bool      `json:"missing"`               // no longer listed by the source
+	Unavailable bool      `json:"unavailable,omitempty"` // file missing, truncated or inaccessible
+}
+
+// CompletedDownloadPage lists the newest completions first, undated ones
+// last. Pass Next as cursor until it is empty.
+type CompletedDownloadPage struct {
+	Items []CompletedDownload `json:"items"`
+	Next  string              `json:"next"`
 }
 
 // DownloadRequest names chapters to queue, cancel or delete.

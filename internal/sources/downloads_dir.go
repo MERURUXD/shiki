@@ -159,6 +159,25 @@ func (m *Manager) statDownloadFile(file string) error {
 	return err
 }
 
+// DownloadFileAvailable is a metadata check, not an archive verification.
+// Never delete, requeue or forget a download because of a read-side failure.
+func (m *Manager) DownloadFileAvailable(file string, size int64) bool {
+	if m.dl.dir == "" || !filepath.IsLocal(file) {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(m.dl.dir, file))
+	return err == nil && info.Mode().IsRegular() && info.Size() > 0 && (size <= 0 || info.Size() == size)
+}
+
+// CheckDownloadVolume detects an unmount even if the downloader is idle.
+// The usual resume action rechecks the volume and lifts the hold.
+func (m *Manager) CheckDownloadVolume(ctx context.Context) error {
+	if m.dl.dir == "" {
+		return nil
+	}
+	return m.checkDownloadsDir(ctx)
+}
+
 func (m *Manager) downloadFileGone(file string) bool {
 	return errors.Is(m.statDownloadFile(file), fs.ErrNotExist)
 }

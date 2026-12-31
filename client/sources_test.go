@@ -486,10 +486,45 @@ func TestDownloadsOverAPI(t *testing.T) {
 	if q := must[[]api.Download](t)(reader.Downloads(ctx)); len(q) != 0 {
 		t.Fatalf("queue = %+v", q)
 	}
+	if info := must[api.ServerInfo](t)(reader.Info(ctx)); info.APILevel < 29 {
+		t.Fatalf("completed downloads require API level 29, got %d", info.APILevel)
+	}
+	saved := must[api.CompletedDownloadPage](t)(admin.CompletedDownloads(ctx, "", 200))
+	if len(saved.Items) != 1 || saved.Next != "" {
+		t.Fatalf("completed downloads = %+v", saved)
+	}
+	item, chapter := saved.Items[0], d.Chapters[0]
+	if item.ChapterID != ch || item.MangaID != d.Manga.ID || item.SourceID != d.Manga.SourceID ||
+		item.MangaTitle != d.Manga.Title || item.Cover == "" || item.Cover != d.Manga.Cover ||
+		item.ChapterName != chapter.Name || item.Number != chapter.Number || item.Scanlator != chapter.Scanlator ||
+		item.SourceOrder != chapter.SourceOrder || !item.FetchedAt.Equal(chapter.FetchedAt) ||
+		item.CompletedAt.IsZero() || item.Pages != 1 || item.Size <= 0 || item.Missing || item.Retained {
+		t.Fatalf("completed download = %+v, manga = %+v", item, d)
+	}
+	if _, err := reader.CompletedDownloads(ctx, "bad&limit=1", 200); !client.IsCode(err, api.CodeInvalid) {
+		t.Fatalf("invalid cursor: %v", err)
+	}
+	if _, err := reader.CompletedDownloads(ctx, "", 501); !client.IsCode(err, api.CodeInvalid) {
+		t.Fatalf("excessive limit: %v", err)
+	}
+	if n := must[int](t)(reader.EnqueueKeptDownloads(ctx, ch)); n != 0 {
+		t.Fatalf("promotion queued %d new downloads", n)
+	}
+	if err := admin.UninstallPlugin(ctx, "fiction"); err != nil {
+		t.Fatal(err)
+	}
+	saved = must[api.CompletedDownloadPage](t)(reader.CompletedDownloads(ctx, "", 0))
+	if len(saved.Items) != 1 || !saved.Items[0].Retained || saved.Items[0].ChapterID != ch {
+		t.Fatalf("retained after plugin removal = %+v", saved)
+	}
 	if d := must[api.MangaDetail](t)(reader.Manga(ctx, d.Manga.ID)); !d.Chapters[0].Downloaded {
 		t.Fatal("chapter not downloaded")
 	}
-	if _, body := readAll(t)(reader.Open(ctx, fmt.Sprintf("/api/v1/chapters/%d/pages/0", ch), "")); body != "\x89PNG\r\n\x1a\n1.png" {
+	pages := must[[]api.Page](t)(reader.Pages(ctx, saved.Items[0].ChapterID))
+	if len(pages) != item.Pages || pages[0].URL != fmt.Sprintf("/api/v1/chapters/%d/pages/0", ch) {
+		t.Fatalf("downloaded pages = %+v", pages)
+	}
+	if _, body := readAll(t)(reader.Open(ctx, pages[0].URL, "")); body != "\x89PNG\r\n\x1a\n1.png" {
 		t.Fatalf("downloaded page %q", body)
 	}
 	if _, err := reader.DeleteDownloads(ctx, ch); !client.IsCode(err, api.CodeForbidden) {
@@ -507,6 +542,9 @@ func TestDownloadsOverAPI(t *testing.T) {
 	}
 	if d := must[api.MangaDetail](t)(reader.Manga(ctx, d.Manga.ID)); d.Chapters[0].Downloaded {
 		t.Fatal("deleted download still marked")
+	}
+	if saved := must[api.CompletedDownloadPage](t)(reader.CompletedDownloads(ctx, "", 0)); saved.Items == nil || len(saved.Items) != 0 || saved.Next != "" {
+		t.Fatalf("after deletion = %+v", saved)
 	}
 }
 
