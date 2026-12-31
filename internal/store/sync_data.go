@@ -364,9 +364,11 @@ func (s SyncTx) syncHistory(ctx context.Context, cid model.ChapterID, h mihon.Hi
 	return err
 }
 
-// Resolve import dialects before checking for racing local edits. A device
+// Resolve import dialects before applying remote changes. A device
 // may use a different source id and chapter spelling for the same row.
-func (s SyncTx) canonicalSyncKeys(ctx context.Context, b *mihon.SyncBackup) error {
+// Dirty chapter/history keys are spared from tombstone pruning so accept()
+// still inherits the remote version/modified floor without overwriting local DB.
+func (s SyncTx) canonicalSyncKeys(ctx context.Context, b *mihon.SyncBackup, dirty map[string]bool) error {
 	type alias struct {
 		id   int64
 		rule string
@@ -512,7 +514,11 @@ func (s SyncTx) canonicalSyncKeys(ctx context.Context, b *mihon.SyncBackup) erro
 			mk := mangaKey(*m)
 			if len(chapterDel) > 0 && len(m.Chapters) > 0 {
 				m.Chapters = slices.DeleteFunc(m.Chapters, func(c mihon.Chapter) bool {
-					at, ok := chapterDel[childKey(mk, c.URL)]
+					ck := childKey(mk, c.URL)
+					if dirty["c"+ck] {
+						return false
+					}
+					at, ok := chapterDel[ck]
 					if !ok {
 						return false
 					}
@@ -522,7 +528,11 @@ func (s SyncTx) canonicalSyncKeys(ctx context.Context, b *mihon.SyncBackup) erro
 			}
 			if len(historyDel) > 0 && len(m.History) > 0 {
 				m.History = slices.DeleteFunc(m.History, func(h mihon.History) bool {
-					at, ok := historyDel[childKey(mk, h.URL)]
+					hk := childKey(mk, h.URL)
+					if dirty["h"+hk] {
+						return false
+					}
+					at, ok := historyDel[hk]
 					return ok && at >= h.LastRead/1000
 				})
 			}

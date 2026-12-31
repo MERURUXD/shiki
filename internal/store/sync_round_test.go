@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -3851,4 +3852,219 @@ func TestSyncDeletedMangaNormalizePreservesEmitUntilEmitted(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestSyncCommitDirtyChapterAndHistoryInheritRemoteVersionFloorWithTombstone(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+	scope := []byte("scope-dirty-tombstone-floor")
+	if _, err := f.db.SyncDevice(ctx, f.alice, scope, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plugin owns canonical MihonID=100 and alias MihonID=200.
+	if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p-dirty-tombstone", Version: "1.0.0"}, []PluginSource{{
+		Key:      "site-dirty-tombstone",
+		Name:     "Site Dirty Tombstone",
+		MihonIDs: []int64{100, 200},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	src100, err := f.db.ResolveMihonSource(ctx, 100, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manga, err := f.db.AddBrowsedManga(ctx, src100, []model.MangaInfo{{URL: "/series/fictional-lantern", Title: "Fictional Lantern"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.AddToLibrary(ctx, f.alice, manga[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.SyncChapters(ctx, manga[0].ID, []model.ChapterInfo{
+		{URL: "/ep/dirty", Name: "Dirty Episode", Number: 1},
+		{URL: "/ep/clean", Name: "Clean Episode", Number: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chs, err := f.db.Chapters(ctx, manga[0].ID)
+	if err != nil || len(chs) != 2 {
+		t.Fatalf("Chapters = %v, %v", chs, err)
+	}
+	var dirtyCh, cleanCh model.Chapter
+	for _, c := range chs {
+		switch c.URL {
+		case "/ep/dirty":
+			dirtyCh = c
+		case "/ep/clean":
+			cleanCh = c
+		}
+	}
+
+	// Initial local progress on both chapters (baseline Version=1 in Round 1).
+	readFalse, page3 := false, 3
+	readTrue, page9 := true, 9
+	baseReadAt := time.Unix(1700001000, 0)
+	if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{dirtyCh.ID}, StatePatch{
+		Read:     &readFalse,
+		LastPage: &page3,
+		ReadAt:   baseReadAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{cleanCh.ID}, StatePatch{
+		Read:     &readTrue,
+		LastPage: &page9,
+		ReadAt:   baseReadAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 1: establish baseline at Version=1 for both chapters and histories.
+	r1, err := f.db.PrepareSync(ctx, f.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.CommitSync(ctx, r1, syncyomi.Response{Cursor: 1, Backup: &mihon.SyncBackup{}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 2: prepare sync, then perform concurrent local edits on /ep/dirty
+	// (both chapter progress and reading history) while Round 2 is in flight.
+	r2, err := f.db.PrepareSync(ctx, f.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bmTrue, page22 := true, 22
+	concurrentReadAt := time.Unix(1700005000, 0)
+	if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{dirtyCh.ID}, StatePatch{
+		Read:       &readTrue,
+		Bookmarked: &bmTrue,
+		LastPage:   &page22,
+		ReadAt:     concurrentReadAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Remote Round 2 response contains alias 200 entries with higher remote Version=5
+	// (chapter) and Modified=1700002000 (chapter & history) alongside canonical 100
+	// deletion tombstones with At=1700003000 (>= remote mod) for both /ep/dirty and /ep/clean.
+	const (
+		remoteModSec  = int64(1700002000)
+		remoteTombSec = int64(1700003000)
+		remoteChVer   = int64(5)
+		dirtyChKey    = "c100|/series/fictional-lantern\x1f/ep/dirty"
+		dirtyHistKey  = "h100|/series/fictional-lantern\x1f/ep/dirty"
+		cleanChKey    = "c100|/series/fictional-lantern\x1f/ep/clean"
+		cleanHistKey  = "h100|/series/fictional-lantern\x1f/ep/clean"
+	)
+	reply := &mihon.SyncBackup{
+		Backup: mihon.Backup{
+			Manga: []mihon.Manga{{
+				Source:   200,
+				URL:      "/series/fictional-lantern",
+				Title:    "Fictional Lantern Alias",
+				Favorite: true,
+				Unknown:  mihon.SetSyncVersion(nil, "manga", 1, remoteModSec, ""),
+				Chapters: []mihon.Chapter{
+					{
+						URL:          "/ep/dirty",
+						Read:         true,
+						Bookmark:     false,
+						LastPageRead: 11,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", remoteChVer, remoteModSec, ""),
+					},
+					{
+						URL:          "/ep/clean",
+						Read:         true,
+						Bookmark:     true,
+						LastPageRead: 14,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", 4, remoteModSec, ""),
+					},
+				},
+				History: []mihon.History{
+					{URL: "/ep/dirty", LastRead: remoteModSec * 1000, ReadDuration: 300},
+					{URL: "/ep/clean", LastRead: remoteModSec * 1000, ReadDuration: 300},
+				},
+			}},
+		},
+		Deletions: []mihon.Deletion{
+			{Kind: "chapter", Key: "100|/series/fictional-lantern\x1f/ep/dirty", At: remoteTombSec},
+			{Kind: "history", Key: "100|/series/fictional-lantern\x1f/ep/dirty", At: remoteTombSec},
+			{Kind: "chapter", Key: "100|/series/fictional-lantern\x1f/ep/clean", At: remoteTombSec},
+			{Kind: "history", Key: "100|/series/fictional-lantern\x1f/ep/clean", At: remoteTombSec},
+		},
+	}
+	if err := f.db.CommitSync(ctx, r2, syncyomi.Response{Cursor: 2, Backup: reply}); err != nil {
+		t.Fatalf("Round 2 CommitSync: %v", err)
+	}
+
+	// Verify local DB:
+	// - /ep/dirty retains concurrent local edits (not overwritten by remote alias or cleared by tombstone).
+	// - /ep/clean (non-dirty) IS cleared by the remote chapter & history tombstones.
+	states, err := f.db.ChapterStates(ctx, f.alice, manga[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotDirty := states[dirtyCh.ID]
+	if !gotDirty.Read || !gotDirty.Bookmarked || gotDirty.LastPage != 22 || gotDirty.LastReadAt.UnixMilli() != concurrentReadAt.UnixMilli() {
+		t.Fatalf("dirty local state = %+v, want read=true bookmarked=true last_page=22 last_read=%d", gotDirty, concurrentReadAt.UnixMilli())
+	}
+	gotClean := states[cleanCh.ID]
+	if gotClean.Read || gotClean.Bookmarked || gotClean.LastPage != 0 || !gotClean.LastReadAt.IsZero() {
+		t.Fatalf("clean local state = %+v, want cleared by remote tombstones", gotClean)
+	}
+
+	// Verify persisted syncyomi.state:
+	// - dirty chapter inherited remote Version=5 and Modified=remoteModSec floor.
+	// - dirty history inherited remote Modified=remoteModSec floor and remote LastRead value.
+	// - non-dirty chapter is marked Deleted=true; non-dirty history is removed from r.sent.
+	var rawState []byte
+	if err := f.db.r.QueryRowContext(ctx, `SELECT state FROM syncyomi WHERE user_id = ? AND scope = ?`, f.alice, scope).Scan(&rawState); err != nil {
+		t.Fatal(err)
+	}
+	var idx syncIndex
+	if err := json.Unmarshal(rawState, &idx); err != nil {
+		t.Fatal(err)
+	}
+	if st := idx[dirtyChKey]; st.Version != remoteChVer || st.Modified != remoteModSec || st.Deleted {
+		t.Fatalf("persisted %s = %+v, want Version=%d Modified=%d Deleted=false", dirtyChKey, st, remoteChVer, remoteModSec)
+	}
+	if st := idx[dirtyHistKey]; st.Value != strconv.FormatInt(remoteModSec*1000, 10) || st.Modified != remoteModSec {
+		t.Fatalf("persisted %s = %+v, want Value=%d Modified=%d", dirtyHistKey, st, remoteModSec*1000, remoteModSec)
+	}
+	if st := idx[cleanChKey]; !st.Deleted {
+		t.Fatalf("persisted %s = %+v, want Deleted=true", cleanChKey, st)
+	}
+	if _, exists := idx[cleanHistKey]; exists {
+		t.Fatalf("persisted %s should be deleted from syncyomi.state, got %+v", cleanHistKey, idx[cleanHistKey])
+	}
+
+	// Round 3 PrepareSync: incremental delta must emit /ep/dirty chapter at Version=6 (> remoteChVer=5)
+	// and /ep/dirty history at concurrentReadAt, while NOT re-emitting /ep/clean.
+	r3, err := f.db.PrepareSync(ctx, f.alice, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r3.Request.Full {
+		t.Fatalf("Round 3 expected incremental sync (Full=false), got Full=true")
+	}
+	if len(r3.Request.Backup.Manga) != 1 {
+		t.Fatalf("Round 3 manga count = %d, want 1", len(r3.Request.Backup.Manga))
+	}
+	m3 := r3.Request.Backup.Manga[0]
+	if len(m3.Chapters) != 1 || m3.Chapters[0].URL != "/ep/dirty" {
+		t.Fatalf("Round 3 chapters = %+v, want only /ep/dirty", m3.Chapters)
+	}
+	v3, _, _ := mihon.SyncVersion(m3.Chapters[0].Unknown, "chapter")
+	if v3 != remoteChVer+1 {
+		t.Fatalf("Round 3 /ep/dirty chapter version = %d, want %d (> remote floor %d)", v3, remoteChVer+1, remoteChVer)
+	}
+	if !m3.Chapters[0].Read || !m3.Chapters[0].Bookmark || m3.Chapters[0].LastPageRead != 22 {
+		t.Fatalf("Round 3 /ep/dirty chapter payload = %+v, want read=true bookmark=true page=22", m3.Chapters[0])
+	}
+	if len(m3.History) != 1 || m3.History[0].URL != "/ep/dirty" || m3.History[0].LastRead != concurrentReadAt.UnixMilli() {
+		t.Fatalf("Round 3 history = %+v, want only /ep/dirty at %d", m3.History, concurrentReadAt.UnixMilli())
+	}
 }

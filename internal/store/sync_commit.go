@@ -410,13 +410,13 @@ func (db *DB) CommitSync(ctx context.Context, r *SyncRound, res syncyomi.Respons
 		if removed {
 			return ErrSyncConflict
 		}
-		if err = s.canonicalSyncKeys(ctx, res.Backup); err != nil {
-			return err
-		}
 		for _, k := range r.evict {
 			delete(r.sent, k)
 		}
 		dirty := r.concurrent(local)
+		if err = s.canonicalSyncKeys(ctx, res.Backup, dirty); err != nil {
+			return err
+		}
 		for _, d := range res.Backup.Deletions {
 			if err = r.remove(ctx, s, d, dirty); err != nil {
 				return err
