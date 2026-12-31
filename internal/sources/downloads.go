@@ -66,6 +66,8 @@ type downloads struct {
 	syncDir func(string) error
 	// createTemp creates the file a chapter is written to.
 	createTemp func(dir, pattern string) (*os.File, error)
+	// statFile stats a download file when checking whether it is gone; nil uses os.Stat.
+	statFile func(string) (fs.FileInfo, error)
 	// settleRetry spaces the tries to store how a download ended.
 	settleRetry time.Duration
 	wake        chan struct{}

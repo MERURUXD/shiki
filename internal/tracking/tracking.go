@@ -109,6 +109,12 @@ var (
 // renewAhead renews a login that far before it expires.
 const renewAhead = time.Hour
 
+// renewTimeout bounds a renewal once it has started, detached from the
+// caller's cancellation so a rotated refresh token is not lost mid-flight.
+// It is slightly longer than HTTPClient()'s 30s timeout to leave room for
+// saving the renewed login to SQLite.
+const renewTimeout = 35 * time.Second
+
 // Service runs tracker calls for users and keeps their records.
 type Service struct {
 	db       *store.DB
@@ -312,17 +318,25 @@ func (s *Service) renew(ctx context.Context, uid model.UserID, t Tracker, stale 
 	if err != nil || l.AccessToken != stale && !s.renewable(l) {
 		return l, err
 	}
-	fresh, ok, err := t.Renew(ctx, l)
+	if err := ctx.Err(); err != nil {
+		return model.TrackerLogin{}, err
+	}
+	// Once renewal reaches the tracker, a single-use refresh token may be
+	// rotated even if the caller gives up. Detach from caller cancellation
+	// with a bounded timeout so the new token (or expiry) is saved.
+	renewCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), renewTimeout)
+	defer cancel()
+	fresh, ok, err := t.Renew(renewCtx, l)
 	switch {
 	case errors.Is(err, ErrExpired) || err == nil && !ok:
-		if err := s.markExpired(ctx, uid, id, l.AccessToken); err != nil {
+		if err := s.markExpired(renewCtx, uid, id, l.AccessToken); err != nil {
 			return l, err
 		}
 		return l, fmt.Errorf("%s: %w", t.Info().Name, ErrExpired)
 	case err != nil:
 		return l, err
 	}
-	stored, err := s.db.RenewTrackerLogin(ctx, uid, id, l.AccessToken, fresh)
+	stored, err := s.db.RenewTrackerLogin(renewCtx, uid, id, l.AccessToken, fresh)
 	if err != nil {
 		return l, err
 	}
@@ -332,6 +346,9 @@ func (s *Service) renew(ctx context.Context, uid model.UserID, t Tracker, stale 
 		return s.usableLogin(ctx, uid, t)
 	}
 	fresh.Tracker, fresh.RemoteUser, fresh.Username, fresh.ScoreFormat = id, l.RemoteUser, l.Username, l.ScoreFormat
+	if err := ctx.Err(); err != nil {
+		return model.TrackerLogin{}, err
+	}
 	return fresh, nil
 }
 

@@ -1,9 +1,14 @@
 package tracking_test
 
 import (
+	"context"
 	"errors"
+	"io"
+	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -142,5 +147,158 @@ func TestMyAnimeListSearch(t *testing.T) {
 	search(strings.Repeat("月", 65))
 	if got := mal.Queries(); len(got) != 2 || got[1] != strings.Repeat("月", 64) {
 		t.Fatalf("queries sent %q", got)
+	}
+}
+
+type cancelOnReadCloser struct {
+	io.ReadCloser
+	once   sync.Once
+	cancel func()
+}
+
+func (c *cancelOnReadCloser) Read(p []byte) (int, error) {
+	c.once.Do(c.cancel)
+	return c.ReadCloser.Read(p)
+}
+
+type cancelOnRenewTransport struct {
+	base           http.RoundTripper
+	duringBodyRead bool
+	once           sync.Once
+	mu             sync.Mutex
+	cancel         func()
+}
+
+func (tr *cancelOnRenewTransport) arm(cancel func()) {
+	tr.mu.Lock()
+	tr.cancel = cancel
+	tr.mu.Unlock()
+}
+
+func (tr *cancelOnRenewTransport) trigger() {
+	tr.mu.Lock()
+	fn := tr.cancel
+	tr.mu.Unlock()
+	if fn != nil {
+		tr.once.Do(fn)
+	}
+}
+
+func (tr *cancelOnRenewTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := tr.base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	if req.Method == http.MethodPost && req.URL.Path == "/oauth2/token" {
+		if tr.duringBodyRead {
+			resp.Body = &cancelOnReadCloser{ReadCloser: resp.Body, cancel: tr.trigger}
+		} else {
+			tr.trigger()
+		}
+	}
+	return resp, nil
+}
+
+func TestMyAnimeListRenewPersistsTokenAfterCallerCancel(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		duringBodyRead bool
+	}{
+		{name: "after_token_response", duringBodyRead: false},
+		{name: "during_body_read", duringBodyRead: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			mal := trackingtest.NewMyAnimeList(t)
+			tr := &cancelOnRenewTransport{
+				base:           http.DefaultTransport,
+				duringBodyRead: tc.duringBodyRead,
+			}
+			cfg := mal.Config()
+			cfg.HTTP = &http.Client{Transport: tr, Timeout: 30 * time.Second}
+			e.svc = tracking.New(e.db, nil, tracking.NewMyAnimeList(cfg))
+
+			e.loginMAL(t, mal)
+			r, err := e.svc.Bind(e.ctx, e.user, e.manga, model.TrackerMyAnimeList, 3001, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, err := e.db.TrackerLogin(e.ctx, e.user, model.TrackerMyAnimeList)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			mal.RevokeAccess()
+			reqCtx, cancel := context.WithCancel(e.ctx)
+			defer cancel()
+			tr.arm(cancel)
+
+			if _, err := e.svc.Refresh(reqCtx, e.user, r.ID); !errors.Is(err, context.Canceled) {
+				t.Fatalf("first refresh = %v, want context.Canceled", err)
+			}
+
+			after, err := e.db.TrackerLogin(e.ctx, e.user, model.TrackerMyAnimeList)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.RefreshToken == before.RefreshToken || after.RefreshToken != "mal-refresh-2" ||
+				after.AccessToken != "mal-access-2" || after.Expired {
+				t.Fatalf("stored login after cancel = %+v, before = %+v", after, before)
+			}
+
+			// A subsequent healthy call must succeed and not hit ErrExpired.
+			if _, err := e.svc.Refresh(e.ctx, e.user, r.ID); err != nil {
+				t.Fatalf("subsequent healthy refresh failed: %v", err)
+			}
+			if st := e.state(t, model.TrackerMyAnimeList); st.Expired {
+				t.Fatalf("state after healthy refresh = %+v, want Expired=false", st)
+			}
+		})
+	}
+}
+
+func TestMyAnimeListRenewMarksExpiredAfterCallerCancel(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	mal := trackingtest.NewMyAnimeList(t)
+	tr := &cancelOnRenewTransport{base: http.DefaultTransport}
+	cfg := mal.Config()
+	cfg.HTTP = &http.Client{Transport: tr, Timeout: 30 * time.Second}
+	e.svc = tracking.New(e.db, nil, tracking.NewMyAnimeList(cfg))
+
+	var notified atomic.Int32
+	e.svc.OnLoginChange(func(uid model.UserID) {
+		if uid == e.user {
+			notified.Add(1)
+		}
+	})
+
+	e.loginMAL(t, mal)
+	r, err := e.svc.Bind(e.ctx, e.user, e.manga, model.TrackerMyAnimeList, 3001, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	notified.Store(0)
+
+	mal.RevokeAccess()
+	mal.RevokeRefresh()
+	reqCtx, cancel := context.WithCancel(e.ctx)
+	defer cancel()
+	tr.arm(cancel)
+
+	if _, err := e.svc.Refresh(reqCtx, e.user, r.ID); !errors.Is(err, tracking.ErrExpired) {
+		t.Fatalf("refresh with revoked refresh token = %v, want ErrExpired", err)
+	}
+	stored, err := e.db.TrackerLogin(e.ctx, e.user, model.TrackerMyAnimeList)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !stored.Expired {
+		t.Fatalf("stored login = %+v, want Expired=true", stored)
+	}
+	if notified.Load() == 0 {
+		t.Fatal("OnLoginChange was not notified after marking login expired")
 	}
 }
