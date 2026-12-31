@@ -113,6 +113,9 @@ func (s *Server) SyncYomi(ctx context.Context, cfg SyncYomiConfig, progress func
 		progress("prepare")
 		round, err := s.db.PrepareSync(ctx, uid, scope[:])
 		if err != nil {
+			if errors.Is(err, store.ErrSyncConflict) && attempt == 0 {
+				continue
+			}
 			return syncStorageError(ctx, err)
 		}
 		progress("merge")
@@ -125,6 +128,9 @@ func (s *Server) SyncYomi(ctx context.Context, cfg SyncYomiConfig, progress func
 		}
 		progress("apply")
 		if err = s.db.CommitSync(ctx, round, res); err != nil {
+			if errors.Is(err, store.ErrSyncConflict) && attempt == 0 {
+				continue
+			}
 			return syncStorageError(ctx, err)
 		}
 		s.api.SyncApplied(uid)

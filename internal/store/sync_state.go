@@ -338,7 +338,7 @@ func (db *DB) PrepareSync(ctx context.Context, user model.UserID, scope []byte) 
 		return nil, err
 	}
 	if n == 0 {
-		return nil, errSyncConflict
+		return nil, ErrSyncConflict
 	}
 	r.prepared = data
 	return r, nil

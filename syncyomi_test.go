@@ -195,3 +195,204 @@ func TestSyncYomiCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSyncYomiRetriesInFlightPluginNormalize(t *testing.T) {
+	ctx := t.Context()
+	s := syncServer(t, t.TempDir())
+	uid := s.syncHost.user
+
+	if _, err := s.db.InstallPlugin(ctx, store.PluginRecord{ID: "p-e2e-norm", Version: "1.0.0"}, []store.PluginSource{{
+		Key:      "site-e2e-norm",
+		Name:     "Site E2E Norm",
+		MihonIDs: []int64{100},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	foreignSrc, err := s.db.ResolveMihonSource(ctx, 200, "Foreign 200")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manga, err := s.db.AddBrowsedManga(ctx, foreignSrc, []model.MangaInfo{{URL: "/comic/e2e", Title: "E2E"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.AddToLibrary(ctx, uid, manga[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.SyncChapters(ctx, manga[0].ID, []model.ChapterInfo{{URL: "/ch/1", Name: "Ch 1", Number: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	chs, err := s.db.Chapters(ctx, manga[0].ID)
+	if err != nil || len(chs) != 1 {
+		t.Fatalf("Chapters = %v, %v", chs, err)
+	}
+	unread, unbookmarked, page0 := false, false, 0
+	if err := s.db.PatchChapterStates(ctx, uid, []model.ChapterID{chs[0].ID}, store.StatePatch{
+		Read:       &unread,
+		Bookmarked: &unbookmarked,
+		LastPage:   &page0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	remoteUpdate := mihon.SyncBackup{
+		Backup: mihon.Backup{
+			Manga: []mihon.Manga{{
+				Source:   100,
+				URL:      "/comic/e2e",
+				Title:    "E2E",
+				Favorite: true,
+				Unknown:  mihon.SetSyncVersion(nil, "manga", 1, 1700000000, ""),
+				Chapters: []mihon.Chapter{{
+					URL:          "/ch/1",
+					Name:         "Ch 1",
+					Read:         true,
+					Bookmark:     true,
+					LastPageRead: 25,
+					Unknown:      mihon.SetSyncVersion(nil, "chapter", 2, 1700000100, ""),
+				}},
+			}},
+		},
+	}
+
+	var mergeCalls atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			io.WriteString(w, syncCaps)
+			return
+		}
+		n := mergeCalls.Add(1)
+		b, err := mihon.DecodeSync(r.Body, 1<<20)
+		if err != nil {
+			t.Error(err)
+			w.WriteHeader(400)
+			return
+		}
+		switch n {
+		case 1:
+			w.Header().Set("X-Sync-Cursor", "1")
+			if err := mihon.EncodeSync(w, &mihon.SyncBackup{}); err != nil {
+				t.Error(err)
+			}
+		case 2:
+			w.Header().Set("X-Sync-Cursor", "2")
+			if err := mihon.EncodeSync(w, &remoteUpdate); err != nil {
+				t.Error(err)
+			}
+		case 3:
+			if r.Header.Get("X-Sync-Full") != "true" || r.Header.Get("X-Sync-Cursor") != "0" {
+				t.Errorf("retry headers full=%q cursor=%q, want true, 0", r.Header.Get("X-Sync-Full"), r.Header.Get("X-Sync-Cursor"))
+			}
+			w.Header().Set("X-Sync-Cursor", "2")
+			if err := mihon.EncodeSync(w, &remoteUpdate); err != nil {
+				t.Error(err)
+			}
+		case 4:
+			for _, m := range b.Manga {
+				if len(m.Chapters) > 0 {
+					t.Errorf("post-recovery sync unexpectedly re-emitted chapters: %+v", m.Chapters)
+				}
+			}
+			w.Header().Set("X-Sync-Cursor", "2")
+			if err := mihon.EncodeSync(w, &mihon.SyncBackup{}); err != nil {
+				t.Error(err)
+			}
+		default:
+			t.Errorf("unexpected merge call %d", n)
+		}
+	}))
+	defer ts.Close()
+
+	cfg := SyncYomiConfig{URL: ts.URL, Token: "fictional-norm", Confirm: true}
+	// Round 1 establishes baseline under 200|.
+	if err := s.SyncYomi(ctx, cfg, nil); err != nil {
+		t.Fatalf("Round 1 SyncYomi failed: %v", err)
+	}
+	cfg.Confirm = false
+
+	// Round 2: while CommitSync is about to run, plugin upgrade normalizes 200 -> 100.
+	// Server.SyncYomi must transparently retry once and persist remote progress.
+	var phases []string
+	var upgraded bool
+	err = s.SyncYomi(ctx, cfg, func(phase string) {
+		phases = append(phases, phase)
+		if phase == "apply" && !upgraded {
+			upgraded = true
+			if _, e := s.db.InstallPlugin(ctx, store.PluginRecord{ID: "p-e2e-norm", Version: "2.0.0"}, []store.PluginSource{{
+				Key:      "site-e2e-norm",
+				Name:     "Site E2E Norm",
+				MihonIDs: []int64{100, 200},
+			}}); e != nil {
+				t.Fatal(e)
+			}
+		}
+	})
+	if err != nil {
+		t.Fatalf("Round 2 SyncYomi failed: %v", err)
+	}
+	wantPhases := []string{"probe", "prepare", "merge", "apply", "prepare", "merge", "apply"}
+	if !slices.Equal(phases, wantPhases) {
+		t.Fatalf("phases = %v, want %v", phases, wantPhases)
+	}
+
+	states, err := s.db.ChapterStates(ctx, uid, manga[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := states[chs[0].ID]; !st.Read || !st.Bookmarked || st.LastPage != 25 {
+		t.Fatalf("local chapter state after transparent retry = %+v, want Read=true Bookmarked=true LastPage=25", st)
+	}
+
+	// Round 3 must be clean and idempotent (no rollback).
+	if err := s.SyncYomi(ctx, cfg, nil); err != nil {
+		t.Fatalf("Round 3 SyncYomi failed: %v", err)
+	}
+	if got := mergeCalls.Load(); got != 4 {
+		t.Fatalf("mergeCalls = %d, want 4", got)
+	}
+}
+
+func TestSyncYomiBoundedRetryOnPersistentConflict(t *testing.T) {
+	ctx := t.Context()
+	s := syncServer(t, t.TempDir())
+	uid := s.syncHost.user
+
+	var mergeCalls atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			io.WriteString(w, syncCaps)
+			return
+		}
+		mergeCalls.Add(1)
+		w.Header().Set("X-Sync-Cursor", "1")
+		if err := mihon.EncodeSync(w, &mihon.SyncBackup{}); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer ts.Close()
+
+	cfg := SyncYomiConfig{URL: ts.URL, Token: "fictional-bounded", Confirm: true}
+	var applyCount int
+	err := s.SyncYomi(ctx, cfg, func(phase string) {
+		if phase == "apply" {
+			applyCount++
+			// Create a new category before CommitSync on every attempt to trigger ErrSyncConflict.
+			name := "ConflictCat1"
+			if applyCount > 1 {
+				name = "ConflictCat2"
+			}
+			if _, e := s.db.CreateCategory(ctx, uid, name); e != nil {
+				t.Fatal(e)
+			}
+		}
+	})
+	if err == nil {
+		t.Fatal("expected SyncYomi to fail after bounded retries on persistent conflict")
+	}
+	if err.Error() != "syncyomi: local transaction failed" {
+		t.Fatalf("err = %q, want %q", err.Error(), "syncyomi: local transaction failed")
+	}
+	if got := mergeCalls.Load(); got != 2 {
+		t.Fatalf("mergeCalls = %d, want 2 (bounded retry)", got)
+	}
+}
