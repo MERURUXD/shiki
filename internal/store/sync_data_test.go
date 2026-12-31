@@ -1137,6 +1137,307 @@ func TestSyncCanonicalKeysMergesMultiAliasAndGuardsWireDuplicates(t *testing.T) 
 			t.Fatalf("empty canonical alias-only chapter = %+v, want OR-union Read=true Bookmark=true LastPageRead=18", ch2)
 		}
 	})
+
+	t.Run("three mihon_ids chapter merge is order-independent across straddling timestamps and tombstones", func(t *testing.T) {
+		const (
+			chStraddleNewer = "fiction/chapter/22222222-1111-4111-8111-111111111111"
+			chStraddleEqual = "fiction/chapter/33333333-1111-4111-8111-111111111111"
+			chBothNewer     = "fiction/chapter/44444444-1111-4111-8111-111111111111"
+			chRevoked       = "fiction/chapter/55555555-1111-4111-8111-111111111111"
+			chMissing       = "fiction/chapter/66666666-1111-4111-8111-111111111111"
+			chDirtyTomb     = "fiction/chapter/77777777-1111-4111-8111-111111111111"
+			chPrunedTomb    = "fiction/chapter/88888888-1111-4111-8111-111111111111"
+		)
+		aliasURL := func(u string) string { return "/comic/" + u }
+
+		// Construct completely independent input structs for each permutation.
+		makeEntries := func() [3]mihon.Manga {
+			canon := mihon.Manga{
+				Source:   100,
+				URL:      "/comic/fiction",
+				Title:    "Canon Title",
+				Favorite: true,
+				Unknown:  mihon.SetSyncVersion(nil, "manga", 2, 500, ""),
+				Chapters: []mihon.Chapter{
+					{
+						URL:          chStraddleNewer,
+						Name:         "Canon Straddle Newer",
+						Read:         false,
+						Bookmark:     false,
+						LastPageRead: 3,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", 2, 500, ""),
+					},
+					{
+						URL:          chStraddleEqual,
+						Name:         "Canon Straddle Equal",
+						Read:         false,
+						Bookmark:     false,
+						LastPageRead: 4,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", 2, 500, ""),
+					},
+					{
+						URL:          chBothNewer,
+						Name:         "Canon Both Newer",
+						Read:         false,
+						Bookmark:     false,
+						LastPageRead: 2,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", 2, 500, ""),
+					},
+					{
+						URL:          chRevoked,
+						Name:         "Canon Revoked",
+						Read:         false,
+						Bookmark:     false,
+						LastPageRead: 1,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", 2, 500, ""),
+					},
+					// chMissing intentionally absent from canonical.
+					{
+						URL:          chDirtyTomb,
+						Name:         "Canon Dirty Tomb",
+						Read:         false,
+						Bookmark:     false,
+						LastPageRead: 5,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", 5, 500, ""),
+					},
+					{
+						URL:          chPrunedTomb,
+						Name:         "Canon Pruned Tomb",
+						Read:         true,
+						Bookmark:     false,
+						LastPageRead: 9,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", 4, 500, ""),
+					},
+				},
+			}
+			aliasOld := mihon.Manga{
+				Source:   200,
+				URL:      "/comic/fiction",
+				Title:    "Alias 200 Title",
+				Favorite: true,
+				Unknown:  mihon.SetSyncVersion(nil, "manga", 1, 200, ""),
+				Chapters: []mihon.Chapter{
+					{
+						URL:          aliasURL(chStraddleNewer),
+						Name:         "Alias200 Straddle Newer",
+						Scanlator:    "Scan200",
+						Read:         true,
+						Bookmark:     true,
+						LastPageRead: 20,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", 8, 200, ""),
+					},
+					{
+						URL:          aliasURL(chStraddleEqual),
+						Name:         "Alias200 Straddle Equal",
+						Read:         true,
+						Bookmark:     true,
+						LastPageRead: 21,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", 8, 200, ""),
+					},
+					{
+						URL:          aliasURL(chBothNewer),
+						Name:         "Alias200 Both Newer",
+						Read:         true,
+						Bookmark:     false,
+						LastPageRead: 12,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", 4, 700, ""),
+					},
+					{
+						URL:          aliasURL(chRevoked),
+						Name:         "Alias200 Revoked",
+						Read:         true,
+						Bookmark:     true,
+						LastPageRead: 19,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", 7, 200, ""),
+					},
+					{
+						URL:          aliasURL(chMissing),
+						Name:         "Alias200 Missing",
+						Read:         false,
+						Bookmark:     true,
+						LastPageRead: 18,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", 5, 400, ""),
+					},
+					{
+						URL:          aliasURL(chDirtyTomb),
+						Name:         "Alias200 Dirty Tomb",
+						Read:         true,
+						Bookmark:     true,
+						LastPageRead: 22,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", 9, 200, ""),
+					},
+					{
+						URL:          aliasURL(chPrunedTomb),
+						Name:         "Alias200 Pruned Tomb",
+						Read:         true,
+						Bookmark:     true,
+						LastPageRead: 23,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", 9, 200, ""),
+					},
+				},
+			}
+			aliasNew := mihon.Manga{
+				Source:   300,
+				URL:      "/comic/fiction",
+				Title:    "Alias 300 Title",
+				Favorite: true,
+				Unknown:  mihon.SetSyncVersion(nil, "manga", 1, 600, ""),
+				Chapters: []mihon.Chapter{
+					{
+						URL:          aliasURL(chStraddleNewer),
+						Name:         "Alias300 Straddle Newer",
+						Read:         false,
+						Bookmark:     false,
+						LastPageRead: 10,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", 3, 600, ""),
+					},
+					{
+						URL:          aliasURL(chStraddleEqual),
+						Name:         "Alias300 Straddle Equal",
+						Read:         false,
+						Bookmark:     true,
+						LastPageRead: 9,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", 4, 500, ""),
+					},
+					{
+						URL:          aliasURL(chBothNewer),
+						Name:         "Alias300 Both Newer",
+						Read:         false,
+						Bookmark:     true,
+						LastPageRead: 15,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", 5, 600, ""),
+					},
+					{
+						URL:          aliasURL(chRevoked),
+						Name:         "Alias300 Revoked",
+						Read:         true,
+						Bookmark:     false,
+						LastPageRead: 14,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", 9, 300, ""),
+					},
+					{
+						URL:          aliasURL(chMissing),
+						Name:         "Alias300 Missing",
+						Read:         true,
+						Bookmark:     false,
+						LastPageRead: 10,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", 6, 300, ""),
+					},
+					{
+						URL:          aliasURL(chDirtyTomb),
+						Name:         "Alias300 Dirty Tomb",
+						Read:         true,
+						Bookmark:     false,
+						LastPageRead: 17,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", 8, 600, ""),
+					},
+					{
+						URL:          aliasURL(chPrunedTomb),
+						Name:         "Alias300 Pruned Tomb",
+						Read:         true,
+						Bookmark:     true,
+						LastPageRead: 16,
+						Unknown:      mihon.SetSyncVersion(nil, "chapter", 8, 600, ""),
+					},
+				},
+			}
+			return [3]mihon.Manga{canon, aliasOld, aliasNew}
+		}
+
+		permOrders := [][3]int{
+			{0, 1, 2},
+			{0, 2, 1},
+			{1, 0, 2},
+			{1, 2, 0},
+			{2, 0, 1},
+			{2, 1, 0},
+		}
+		dirty := map[string]bool{
+			"c100|/comic/fiction\x1f" + chDirtyTomb: true,
+		}
+		for _, ord := range permOrders {
+			entries := makeEntries()
+			b := &mihon.SyncBackup{
+				Backup: mihon.Backup{
+					Manga: []mihon.Manga{entries[ord[0]], entries[ord[1]], entries[ord[2]]},
+				},
+				Deletions: []mihon.Deletion{
+					{Kind: "chapter", Key: "200|/comic/fiction\x1f" + aliasURL(chDirtyTomb), At: 650},
+					{Kind: "chapter", Key: "200|/comic/fiction\x1f" + aliasURL(chPrunedTomb), At: 650},
+				},
+			}
+			if err := s.canonicalSyncKeys(ctx, b, dirty); err != nil {
+				t.Fatalf("perm %v canonicalSyncKeys: %v", ord, err)
+			}
+			if len(b.Manga) != 1 {
+				t.Fatalf("perm %v manga count = %d, want 1", ord, len(b.Manga))
+			}
+			byURL := make(map[string]mihon.Chapter, len(b.Manga[0].Chapters))
+			for _, ch := range b.Manga[0].Chapters {
+				byURL[ch.URL] = ch
+			}
+			if _, ok := byURL[chPrunedTomb]; ok {
+				t.Fatalf("perm %v expected non-dirty tombstoned chapter %s to be pruned", ord, chPrunedTomb)
+			}
+
+			// 1. Straddling (older 200 < canon 500 < newer 600): older alias revoked state must NOT leak in.
+			got := byURL[chStraddleNewer]
+			if got.Read || got.Bookmark || got.LastPageRead != 10 {
+				t.Fatalf("perm %v chStraddleNewer = %+v, want Read=false Bookmark=false LastPageRead=10", ord, got)
+			}
+			if got.Name != "Canon Straddle Newer" || got.Scanlator != "Scan200" {
+				t.Fatalf("perm %v chStraddleNewer catalog = (Name=%q Scanlator=%q), want Canon Straddle Newer / Scan200", ord, got.Name, got.Scanlator)
+			}
+			if v, mod, _ := mihon.SyncVersion(got.Unknown, "chapter"); v != 3 || mod != 600 {
+				t.Fatalf("perm %v chStraddleNewer version = (%d, %d), want (3, 600)", ord, v, mod)
+			}
+
+			// 2. Straddling (older 200 < canon 500 == equal 500): equal-time alias unions, older alias filtered.
+			got = byURL[chStraddleEqual]
+			if got.Read || !got.Bookmark || got.LastPageRead != 9 {
+				t.Fatalf("perm %v chStraddleEqual = %+v, want Read=false Bookmark=true LastPageRead=9", ord, got)
+			}
+			if v, mod, _ := mihon.SyncVersion(got.Unknown, "chapter"); v != 4 || mod != 500 {
+				t.Fatalf("perm %v chStraddleEqual version = (%d, %d), want (4, 500)", ord, v, mod)
+			}
+
+			// 3. Both aliases newer (700 and 600 > canon 500): immutable canonMod=500 allows both to union.
+			got = byURL[chBothNewer]
+			if !got.Read || !got.Bookmark || got.LastPageRead != 15 {
+				t.Fatalf("perm %v chBothNewer = %+v, want Read=true Bookmark=true LastPageRead=15", ord, got)
+			}
+			if v, mod, _ := mihon.SyncVersion(got.Unknown, "chapter"); v != 5 || mod != 700 {
+				t.Fatalf("perm %v chBothNewer version = (%d, %d), want (5, 700)", ord, v, mod)
+			}
+
+			// 4. Canonical explicit revocation strictly newer than both aliases (500 > 200, 300).
+			got = byURL[chRevoked]
+			if got.Read || got.Bookmark || got.LastPageRead != 1 {
+				t.Fatalf("perm %v chRevoked = %+v, want Read=false Bookmark=false LastPageRead=1", ord, got)
+			}
+			if v, mod, _ := mihon.SyncVersion(got.Unknown, "chapter"); v != 2 || mod != 500 {
+				t.Fatalf("perm %v chRevoked version = (%d, %d), want (2, 500)", ord, v, mod)
+			}
+
+			// 5. Chapter missing from canonical: OR/max union of both non-canonical aliases.
+			got = byURL[chMissing]
+			if !got.Read || !got.Bookmark || got.LastPageRead != 18 {
+				t.Fatalf("perm %v chMissing = %+v, want Read=true Bookmark=true LastPageRead=18", ord, got)
+			}
+			if v, mod, _ := mihon.SyncVersion(got.Unknown, "chapter"); v != 6 || mod != 400 {
+				t.Fatalf("perm %v chMissing version = (%d, %d), want (6, 400)", ord, v, mod)
+			}
+
+			// 6. Dirty chapter superseded by tombstone: spared with canonical version floor (5, 500), not alias ver 8/9.
+			got, ok := byURL[chDirtyTomb]
+			if !ok {
+				t.Fatalf("perm %v missing spared dirty canonical chapter %s", ord, chDirtyTomb)
+			}
+			if v, mod, _ := mihon.SyncVersion(got.Unknown, "chapter"); v != 5 || mod != 500 {
+				t.Fatalf("perm %v chDirtyTomb version = (%d, %d), want canonical floor (5, 500)", ord, v, mod)
+			}
+		}
+	})
 }
 
 func TestSyncDataPreservesPromotedOutsideLibraryShelves(t *testing.T) {
