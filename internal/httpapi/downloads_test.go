@@ -3,11 +3,13 @@ package httpapi
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -203,6 +205,21 @@ func TestCompletedDownloadsIndividualFileAvailability(t *testing.T) {
 		}
 	}
 	check(false)
+	// Root and some non-POSIX systems can still open a mode-000 file.
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := os.Open(path); err == nil {
+		f.Close()
+	} else if errors.Is(err, os.ErrPermission) {
+		check(true)
+	} else {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
 	if err := os.Rename(path, path+".away"); err != nil {
 		t.Fatal(err)
 	}
@@ -218,6 +235,45 @@ func TestCompletedDownloadsIndividualFileAvailability(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(false)
+}
+
+func TestShelfDownloadVolumeMissing(t *testing.T) {
+	t.Parallel()
+	e, dir := newDownloadsEnv(t)
+	_, reader := e.twoUsers()
+	mid, ids := e.seedManga("Archive", 2)
+	empty, _ := e.seedManga("Nothing downloaded", 1)
+	for _, id := range []int64{mid, empty} {
+		e.want(204, "PUT", fmt.Sprintf("/api/v1/library/%d", id), reader, nil, nil)
+	}
+	seedFinishedDownload(t, e.db, dir, ids[0], "archive.cbz")
+	zero := []api.ShelfRule{{Field: "downloaded", Op: "eq", Number: 0}}
+	var shelf api.Shelf
+	e.want(200, "POST", "/api/v1/shelves", reader, api.SaveShelf{Name: "Zero", Match: "all", Rules: zero}, &shelf)
+	if err := os.Rename(dir, dir+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Rename(dir+".offline", dir)
+	// A shelf can be opened before anyone visits the download queue.
+	check := func(rules []api.ShelfRule, device []int64, matched, unknown bool) {
+		t.Helper()
+		var p api.ShelfPreview
+		e.want(200, "POST", "/api/v1/shelves/preview", reader, api.PreviewShelf{Match: "all", Rules: rules, DeviceChapterIDs: device}, &p)
+		if slices.Contains(p.Matched, mid) != matched || slices.Contains(p.Unknown, mid) != unknown || slices.Contains(p.Unknown, empty) {
+			t.Errorf("rules %+v, device %v: matched %v, unknown %v", rules, device, p.Matched, p.Unknown)
+		}
+	}
+	check(zero, nil, false, true)
+	check([]api.ShelfRule{{Field: "downloadedUnread", Op: "eq"}}, nil, false, true)
+	check([]api.ShelfRule{{Field: "downloaded", Op: "gte", Number: 1}}, ids[1:], true, false)
+	check(zero, ids[1:], false, false)
+	check([]api.ShelfRule{{Field: "downloaded", Op: "eq", Number: 1}}, ids[:1], true, false)
+	var shelves []api.ShelfResult
+	e.want(200, "GET", "/api/v1/shelves", reader, nil, &shelves)
+	i := slices.IndexFunc(shelves, func(r api.ShelfResult) bool { return r.ID == shelf.ID })
+	if i < 0 || !slices.Equal(shelves[i].Matched, []int64{empty}) || !slices.Equal(shelves[i].Unknown, []int64{mid}) {
+		t.Fatalf("wrong missing volume membership: %+v", shelves)
+	}
 }
 
 func TestCompletedDownloadsMissingVolume(t *testing.T) {

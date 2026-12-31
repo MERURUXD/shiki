@@ -31,6 +31,9 @@ func (s *server) shelfScope(r *http.Request, deviceIDs []int64) (store.ShelfScop
 	}
 	scope := store.ShelfScope{DeviceChapterIDs: chapters, ExcludeSource: s.excludedSource(r)}
 	if s.Sources != nil {
+		// Resolve the volume before the shelf read transaction. The volume
+		// check can consult the catalog and take the download claim lock.
+		scope.DownloadsMissing = s.Sources.CheckDownloadVolume(r.Context()) != nil
 		scope.CheckFile = s.Sources.DownloadFileAvailable
 	}
 	return scope, nil

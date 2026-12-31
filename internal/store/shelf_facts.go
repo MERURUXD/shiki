@@ -24,9 +24,11 @@ type shelfFacts struct {
 	NSFW, Favorite, Later, Started              bool
 	LastRead, Updated                           time.Time
 	Unread, DownloadedUnread, Downloaded, Total int
+	DownloadedUnreadUncertain                   bool // A withdrawn read may cover a downloaded live version.
 	Complete                                    bool // The live chapters form one unambiguous sequence.
 	HasDownload, HasWithdrawnDownload           bool
 	HasWithdrawnRead                            bool
+	HasUnverifiedDownload                       bool // A server file lives on an unavailable volume.
 	// Overrides maps a shelf ID to the card's include or exclude.
 	Overrides map[int64]string
 }
@@ -59,6 +61,7 @@ const visibleShelfMembers = `WITH visible AS (
 // ShelfScope belongs to one foreground request and is never part of a saved rule.
 type ShelfScope struct {
 	DeviceChapterIDs []model.ChapterID
+	DownloadsMissing bool
 	ExcludeSource    model.SourceID
 	// CheckFile can only inspect a server file. It must not call back into the DB.
 	CheckFile func(string, int64) bool
@@ -70,6 +73,7 @@ type shelfQuery struct {
 	download         *DownloadWork
 	chapterMode      shelfChapterMode
 	deviceChapterIDs []model.ChapterID
+	downloadsMissing bool
 	checkFile        func(string, int64) bool
 }
 
@@ -82,7 +86,8 @@ func loadShelfFactsForShelves(ctx context.Context, tx *sql.Tx, uid model.UserID,
 }
 
 func (scope ShelfScope) loadFacts(ctx context.Context, tx *sql.Tx, uid model.UserID, mode shelfChapterMode) ([]shelfFacts, error) {
-	q := shelfQuery{members: shelfMembers, args: []any{uid}, chapterMode: mode, deviceChapterIDs: scope.DeviceChapterIDs, checkFile: scope.CheckFile}
+	q := shelfQuery{members: shelfMembers, args: []any{uid}, chapterMode: mode, deviceChapterIDs: scope.DeviceChapterIDs,
+		downloadsMissing: scope.DownloadsMissing, checkFile: scope.CheckFile}
 	if scope.ExcludeSource != 0 {
 		q.members = visibleShelfMembers
 		q.args = append(q.args, scope.ExcludeSource)
@@ -480,7 +485,14 @@ func (q shelfQuery) loadShelfDoneDownloads(ctx context.Context, tx *sql.Tx, fact
 		query = shelfDownloadFilesSQL
 	}
 	var args []any
+	var device map[int]bool
 	if len(q.deviceChapterIDs) > 0 {
+		if q.downloadsMissing {
+			device = make(map[int]bool, len(q.deviceChapterIDs))
+			for _, id := range q.deviceChapterIDs {
+				device[int(id)] = true
+			}
+		}
 		list, err := json.Marshal(q.deviceChapterIDs)
 		if err != nil {
 			return err
@@ -503,8 +515,20 @@ func (q shelfQuery) loadShelfDoneDownloads(ctx context.Context, tx *sql.Tx, fact
 			return err
 		}
 		i, ok := byMember[mid]
-		if !ok || file.Valid && q.checkFile != nil && !q.checkFile(file.String, size) {
+		if !ok {
 			continue
+		}
+		if file.Valid && q.checkFile != nil {
+			if q.downloadsMissing {
+				// The device row in the union already proves this chapter.
+				if !device[cid] {
+					facts[i].HasUnverifiedDownload = true
+				}
+				continue
+			}
+			if !q.checkFile(file.String, size) {
+				continue
+			}
 		}
 		facts[i].noteDownload(withdrawn)
 		if withdrawn {
@@ -694,14 +718,14 @@ func (q shelfQuery) loadShelfChapterCounts(ctx context.Context, tx *sql.Tx, fact
 	return checkShelfWithdrawnReads(ctx, tx, facts, titles, versions)
 }
 
-// A withdrawn read may belong to a live replacement. Recheck only affected
-// works with those versions present, without changing the live unread count.
+// A withdrawn read can cover a live replacement even if only the new
+// version was downloaded. Recheck affected works in one batch.
 func checkShelfWithdrawnReads(ctx context.Context, tx *sql.Tx, facts []shelfFacts, titles map[model.MangaID]string, versions map[int]shelfVersion) error {
 	var members []model.MangaID
 	var affected []*shelfFacts
 	for i := range facts {
 		f := &facts[i]
-		if f.HasWithdrawnDownload && f.HasWithdrawnRead && f.DownloadedUnread > 0 {
+		if f.HasWithdrawnRead && f.DownloadedUnread > 0 {
 			members = append(members, f.Members...)
 			affected = append(affected, f)
 		}
@@ -741,7 +765,10 @@ func checkShelfWithdrawnReads(ctx context.Context, tx *sql.Tx, facts []shelfFact
 		}
 		withReads := shelfFacts{Primary: f.Primary, Members: f.Members}
 		withReads.countChapters(sources, versions, nil)
-		f.DownloadedUnread = min(f.DownloadedUnread, withReads.DownloadedUnread)
+		if withReads.DownloadedUnread < f.DownloadedUnread {
+			f.DownloadedUnread = withReads.DownloadedUnread
+			f.DownloadedUnreadUncertain = true
+		}
 	}
 	return nil
 }

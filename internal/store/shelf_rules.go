@@ -157,7 +157,8 @@ func (r ShelfRule) test(f *shelfFacts, at time.Time) shelfMatch {
 			} else if f.HasDownload {
 				n = max(1, n)
 			}
-			if !f.Complete || f.HasWithdrawnDownload {
+			uncertainUnread := r.Field == "downloadedUnread" && f.DownloadedUnreadUncertain
+			if !f.Complete || f.HasWithdrawnDownload || f.HasUnverifiedDownload || uncertainUnread {
 				// Only comparisons decided by a positive lower bound are safe.
 				if n == 0 || r.Number > n || r.Number == n && r.Op != "gte" {
 					return shelfUnknown
