@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -25,17 +26,34 @@ const (
 	keptDownload
 )
 
+// DownloadTask identifies one admission to the shared queue. It survives
+// automatic retries, but not cancellation and a subsequent new request.
+type DownloadTask struct {
+	Chapter model.ChapterID
+	TaskID  string
+}
+
+// QueueDownloads returns receipts only for work started by this request.
+func (db *DB) QueueDownloads(ctx context.Context, ids []model.ChapterID, keep bool) ([]DownloadTask, error) {
+	retention := ordinaryDownload
+	if keep {
+		retention = keptDownload
+	}
+	tasks, _, err := db.enqueue(ctx, exactDownloads(ids), retention, 0, 0, nil)
+	return tasks, err
+}
+
 // EnqueueDownloads appends available chapters and retries failed ones.
 // Unknown chapters roll back the batch. Promotions do not count as new jobs.
 func (db *DB) EnqueueDownloads(ctx context.Context, ids []model.ChapterID) (int, error) {
-	n, _, err := db.enqueue(ctx, exactDownloads(ids), ordinaryDownload, 0, 0, nil)
-	return n, err
+	tasks, err := db.QueueDownloads(ctx, ids, false)
+	return len(tasks), err
 }
 
 // EnqueueKeptDownloads also protects existing downloads from delete-after-read.
 func (db *DB) EnqueueKeptDownloads(ctx context.Context, ids []model.ChapterID) (int, error) {
-	n, _, err := db.enqueue(ctx, exactDownloads(ids), keptDownload, 0, 0, nil)
-	return n, err
+	tasks, err := db.QueueDownloads(ctx, ids, true)
+	return len(tasks), err
 }
 
 func exactDownloads(ids []model.ChapterID) []DownloadChoice {
@@ -48,8 +66,8 @@ func exactDownloads(ids []model.ChapterID) []DownloadChoice {
 
 // EnqueueAutomatic shares files and active jobs across versions.
 func (db *DB) EnqueueAutomatic(ctx context.Context, choices []DownloadChoice) (int, error) {
-	n, _, err := db.enqueue(ctx, choices, ordinaryDownload, 0, 0, nil)
-	return n, err
+	tasks, _, err := db.enqueue(ctx, choices, ordinaryDownload, 0, 0, nil)
+	return len(tasks), err
 }
 
 // DownloadAheadRelease reports speculative (retention = 0) downloads affected
@@ -87,18 +105,18 @@ func (r DownloadAheadRelease) Affected() []model.ChapterID {
 // ones deleted by the download_ahead_release trigger).
 func (db *DB) SetDownloadAhead(ctx context.Context, uid model.UserID, anchor model.ChapterID, choices []DownloadChoice) (int, []model.ChapterID, DownloadAheadRelease, error) {
 	selected := make([]model.ChapterID, len(choices))
-	n, released, err := db.enqueue(ctx, choices, aheadOnly, uid, anchor, selected)
+	tasks, released, err := db.enqueue(ctx, choices, aheadOnly, uid, anchor, selected)
 	if err != nil {
 		return 0, nil, DownloadAheadRelease{}, err
 	}
-	return n, selected, released, nil
+	return len(tasks), selected, released, nil
 }
 
-func (db *DB) enqueue(ctx context.Context, choices []DownloadChoice, retention downloadRetention, uid model.UserID, anchor model.ChapterID, selected []model.ChapterID) (int, DownloadAheadRelease, error) {
-	var n int
+func (db *DB) enqueue(ctx context.Context, choices []DownloadChoice, retention downloadRetention, uid model.UserID, anchor model.ChapterID, selected []model.ChapterID) ([]DownloadTask, DownloadAheadRelease, error) {
+	var tasks []DownloadTask
 	var released DownloadAheadRelease
 	err := db.tx(ctx, func(tx *sql.Tx) error {
-		n = 0
+		tasks = tasks[:0]
 		released = DownloadAheadRelease{}
 		clear(selected)
 		var pos int64
@@ -108,12 +126,12 @@ func (db *DB) enqueue(ctx context.Context, choices []DownloadChoice, retention d
 		at := now()
 		window := []model.ChapterID{}
 		for i, choice := range choices {
-			id, queued, err := queueChoice(ctx, tx, choice, retention, pos+1, at)
+			id, task, err := queueChoice(ctx, tx, choice, retention, pos+1, at)
 			if err != nil {
 				return err
 			}
-			if queued {
-				n++
+			if task != "" {
+				tasks = append(tasks, DownloadTask{Chapter: id, TaskID: task})
 				pos++
 			}
 			if retention == aheadOnly {
@@ -181,9 +199,9 @@ func (db *DB) enqueue(ctx context.Context, choices []DownloadChoice, retention d
 		return err
 	})
 	if err != nil {
-		return 0, DownloadAheadRelease{}, err
+		return nil, DownloadAheadRelease{}, err
 	}
-	return n, released, nil
+	return tasks, released, nil
 }
 
 // unreferencedRunningDownloads lists running speculative (retention = 0)
@@ -264,10 +282,10 @@ func userDownloadAheadChapters(ctx context.Context, tx *sql.Tx, uid model.UserID
 	return ids, nil
 }
 
-func queueChoice(ctx context.Context, tx *sql.Tx, choice DownloadChoice, retention downloadRetention, pos, at int64) (model.ChapterID, bool, error) {
+func queueChoice(ctx context.Context, tx *sql.Tx, choice DownloadChoice, retention downloadRetention, pos, at int64) (model.ChapterID, string, error) {
 	versions, err := json.Marshal(append([]model.ChapterID{choice.Chapter}, choice.Alternatives...))
 	if err != nil {
-		return 0, false, err
+		return 0, "", err
 	}
 	var id model.ChapterID
 	var available bool
@@ -283,24 +301,25 @@ func queueChoice(ctx context.Context, tx *sql.Tx, choice DownloadChoice, retenti
 		ORDER BY CASE d.state WHEN 'done' THEN 0 WHEN 'downloading' THEN 1 WHEN 'queued' THEN 2 ELSE 3 END,
 			c.id = ?2 DESC, d.position, c.id LIMIT 1`, string(versions), choice.Chapter, model.LocalSourceKey).Scan(&id, &available, &state, &current)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, false, fmt.Errorf("%w: chapter %d", model.ErrNotFound, choice.Chapter)
+		return 0, "", fmt.Errorf("%w: chapter %d", model.ErrNotFound, choice.Chapter)
 	}
 	if err != nil {
-		return 0, false, err
+		return 0, "", err
 	}
 	if state != "" && retention > current {
 		if _, err := tx.ExecContext(ctx, `UPDATE download SET retention = ? WHERE chapter_id = ?`, retention, id); err != nil {
-			return 0, false, err
+			return 0, "", err
 		}
 	}
 	if state != "" && state != DownloadFailed {
-		return id, false, nil
+		return id, "", nil
 	}
 	if !available {
-		return 0, false, nil
+		return 0, "", nil
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO download (chapter_id, state, position, queued_at, retention) VALUES (?, 'queued', ?, ?, ?)
+	task := rand.Text()
+	_, err = tx.ExecContext(ctx, `INSERT INTO download (chapter_id, state, position, queued_at, retention, task_id) VALUES (?, 'queued', ?, ?, ?, ?)
 		ON CONFLICT (chapter_id) DO UPDATE SET state = 'queued', position = excluded.position, queued_at = excluded.queued_at,
-			error = '', tries = 0, retry_at = NULL`, id, pos, at, retention)
-	return id, err == nil, err
+			error = '', tries = 0, retry_at = NULL, task_id = excluded.task_id`, id, pos, at, retention, task)
+	return id, task, err
 }

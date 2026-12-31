@@ -27,6 +27,7 @@ const (
 // Download is one queued or finished chapter download, with enough of the
 // chapter to show it.
 type Download struct {
+	TaskID      string
 	ChapterID   model.ChapterID
 	MangaID     model.MangaID
 	SourceID    model.SourceID
@@ -46,7 +47,7 @@ type Download struct {
 }
 
 const downloadColumns = `d.chapter_id, c.manga_id, m.source_id, m.title, c.name, d.state, d.position, d.file,
-	d.pages, d.size, d.tries, d.error, d.retry_at, d.queued_at, d.completed_at`
+	d.pages, d.size, d.tries, d.error, d.retry_at, d.queued_at, d.completed_at, d.task_id`
 
 const downloadFrom = ` FROM download d JOIN chapter c ON c.id = d.chapter_id JOIN manga m ON m.id = c.manga_id`
 
@@ -55,7 +56,7 @@ func scanDownload(row interface{ Scan(...any) error }) (Download, error) {
 	var queued int64
 	var retry, completed sql.NullInt64
 	err := row.Scan(&d.ChapterID, &d.MangaID, &d.SourceID, &d.MangaTitle, &d.ChapterName, &d.State, &d.Position, &d.File,
-		&d.Pages, &d.Size, &d.Tries, &d.Error, &retry, &queued, &completed)
+		&d.Pages, &d.Size, &d.Tries, &d.Error, &retry, &queued, &completed, &d.TaskID)
 	d.RetryAt, d.QueuedAt, d.CompletedAt = fromNullMillis(retry), fromMillis(queued), fromNullMillis(completed)
 	return d, err
 }
@@ -92,6 +93,7 @@ type DownloadCursor struct {
 }
 
 type CompletedDownload struct {
+	TaskID                 string
 	ChapterID              model.ChapterID
 	Manga                  model.Manga
 	ChapterName, Scanlator string
@@ -106,7 +108,7 @@ type CompletedDownload struct {
 const completedDownloadOrder = ` ORDER BY coalesce(d.completed_at, 0) DESC, d.chapter_id DESC`
 
 func completedDownloadPage(before DownloadCursor, limit int, excludeSource model.SourceID) (string, []any) {
-	q := `SELECT d.chapter_id, d.completed_at, d.pages, d.size, d.retention, d.file
+	q := `SELECT d.chapter_id, d.completed_at, d.pages, d.size, d.retention, d.file, d.task_id
 		FROM download d INDEXED BY download_completed WHERE d.state = 'done' AND d.file <> ''`
 	var args []any
 	if before.Chapter != 0 {
@@ -130,7 +132,7 @@ func (db *DB) CompletedDownloads(ctx context.Context, before DownloadCursor, lim
 	page, args := completedDownloadPage(before, limit+1, excludeSource)
 	q := `WITH page AS (` + page + `)
 		SELECT d.chapter_id, m.id, m.source_id, m.title, m.thumbnail_url, c.name, c.scanlator, c.number,
-			c.source_order, d.pages, d.size, d.completed_at, c.fetched_at, d.retention, c.missing_since IS NOT NULL, d.file
+			c.source_order, d.pages, d.size, d.completed_at, c.fetched_at, d.retention, c.missing_since IS NOT NULL, d.file, d.task_id
 		FROM page d JOIN chapter c ON c.id = d.chapter_id JOIN manga m ON m.id = c.manga_id` + completedDownloadOrder
 	rows, err := db.r.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -153,7 +155,7 @@ func (db *DB) CompletedDownloads(ctx context.Context, before DownloadCursor, lim
 		var fetched int64
 		var retention downloadRetention
 		if err := rows.Scan(&d.ChapterID, &d.Manga.ID, &d.Manga.SourceID, &d.Manga.Title, &d.Manga.ThumbnailURL,
-			&d.ChapterName, &d.Scanlator, &d.Number, &d.SourceOrder, &d.Pages, &d.Size, &completed, &fetched, &retention, &d.Missing, &d.File); err != nil {
+			&d.ChapterName, &d.Scanlator, &d.Number, &d.SourceOrder, &d.Pages, &d.Size, &completed, &fetched, &retention, &d.Missing, &d.File, &d.TaskID); err != nil {
 			return nil, next, err
 		}
 		d.CompletedAt, d.FetchedAt = fromNullMillis(completed), fromMillis(fetched)

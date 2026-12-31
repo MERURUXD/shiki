@@ -168,7 +168,7 @@ func (s *server) downloadQueue(w http.ResponseWriter, r *http.Request) error {
 		}
 		out = append(out, api.Download{ChapterID: int64(d.ChapterID), MangaID: int64(d.MangaID), SourceID: int64(d.SourceID),
 			MangaTitle: d.MangaTitle, ChapterName: d.ChapterName, State: string(d.State), Done: d.Done, Pages: d.Pages,
-			Tries: d.Tries, Error: d.Error, RetryAt: optTime(d.RetryAt), QueuedAt: d.QueuedAt})
+			Tries: d.Tries, Error: d.Error, RetryAt: optTime(d.RetryAt), QueuedAt: d.QueuedAt, TaskID: d.TaskID})
 	}
 	return writeJSON(w, http.StatusOK, out)
 }
@@ -206,7 +206,7 @@ func (s *server) completedDownloads(w http.ResponseWriter, r *http.Request) erro
 			ChapterID: int64(d.ChapterID), MangaID: int64(d.Manga.ID), SourceID: int64(d.Manga.SourceID),
 			MangaTitle: d.Manga.Title, Cover: coverPath(d.Manga), ChapterName: d.ChapterName, Scanlator: d.Scanlator,
 			Number: d.Number, SourceOrder: d.SourceOrder, Pages: d.Pages, Size: d.Size,
-			CompletedAt: d.CompletedAt, FetchedAt: d.FetchedAt, Retained: d.Retained, Missing: d.Missing,
+			TaskID: d.TaskID, CompletedAt: d.CompletedAt, FetchedAt: d.FetchedAt, Retained: d.Retained, Missing: d.Missing,
 			Unavailable: !m.DownloadFileAvailable(d.File, d.Size),
 		})
 	}
@@ -229,6 +229,10 @@ func (s *server) downloadIDs(w http.ResponseWriter, r *http.Request) ([]model.Ch
 }
 
 func (s *server) enqueueDownloads(w http.ResponseWriter, r *http.Request) error {
+	return s.queueDownloads(w, r, false)
+}
+
+func (s *server) queueDownloads(w http.ResponseWriter, r *http.Request, keep bool) error {
 	m, err := s.manager()
 	if err != nil {
 		return err
@@ -240,11 +244,15 @@ func (s *server) enqueueDownloads(w http.ResponseWriter, r *http.Request) error 
 	if len(ids) == 0 {
 		return writeJSON(w, http.StatusOK, api.DownloadEnqueued{})
 	}
-	n, err := m.EnqueueDownloads(r.Context(), ids)
+	tasks, err := m.QueueDownloads(r.Context(), ids, keep)
 	if err != nil {
 		return err
 	}
-	return writeJSON(w, http.StatusOK, api.DownloadEnqueued{Queued: n})
+	out := api.DownloadEnqueued{Queued: len(tasks)}
+	for _, task := range tasks {
+		out.Tasks = append(out.Tasks, api.DownloadTask{ChapterID: int64(task.Chapter), TaskID: task.TaskID})
+	}
+	return writeJSON(w, http.StatusOK, out)
 }
 
 func (s *server) cancelDownloads(w http.ResponseWriter, r *http.Request) error {
@@ -334,19 +342,7 @@ func (s *server) deleteReadDownloads(ctx context.Context, uid model.UserID, chap
 }
 
 func (s *server) keepDownloads(w http.ResponseWriter, r *http.Request) error {
-	m, err := s.manager()
-	if err != nil {
-		return err
-	}
-	ids, err := s.downloadIDs(w, r)
-	if err != nil {
-		return err
-	}
-	n, err := m.EnqueueKeptDownloads(r.Context(), ids)
-	if err != nil {
-		return err
-	}
-	return writeJSON(w, http.StatusOK, api.DownloadEnqueued{Queued: n})
+	return s.queueDownloads(w, r, true)
 }
 
 func (s *server) downloadAhead(w http.ResponseWriter, r *http.Request) error {

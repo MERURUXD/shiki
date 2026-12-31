@@ -465,16 +465,22 @@ func (m *Manager) wakeDownloads() {
 	}
 }
 
-// EnqueueDownloads queues chapters for download.
-func (m *Manager) EnqueueDownloads(ctx context.Context, ids []model.ChapterID) (int, error) {
+// QueueDownloads wakes the dispatcher only after the new tasks commit.
+func (m *Manager) QueueDownloads(ctx context.Context, ids []model.ChapterID, keep bool) ([]store.DownloadTask, error) {
 	if err := m.downloadsEnabled(); err != nil {
-		return 0, err
+		return nil, err
 	}
-	n, err := m.cfg.DB.EnqueueDownloads(ctx, ids)
-	if err == nil && n > 0 {
+	tasks, err := m.cfg.DB.QueueDownloads(ctx, ids, keep)
+	if err == nil && len(tasks) > 0 {
 		m.queueChanged()
 	}
-	return n, err
+	return tasks, err
+}
+
+// EnqueueDownloads queues chapters for download.
+func (m *Manager) EnqueueDownloads(ctx context.Context, ids []model.ChapterID) (int, error) {
+	tasks, err := m.QueueDownloads(ctx, ids, false)
+	return len(tasks), err
 }
 
 // RemoveDownloads cancels queued, running and failed downloads of the
@@ -1415,14 +1421,8 @@ func (m *Manager) queueChanged() {
 }
 
 func (m *Manager) EnqueueKeptDownloads(ctx context.Context, ids []model.ChapterID) (int, error) {
-	if err := m.downloadsEnabled(); err != nil {
-		return 0, err
-	}
-	n, err := m.cfg.DB.EnqueueKeptDownloads(ctx, ids)
-	if err == nil && n > 0 {
-		m.queueChanged()
-	}
-	return n, err
+	tasks, err := m.QueueDownloads(ctx, ids, true)
+	return len(tasks), err
 }
 
 // CancelRunningDownloads stops in-flight downloads for the given chapters and

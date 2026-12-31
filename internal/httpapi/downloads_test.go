@@ -18,6 +18,51 @@ import (
 
 const completedPath = "/api/v1/downloads/completed"
 
+func TestDownloadTaskMatchesOnlyItsOwnCompletion(t *testing.T) {
+	t.Parallel()
+	e, dir := newDownloadsEnv(t)
+	admin, reader := e.twoUsers()
+	if err := e.s.Sources.PauseDownloads(); err != nil {
+		t.Fatal(err)
+	}
+	_, ids := e.seedManga("Shared", 2)
+	const path = "/api/v1/downloads"
+	req := api.DownloadRequest{ChapterIDs: []int64{ids[0], ids[0]}}
+	queue := func(url, user string) string {
+		t.Helper()
+		var r api.DownloadEnqueued
+		e.want(200, "POST", url, user, req, &r)
+		if r.Queued != 1 || len(r.Tasks) != 1 || r.Tasks[0].ChapterID != ids[0] || r.Tasks[0].TaskID == "" {
+			t.Fatalf("newly queued tasks = %+v", r)
+		}
+		return r.Tasks[0].TaskID
+	}
+	first := queue(path, reader)
+	var active []api.Download
+	e.want(200, "GET", path, admin, nil, &active)
+	if len(active) != 1 || active[0].TaskID != first {
+		t.Fatalf("active task lost its identity: %+v", active)
+	}
+	e.want(204, "POST", path+"/cancel", admin, req, nil)
+	second := queue(path+"/keep", admin)
+	if second == first {
+		t.Fatal("requeue reused another request's identity")
+	}
+	seedFinishedDownload(t, e.db, dir, ids[0], "shared.cbz")
+	var skipped api.DownloadEnqueued
+	e.want(200, "POST", path+"/keep", reader, req, &skipped)
+	if skipped.Queued != 0 || len(skipped.Tasks) > 0 {
+		t.Fatalf("existing file claimed as new: %+v", skipped)
+	}
+	e.want(200, "POST", path, reader, api.DownloadRequest{ChapterIDs: ids}, nil)
+	e.want(204, "POST", path+"/cancel", reader, api.DownloadRequest{ChapterIDs: ids}, nil)
+	var result api.CompletedDownloadPage
+	e.want(200, "GET", completedPath, reader, nil, &result)
+	if len(result.Items) != 1 || result.Items[0].ChapterID != ids[0] || result.Items[0].TaskID != second {
+		t.Fatalf("cancelling the queue changed an existing completion: %+v", result)
+	}
+}
+
 func TestCompletedDownloadsRequest(t *testing.T) {
 	t.Parallel()
 	e, dir := newDownloadsEnv(t)

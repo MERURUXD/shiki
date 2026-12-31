@@ -271,6 +271,7 @@ func TestMergeCoversEveryReference(t *testing.T) {
 
 	// Ids kept without a foreign key, which the query above cannot see.
 	unlinked := map[string]string{
+		"download.task_id":              "opaque identity of one queue task, carried with the download row",
 		"category.sync_id":              "stable category identity independent of its reusable row id",
 		"read_event.session_id":         "the user's client-assigned session identity",
 		"page_bookmark.chapter_id":      "mirrors chapter meta, including missing chapters; mergeChapter moves it",

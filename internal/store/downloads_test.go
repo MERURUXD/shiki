@@ -214,23 +214,29 @@ func TestMergeMovesDownloads(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)
 	c1 := f.chapters[0] // "fiction/1", number 1
-	f.db.EnqueueDownloads(ctx, []model.ChapterID{c1})
+	tasks, err := f.db.QueueDownloads(ctx, []model.ChapterID{c1}, false)
+	if err != nil || len(tasks) != 1 || tasks[0].TaskID == "" {
+		t.Fatalf("queue task = %+v, %v", tasks, err)
+	}
 	f.db.StartDownload(ctx, c1)
 	f.db.FinishDownload(ctx, c1, "c1.cbz", 2, 20)
 	f.db.SyncChapters(ctx, f.manga, []model.ChapterInfo{{URL: "fiction/2", Name: "第2话", Number: 2}})
 	// A successor appears and is queued while the old chapter is missing.
 	f.db.SyncChapters(ctx, f.manga, []model.ChapterInfo{{URL: "fiction/2", Name: "第2话", Number: 2}, {URL: "new/1", Name: "第1话", Number: 1}})
 	chs := chaptersByURL(t, f.db, f.manga)
-	if d, err := f.db.Download(ctx, chs["new/1"].ID); err != nil || d.File != "c1.cbz" || d.State != DownloadDone {
+	if d, err := f.db.Download(ctx, chs["new/1"].ID); err != nil || d.TaskID != tasks[0].TaskID || d.File != "c1.cbz" || d.State != DownloadDone {
 		t.Fatalf("download after transfer = %+v, %v", d, err)
 	}
 
 	c2 := chs["fiction/2"].ID
-	f.db.EnqueueDownloads(ctx, []model.ChapterID{c2})
+	tasks, err = f.db.QueueDownloads(ctx, []model.ChapterID{c2}, false)
+	if err != nil || len(tasks) != 1 || tasks[0].TaskID == "" {
+		t.Fatalf("queue task = %+v, %v", tasks, err)
+	}
 	f.db.StartDownload(ctx, c2)
 	f.db.SyncChapters(ctx, f.manga, []model.ChapterInfo{{URL: "new/1", Name: "第1话", Number: 1}, {URL: "new/2", Name: "第2话", Number: 2}})
 	chs = chaptersByURL(t, f.db, f.manga)
-	if d, err := f.db.Download(ctx, chs["new/2"].ID); err != nil || d.State != DownloadQueued || d.Tries != 0 {
+	if d, err := f.db.Download(ctx, chs["new/2"].ID); err != nil || d.TaskID != tasks[0].TaskID || d.State != DownloadQueued || d.Tries != 0 {
 		t.Fatalf("running download after transfer = %+v, %v", d, err)
 	}
 }

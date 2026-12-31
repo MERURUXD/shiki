@@ -466,8 +466,9 @@ func TestDownloadsOverAPI(t *testing.T) {
 	evCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	events := must[<-chan api.Event](t)(admin.Events(evCtx)) // another user sees shared downloads
-	if n, err := reader.EnqueueDownloads(ctx, ch); err != nil || n != 1 {
-		t.Fatalf("enqueue = %d, %v", n, err)
+	queued := must[api.DownloadEnqueued](t)(reader.QueueDownloads(ctx, false, ch))
+	if queued.Queued != 1 || len(queued.Tasks) != 1 || queued.Tasks[0].ChapterID != ch || queued.Tasks[0].TaskID == "" {
+		t.Fatalf("enqueue = %+v", queued)
 	}
 	if _, err := reader.EnqueueDownloads(ctx, 999_999); !client.IsCode(err, api.CodeNotFound) {
 		t.Fatalf("unknown chapter: %v", err)
@@ -494,7 +495,7 @@ func TestDownloadsOverAPI(t *testing.T) {
 		t.Fatalf("completed downloads = %+v", saved)
 	}
 	item, chapter := saved.Items[0], d.Chapters[0]
-	if item.ChapterID != ch || item.MangaID != d.Manga.ID || item.SourceID != d.Manga.SourceID ||
+	if item.TaskID != queued.Tasks[0].TaskID || item.ChapterID != ch || item.MangaID != d.Manga.ID || item.SourceID != d.Manga.SourceID ||
 		item.MangaTitle != d.Manga.Title || item.Cover == "" || item.Cover != d.Manga.Cover ||
 		item.ChapterName != chapter.Name || item.Number != chapter.Number || item.Scanlator != chapter.Scanlator ||
 		item.SourceOrder != chapter.SourceOrder || !item.FetchedAt.Equal(chapter.FetchedAt) ||

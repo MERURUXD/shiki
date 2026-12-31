@@ -1166,6 +1166,7 @@ const (
 // Download is a chapter in the download queue. Downloads are shared by
 // every user, like the chapters.
 type Download struct {
+	TaskID      string `json:"taskId,omitempty"` // mirrors CompletedDownload.TaskID
 	ChapterID   int64  `json:"chapterId"`
 	MangaID     int64  `json:"mangaId"`
 	SourceID    int64  `json:"sourceId"`
@@ -1186,6 +1187,7 @@ type Download struct {
 // CompletedDownload is a saved chapter, including editions outside the
 // library and chapters withdrawn by their source.
 type CompletedDownload struct {
+	TaskID      string    `json:"taskId,omitempty"` // empty for downloads predating level 29
 	ChapterID   int64     `json:"chapterId"`
 	MangaID     int64     `json:"mangaId"`
 	SourceID    int64     `json:"sourceId"`
@@ -1252,10 +1254,18 @@ type DownloadMove struct {
 	To        int   `json:"to"`
 }
 
+// DownloadTask identifies a newly queued chapter. A later request after
+// cancellation gets a different TaskID, even for the same chapter.
+type DownloadTask struct {
+	ChapterID int64  `json:"chapterId"`
+	TaskID    string `json:"taskId"`
+}
+
 // DownloadEnqueued says how many chapters were newly queued. Chapters
 // already queued, downloaded or withdrawn by the source are skipped.
 type DownloadEnqueued struct {
-	Queued int `json:"queued"`
+	Tasks  []DownloadTask `json:"tasks,omitempty"` // API level 29
+	Queued int            `json:"queued"`
 }
 
 // DownloadsDeleted answers POST /downloads/delete with the manga of the
