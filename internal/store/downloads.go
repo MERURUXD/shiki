@@ -460,11 +460,19 @@ type MangaDownloads struct {
 }
 
 // DeleteDownloads removes downloads and reads the response before committing.
-func (db *DB) DeleteDownloads(ctx context.Context, ids []model.ChapterID) (removed []Download, manga []MangaDownloads, err error) {
+// A non-nil expected task restricts deletion to that one completed download.
+func (db *DB) DeleteDownloads(ctx context.Context, ids []model.ChapterID, expected *DownloadTask) (removed []Download, manga []MangaDownloads, err error) {
 	err = db.tx(ctx, func(tx *sql.Tx) error {
 		removed, err = removeDownloads(ctx, tx, ids, true)
 		if err != nil {
 			return err
+		}
+		// Check the rows this transaction actually removed. A mismatch
+		// rolls back before the downloader can cancel a worker or unlink a file.
+		if expected != nil && (len(removed) != 1 || removed[0].ChapterID != expected.Chapter ||
+			removed[0].State != DownloadDone || removed[0].TaskID != expected.TaskID) {
+			removed = nil
+			return fmt.Errorf("%w: completed download changed", model.ErrConflict)
 		}
 		byManga, err := chapterManga(ctx, tx, ids)
 		if err != nil {

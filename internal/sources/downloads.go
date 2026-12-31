@@ -496,6 +496,15 @@ func (m *Manager) RemoveDownloads(ctx context.Context, ids []model.ChapterID, wi
 // the same transaction as the deletion and the manga whose downloads were
 // actually removed.
 func (m *Manager) DeleteDownloads(ctx context.Context, ids []model.ChapterID) ([]store.MangaDownloads, []model.MangaID, error) {
+	return m.deleteAndCount(ctx, ids, nil)
+}
+
+// DeleteCompletedDownload leaves replacements and unfinished tasks untouched.
+func (m *Manager) DeleteCompletedDownload(ctx context.Context, task store.DownloadTask) ([]store.MangaDownloads, []model.MangaID, error) {
+	return m.deleteAndCount(ctx, []model.ChapterID{task.Chapter}, &task)
+}
+
+func (m *Manager) deleteAndCount(ctx context.Context, ids []model.ChapterID, expected *store.DownloadTask) ([]store.MangaDownloads, []model.MangaID, error) {
 	if err := m.downloadsEnabled(); err != nil {
 		return nil, nil, err
 	}
@@ -503,7 +512,7 @@ func (m *Manager) DeleteDownloads(ctx context.Context, ids []model.ChapterID) ([
 	var manga []store.MangaDownloads
 	err := m.deleteDownloads(func() ([]store.Download, error) {
 		var err error
-		gone, manga, err = m.cfg.DB.DeleteDownloads(ctx, ids)
+		gone, manga, err = m.cfg.DB.DeleteDownloads(ctx, ids, expected)
 		return gone, err
 	})
 	if err != nil {

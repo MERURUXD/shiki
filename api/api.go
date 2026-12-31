@@ -113,8 +113,9 @@ const (
 //	27: GET /server-backups/status; installing the installed version of a
 //	    plugin again repairs its module file
 //	28: ImportPreferParam; without it an import keeps the caller's own values
-//	29: GET /downloads/completed, device downloads in shelf evaluation, and MangaSummary.EverRead
-const Level = 29
+//	29: GET /downloads/completed, queue receipts, device downloads in shelf evaluation, and MangaSummary.EverRead
+//	30: POST /downloads/completed/delete checks the confirmed task before deletion
+const Level = 30
 
 type ServerInfo struct {
 	Name    string `json:"name"`
@@ -1256,6 +1257,8 @@ type DownloadMove struct {
 
 // DownloadTask identifies a newly queued chapter. A later request after
 // cancellation gets a different TaskID, even for the same chapter.
+// POST /downloads/completed/delete accepts the chapter and task ID from
+// CompletedDownload. An empty ID matches only a legacy task without an ID.
 type DownloadTask struct {
 	ChapterID int64  `json:"chapterId"`
 	TaskID    string `json:"taskId"`
@@ -1268,7 +1271,7 @@ type DownloadEnqueued struct {
 	Queued int            `json:"queued"`
 }
 
-// DownloadsDeleted answers POST /downloads/delete with the manga of the
+// DownloadsDeleted answers POST /downloads/delete and POST /downloads/completed/delete with the manga of the
 // chapters that exist, each with how many of its chapters stay downloaded.
 type DownloadsDeleted struct {
 	Manga []MangaDownloads `json:"manga"`

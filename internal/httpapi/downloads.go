@@ -24,6 +24,7 @@ func (s *server) downloadRoutes(user, admin route) {
 	user("PUT /api/v1/downloads/ahead", s.downloadAhead)
 	user("POST /api/v1/downloads/cancel", s.cancelDownloads)
 	admin("POST /api/v1/downloads/delete", s.deleteDownloads)
+	admin("POST /api/v1/downloads/completed/delete", s.deleteCompletedDownload)
 	admin("POST /api/v1/downloads/verify", s.verifyDownloads)
 	admin("POST /api/v1/downloads/forget-missing", s.forgetMissingDownloads)
 	user("POST /api/v1/downloads/move", s.moveDownload)
@@ -284,14 +285,38 @@ func (s *server) deleteDownloads(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	out := api.DownloadsDeleted{Manga: []api.MangaDownloads{}}
 	if len(chapters) == 0 {
-		return writeJSON(w, http.StatusOK, out)
+		return s.writeDownloadsDeleted(w, nil, nil)
 	}
 	manga, changed, err := m.DeleteDownloads(r.Context(), chapters)
 	if err != nil {
 		return err
 	}
+	return s.writeDownloadsDeleted(w, manga, changed)
+}
+
+func (s *server) deleteCompletedDownload(w http.ResponseWriter, r *http.Request) error {
+	m, err := s.manager()
+	if err != nil {
+		return err
+	}
+	var req api.DownloadTask
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	if req.ChapterID <= 0 {
+		return badRequest("chapterId must be positive")
+	}
+	task := store.DownloadTask{Chapter: model.ChapterID(req.ChapterID), TaskID: req.TaskID}
+	manga, changed, err := m.DeleteCompletedDownload(r.Context(), task)
+	if err != nil {
+		return err
+	}
+	return s.writeDownloadsDeleted(w, manga, changed)
+}
+
+func (s *server) writeDownloadsDeleted(w http.ResponseWriter, manga []store.MangaDownloads, changed []model.MangaID) error {
+	out := api.DownloadsDeleted{Manga: []api.MangaDownloads{}}
 	if len(changed) > 0 {
 		s.sharedMangaChanged(changed)
 	}
