@@ -554,6 +554,7 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 		}
 		srcs = append(srcs, src)
 	}
+	snap := m.snapshotDownloadReports()
 	res, err := m.cfg.DB.InstallPlugin(ctx, rec, srcs)
 	if err != nil {
 		if !reusesModule {
@@ -568,7 +569,7 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 	m.loaded[man.ID] = p
 	m.mu.Unlock()
 	m.invalidatePageLists(res.AffectedSources...)
-	m.downloadsAffected(res.AffectedDownloads, res.SourceRemaps)
+	m.downloadsAffected(res.AffectedDownloads, res.SourceRemaps, snap)
 	if prev != nil {
 		prev.Close()
 	}
@@ -964,12 +965,13 @@ func (m *Manager) Refresh(ctx context.Context, id model.MangaID) (store.SyncResu
 	if err != nil {
 		return store.SyncResult{}, err
 	}
+	snap := m.snapshotDownloadReports()
 	res, synced, err := m.refresh(ctx, manga)
 	if !synced {
 		return res, err
 	}
 	if err == nil {
-		m.downloadsAffected(res.AffectedDownloads, nil)
+		m.downloadsAffected(res.AffectedDownloads, nil, snap)
 		m.downloadNew(ctx, id, res)
 	}
 	// The details are stored even when the chapter list is refused.

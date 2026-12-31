@@ -3716,4 +3716,280 @@ func TestDownloadReportOrdering(t *testing.T) {
 			t.Fatalf("chA DownloadDone was mistakenly dropped when chB was deleted; events=%+v", events)
 		}
 	})
+
+	t.Run("NormalDownload", func(t *testing.T) {
+		t.Parallel()
+		e := newImageEnv(t, 2, true)
+		var rep reports
+		e.m.OnDownload(rep.add)
+
+		if n, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil || n != 1 {
+			t.Fatalf("enqueue = %d, %v", n, err)
+		}
+		waitFor(t, "download done", func() bool {
+			d, err := e.db.Download(e.ctx, e.chapter)
+			return err == nil && d.State == store.DownloadDone
+		})
+		waitFor(t, "worker exits", func() bool {
+			return !sources.IsRunningDownload(e.m, e.chapter)
+		})
+
+		events := snapshot(&rep)
+		downloadingIdx, doneIdx := -1, -1
+		for i, ev := range events {
+			if ev.ChapterID != e.chapter {
+				continue
+			}
+			if ev.State == store.DownloadDownloading && downloadingIdx < 0 {
+				downloadingIdx = i
+			}
+			if ev.State == store.DownloadDone {
+				doneIdx = i
+				if ev.Done != 2 || ev.Total != 2 {
+					t.Fatalf("DownloadDone progress = %d/%d, want 2/2", ev.Done, ev.Total)
+				}
+			}
+		}
+		if downloadingIdx < 0 || doneIdx < 0 || doneIdx <= downloadingIdx {
+			t.Fatalf("unexpected normal download event sequence: downloadingIdx=%d doneIdx=%d events=%+v", downloadingIdx, doneIdx, events)
+		}
+	})
+
+	t.Run("DeleteAndImmediateReenqueue", func(t *testing.T) {
+		t.Parallel()
+		e := newImageEnv(t, 2, true)
+		var rep reports
+		e.m.OnDownload(rep.add)
+
+		if n, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil || n != 1 {
+			t.Fatalf("initial enqueue = %d, %v", n, err)
+		}
+		waitFor(t, "initial download done", func() bool {
+			d, err := e.db.Download(e.ctx, e.chapter)
+			return err == nil && d.State == store.DownloadDone
+		})
+		waitFor(t, "initial worker exits", func() bool {
+			return !sources.IsRunningDownload(e.m, e.chapter)
+		})
+
+		// Gate the re-enqueued download so it starts (registering a new
+		// activeGen) while DeleteDownloads is paused before invalidateAndReload.
+		e.site.gated.Store(true)
+		t.Cleanup(func() {
+			e.site.gated.Store(false)
+			select {
+			case <-e.site.gate:
+			default:
+				close(e.site.gate)
+			}
+		})
+
+		var hookOnce sync.Once
+		var reenqueueErr error
+		sources.SetBeforeDownloadInvalidate(e.m, func(ids []model.ChapterID) {
+			if !slices.Contains(ids, e.chapter) {
+				return
+			}
+			hookOnce.Do(func() {
+				var n int
+				n, reenqueueErr = e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter})
+				if reenqueueErr != nil || n != 1 {
+					if reenqueueErr == nil {
+						reenqueueErr = fmt.Errorf("re-enqueue count = %d, want 1", n)
+					}
+					return
+				}
+				// Wait until the new worker has started and registered its new generation.
+				deadline := time.Now().Add(5 * time.Second)
+				for !sources.IsRunningDownload(e.m, e.chapter) || e.site.hit("p0.png") < 2 {
+					if time.Now().After(deadline) {
+						reenqueueErr = errors.New("re-enqueued worker did not start before invalidate")
+						return
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+			})
+		})
+
+		if _, _, err := e.m.DeleteDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil {
+			t.Fatalf("DeleteDownloads: %v", err)
+		}
+		if reenqueueErr != nil {
+			t.Fatalf("re-enqueue during delete window: %v", reenqueueErr)
+		}
+		reloadIdx := lastReloadIndex(snapshot(&rep))
+		if reloadIdx < 0 {
+			t.Fatalf("missing reload event after DeleteDownloads: %+v", snapshot(&rep))
+		}
+
+		// Release the re-enqueued worker and confirm its DownloadDone is NOT dropped.
+		e.site.gated.Store(false)
+		close(e.site.gate)
+		waitFor(t, "re-enqueued download done", func() bool {
+			d, err := e.db.Download(e.ctx, e.chapter)
+			return err == nil && d.State == store.DownloadDone
+		})
+		waitFor(t, "re-enqueued worker exits", func() bool {
+			return !sources.IsRunningDownload(e.m, e.chapter)
+		})
+
+		events := snapshot(&rep)
+		foundDone := false
+		for i := reloadIdx + 1; i < len(events); i++ {
+			if events[i].ChapterID == e.chapter && events[i].State == store.DownloadDone {
+				foundDone = true
+				break
+			}
+		}
+		if !foundDone {
+			t.Fatalf("re-enqueued worker DownloadDone was mistakenly dropped by old delete invalidation; reloadIdx=%d events=%+v", reloadIdx, events)
+		}
+	})
+
+	t.Run("CancelRunningConvergesToQueued", func(t *testing.T) {
+		t.Parallel()
+		e := newImageEnv(t, 2, false)
+		var rep reports
+		e.m.OnDownload(rep.add)
+		e.site.gated.Store(true)
+		t.Cleanup(func() {
+			e.site.gated.Store(false)
+			select {
+			case <-e.site.gate:
+			default:
+				close(e.site.gate)
+			}
+		})
+
+		blocked := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		sources.SetBeforeDownloadReport(e.m, func(p sources.DownloadProgress) {
+			if p.ChapterID == e.chapter && p.State == store.DownloadQueued {
+				once.Do(func() {
+					close(blocked)
+					<-release
+				})
+			}
+		})
+		t.Cleanup(func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		})
+
+		if n, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil || n != 1 {
+			t.Fatalf("enqueue = %d, %v", n, err)
+		}
+		waitFor(t, "page request in flight", func() bool { return e.site.hit("p0.png") > 0 })
+
+		// Cancel the running worker while its DB row remains (mirroring
+		// downloadsAffected on source remap or CancelRunningDownloads when
+		// another reference keeps the row). Pause first? No: call
+		// CancelRunningDownloads so it invalidates activeGen and emits reload #1
+		// while the DB row is still 'downloading', then pause so the requeued
+		// row stays 'queued' once the worker settles.
+		e.m.CancelRunningDownloads([]model.ChapterID{e.chapter})
+		reloadAfterCancel := lastReloadIndex(snapshot(&rep))
+		if reloadAfterCancel < 0 {
+			t.Fatalf("missing reload event after CancelRunningDownloads: %+v", snapshot(&rep))
+		}
+		if err := e.m.PauseDownloads(); err != nil {
+			t.Fatalf("PauseDownloads: %v", err)
+		}
+
+		select {
+		case <-blocked:
+		case <-time.After(5 * time.Second):
+			t.Fatal("worker did not reach beforeReport(DownloadQueued) after cancel")
+		}
+		close(release)
+		waitFor(t, "worker exits", func() bool {
+			return !sources.IsRunningDownload(e.m, e.chapter)
+		})
+
+		d, err := e.db.Download(e.ctx, e.chapter)
+		if err != nil || d.State != store.DownloadQueued {
+			t.Fatalf("DB download after cancel+requeue = %+v, %v; want queued", d, err)
+		}
+		events := snapshot(&rep)
+		finalReloadIdx := lastReloadIndex(events)
+		if finalReloadIdx <= reloadAfterCancel {
+			t.Fatalf("no follow-up reload emitted after invalidated worker requeued row; reloadAfterCancel=%d finalReloadIdx=%d events=%+v", reloadAfterCancel, finalReloadIdx, events)
+		}
+	})
+
+	t.Run("ReentrantCallbackNoDeadlock", func(t *testing.T) {
+		t.Parallel()
+		e := newImageEnv(t, 2, true)
+		var inCallback atomic.Bool
+		var concurrent atomic.Bool
+		var reentered atomic.Bool
+		var reenterErr atomic.Value
+		var reenterOnce sync.Once
+		var rep reports
+
+		e.m.OnDownload(func(p sources.DownloadProgress) {
+			if !inCallback.CompareAndSwap(false, true) {
+				concurrent.Store(true)
+			}
+			defer inCallback.Store(false)
+			rep.add(p)
+			if p.ChapterID == e.chapter && p.State == store.DownloadDone {
+				reenterOnce.Do(func() {
+					// Re-entrantly invoke Manager methods that broadcast
+					// (CancelRunningDownloads and RemoveDownloads) from inside
+					// OnDownload; must not self-deadlock on reportMu or dl.measure.
+					e.m.CancelRunningDownloads([]model.ChapterID{e.chapter})
+					if err := e.m.RemoveDownloads(e.ctx, []model.ChapterID{e.chapter}, true); err != nil {
+						reenterErr.Store(err)
+					}
+					reentered.Store(true)
+				})
+			}
+		})
+
+		if n, err := e.m.EnqueueDownloads(e.ctx, []model.ChapterID{e.chapter}); err != nil || n != 1 {
+			t.Fatalf("enqueue = %d, %v", n, err)
+		}
+		waitFor(t, "reentrant callback completed", func() bool {
+			return reentered.Load()
+		})
+		waitFor(t, "worker exits", func() bool {
+			return !sources.IsRunningDownload(e.m, e.chapter)
+		})
+		if err, ok := reenterErr.Load().(error); ok && err != nil {
+			t.Fatalf("reentrant RemoveDownloads failed: %v", err)
+		}
+		if concurrent.Load() {
+			t.Fatal("OnDownload callback was invoked concurrently")
+		}
+		if _, err := e.db.Download(e.ctx, e.chapter); !errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("download row after reentrant remove = %v, want ErrNotFound", err)
+		}
+		events := snapshot(&rep)
+		doneIdx := -1
+		for i, ev := range events {
+			if ev.ChapterID == e.chapter && ev.State == store.DownloadDone {
+				doneIdx = i
+			}
+		}
+		if doneIdx < 0 || lastReloadIndex(events) <= doneIdx {
+			t.Fatalf("expected reload queued by reentrant callback after DownloadDone; doneIdx=%d events=%+v", doneIdx, events)
+		}
+
+		// Close must return promptly without hanging.
+		closed := make(chan struct{})
+		go func() {
+			e.m.Close()
+			close(closed)
+		}()
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Manager.Close hung after reentrant OnDownload callback")
+		}
+	})
 }

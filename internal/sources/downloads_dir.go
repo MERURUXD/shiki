@@ -206,6 +206,7 @@ func (m *Manager) ForgetMissingDownloads(ctx context.Context) (int, []model.Mang
 	if err := m.downloadsEnabled(); err != nil {
 		return 0, nil, err
 	}
+	snap := m.snapshotDownloadReports()
 	gone, err := m.forgetMissing(ctx)
 	if err != nil || gone == nil {
 		return 0, nil, err
@@ -215,7 +216,7 @@ func (m *Manager) ForgetMissingDownloads(ctx context.Context) (int, []model.Mang
 	for i, d := range gone {
 		ids[i] = d.ChapterID
 	}
-	m.invalidateAndReload(ids)
+	m.invalidateAndReload(ids, snap)
 	m.wakeDownloads()
 	return len(gone), downloadedMangaIDs(gone), nil
 }
