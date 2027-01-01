@@ -71,7 +71,7 @@ func (a *aniList) Info() Info {
 	}
 }
 
-func (a *aniList) AuthURL() string {
+func (a *aniList) AuthURL(_ model.UserID) string {
 	if a.c.ClientID == "" {
 		return ""
 	}
@@ -104,7 +104,7 @@ func (a *aniList) gql(ctx context.Context, token, query string, vars map[string]
 	return nil
 }
 
-func (a *aniList) LoginCallback(ctx context.Context, callbackURL string) (model.TrackerLogin, error) {
+func (a *aniList) LoginCallback(ctx context.Context, _ model.UserID, callbackURL string) (model.TrackerLogin, error) {
 	u, err := url.Parse(callbackURL)
 	if err != nil {
 		return model.TrackerLogin{}, fmt.Errorf("%w: bad callback URL", model.ErrInvalid)

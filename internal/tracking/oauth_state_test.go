@@ -576,3 +576,41 @@ func TestOAuthCallbackRequiresUnambiguousQuery(t *testing.T) {
 		}
 	}
 }
+
+// Older desktops reuse the URL in the tracker list and set their own state.
+// Refreshing that list must not disturb either user's pending sign-in.
+func TestOAuthLegacyTrackerURLsArePerUser(t *testing.T) {
+	t.Parallel()
+	ctx, svc, mal, _, alice, bob, _, _ := newOAuthTestEnv(t)
+	legacyURL := func(uid model.UserID) string {
+		t.Helper()
+		all, err := svc.Trackers(ctx, uid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, st := range all {
+			if st.ID == model.TrackerMyAnimeList {
+				return st.AuthURL
+			}
+		}
+		t.Fatal("missing MyAnimeList")
+		return ""
+	}
+	a, b := legacyURL(alice), legacyURL(bob)
+	ca, cb := parseQuery(t, a).Get("code_challenge"), parseQuery(t, b).Get("code_challenge")
+	if len(ca) < 43 || len(cb) < 43 || ca == cb {
+		t.Fatal("legacy challenges must be distinct for each account")
+	}
+	if legacyURL(alice) != a || legacyURL(bob) != b {
+		t.Fatal("refreshing the tracker list changed an outstanding legacy login")
+	}
+	for _, tc := range []struct {
+		uid model.UserID
+		url string
+	}{{bob, b}, {alice, a}} {
+		st, err := svc.Login(ctx, tc.uid, model.TrackerMyAnimeList, mal.Authorize(t, tc.url), "")
+		if err != nil || !st.LoggedIn || st.AuthURL != tc.url || legacyURL(tc.uid) != tc.url {
+			t.Fatalf("legacy login returned inconsistent tracker state: %v", err)
+		}
+	}
+}

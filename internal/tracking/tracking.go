@@ -67,10 +67,10 @@ type Tracker interface {
 	Info() Info
 	// AuthURL is where a user logs in, or "" when Shiki has no app
 	// registered with the tracker; a pasted token still works then.
-	AuthURL() string
+	AuthURL(uid model.UserID) string
 	// LoginCallback logs in with the URL the tracker sent the user back
 	// to after AuthURL.
-	LoginCallback(ctx context.Context, callbackURL string) (model.TrackerLogin, error)
+	LoginCallback(ctx context.Context, uid model.UserID, callbackURL string) (model.TrackerLogin, error)
 	// LoginToken logs in with a token the user got from the tracker.
 	LoginToken(ctx context.Context, token string) (model.TrackerLogin, error)
 	// Renew trades an expiring login for a fresh one; ok is false if this
@@ -233,13 +233,13 @@ func (s *Service) Trackers(ctx context.Context, uid model.UserID) ([]State, erro
 		if i >= 0 {
 			l = &logins[i]
 		}
-		out = append(out, s.state(t, l))
+		out = append(out, s.state(uid, t, l))
 	}
 	return out, nil
 }
 
-func (s *Service) state(t Tracker, l *model.TrackerLogin) State {
-	st := State{Info: t.Info(), AuthURL: t.AuthURL()}
+func (s *Service) state(uid model.UserID, t Tracker, l *model.TrackerLogin) State {
+	st := State{Info: t.Info(), AuthURL: t.AuthURL(uid)}
 	format := ""
 	if l != nil {
 		st.LoggedIn, st.Username, format = true, l.Username, l.ScoreFormat
@@ -278,7 +278,7 @@ func (s *Service) Authorize(_ context.Context, uid model.UserID, id model.Tracke
 	name := t.Info().Name
 	ot, ok := t.(oauthCodeTracker)
 	if !ok {
-		u := t.AuthURL()
+		u := t.AuthURL(uid)
 		if u == "" {
 			s.log.Debug("tracking: authorize finished", "op", "tracker_authorize", "tracker", name, "duration", time.Since(start), "result", "not_configured")
 			return "", false, ErrNotConfigured
@@ -372,7 +372,7 @@ func (s *Service) LoginWithOptions(ctx context.Context, uid model.UserID, id mod
 				// Legacy compatibility path for older clients that read AuthURL
 				// from GET /api/v1/trackers and overwrite state locally.
 				mode = "legacy"
-				l, err = t.LoginCallback(ctx, callbackURL)
+				l, err = t.LoginCallback(ctx, uid, callbackURL)
 			}
 		} else {
 			if opts.RequireState {
@@ -380,7 +380,7 @@ func (s *Service) LoginWithOptions(ctx context.Context, uid model.UserID, id mod
 				return State{}, fmt.Errorf("%w: tracker does not support OAuth state", model.ErrInvalid)
 			}
 			mode = "callback"
-			l, err = t.LoginCallback(ctx, callbackURL)
+			l, err = t.LoginCallback(ctx, uid, callbackURL)
 		}
 	default:
 		mode = "token"
@@ -400,7 +400,7 @@ func (s *Service) LoginWithOptions(ctx context.Context, uid model.UserID, id mod
 	}
 	s.notifyLogin(uid)
 	s.log.Debug("tracking: login finished", "op", "tracker_login", "tracker", name, "mode", mode, "duration", time.Since(start), "result", "ok")
-	return s.state(t, &l), nil
+	return s.state(uid, t, &l), nil
 }
 
 // Only the standard authorization errors are safe to include in client replies.

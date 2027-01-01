@@ -90,7 +90,7 @@ func (b *bangumi) oauthAuthURL(state, _ string) string {
 	return b.c.OAuthURL + "/authorize?" + q.Encode()
 }
 
-func (b *bangumi) AuthURL() string {
+func (b *bangumi) AuthURL(_ model.UserID) string {
 	return b.oauthAuthURL("", "")
 }
 
@@ -140,7 +140,7 @@ func (b *bangumi) oauthExchangeCode(ctx context.Context, code, _ string) (model.
 	return l, b.whoami(ctx, &l)
 }
 
-func (b *bangumi) LoginCallback(ctx context.Context, callbackURL string) (model.TrackerLogin, error) {
+func (b *bangumi) LoginCallback(ctx context.Context, _ model.UserID, callbackURL string) (model.TrackerLogin, error) {
 	if !b.configured() {
 		return model.TrackerLogin{}, ErrNotConfigured
 	}
