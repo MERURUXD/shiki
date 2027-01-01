@@ -477,10 +477,10 @@ func TestCalendarForecastsQueryPlan(t *testing.T) {
 		since.UnixMilli(),
 		until.UnixMilli() + 1,
 		at.Add(-maxForecastReach).UnixMilli(),
-		model.StatusCompleted,
-		model.StatusPublishingFinished,
-		model.StatusCancelled,
-		model.StatusOnHiatus,
+		calendarForecastExcludedStatuses[0],
+		calendarForecastExcludedStatuses[1],
+		calendarForecastExcludedStatuses[2],
+		calendarForecastExcludedStatuses[3],
 	}
 	if !strings.Contains(chapterQuery, "?2") {
 		args = args[:1]
@@ -492,6 +492,57 @@ func TestCalendarForecastsQueryPlan(t *testing.T) {
 	}
 	if got := strings.Count(plan, "SEARCH c EXISTS USING COVERING INDEX chapter_manga_live (manga_id=?)"); got != 1 {
 		t.Errorf("CalendarForecasts prefilter covering index scan count = %d, want 1: %s", got, plan)
+	}
+
+	// Few library entries (< threshold) that expand via work_member to >= threshold
+	// members must still trigger the SQL prefilter path.
+	bob, err := db.CreateUser(ctx, "bob", model.RoleUser, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var membersA, membersB []model.MangaID
+	for i := range 20 {
+		membersA = append(membersA, addWorkManga(t, db, src, fmt.Sprintf("/plan-work-a/%d", i)))
+		membersB = append(membersB, addWorkManga(t, db, src, fmt.Sprintf("/plan-work-b/%d", i)))
+	}
+	if err := db.AddToLibrary(ctx, bob.ID, membersA[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddToLibrary(ctx, bob.ID, membersB[0]); err != nil {
+		t.Fatal(err)
+	}
+	createTestWork(t, db, bob.ID, membersA[0], membersA...)
+	createTestWork(t, db, bob.ID, membersB[0], membersB...)
+
+	spy.reset()
+	if _, err := spyDB.CalendarForecasts(ctx, bob.ID, since, until, at); err != nil {
+		t.Fatal(err)
+	}
+	var bobChapterQuery string
+	for _, q := range spy.reset() {
+		if strings.Contains(q, "FROM members b") {
+			bobChapterQuery = q
+			break
+		}
+	}
+	if !strings.Contains(bobChapterQuery, "matched_members") {
+		t.Errorf("small library with expanded works (>= threshold members) did not use prefilter CTE: %s", bobChapterQuery)
+	}
+}
+
+func TestCalendarForecastExcludedStatusesMatchForecastStatus(t *testing.T) {
+	t.Parallel()
+	var want []model.MangaStatus
+	for s := model.StatusUnknown; s.Valid(); s++ {
+		if forecastStatus(s) != "" {
+			want = append(want, s)
+		}
+	}
+	got := slices.Clone(calendarForecastExcludedStatuses[:])
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("calendarForecastExcludedStatuses = %v, want %v (from forecastStatus)", got, want)
 	}
 }
 
@@ -683,5 +734,48 @@ func TestCalendarForecastsEquivalence(t *testing.T) {
 		assertEqual(t, db, alice.ID, since, until, at)
 		// Also test when until == at with sub-millisecond precision.
 		assertEqual(t, db, alice.ID, since, at, at)
+	})
+
+	t.Run("all_manga_statuses_prefilter_equivalence", func(t *testing.T) {
+		t.Parallel()
+		db := openTest(t)
+		alice, err := db.CreateUser(ctx, "alice", model.RoleUser, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		src, err := db.UpsertSource(ctx, model.Source{Key: "status-src", Kind: model.SourcePlugin, Name: "Status", Lang: "zh"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range 36 {
+			m := addWorkManga(t, db, src, fmt.Sprintf("/status-pad/%d", i))
+			if err := db.AddToLibrary(ctx, alice.ID, m); err != nil {
+				t.Fatal(err)
+			}
+		}
+		at := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+		since := at.AddDate(0, 0, -7)
+		until := at.AddDate(0, 0, 7)
+
+		// Add one manga per valid MangaStatus with chapters inside maxForecastReach
+		// but outside [since, until), so only predictable statuses should show.
+		for s := model.StatusUnknown; s.Valid(); s++ {
+			m := addWorkManga(t, db, src, fmt.Sprintf("/status/%d", s))
+			if err := db.UpdateMangaDetails(ctx, m, model.MangaInfo{Title: fmt.Sprintf("Status %d", s), Status: s}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.AddToLibrary(ctx, alice.ID, m); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.SyncChapters(ctx, m, []model.ChapterInfo{
+				{Name: "第1话", URL: fmt.Sprintf("/status/%d/1", s), Number: 1, SourceOrder: 4, UploadedAt: at.AddDate(0, 0, -45)},
+				{Name: "第2话", URL: fmt.Sprintf("/status/%d/2", s), Number: 2, SourceOrder: 3, UploadedAt: at.AddDate(0, 0, -38)},
+				{Name: "第3话", URL: fmt.Sprintf("/status/%d/3", s), Number: 3, SourceOrder: 2, UploadedAt: at.AddDate(0, 0, -31)},
+				{Name: "第4话", URL: fmt.Sprintf("/status/%d/4", s), Number: 4, SourceOrder: 1, UploadedAt: at.AddDate(0, 0, -24)},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		assertEqual(t, db, alice.ID, since, until, at)
 	})
 }

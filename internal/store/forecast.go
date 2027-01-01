@@ -44,6 +44,8 @@ func (db *DB) Forecasts(ctx context.Context, uid model.UserID, work model.WorkID
 const (
 	calendarForecastPrefilterThreshold = 32
 
+	calendarForecastMemberCount = `SELECT COUNT(*) FROM (SELECT 1 FROM (` + shelfMemberRows + `) LIMIT ?2)`
+
 	calendarForecastMembers = `WITH all_members AS (` + shelfMemberRows + `),
 	matched_members AS MATERIALIZED (
 		SELECT b.work_id, b.mid
@@ -75,6 +77,15 @@ const (
 	) `
 )
 
+// calendarForecastExcludedStatuses must match the statuses for which
+// forecastStatus returns a non-empty reason.
+var calendarForecastExcludedStatuses = [...]model.MangaStatus{
+	model.StatusCompleted,
+	model.StatusPublishingFinished,
+	model.StatusCancelled,
+	model.StatusOnHiatus,
+}
+
 // CalendarForecasts selects library cards and leaves out those that have
 // neither a release from since until before until nor a predicted window.
 // Most of a large library ended or went quiet long ago, and matching the
@@ -92,7 +103,17 @@ func (db *DB) CalendarForecasts(ctx context.Context, uid model.UserID, since, un
 	}
 	keep := func(c *forecastCard) bool { return c.mayShow(since, until, at) }
 	if n < calendarForecastPrefilterThreshold {
-		return db.forecasts(ctx, uid, 0, 0, at, keep)
+		// Every library_entry yields at least one shelfMemberRows row, so only
+		// small libraries can expand past the threshold via multi-member works.
+		if err := db.r.QueryRowContext(ctx,
+			calendarForecastMemberCount,
+			uid, calendarForecastPrefilterThreshold,
+		).Scan(&n); err != nil {
+			return nil, err
+		}
+		if n < calendarForecastPrefilterThreshold {
+			return db.forecasts(ctx, uid, 0, 0, at, keep)
+		}
 	}
 	// Relax upper bounds by +1 ms so sub-millisecond timestamps are never
 	// dropped in SQL before Go's exact mayShow filter runs.
@@ -102,10 +123,10 @@ func (db *DB) CalendarForecasts(ctx context.Context, uid model.UserID, since, un
 		since.UnixMilli(),
 		until.UnixMilli() + 1,
 		at.Add(-maxForecastReach).UnixMilli(),
-		model.StatusCompleted,
-		model.StatusPublishingFinished,
-		model.StatusCancelled,
-		model.StatusOnHiatus,
+		calendarForecastExcludedStatuses[0],
+		calendarForecastExcludedStatuses[1],
+		calendarForecastExcludedStatuses[2],
+		calendarForecastExcludedStatuses[3],
 	}
 	return db.queryForecasts(ctx, calendarForecastMembers, args, at, false, keep)
 }
