@@ -31,6 +31,11 @@ func (s *server) localRoots(w http.ResponseWriter, r *http.Request) error {
 	return writeJSON(w, http.StatusOK, out)
 }
 
+func (s *server) adminMangaChanged() {
+	s.bus.PublishAdmins(changeEvent(api.EventLibrary, nil))
+	s.bus.PublishAdmins(changeEvent(api.EventManga, nil))
+}
+
 func (s *server) addLocalRoot(w http.ResponseWriter, r *http.Request) error {
 	var req api.AddLocalRoot
 	if err := decodeJSON(w, r, &req); err != nil {
@@ -43,6 +48,9 @@ func (s *server) addLocalRoot(w http.ResponseWriter, r *http.Request) error {
 		}
 		return err
 	}
+	if root.SourceCreated {
+		s.bus.PublishAdmins(changeEvent(api.EventSources, nil))
+	}
 	return writeJSON(w, http.StatusCreated, toLocalRoot(root))
 }
 
@@ -50,7 +58,7 @@ func (s *server) removeLocalRoot(w http.ResponseWriter, r *http.Request) error {
 	if err := s.LocalComics.Remove(r.PathValue("root")); err != nil {
 		return err
 	}
-	s.sharedMangaChanged(nil)
+	s.adminMangaChanged()
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -62,9 +70,9 @@ func (s *server) scanLocalRoot(w http.ResponseWriter, r *http.Request) error {
 	j, err := s.jobs.Start(jobs.Admins, jobLocalScan, func(ctx context.Context, progress func(int, int)) (any, error) {
 		res, err := s.LocalComics.Rescan(ctx, id, func(done, failed int) { progress(done+failed, 0) })
 		if err == nil || res.Changed {
-			// A root scan can change many shared books. Invalidate library and detail
-			// subscribers without publishing local IDs to ordinary accounts.
-			s.sharedMangaChanged(nil)
+			// Local books are admin-only, so invalidate admin library and detail
+			// streams without broadcasting to ordinary accounts.
+			s.adminMangaChanged()
 		}
 		if err != nil {
 			return nil, err

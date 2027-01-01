@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -2203,4 +2204,51 @@ func TestManagerRescanChangedTracking(t *testing.T) {
 			t.Fatalf("delete rescan = (%+v, %v), want Books=0 Changed=true", res, err)
 		}
 	})
+}
+
+func TestManagerAddSourceCreated(t *testing.T) {
+	t.Parallel()
+	db, dir := managerDB(t)
+	m := mustOpen(t, db, dir, true)
+
+	firstDir := t.TempDir()
+	secondDir := t.TempDir()
+
+	r1, err := m.Add(firstDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r1.SourceCreated {
+		t.Fatalf("first Add SourceCreated = false, want true")
+	}
+	raw, err := json.Marshal(r1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fields["SourceCreated"]; ok {
+		t.Fatalf("Root JSON leaked SourceCreated: %s", raw)
+	}
+	if _, ok := fields["sourceCreated"]; ok {
+		t.Fatalf("Root JSON leaked sourceCreated: %s", raw)
+	}
+
+	r1Again, err := m.Add(firstDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r1Again.SourceCreated {
+		t.Fatalf("re-add same dir SourceCreated = true, want false")
+	}
+
+	r2, err := m.Add(secondDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r2.SourceCreated {
+		t.Fatalf("second Add SourceCreated = true, want false")
+	}
 }

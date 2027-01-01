@@ -21,10 +21,11 @@ import (
 const SourceKey = model.LocalSourceKey
 
 type Root struct {
-	ID      string `json:"id"`
-	Path    string `json:"path"`
-	Offline bool   `json:"offline"`
-	Books   int    `json:"books"`
+	ID            string `json:"id"`
+	Path          string `json:"path"`
+	Offline       bool   `json:"offline"`
+	Books         int    `json:"books"`
+	SourceCreated bool   `json:"-"`
 }
 
 // ScanResult reports the outcome of a Rescan, including whether any database
@@ -311,7 +312,7 @@ func (m *Manager) Roots() []Root {
 		if err == nil {
 			r.Close()
 		}
-		roots = append(roots, Root{id, g.Path, err != nil, len(g.Books)})
+		roots = append(roots, Root{ID: id, Path: g.Path, Offline: err != nil, Books: len(g.Books)})
 	}
 	slices.SortFunc(roots, func(a, b Root) int { return natural(a.Path, b.Path) })
 	return roots
@@ -367,23 +368,25 @@ func (m *Manager) Add(path string) (Root, error) {
 		return Root{}, errRoot
 	}
 	ctx := context.Background()
+	sourceCreated := false
 	if m.source == 0 {
 		src, e := m.db.UpsertSource(ctx, model.Source{Key: SourceKey, Kind: model.SourceForeign, Name: "Local", Lang: "all", ContentRating: model.RatingMixed})
 		if e != nil {
 			return Root{}, e
 		}
 		m.source = src
+		sourceCreated = true
 	}
 	if err = m.checkSource(ctx); err != nil {
 		return Root{}, err
 	}
 	if old != nil {
-		return Root{id, path, false, len(old.Books)}, nil
+		return Root{ID: id, Path: path, Offline: false, Books: len(old.Books), SourceCreated: sourceCreated}, nil
 	}
 	if err = m.replace(id, g); err != nil {
 		return Root{}, err
 	}
-	return Root{ID: id, Path: path}, nil
+	return Root{ID: id, Path: path, SourceCreated: sourceCreated}, nil
 }
 
 func (m *Manager) keepBooksLocked() map[string]model.MangaID {
