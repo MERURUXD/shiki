@@ -705,6 +705,226 @@ func TestInstallPluginPrunesOrphanedSourceSettings(t *testing.T) {
 			t.Fatalf("settings after rename = %v, want only mirror=keep-me", got)
 		}
 	})
+
+	t.Run("excluding downgraded keys prunes them while keeping other declared keys", func(t *testing.T) {
+		f := newFixture(t)
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.0.0"}, []PluginSource{
+			{Key: "site", Name: "站点", MihonIDs: []int64{43}, PreferenceKeys: []string{"mirror", "token", "api_key"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		site, err := f.db.ResolveMihonSource(ctx, 43, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range map[string]string{
+			"mirror":  "b",
+			"token":   "synthetic-downgraded-token",
+			"api_key": "synthetic-kept-secret",
+		} {
+			if _, err := f.db.w.ExecContext(ctx, `INSERT INTO source_setting (source_id, key, value) VALUES (?, ?, ?)`, site, k, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Same-key upgrade excludes downgraded "token" from PreferenceKeys.
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.1.0"}, []PluginSource{
+			{Key: "site", Name: "站点", MihonIDs: []int64{43}, PreferenceKeys: []string{"mirror", "api_key"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := f.db.SourceSettings(ctx, site)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 2 || got["mirror"] != "b" || got["api_key"] != "synthetic-kept-secret" {
+			t.Fatalf("settings after downgrade prune = %v, want mirror and api_key only", got)
+		}
+
+		// Rename via MihonIDs with all remaining keys excluded (non-nil empty slice)
+		// atomically clears all migrated rows.
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.2.0"}, []PluginSource{
+			{Key: "site-renamed", Name: "站点新", MihonIDs: []int64{43}, PreferenceKeys: []string{}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		renamed, err := f.db.ResolveMihonSource(ctx, 43, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err = f.db.SourceSettings(ctx, renamed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("settings after rename with empty non-nil PreferenceKeys = %v, want empty", got)
+		}
+	})
+
+	t.Run("prior secret preferences delete downgraded keys before remap without clobbering target non-secret", func(t *testing.T) {
+		// Case 1: same-key downgrade deletes only keys missing from SecretPreferenceKeys.
+		f := newFixture(t)
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.0.0"}, []PluginSource{
+			{
+				Key:                  "site",
+				Name:                 "站点",
+				MihonIDs:             []int64{44},
+				PreferenceKeys:       []string{"mirror", "token", "api_key"},
+				SecretPreferenceKeys: []string{"token", "api_key"},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		site, err := f.db.ResolveMihonSource(ctx, 44, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range map[string]string{
+			"mirror":  "b",
+			"token":   "synthetic-secret-token",
+			"api_key": "synthetic-secret-api-key",
+		} {
+			if _, err := f.db.w.ExecContext(ctx, `INSERT INTO source_setting (source_id, key, value) VALUES (?, ?, ?)`, site, k, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.1.0"}, []PluginSource{
+			{
+				Key:                  "site",
+				Name:                 "站点",
+				MihonIDs:             []int64{44},
+				PreferenceKeys:       []string{"mirror", "token", "api_key"},
+				SecretPreferenceKeys: []string{"api_key"},
+			},
+		}, InstallPluginOption{
+			PriorSecretPreferences: map[string][]string{"site": {"token", "api_key"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := f.db.SourceSettings(ctx, site)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 2 || got["mirror"] != "b" || got["api_key"] != "synthetic-secret-api-key" {
+			t.Fatalf("same-key downgrade settings = %v, want mirror and api_key only", got)
+		}
+
+		// Case 2: dropped src-a (secret "token", non-secret "extra") remaps into
+		// retained src-b (non-secret "token" already set). src-b's own "token"
+		// must survive while src-a's "extra" migrates.
+		f2 := newFixture(t)
+		if _, err := f2.db.InstallPlugin(ctx, PluginRecord{ID: "p2", Version: "1.0.0"}, []PluginSource{
+			{Key: "src-a", Name: "A", MihonIDs: []int64{501}, PreferenceKeys: []string{"token", "extra"}, SecretPreferenceKeys: []string{"token"}},
+			{Key: "src-b", Name: "B", MihonIDs: []int64{502}, PreferenceKeys: []string{"token", "extra"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		aID, err := f2.db.ResolveMihonSource(ctx, 501, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bID, err := f2.db.ResolveMihonSource(ctx, 502, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range []struct {
+			id   model.SourceID
+			k, v string
+		}{
+			{aID, "token", "synthetic-a-secret"},
+			{aID, "extra", "from-a"},
+			{bID, "token", "b-own-non-secret"},
+		} {
+			if _, err := f2.db.w.ExecContext(ctx, `INSERT INTO source_setting (source_id, key, value) VALUES (?, ?, ?)`, row.id, row.k, row.v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := f2.db.InstallPlugin(ctx, PluginRecord{ID: "p2", Version: "1.1.0"}, []PluginSource{
+			{Key: "src-b", Name: "B", MihonIDs: []int64{501, 502}, PreferenceKeys: []string{"token", "extra"}},
+		}, InstallPluginOption{
+			PriorSecretPreferences: map[string][]string{"src-a": {"token"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got2, err := f2.db.SourceSettings(ctx, bID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got2) != 2 || got2["token"] != "b-own-non-secret" || got2["extra"] != "from-a" {
+			t.Fatalf("remap with colliding target non-secret = %v, want token=b-own-non-secret and extra=from-a", got2)
+		}
+
+		// Case 3: same remap when src-b has NO stored "token": src-a's downgraded
+		// secret "token" must NOT migrate into src-b, while "extra" still migrates.
+		f3 := newFixture(t)
+		if _, err := f3.db.InstallPlugin(ctx, PluginRecord{ID: "p3", Version: "1.0.0"}, []PluginSource{
+			{Key: "src-a", Name: "A", MihonIDs: []int64{601}, PreferenceKeys: []string{"token", "extra"}, SecretPreferenceKeys: []string{"token"}},
+			{Key: "src-b", Name: "B", MihonIDs: []int64{602}, PreferenceKeys: []string{"token", "extra"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		aID3, err := f3.db.ResolveMihonSource(ctx, 601, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bID3, err := f3.db.ResolveMihonSource(ctx, 602, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range map[string]string{"token": "synthetic-a-secret", "extra": "from-a"} {
+			if _, err := f3.db.w.ExecContext(ctx, `INSERT INTO source_setting (source_id, key, value) VALUES (?, ?, ?)`, aID3, k, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := f3.db.InstallPlugin(ctx, PluginRecord{ID: "p3", Version: "1.1.0"}, []PluginSource{
+			{Key: "src-b", Name: "B", MihonIDs: []int64{601, 602}, PreferenceKeys: []string{"token", "extra"}},
+		}, InstallPluginOption{
+			PriorSecretPreferences: map[string][]string{"src-a": {"token"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got3, err := f3.db.SourceSettings(ctx, bID3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got3) != 1 || got3["extra"] != "from-a" {
+			t.Fatalf("remap without target value = %v, want only extra=from-a (secret not migrated)", got3)
+		}
+
+		// Case 4: dropped src-a (secret "token") remaps into new src-c where
+		// "token" remains secret: secret value IS migrated and preserved.
+		f4 := newFixture(t)
+		if _, err := f4.db.InstallPlugin(ctx, PluginRecord{ID: "p4", Version: "1.0.0"}, []PluginSource{
+			{Key: "src-a", Name: "A", MihonIDs: []int64{701}, PreferenceKeys: []string{"token"}, SecretPreferenceKeys: []string{"token"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		aID4, err := f4.db.ResolveMihonSource(ctx, 701, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f4.db.w.ExecContext(ctx, `INSERT INTO source_setting (source_id, key, value) VALUES (?, ?, ?)`, aID4, "token", "synthetic-kept-secret"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f4.db.InstallPlugin(ctx, PluginRecord{ID: "p4", Version: "1.1.0"}, []PluginSource{
+			{Key: "src-c", Name: "C", MihonIDs: []int64{701}, PreferenceKeys: []string{"token"}, SecretPreferenceKeys: []string{"token"}},
+		}, InstallPluginOption{
+			PriorSecretPreferences: map[string][]string{"src-a": {"token"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cID4, err := f4.db.ResolveMihonSource(ctx, 701, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got4, err := f4.db.SourceSettings(ctx, cID4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got4) != 1 || got4["token"] != "synthetic-kept-secret" {
+			t.Fatalf("remap preserving secret = %v, want token=synthetic-kept-secret", got4)
+		}
+	})
 }
 
 func TestMihonIDsExcludesImportAliases(t *testing.T) {

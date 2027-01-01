@@ -501,6 +501,7 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 	if err := man.ValidateLangs(); err != nil {
 		return Installed{}, fmt.Errorf("%w: plugin manifest: %v", model.ErrInvalid, err)
 	}
+	var priorSecrets map[string][]string
 	if installed {
 		// Only ever forward, so a replayed old index cannot roll back.
 		ov, _ := plugin.ParseVersion(old.Version)
@@ -508,6 +509,18 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 		if nv.Compare(ov) <= 0 {
 			return Installed{}, fmt.Errorf("%w: %s %s is not newer than installed %s", model.ErrConflict, man.ID, man.Version, old.Version)
 		}
+		// Another repository cannot replace this plugin, even if its stored
+		// manifest is unreadable. The database enforces this again on commit.
+		if old.RepoID != repoID {
+			return Installed{}, fmt.Errorf("%w: plugin %s is installed from another repository", model.ErrConflict, old.ID)
+		}
+		oldMan, err := Manifest(old)
+		// Without the installed declarations we cannot tell which stored
+		// values must stay secret. Decoding JSON null also yields no error.
+		if err != nil || oldMan.ID != old.ID || oldMan.Version != old.Version || len(oldMan.Sources) == 0 {
+			return Installed{}, fmt.Errorf("%w: cannot upgrade %s because its stored manifest is unreadable or inconsistent", model.ErrInvalid, old.ID)
+		}
+		priorSecrets = manifestSecretPreferences(oldMan)
 	}
 	path := m.modulePath(man.ID, sum)
 	reusesModule := old.SHA256 == sum
@@ -537,17 +550,22 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 	for _, s := range man.Sources {
 		prefFields := plugin.ValueFields(s.Preferences)
 		prefKeys := make([]string, 0, len(prefFields))
+		var secretKeys []string
 		for _, f := range prefFields {
 			prefKeys = append(prefKeys, f.Key)
+			if f.Type == plugin.FieldSecret {
+				secretKeys = append(secretKeys, f.Key)
+			}
 		}
 		src := store.PluginSource{
-			Key:            s.Key,
-			Name:           s.Name,
-			Lang:           s.Lang,
-			NSFW:           s.NSFW,
-			ContentRating:  s.ContentRating,
-			MihonIDs:       s.MihonIDs,
-			PreferenceKeys: prefKeys,
+			Key:                  s.Key,
+			Name:                 s.Name,
+			Lang:                 s.Lang,
+			NSFW:                 s.NSFW,
+			ContentRating:        s.ContentRating,
+			MihonIDs:             s.MihonIDs,
+			PreferenceKeys:       prefKeys,
+			SecretPreferenceKeys: secretKeys,
 		}
 		for _, a := range s.MihonImportAliases {
 			src.MihonImportAliases = append(src.MihonImportAliases, store.MihonImportAlias{ID: a.ID, ChapterURLRule: a.ChapterURLRule})
@@ -558,7 +576,13 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 	func() {
 		m.dl.transitionMu.Lock()
 		defer m.dl.transitionMu.Unlock()
-		res, err = m.cfg.DB.InstallPlugin(ctx, rec, srcs)
+		var installOpts []store.InstallPluginOption
+		if len(priorSecrets) > 0 {
+			installOpts = append(installOpts, store.InstallPluginOption{
+				PriorSecretPreferences: priorSecrets,
+			})
+		}
+		res, err = m.cfg.DB.InstallPlugin(ctx, rec, srcs, installOpts...)
 		if err == nil {
 			m.applyDownloadsAffectedLocked(res.AffectedDownloads, res.SourceRemaps)
 		}
@@ -1188,22 +1212,38 @@ func (m *Manager) Settings(ctx context.Context, id model.SourceID) ([]Setting, e
 // SetSettings changes preference values: a nil value resets a key to its
 // default. Keys not mentioned keep their values.
 func (m *Manager) SetSettings(ctx context.Context, id model.SourceID, patch map[string]*string) error {
-	err := m.cfg.DB.PatchSourceSettings(ctx, id, patch, func(src model.Source, rec store.PluginRecord) error {
+	return m.patchSettings(ctx, id, patch, func(src model.Source, rec store.PluginRecord) error {
 		info, err := declaredSource(src, rec)
 		if err != nil {
 			return err
 		}
-		for k, v := range patch {
-			f, ok := findField(info.Preferences, k)
-			if !ok {
-				return fmt.Errorf("%w: unknown preference %q", model.ErrInvalid, k)
+		return validateSettingsPatch(info, patch, false)
+	})
+}
+
+func validateSettingsPatch(info plugin.SourceInfo, patch map[string]*string, secretsOnly bool) error {
+	for k, v := range patch {
+		f, ok := findField(info.Preferences, k)
+		if !ok {
+			return fmt.Errorf("%w: unknown preference %q", model.ErrInvalid, k)
+		}
+		if secretsOnly {
+			if f.Type != plugin.FieldSecret {
+				return fmt.Errorf("%w: login preference %q is not a secret preference", model.ErrInvalid, k)
 			}
-			if v != nil && !f.ValidValue(*v) {
-				return fmt.Errorf("%w: invalid value for preference %q", model.ErrInvalid, k)
+			if v == nil {
+				return fmt.Errorf("%w: login preference %q cannot be cleared", model.ErrInvalid, k)
 			}
 		}
-		return nil
-	})
+		if v != nil && !f.ValidValue(*v) {
+			return fmt.Errorf("%w: invalid value for preference %q", model.ErrInvalid, k)
+		}
+	}
+	return nil
+}
+
+func (m *Manager) patchSettings(ctx context.Context, id model.SourceID, patch map[string]*string, validate func(model.Source, store.PluginRecord) error) error {
+	err := m.cfg.DB.PatchSourceSettings(ctx, id, patch, validate)
 	if err == nil {
 		m.invalidatePageLists(id)
 	}
@@ -1232,7 +1272,10 @@ func (m *Manager) invalidatePageLists(sourceIDs ...model.SourceID) {
 // The form itself is handed to the plugin and forgotten.
 func (m *Manager) Login(ctx context.Context, id model.SourceID, form map[string]string) error {
 	var keep map[string]string
+	var issuer *plugin.Plugin
+	var key string
 	err := m.withSource(ctx, id, func(src model.Source, p *plugin.Plugin, info plugin.SourceInfo) (err error) {
+		issuer, key = p, src.Key
 		keep, err = m.login(ctx, src, p, info, form)
 		return err
 	})
@@ -1243,7 +1286,28 @@ func (m *Manager) Login(ctx context.Context, id model.SourceID, form map[string]
 	for k, v := range keep {
 		patch[k] = &v
 	}
-	return m.SetSettings(ctx, id, patch)
+	return m.patchSettings(ctx, id, patch, func(src model.Source, rec store.PluginRecord) error {
+		info, err := declaredSource(src, rec)
+		if err != nil {
+			return err
+		}
+		if len(info.Login) == 0 {
+			return fmt.Errorf("%w: %s has no login", model.ErrInvalid, src.Name)
+		}
+		if err := validateSettingsPatch(info, patch, true); err != nil {
+			return err
+		}
+		// A retired plugin may finish an in-flight call. The source ID and
+		// even the module version can be reused after an uninstall. Check
+		// the installed record and the live instance in the write transaction.
+		m.mu.Lock()
+		current := m.loaded[src.PluginID]
+		m.mu.Unlock()
+		if current != issuer || src.Key != key || rec.Version != issuer.Manifest().Version {
+			return fmt.Errorf("%w: source changed during login", model.ErrConflict)
+		}
+		return nil
+	})
 }
 
 func (m *Manager) login(ctx context.Context, src model.Source, p *plugin.Plugin, info plugin.SourceInfo, form map[string]string) (map[string]string, error) {
@@ -1292,4 +1356,29 @@ func declaredSource(src model.Source, rec store.PluginRecord) (plugin.SourceInfo
 		}
 	}
 	return plugin.SourceInfo{}, fmt.Errorf("%w: plugin %s no longer serves %s", model.ErrUnavailable, src.PluginID, src.Key)
+}
+
+func manifestSecretPreferences(man plugin.Manifest) map[string][]string {
+	var out map[string][]string
+	for _, s := range man.Sources {
+		keys := secretPreferenceKeys(s.Preferences)
+		if len(keys) == 0 {
+			continue
+		}
+		if out == nil {
+			out = make(map[string][]string, len(man.Sources))
+		}
+		out[s.Key] = keys
+	}
+	return out
+}
+
+func secretPreferenceKeys(fields []plugin.Field) []string {
+	var out []string
+	for _, f := range plugin.ValueFields(fields) {
+		if f.Type == plugin.FieldSecret {
+			out = append(out, f.Key)
+		}
+	}
+	return out
 }

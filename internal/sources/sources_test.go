@@ -632,6 +632,994 @@ func TestInstallUpgradePrunesOrphanedSettings(t *testing.T) {
 	}
 }
 
+func TestInstallUpgradePrunesDowngradedSecretSettings(t *testing.T) {
+	t.Parallel()
+
+	t.Run("downgrade secret to non-secret types", func(t *testing.T) {
+		e := newEnv(t)
+		v1 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-downgrade",
+			"version": "1.0.0",
+			"sources": [{
+				"key": "sec-src",
+				"name": "Secret Site",
+				"lang": "zh",
+				"preferences": [
+					{"key": "sec_text", "type": "secret", "name": "Secret Text"},
+					{"key": "sec_select", "type": "secret", "name": "Secret Select"},
+					{"key": "sec_toggle", "type": "secret", "name": "Secret Toggle"},
+					{"key": "sec_multi", "type": "secret", "name": "Secret Multi"},
+					{"key": "keep_secret", "type": "secret", "name": "Keep Secret"},
+					{"key": "plain_keep", "type": "text", "name": "Plain Keep"},
+					{"key": "upgrade_to_secret", "type": "text", "name": "Upgrade Secret"}
+				]
+			}]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		src := e.sourceID(t, "sec-src")
+		if err := e.m.SetSettings(e.ctx, src, map[string]*string{
+			"sec_text":          ptr("synthetic-secret-text"),
+			"sec_select":        ptr("a"),
+			"sec_toggle":        ptr("true"),
+			"sec_multi":         ptr(`["x"]`),
+			"keep_secret":       ptr("synthetic-keep-secret"),
+			"plain_keep":        ptr("plain-v1"),
+			"upgrade_to_secret": ptr("upgraded-v1"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		v2 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-downgrade",
+			"version": "1.1.0",
+			"sources": [{
+				"key": "sec-src",
+				"name": "Secret Site",
+				"lang": "zh",
+				"preferences": [
+					{"key": "sec_text", "type": "text", "name": "Secret Text"},
+					{"key": "sec_select", "type": "select", "name": "Secret Select", "default": "b", "options": [{"value": "a", "name": "A"}, {"value": "b", "name": "B"}]},
+					{"key": "sec_toggle", "type": "toggle", "name": "Secret Toggle", "default": "false"},
+					{"key": "sec_multi", "type": "multi", "name": "Secret Multi", "default": "[\"y\"]", "options": [{"value": "x", "name": "X"}, {"value": "y", "name": "Y"}]},
+					{"key": "keep_secret", "type": "secret", "name": "Keep Secret"},
+					{"key": "plain_keep", "type": "text", "name": "Plain Keep"},
+					{"key": "upgrade_to_secret", "type": "secret", "name": "Upgrade Secret"}
+				]
+			}]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v2); err != nil {
+			t.Fatal(err)
+		}
+
+		stored, err := e.db.SourceSettings(e.ctx, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantStored := map[string]string{
+			"keep_secret":       "synthetic-keep-secret",
+			"plain_keep":        "plain-v1",
+			"upgrade_to_secret": "upgraded-v1",
+		}
+		if len(stored) != len(wantStored) {
+			t.Fatalf("stored settings after downgrade = %v, want %v", stored, wantStored)
+		}
+		for k, want := range wantStored {
+			if stored[k] != want {
+				t.Fatalf("stored[%q] = %q, want %q", k, stored[k], want)
+			}
+		}
+
+		got, err := e.m.Settings(e.ctx, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		byKey := map[string]sources.Setting{}
+		for _, s := range got {
+			if s.Key != "" {
+				byKey[s.Key] = s
+			}
+		}
+		for _, tc := range []struct {
+			key   string
+			value string
+			set   bool
+		}{
+			{"sec_text", "", false},
+			{"sec_select", "b", false},
+			{"sec_toggle", "false", false},
+			{"sec_multi", `["y"]`, false},
+			{"keep_secret", "", true},
+			{"plain_keep", "plain-v1", true},
+			{"upgrade_to_secret", "", true},
+		} {
+			s, ok := byKey[tc.key]
+			if !ok {
+				t.Fatalf("missing setting %q in %+v", tc.key, got)
+			}
+			if s.Set != tc.set || s.Value != tc.value {
+				t.Fatalf("setting %q = {Value:%q Set:%v}, want {Value:%q Set:%v}", tc.key, s.Value, s.Set, tc.value, tc.set)
+			}
+		}
+	})
+
+	t.Run("downgrade secret nested in stored old FieldGroup", func(t *testing.T) {
+		e := newEnv(t)
+		v1 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-group",
+			"version": "1.0.0",
+			"sources": [{
+				"key": "grp-src",
+				"name": "Group Site",
+				"lang": "zh",
+				"preferences": [
+					{"key": "grp_sec", "type": "secret", "name": "Group Secret"},
+					{"key": "plain_keep", "type": "text", "name": "Plain Keep"}
+				]
+			}]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		src := e.sourceID(t, "grp-src")
+		if err := e.m.SetSettings(e.ctx, src, map[string]*string{
+			"grp_sec":    ptr("synthetic-group-secret"),
+			"plain_keep": ptr("keep-me"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate an existing stored manifest where grp_sec was nested inside a FieldGroup.
+		raw, err := sql.Open("sqlite", filepath.Join(filepath.Dir(e.dir), "shiki.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { raw.Close() })
+		groupedOld := `{"abi":1,"id":"sec-group","version":"1.0.0","sources":[{"key":"grp-src","name":"Group Site","lang":"zh","preferences":[{"type":"group","name":"Auth","fields":[{"key":"grp_sec","type":"secret","name":"Group Secret"}]},{"key":"plain_keep","type":"text","name":"Plain Keep"}]}]}`
+		if _, err := raw.Exec(`UPDATE plugin SET manifest = ? WHERE id = 'sec-group'`, groupedOld); err != nil {
+			t.Fatal(err)
+		}
+
+		v2 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-group",
+			"version": "1.1.0",
+			"sources": [{
+				"key": "grp-src",
+				"name": "Group Site",
+				"lang": "zh",
+				"preferences": [
+					{"key": "grp_sec", "type": "text", "name": "Group Secret"},
+					{"key": "plain_keep", "type": "text", "name": "Plain Keep"}
+				]
+			}]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v2); err != nil {
+			t.Fatal(err)
+		}
+		stored, err := e.db.SourceSettings(e.ctx, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(stored) != 1 || stored["plain_keep"] != "keep-me" {
+			t.Fatalf("stored after group-secret downgrade = %v, want only plain_keep=keep-me", stored)
+		}
+		got, err := e.m.Settings(e.ctx, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range got {
+			if s.Key == "grp_sec" && (s.Set || s.Value != "") {
+				t.Fatalf("downgraded group secret leaked in Settings: %+v", s)
+			}
+		}
+	})
+
+	t.Run("source rename via mihon ids prunes downgraded secrets", func(t *testing.T) {
+		e := newEnv(t)
+		v1 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-rename",
+			"version": "1.0.0",
+			"sources": [{
+				"key": "old-src",
+				"name": "Old",
+				"lang": "zh",
+				"mihonIds": [91001],
+				"preferences": [
+					{"key": "token", "type": "secret", "name": "Token"},
+					{"key": "mirror", "type": "text", "name": "Mirror"}
+				]
+			}]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		oldID := e.sourceID(t, "old-src")
+		if err := e.m.SetSettings(e.ctx, oldID, map[string]*string{
+			"token":  ptr("synthetic-rename-secret"),
+			"mirror": ptr("m1"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		v2 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-rename",
+			"version": "1.1.0",
+			"sources": [{
+				"key": "new-src",
+				"name": "New",
+				"lang": "zh",
+				"mihonIds": [91001],
+				"preferences": [
+					{"key": "token", "type": "text", "name": "Token"},
+					{"key": "mirror", "type": "text", "name": "Mirror"}
+				]
+			}]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v2); err != nil {
+			t.Fatal(err)
+		}
+		newID := e.sourceID(t, "new-src")
+		stored, err := e.db.SourceSettings(e.ctx, newID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(stored) != 1 || stored["mirror"] != "m1" {
+			t.Fatalf("stored after rename+downgrade = %v, want only mirror=m1", stored)
+		}
+
+		// A rename can downgrade every preference at once.
+		v3 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-rename-all",
+			"version": "1.0.0",
+			"sources": [{
+				"key": "only-sec",
+				"name": "OnlySec",
+				"lang": "zh",
+				"mihonIds": [91002],
+				"preferences": [
+					{"key": "token", "type": "secret", "name": "Token"}
+				]
+			}]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v3); err != nil {
+			t.Fatal(err)
+		}
+		onlyID := e.sourceID(t, "only-sec")
+		if err := e.m.SetSettings(e.ctx, onlyID, map[string]*string{"token": ptr("synthetic-only-secret")}); err != nil {
+			t.Fatal(err)
+		}
+		v4 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-rename-all",
+			"version": "1.1.0",
+			"sources": [{
+				"key": "only-sec-renamed",
+				"name": "OnlySecRenamed",
+				"lang": "zh",
+				"mihonIds": [91002],
+				"preferences": [
+					{"key": "token", "type": "text", "name": "Token"}
+				]
+			}]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v4); err != nil {
+			t.Fatal(err)
+		}
+		renamedID := e.sourceID(t, "only-sec-renamed")
+		stored, err = e.db.SourceSettings(e.ctx, renamedID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(stored) != 0 {
+			t.Fatalf("stored after all-downgraded rename = %v, want empty", stored)
+		}
+	})
+
+	t.Run("split mihon ids only prunes actual remap destination", func(t *testing.T) {
+		e := newEnv(t)
+		v1 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-split",
+			"version": "1.0.0",
+			"sources": [
+				{
+					"key": "src-a",
+					"name": "Source A",
+					"lang": "zh",
+					"mihonIds": [92001, 92002],
+					"preferences": [
+						{"key": "mirror", "type": "secret", "name": "Mirror Secret"},
+						{"key": "keep_a", "type": "text", "name": "Keep A"}
+					]
+				},
+				{
+					"key": "src-b",
+					"name": "Source B",
+					"lang": "zh",
+					"mihonIds": [92003],
+					"preferences": [
+						{"key": "mirror", "type": "text", "name": "Mirror URL"}
+					]
+				}
+			]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		aID := e.sourceID(t, "src-a")
+		bID := e.sourceID(t, "src-b")
+		if err := e.m.SetSettings(e.ctx, aID, map[string]*string{
+			"mirror": ptr("synthetic-a-secret"),
+			"keep_a": ptr("from-a"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.m.SetSettings(e.ctx, bID, map[string]*string{
+			"mirror": ptr("https://b.example"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Upgrade drops src-a and splits its Mihon IDs: src-c takes 92001
+		// (smallest ID -> receives remapSource from src-a), while retained
+		// src-b takes 92002 (only repoints source_alias, receives no settings).
+		v2 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-split",
+			"version": "1.1.0",
+			"sources": [
+				{
+					"key": "src-b",
+					"name": "Source B",
+					"lang": "zh",
+					"mihonIds": [92002, 92003],
+					"preferences": [
+						{"key": "mirror", "type": "text", "name": "Mirror URL"}
+					]
+				},
+				{
+					"key": "src-c",
+					"name": "Source C",
+					"lang": "zh",
+					"mihonIds": [92001],
+					"preferences": [
+						{"key": "mirror", "type": "text", "name": "Mirror URL"},
+						{"key": "keep_a", "type": "text", "name": "Keep A"}
+					]
+				}
+			]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v2); err != nil {
+			t.Fatal(err)
+		}
+
+		cID := e.sourceID(t, "src-c")
+		cStored, err := e.db.SourceSettings(e.ctx, cID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cStored) != 1 || cStored["keep_a"] != "from-a" {
+			t.Fatalf("src-c stored settings = %v, want only keep_a=from-a (downgraded mirror pruned)", cStored)
+		}
+		cSettings, err := e.m.Settings(e.ctx, cID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range cSettings {
+			if s.Key == "mirror" && (s.Set || s.Value != "") {
+				t.Fatalf("src-c leaked downgraded secret mirror: %+v", s)
+			}
+		}
+
+		bStored, err := e.db.SourceSettings(e.ctx, bID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bStored["mirror"] != "https://b.example" {
+			t.Fatalf("src-b stored settings = %v, want mirror=https://b.example preserved", bStored)
+		}
+		bSettings, err := e.m.Settings(e.ctx, bID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundB := false
+		for _, s := range bSettings {
+			if s.Key == "mirror" {
+				foundB = true
+				if !s.Set || s.Value != "https://b.example" {
+					t.Fatalf("src-b mirror setting = {Value:%q Set:%v}, want {Value:\"https://b.example\" Set:true}", s.Value, s.Set)
+				}
+			}
+		}
+		if !foundB {
+			t.Fatalf("src-b missing mirror setting in %+v", bSettings)
+		}
+	})
+
+	t.Run("split mihon import alias only prunes actual remap destination", func(t *testing.T) {
+		e := newEnv(t)
+		v1 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-split-alias",
+			"version": "1.0.0",
+			"sources": [
+				{
+					"key": "src-a",
+					"name": "Source A",
+					"lang": "zh",
+					"mihonIds": [92020],
+					"mihonImportAliases": [{"id": 92010, "chapterUrlRule": "comic-uuid-path"}],
+					"preferences": [
+						{"key": "mirror", "type": "secret", "name": "Mirror Secret"}
+					]
+				},
+				{
+					"key": "src-b",
+					"name": "Source B",
+					"lang": "zh",
+					"mihonIds": [92030],
+					"preferences": [
+						{"key": "mirror", "type": "text", "name": "Mirror URL"}
+					]
+				}
+			]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		aID := e.sourceID(t, "src-a")
+		bID := e.sourceID(t, "src-b")
+		if err := e.m.SetSettings(e.ctx, aID, map[string]*string{
+			"mirror": ptr("synthetic-alias-secret"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.m.SetSettings(e.ctx, bID, map[string]*string{
+			"mirror": ptr("https://b-alias.example"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// src-c claims the smaller import alias 92010 (receives remapSource),
+		// while retained src-b claims the larger canonical ID 92020.
+		v2 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-split-alias",
+			"version": "1.1.0",
+			"sources": [
+				{
+					"key": "src-b",
+					"name": "Source B",
+					"lang": "zh",
+					"mihonIds": [92020, 92030],
+					"preferences": [
+						{"key": "mirror", "type": "text", "name": "Mirror URL"}
+					]
+				},
+				{
+					"key": "src-c",
+					"name": "Source C",
+					"lang": "zh",
+					"mihonIds": [92099],
+					"mihonImportAliases": [{"id": 92010, "chapterUrlRule": "comic-uuid-path"}],
+					"preferences": [
+						{"key": "mirror", "type": "text", "name": "Mirror URL"}
+					]
+				}
+			]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v2); err != nil {
+			t.Fatal(err)
+		}
+
+		cID := e.sourceID(t, "src-c")
+		cStored, err := e.db.SourceSettings(e.ctx, cID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cStored) != 0 {
+			t.Fatalf("src-c stored settings = %v, want empty (downgraded mirror pruned)", cStored)
+		}
+		bStored, err := e.db.SourceSettings(e.ctx, bID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bStored["mirror"] != "https://b-alias.example" {
+			t.Fatalf("src-b stored settings = %v, want mirror=https://b-alias.example preserved", bStored)
+		}
+	})
+
+	t.Run("dropped secret remapped into retained source preserves target non-secret and drops migrated secret", func(t *testing.T) {
+		// Case 1: retained src-b already has its own non-secret value for "token";
+		// dropped src-a had secret "token" and remaps directly into src-b.
+		// src-b's own non-secret value must be preserved while src-a's secret is discarded.
+		e := newEnv(t)
+		v1 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-remap-collision",
+			"version": "1.0.0",
+			"sources": [
+				{
+					"key": "src-a",
+					"name": "Source A",
+					"lang": "zh",
+					"mihonIds": [92101],
+					"preferences": [
+						{"key": "token", "type": "secret", "name": "Secret Token"},
+						{"key": "extra_a", "type": "text", "name": "Extra A"}
+					]
+				},
+				{
+					"key": "src-b",
+					"name": "Source B",
+					"lang": "zh",
+					"mihonIds": [92102],
+					"preferences": [
+						{"key": "token", "type": "text", "name": "Public Token"},
+						{"key": "extra_a", "type": "text", "name": "Extra A"}
+					]
+				}
+			]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		aID := e.sourceID(t, "src-a")
+		bID := e.sourceID(t, "src-b")
+		if err := e.m.SetSettings(e.ctx, aID, map[string]*string{
+			"token":   ptr("synthetic-a-secret-token"),
+			"extra_a": ptr("migrated-from-a"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.m.SetSettings(e.ctx, bID, map[string]*string{
+			"token": ptr("b-public-value"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		v2 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-remap-collision",
+			"version": "1.1.0",
+			"sources": [
+				{
+					"key": "src-b",
+					"name": "Source B",
+					"lang": "zh",
+					"mihonIds": [92101, 92102],
+					"preferences": [
+						{"key": "token", "type": "text", "name": "Public Token"},
+						{"key": "extra_a", "type": "text", "name": "Extra A"}
+					]
+				}
+			]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v2); err != nil {
+			t.Fatal(err)
+		}
+
+		bStored, err := e.db.SourceSettings(e.ctx, bID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bStored["token"] != "b-public-value" {
+			t.Fatalf("src-b stored settings = %v, want token=b-public-value preserved", bStored)
+		}
+		if bStored["extra_a"] != "migrated-from-a" {
+			t.Fatalf("src-b stored settings = %v, want extra_a=migrated-from-a migrated from src-a", bStored)
+		}
+		bSettings, err := e.m.Settings(e.ctx, bID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundToken := false
+		for _, s := range bSettings {
+			if s.Key == "token" {
+				foundToken = true
+				if !s.Set || s.Value != "b-public-value" {
+					t.Fatalf("src-b token setting = {Value:%q Set:%v}, want {Value:\"b-public-value\" Set:true}", s.Value, s.Set)
+				}
+			}
+		}
+		if !foundToken {
+			t.Fatalf("src-b missing token setting in %+v", bSettings)
+		}
+
+		// Case 2: retained src-b has NO stored value for "token"; dropped src-a's
+		// downgraded secret "token" must NOT be migrated into src-b.
+		e2 := newEnv(t)
+		if _, err := e2.m.InstallFile(e2.ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		aID2 := e2.sourceID(t, "src-a")
+		bID2 := e2.sourceID(t, "src-b")
+		if err := e2.m.SetSettings(e2.ctx, aID2, map[string]*string{
+			"token":   ptr("synthetic-a-secret-token"),
+			"extra_a": ptr("migrated-from-a"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e2.m.InstallFile(e2.ctx, v2); err != nil {
+			t.Fatal(err)
+		}
+		bStored2, err := e2.db.SourceSettings(e2.ctx, bID2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, leaked := bStored2["token"]; leaked {
+			t.Fatalf("src-b leaked dropped src-a secret token: %v", bStored2)
+		}
+		if bStored2["extra_a"] != "migrated-from-a" {
+			t.Fatalf("src-b stored settings = %v, want extra_a=migrated-from-a", bStored2)
+		}
+	})
+
+	t.Run("corrupt old manifest fails safely on upgrade", func(t *testing.T) {
+		e := newEnv(t)
+		v1 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-corrupt",
+			"version": "1.0.0",
+			"sources": [{
+				"key": "corrupt-src",
+				"name": "Corrupt",
+				"lang": "zh",
+				"preferences": [
+					{"key": "token", "type": "secret", "name": "Token"}
+				]
+			}]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		src := e.sourceID(t, "corrupt-src")
+		if err := e.m.SetSettings(e.ctx, src, map[string]*string{"token": ptr("synthetic-corrupt-secret")}); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := sql.Open("sqlite", filepath.Join(filepath.Dir(e.dir), "shiki.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { raw.Close() })
+		v2 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-corrupt",
+			"version": "1.1.0",
+			"sources": [{
+				"key": "corrupt-src",
+				"name": "Corrupt",
+				"lang": "zh",
+				"preferences": [
+					{"key": "token", "type": "text", "name": "Token"}
+				]
+			}]
+		}`)
+		// null and a mismatched manifest both decode without an error.
+		for _, broken := range []string{"{corrupt", "null", `{"id":"other","version":"1.0.0","sources":[{"key":"x"}]}`} {
+			if _, err := raw.Exec(`UPDATE plugin SET manifest = ? WHERE id = 'sec-corrupt'`, broken); err != nil {
+				t.Fatal(err)
+			}
+			_, err := e.m.InstallFile(e.ctx, v2)
+			if !errors.Is(err, model.ErrInvalid) || !strings.Contains(err.Error(), "sec-corrupt") {
+				t.Errorf("upgrade should identify the unreadable installed manifest: %v", err)
+			}
+			rec, err := e.db.Plugin(e.ctx, "sec-corrupt")
+			if err != nil || rec.Version != "1.0.0" {
+				t.Fatalf("upgrade changed the installed version: %q, %v", rec.Version, err)
+			}
+			settings, err := e.db.SourceSettings(e.ctx, src)
+			if err != nil || settings["token"] != "synthetic-corrupt-secret" {
+				t.Fatalf("upgrade changed existing settings: %v", err)
+			}
+		}
+	})
+}
+
+func TestInstallUpgradeKeepsSettingsByOrigin(t *testing.T) {
+	t.Parallel()
+	source := func(key string, kind plugin.FieldType, ids ...int64) plugin.SourceInfo {
+		return plugin.SourceInfo{Key: key, Name: key, Lang: "en", MihonIDs: ids,
+			Preferences: []plugin.Field{{Key: "mirror", Name: "Mirror", Type: kind}}}
+	}
+	module := func(t *testing.T, id, version string, srcs ...plugin.SourceInfo) []byte {
+		t.Helper()
+		raw, err := json.Marshal(plugin.Manifest{ABI: 1, ID: id, Version: version, Sources: srcs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return plugintest.ManifestStub(string(raw))
+	}
+	install := func(t *testing.T, e *env, version string, srcs ...plugin.SourceInfo) {
+		t.Helper()
+		_, err := e.m.InstallFile(e.ctx, module(t, "fiction", version, srcs...))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	set := func(t *testing.T, e *env, key, value string) {
+		t.Helper()
+		if err := e.m.SetSettings(e.ctx, e.sourceID(t, key), map[string]*string{"mirror": &value}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(t *testing.T, e *env, key, want string) {
+		t.Helper()
+		id := e.sourceID(t, key)
+		stored, err := e.db.SourceSettings(e.ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if value, set := stored["mirror"]; set != (want != "") || value != want {
+			t.Errorf("%s: wrong stored setting after upgrade (set=%t)", key, set)
+		}
+		got, err := e.m.Settings(e.ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].Set != (want != "") || got[0].Value != want {
+			t.Errorf("%s: expected mirror to be set=%t with its own value", key, want != "")
+		}
+	}
+
+	e := newEnv(t)
+	old := source("sensitive", plugin.FieldSecret, 11)
+	old.MihonImportAliases = []plugin.MihonImportAlias{{ID: 10, ChapterURLRule: "comic-uuid-path"}}
+	plain := source("plain", plugin.FieldText, 20)
+	install(t, e, "1.0.0", old, plain)
+	oldID := e.sourceID(t, old.Key)
+	set(t, e, old.Key, "synthetic")
+	set(t, e, plain.Key, "keep")
+
+	// Both input settings have been processed by the time the third ID
+	// collides. The old mappings, value and masking must roll back together.
+	if _, err := e.m.InstallFile(e.ctx, module(t, "another", "1.0.0", source("other", plugin.FieldText, 30))); err != nil {
+		t.Fatal(err)
+	}
+	bad := module(t, "fiction", "1.1.0", source("merged", plugin.FieldText, 10, 20, 30))
+	if _, err := e.m.InstallFile(e.ctx, bad); !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("upgrade error = %v, want conflict", err)
+	}
+	if id, err := e.db.ResolveMihonSource(e.ctx, 10, ""); err != nil || id != oldID {
+		t.Fatalf("original source = %d, %v, want %d", id, err, oldID)
+	}
+	if got, err := e.m.Settings(e.ctx, oldID); err != nil || len(got) != 1 || !got[0].Set || got[0].Value != "" {
+		t.Fatalf("original setting should still be masked: %v", err)
+	}
+	check(t, e, plain.Key, "keep")
+
+	// The first input is now public and its secret must be removed before
+	// the second input's ordinary value is merged into the same key.
+	merged := source("merged", plugin.FieldText, 10)
+	merged.MihonImportAliases = []plugin.MihonImportAlias{{ID: 20, ChapterURLRule: "comic-uuid-path"}}
+	install(t, e, "1.1.0", merged)
+	check(t, e, merged.Key, "keep")
+	install(t, e, "1.2.0", merged, source(old.Key, plugin.FieldText, 11))
+	check(t, e, old.Key, "")
+}
+
+func TestLoginConcurrentUpgradeRace(t *testing.T) {
+	t.Parallel()
+	fictionV1 := plugintest.Fiction(t, nil)
+
+	newLoginEnv := func(t *testing.T) (*env, chan struct{}, chan struct{}) {
+		t.Helper()
+		ctx := context.Background()
+		dir := t.TempDir()
+		db := storetest.OpenAt(t, filepath.Join(dir, "shiki.db"))
+		inLogin := make(chan struct{})
+		releaseLogin := make(chan struct{})
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
+			close(inLogin)
+			<-releaseLogin
+			fmt.Fprint(w, `{"token":"synthetic-login-token"}`)
+		})
+		rt, err := plugin.NewRuntime(ctx, plugin.Config{
+			CacheDir:    plugintest.CacheDir(t),
+			SharedCache: true,
+			Transport:   plugintest.Site(t, mux),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { rt.Close(ctx) })
+		e := &env{ctx: ctx, db: db, rt: rt, dir: filepath.Join(dir, "plugins")}
+		e.m = e.manager(t)
+		return e, inLogin, releaseLogin
+	}
+
+	t.Run("upgrade downgrades token to text during login", func(t *testing.T) {
+		e, inLogin, releaseLogin := newLoginEnv(t)
+		if _, err := e.m.InstallFile(e.ctx, fictionV1); err != nil {
+			t.Fatal(err)
+		}
+		src := e.sourceID(t, "fiction")
+
+		loginErr := make(chan error, 1)
+		go func() {
+			loginErr <- e.m.Login(e.ctx, src, map[string]string{"user": "alice", "password": "pw"})
+		}()
+		<-inLogin
+
+		v2 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "fiction",
+			"version": "1.1.0",
+			"sources": [{
+				"key": "fiction",
+				"name": "Race",
+				"lang": "zh",
+				"preferences": [
+					{"key": "token", "type": "text", "name": "Token"},
+					{"key": "other_secret", "type": "secret", "name": "Other"}
+				],
+				"login": [
+					{"key": "user", "type": "text", "name": "User"}
+				]
+			}]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v2); err != nil {
+			close(releaseLogin)
+			t.Fatal(err)
+		}
+		close(releaseLogin)
+
+		if err := <-loginErr; !errors.Is(err, model.ErrInvalid) {
+			t.Fatalf("Login err = %v, want ErrInvalid", err)
+		}
+		stored, err := e.db.SourceSettings(e.ctx, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := stored["token"]; ok {
+			t.Fatalf("downgraded token was written to source_setting: %v", stored)
+		}
+		got, err := e.m.Settings(e.ctx, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range got {
+			if s.Key == "token" && (s.Set || s.Value != "") {
+				t.Fatalf("downgraded token leaked in Settings: %+v", s)
+			}
+		}
+	})
+
+	t.Run("upgrade removes login during login", func(t *testing.T) {
+		e, inLogin, releaseLogin := newLoginEnv(t)
+		if _, err := e.m.InstallFile(e.ctx, fictionV1); err != nil {
+			t.Fatal(err)
+		}
+		src := e.sourceID(t, "fiction")
+
+		loginErr := make(chan error, 1)
+		go func() {
+			loginErr <- e.m.Login(e.ctx, src, map[string]string{"user": "alice", "password": "pw"})
+		}()
+		<-inLogin
+
+		v2 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "fiction",
+			"version": "1.1.0",
+			"sources": [{
+				"key": "fiction",
+				"name": "Race",
+				"lang": "zh",
+				"preferences": [
+					{"key": "token", "type": "secret", "name": "Token"}
+				]
+			}]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v2); err != nil {
+			close(releaseLogin)
+			t.Fatal(err)
+		}
+		close(releaseLogin)
+
+		if err := <-loginErr; !errors.Is(err, model.ErrInvalid) {
+			t.Fatalf("Login err = %v, want ErrInvalid", err)
+		}
+		stored, err := e.db.SourceSettings(e.ctx, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := stored["token"]; ok {
+			t.Fatalf("token was written after login removal: %v", stored)
+		}
+	})
+
+	// A source can keep its database ID across an uninstall. Neither a new
+	// owner nor a fresh installation should inherit an earlier login.
+	for _, replacement := range []string{"other", "fiction"} {
+		t.Run("source reclaimed by "+replacement, func(t *testing.T) {
+			e, inLogin, releaseLogin := newLoginEnv(t)
+			if _, err := e.m.InstallFile(e.ctx, fictionV1); err != nil {
+				t.Fatal(err)
+			}
+			src := e.sourceID(t, "fiction")
+			release := sync.OnceFunc(func() { close(releaseLogin) })
+			defer release()
+			result := make(chan error, 1)
+			go func() {
+				result <- e.m.Login(e.ctx, src, map[string]string{"user": "alice", "password": "pw"})
+			}()
+			select {
+			case <-inLogin:
+			case err := <-result:
+				t.Fatalf("login exited before the request: %v", err)
+			case <-time.After(15 * time.Second):
+				t.Fatal("login did not reach the test site")
+			}
+			if err := e.m.Uninstall(e.ctx, "fiction"); err != nil {
+				t.Fatal(err)
+			}
+			module := fictionV1
+			if replacement != "fiction" {
+				module = plugintest.ManifestStub(`{
+					"abi":1, "id":"other", "version":"1.0.0",
+					"sources":[{"key":"fiction", "name":"Replacement", "lang":"en",
+						"login":[{"key":"user", "type":"text", "name":"User"}],
+						"preferences":[{"key":"token","type":"secret","name":"Token"}]}]
+				}`)
+			}
+			if _, err := e.m.InstallFile(e.ctx, module); err != nil {
+				t.Fatal(err)
+			}
+			if e.sourceID(t, "fiction") != src {
+				t.Fatal("source was not reclaimed")
+			}
+			release()
+			if err := <-result; !errors.Is(err, model.ErrConflict) {
+				t.Errorf("login result = %v, want conflict", err)
+			}
+			stored, err := e.db.SourceSettings(e.ctx, src)
+			if err != nil || len(stored) != 0 {
+				t.Fatalf("replacement received settings from a previous login: %v", err)
+			}
+		})
+	}
+
+	t.Run("uninstall during login", func(t *testing.T) {
+		e, inLogin, releaseLogin := newLoginEnv(t)
+		if _, err := e.m.InstallFile(e.ctx, fictionV1); err != nil {
+			t.Fatal(err)
+		}
+		src := e.sourceID(t, "fiction")
+
+		loginErr := make(chan error, 1)
+		go func() {
+			loginErr <- e.m.Login(e.ctx, src, map[string]string{"user": "alice", "password": "pw"})
+		}()
+		<-inLogin
+
+		if err := e.m.Uninstall(e.ctx, "fiction"); err != nil {
+			close(releaseLogin)
+			t.Fatal(err)
+		}
+		close(releaseLogin)
+
+		if err := <-loginErr; !errors.Is(err, model.ErrUnavailable) {
+			t.Fatalf("Login err = %v, want ErrUnavailable", err)
+		}
+		stored, err := e.db.SourceSettings(e.ctx, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(stored) != 0 {
+			t.Fatalf("settings written after uninstall: %v", stored)
+		}
+	})
+}
+
 func ptr[T any](v T) *T { return &v }
 
 func sha(b []byte) string {
