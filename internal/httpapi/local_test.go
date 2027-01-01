@@ -659,3 +659,536 @@ func TestAddLocalRootErrorMapping(t *testing.T) {
 		t.Fatalf("expected ERROR log for internal failure, got %q", e.log.String())
 	}
 }
+
+func TestLocalRootSSERouting(t *testing.T) {
+	t.Parallel()
+
+	type eventWindow struct {
+		sources []api.Event
+		library []api.Event
+		manga   []api.Event
+		jobs    []api.Event
+	}
+
+	makeRootDir := func(t *testing.T, name string, bookCount int) string {
+		t.Helper()
+		rootPath := filepath.Join(t.TempDir(), name)
+		if err := os.MkdirAll(rootPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		imgBytes := testLocalPNG(t)
+		for i := range bookCount {
+			dir := filepath.Join(rootPath, fmt.Sprintf("FictionalBook%02d", i), "Ch01")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "1.png"), imgBytes, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return rootPath
+	}
+
+	setup := func(t *testing.T, bookCount int) (*env, *localcomic.Manager, string, string, string, string) {
+		t.Helper()
+		dataDir := t.TempDir()
+		rootPath := makeRootDir(t, "FictionalShelf", bookCount)
+		var lc *localcomic.Manager
+		e := newEnv(t, func(cfg *Config) {
+			var err error
+			lc, err = localcomic.Open(cfg.DB, dataDir, true, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(lc.Close)
+			cfg.LocalComics = lc
+		})
+		admin1, admin2, reader, _ := setupTwoAdminsAndReader(t, e)
+		return e, lc, admin1, admin2, reader, rootPath
+	}
+
+	collectWindow := func(t *testing.T, e *env, tok string, ch <-chan api.Event, label string) eventWindow {
+		t.Helper()
+		e.want(http.StatusNoContent, "PUT", "/api/v1/meta", tok, api.MetaList{
+			Entries: []api.MetaEntry{{MetaKey: api.MetaKey{Scope: "global", Key: "test.local.routing.sentinel"}, Value: label}},
+		}, nil)
+		var w eventWindow
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case ev, ok := <-ch:
+				if !ok {
+					t.Fatalf("%s: SSE stream closed before sentinel", label)
+				}
+				switch ev.Type {
+				case api.EventMeta:
+					return w
+				case api.EventSources:
+					w.sources = append(w.sources, ev)
+				case api.EventLibrary:
+					w.library = append(w.library, ev)
+				case api.EventManga:
+					w.manga = append(w.manga, ev)
+				case api.EventJob:
+					w.jobs = append(w.jobs, ev)
+				}
+			case <-deadline:
+				t.Fatalf("%s: timed out waiting for sentinel SSE event", label)
+			}
+		}
+	}
+
+	hasLocalSource := func(t *testing.T, e *env, tok string) bool {
+		t.Helper()
+		var list []api.Source
+		e.want(http.StatusOK, "GET", "/api/v1/sources", tok, nil, &list)
+		for _, src := range list {
+			if src.Kind == "local" {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("first_and_second_add_sources_event", func(t *testing.T) {
+		e, _, admin1, admin2, reader, rootPath1 := setup(t, 1)
+		rootPath2 := makeRootDir(t, "FictionalShelfTwo", 1)
+
+		admin2Ch := e.sse(admin2)
+		readerCh := e.sse(reader)
+
+		var rawRoot map[string]any
+		e.want(http.StatusCreated, "POST", "/api/v1/local/roots", admin1, api.AddLocalRoot{Path: rootPath1}, &rawRoot)
+		if _, leaked := rawRoot["SourceCreated"]; leaked {
+			t.Fatalf("POST /api/v1/local/roots leaked SourceCreated in JSON: %+v", rawRoot)
+		}
+		if _, leaked := rawRoot["sourceCreated"]; leaked {
+			t.Fatalf("POST /api/v1/local/roots leaked sourceCreated in JSON: %+v", rawRoot)
+		}
+
+		adminWin := collectWindow(t, e, admin2, admin2Ch, "first_add_admin2")
+		readerWin := collectWindow(t, e, reader, readerCh, "first_add_reader")
+
+		if len(adminWin.sources) != 1 {
+			t.Fatalf("admin2 EventSources on first add = %d, want 1", len(adminWin.sources))
+		}
+		if adminWin.sources[0].Changed == nil || len(adminWin.sources[0].Changed.MangaIDs) != 0 {
+			t.Fatalf("admin2 EventSources payload = %+v, want empty Changed", adminWin.sources[0].Changed)
+		}
+		if len(adminWin.library) != 0 || len(adminWin.manga) != 0 || len(adminWin.jobs) != 0 {
+			t.Fatalf("admin2 unexpected events on first add: lib=%d manga=%d jobs=%d", len(adminWin.library), len(adminWin.manga), len(adminWin.jobs))
+		}
+		if len(readerWin.sources) != 0 || len(readerWin.library) != 0 || len(readerWin.manga) != 0 || len(readerWin.jobs) != 0 {
+			t.Fatalf("reader received local events on first add: sources=%d lib=%d manga=%d jobs=%d",
+				len(readerWin.sources), len(readerWin.library), len(readerWin.manga), len(readerWin.jobs))
+		}
+		if !hasLocalSource(t, e, admin2) {
+			t.Fatal("admin2 does not see local source after first add")
+		}
+		if hasLocalSource(t, e, reader) {
+			t.Fatal("reader unexpectedly sees local source after first add")
+		}
+
+		var root2 api.LocalRoot
+		e.want(http.StatusCreated, "POST", "/api/v1/local/roots", admin1, api.AddLocalRoot{Path: rootPath2}, &root2)
+
+		adminWin = collectWindow(t, e, admin2, admin2Ch, "second_add_admin2")
+		readerWin = collectWindow(t, e, reader, readerCh, "second_add_reader")
+		if len(adminWin.sources) != 0 || len(adminWin.library) != 0 || len(adminWin.manga) != 0 {
+			t.Fatalf("admin2 unexpected events on second add: sources=%d lib=%d manga=%d",
+				len(adminWin.sources), len(adminWin.library), len(adminWin.manga))
+		}
+		if len(readerWin.sources) != 0 || len(readerWin.library) != 0 || len(readerWin.manga) != 0 || len(readerWin.jobs) != 0 {
+			t.Fatalf("reader unexpected events on second add: sources=%d lib=%d manga=%d jobs=%d",
+				len(readerWin.sources), len(readerWin.library), len(readerWin.manga), len(readerWin.jobs))
+		}
+	})
+
+	t.Run("normal_scan_and_remove_admin_only", func(t *testing.T) {
+		e, _, admin1, admin2, reader, rootPath := setup(t, 2)
+		var root api.LocalRoot
+		e.want(http.StatusCreated, "POST", "/api/v1/local/roots", admin1, api.AddLocalRoot{Path: rootPath}, &root)
+
+		admin2Ch := e.sse(admin2)
+		readerCh := e.sse(reader)
+
+		done := make(chan struct{})
+		origOnChange := e.s.jobs.OnChange
+		var once sync.Once
+		e.s.jobs.OnChange = func(j jobs.Job) {
+			if origOnChange != nil {
+				origOnChange(j)
+			}
+			if j.Kind == jobLocalScan && j.State != jobs.Running {
+				once.Do(func() { close(done) })
+			}
+		}
+
+		var job api.Job
+		e.want(http.StatusAccepted, "POST", "/api/v1/local/roots/"+root.ID+"/scan", admin1, nil, &job)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for normal local scan to finish")
+		}
+
+		adminWin := collectWindow(t, e, admin2, admin2Ch, "normal_scan_admin2")
+		readerWin := collectWindow(t, e, reader, readerCh, "normal_scan_reader")
+
+		if len(adminWin.library) != 1 || len(adminWin.manga) != 1 {
+			t.Fatalf("admin2 normal scan events: lib=%d manga=%d, want 1 and 1", len(adminWin.library), len(adminWin.manga))
+		}
+		if adminWin.library[0].Changed == nil || len(adminWin.library[0].Changed.MangaIDs) != 0 {
+			t.Fatalf("admin2 library event MangaIDs = %+v, want empty", adminWin.library[0].Changed)
+		}
+		if adminWin.manga[0].Changed == nil || len(adminWin.manga[0].Changed.MangaIDs) != 0 {
+			t.Fatalf("admin2 manga event MangaIDs = %+v, want empty", adminWin.manga[0].Changed)
+		}
+		if len(readerWin.library) != 0 || len(readerWin.manga) != 0 || len(readerWin.sources) != 0 || len(readerWin.jobs) != 0 {
+			t.Fatalf("reader received local scan events: lib=%d manga=%d sources=%d jobs=%d",
+				len(readerWin.library), len(readerWin.manga), len(readerWin.sources), len(readerWin.jobs))
+		}
+
+		e.want(http.StatusNoContent, "DELETE", "/api/v1/local/roots/"+root.ID, admin1, nil, nil)
+
+		adminWin = collectWindow(t, e, admin2, admin2Ch, "remove_root_admin2")
+		readerWin = collectWindow(t, e, reader, readerCh, "remove_root_reader")
+		if len(adminWin.library) != 1 || len(adminWin.manga) != 1 {
+			t.Fatalf("admin2 remove root events: lib=%d manga=%d, want 1 and 1", len(adminWin.library), len(adminWin.manga))
+		}
+		if len(readerWin.library) != 0 || len(readerWin.manga) != 0 || len(readerWin.sources) != 0 || len(readerWin.jobs) != 0 {
+			t.Fatalf("reader received remove root events: lib=%d manga=%d sources=%d jobs=%d",
+				len(readerWin.library), len(readerWin.manga), len(readerWin.sources), len(readerWin.jobs))
+		}
+	})
+
+	t.Run("cancel_after_committed_book_admin_only", func(t *testing.T) {
+		e, lc, admin1, admin2, reader, rootPath := setup(t, 20)
+		var root api.LocalRoot
+		e.want(http.StatusCreated, "POST", "/api/v1/local/roots", admin1, api.AddLocalRoot{Path: rootPath}, &root)
+
+		admin2Ch := e.sse(admin2)
+		readerCh := e.sse(reader)
+
+		e.s.jobs.ProgressInterval = 0
+		origOnChange := e.s.jobs.OnChange
+		closed := make(chan struct{})
+		var once sync.Once
+		e.s.jobs.OnChange = func(j jobs.Job) {
+			if origOnChange != nil {
+				origOnChange(j)
+			}
+			if j.Kind == jobLocalScan && j.State == jobs.Running && j.Done >= 1 {
+				once.Do(func() {
+					go func() {
+						e.s.jobs.Close()
+						close(closed)
+					}()
+					time.Sleep(20 * time.Millisecond)
+				})
+			}
+		}
+
+		var job api.Job
+		e.want(http.StatusAccepted, "POST", "/api/v1/local/roots/"+root.ID+"/scan", admin1, nil, &job)
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for canceled scan job to stop")
+		}
+
+		books, _, err := lc.Browse(t.Context(), "", 1)
+		if err != nil || len(books) < 1 {
+			t.Fatalf("expected >= 1 committed book after cancel checkpoint, got len=%d err=%v", len(books), err)
+		}
+
+		adminWin := collectWindow(t, e, admin2, admin2Ch, "cancel_committed_admin2")
+		readerWin := collectWindow(t, e, reader, readerCh, "cancel_committed_reader")
+		if len(adminWin.library) != 1 || len(adminWin.manga) != 1 {
+			t.Fatalf("admin2 cancel-after-commit events: lib=%d manga=%d, want 1 and 1", len(adminWin.library), len(adminWin.manga))
+		}
+		if len(readerWin.library) != 0 || len(readerWin.manga) != 0 || len(readerWin.sources) != 0 || len(readerWin.jobs) != 0 {
+			t.Fatalf("reader received cancel-after-commit events: lib=%d manga=%d sources=%d jobs=%d",
+				len(readerWin.library), len(readerWin.manga), len(readerWin.sources), len(readerWin.jobs))
+		}
+	})
+
+	t.Run("offline_and_fast_path_cancel_no_events_for_any_role", func(t *testing.T) {
+		// Offline root scan.
+		e1, _, admin1, admin2, reader, rootPath := setup(t, 2)
+		var root api.LocalRoot
+		e1.want(http.StatusCreated, "POST", "/api/v1/local/roots", admin1, api.AddLocalRoot{Path: rootPath}, &root)
+		if err := os.Rename(rootPath, rootPath+".offline"); err != nil {
+			t.Fatal(err)
+		}
+
+		admin2Ch := e1.sse(admin2)
+		readerCh := e1.sse(reader)
+		done := make(chan struct{})
+		origOnChange := e1.s.jobs.OnChange
+		var once sync.Once
+		e1.s.jobs.OnChange = func(j jobs.Job) {
+			if origOnChange != nil {
+				origOnChange(j)
+			}
+			if j.Kind == jobLocalScan && j.State != jobs.Running {
+				once.Do(func() { close(done) })
+			}
+		}
+		var job api.Job
+		e1.want(http.StatusAccepted, "POST", "/api/v1/local/roots/"+root.ID+"/scan", admin1, nil, &job)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for offline scan to finish")
+		}
+
+		adminWin := collectWindow(t, e1, admin2, admin2Ch, "offline_admin2")
+		readerWin := collectWindow(t, e1, reader, readerCh, "offline_reader")
+		if len(adminWin.library) != 0 || len(adminWin.manga) != 0 {
+			t.Fatalf("admin2 offline scan events: lib=%d manga=%d, want 0 and 0", len(adminWin.library), len(adminWin.manga))
+		}
+		if len(readerWin.library) != 0 || len(readerWin.manga) != 0 || len(readerWin.sources) != 0 || len(readerWin.jobs) != 0 {
+			t.Fatalf("reader offline scan events: lib=%d manga=%d sources=%d jobs=%d",
+				len(readerWin.library), len(readerWin.manga), len(readerWin.sources), len(readerWin.jobs))
+		}
+
+		// Fast-path zero-write cancel.
+		e2, lc2, admin1, admin2, reader, rootPath2 := setup(t, 20)
+		var root2 api.LocalRoot
+		e2.want(http.StatusCreated, "POST", "/api/v1/local/roots", admin1, api.AddLocalRoot{Path: rootPath2}, &root2)
+		if _, err := lc2.Rescan(t.Context(), root2.ID, nil); err != nil {
+			t.Fatalf("initial rescan: %v", err)
+		}
+
+		admin2Ch2 := e2.sse(admin2)
+		readerCh2 := e2.sse(reader)
+		e2.s.jobs.ProgressInterval = 0
+		origOnChange2 := e2.s.jobs.OnChange
+		closed := make(chan struct{})
+		var once2 sync.Once
+		e2.s.jobs.OnChange = func(j jobs.Job) {
+			if origOnChange2 != nil {
+				origOnChange2(j)
+			}
+			if j.Kind == jobLocalScan && j.State == jobs.Running && j.Done >= 1 {
+				once2.Do(func() {
+					go func() {
+						e2.s.jobs.Close()
+						close(closed)
+					}()
+					time.Sleep(20 * time.Millisecond)
+				})
+			}
+		}
+		var job2 api.Job
+		e2.want(http.StatusAccepted, "POST", "/api/v1/local/roots/"+root2.ID+"/scan", admin1, nil, &job2)
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for fast-path canceled scan to stop")
+		}
+
+		adminWin2 := collectWindow(t, e2, admin2, admin2Ch2, "fast_cancel_admin2")
+		readerWin2 := collectWindow(t, e2, reader, readerCh2, "fast_cancel_reader")
+		if len(adminWin2.library) != 0 || len(adminWin2.manga) != 0 {
+			t.Fatalf("admin2 fast-path cancel events: lib=%d manga=%d, want 0 and 0", len(adminWin2.library), len(adminWin2.manga))
+		}
+		if len(readerWin2.library) != 0 || len(readerWin2.manga) != 0 || len(readerWin2.sources) != 0 || len(readerWin2.jobs) != 0 {
+			t.Fatalf("reader fast-path cancel events: lib=%d manga=%d sources=%d jobs=%d",
+				len(readerWin2.library), len(readerWin2.manga), len(readerWin2.sources), len(readerWin2.jobs))
+		}
+	})
+
+	t.Run("concurrent_first_add_single_sources_event", func(t *testing.T) {
+		e, _, admin1, admin2, reader, firstDir := setup(t, 1)
+		const workers = 6
+		dirs := make([]string, workers)
+		dirs[0] = firstDir
+		for i := 1; i < workers; i++ {
+			dirs[i] = makeRootDir(t, fmt.Sprintf("FictionalConcurrentShelf%d", i), 1)
+		}
+
+		admin2Ch := e.sse(admin2)
+		readerCh := e.sse(reader)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errs := make(chan error, workers)
+		for i := range workers {
+			wg.Add(1)
+			tok := admin1
+			if i%2 == 1 {
+				tok = admin2
+			}
+			dir := dirs[i]
+			go func() {
+				defer wg.Done()
+				<-start
+				req, err := http.NewRequest(http.MethodPost, e.url+"/api/v1/local/roots", strings.NewReader(fmt.Sprintf(`{"path":%q}`, dir)))
+				if err != nil {
+					errs <- err
+					return
+				}
+				req.Header.Set("Authorization", "Bearer "+tok)
+				resp, err := e.hc.Do(req)
+				if err != nil {
+					errs <- err
+					return
+				}
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusCreated {
+					errs <- fmt.Errorf("dir %s: status=%d, want 201", dir, resp.StatusCode)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatal(err)
+		}
+
+		adminWin := collectWindow(t, e, admin2, admin2Ch, "concurrent_add_admin2")
+		readerWin := collectWindow(t, e, reader, readerCh, "concurrent_add_reader")
+		if len(adminWin.sources) != 1 {
+			t.Fatalf("admin2 EventSources on concurrent first adds = %d, want 1", len(adminWin.sources))
+		}
+		if len(adminWin.library) != 0 || len(adminWin.manga) != 0 {
+			t.Fatalf("admin2 unexpected library/manga events on concurrent adds: lib=%d manga=%d", len(adminWin.library), len(adminWin.manga))
+		}
+		if len(readerWin.sources) != 0 || len(readerWin.library) != 0 || len(readerWin.manga) != 0 || len(readerWin.jobs) != 0 {
+			t.Fatalf("reader received events on concurrent first adds: sources=%d lib=%d manga=%d jobs=%d",
+				len(readerWin.sources), len(readerWin.library), len(readerWin.manga), len(readerWin.jobs))
+		}
+	})
+
+	t.Run("unread_index_add_failure_no_orphan_source_or_event", func(t *testing.T) {
+		dataDir := t.TempDir()
+		rootPath := makeRootDir(t, "FictionalUnreadShelf", 1)
+		index := filepath.Join(dataDir, "localcomic.json")
+		if err := os.Mkdir(index, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		var lc *localcomic.Manager
+		e := newEnv(t, func(cfg *Config) {
+			var err error
+			lc, err = localcomic.Open(cfg.DB, dataDir, true, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.LocalComics = lc
+		})
+		admin1, admin2, reader, _ := setupTwoAdminsAndReader(t, e)
+		admin2Ch := e.sse(admin2)
+		readerCh := e.sse(reader)
+
+		var apiErr api.Error
+		e.want(http.StatusInternalServerError, "POST", "/api/v1/local/roots", admin1, api.AddLocalRoot{Path: rootPath}, &apiErr)
+
+		adminWin := collectWindow(t, e, admin2, admin2Ch, "unread_fail_admin2")
+		readerWin := collectWindow(t, e, reader, readerCh, "unread_fail_reader")
+		if len(adminWin.sources) != 0 || len(adminWin.library) != 0 || len(adminWin.manga) != 0 {
+			t.Fatalf("admin2 unexpected events on unread index failure: sources=%d lib=%d manga=%d",
+				len(adminWin.sources), len(adminWin.library), len(adminWin.manga))
+		}
+		if len(readerWin.sources) != 0 || len(readerWin.library) != 0 || len(readerWin.manga) != 0 || len(readerWin.jobs) != 0 {
+			t.Fatalf("reader unexpected events on unread index failure: sources=%d lib=%d manga=%d jobs=%d",
+				len(readerWin.sources), len(readerWin.library), len(readerWin.manga), len(readerWin.jobs))
+		}
+		if lc.SourceID() != 0 || hasLocalSource(t, e, admin2) {
+			t.Fatalf("unread index failure left orphan local source: sourceID=%d", lc.SourceID())
+		}
+
+		// Fix the unreadable index and reopen manager on the same DB; subsequent add emits EventSources.
+		if err := os.Remove(index); err != nil {
+			t.Fatal(err)
+		}
+		lc.Close()
+		lc2, err := localcomic.Open(e.db, dataDir, true, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.s.LocalComics = lc2
+
+		var root api.LocalRoot
+		e.want(http.StatusCreated, "POST", "/api/v1/local/roots", admin1, api.AddLocalRoot{Path: rootPath}, &root)
+
+		adminWin = collectWindow(t, e, admin2, admin2Ch, "unread_recover_admin2")
+		readerWin = collectWindow(t, e, reader, readerCh, "unread_recover_reader")
+		if len(adminWin.sources) != 1 {
+			t.Fatalf("admin2 EventSources after unread index recovery = %d, want 1", len(adminWin.sources))
+		}
+		if len(readerWin.sources) != 0 || len(readerWin.library) != 0 || len(readerWin.manga) != 0 || len(readerWin.jobs) != 0 {
+			t.Fatalf("reader unexpected events after unread index recovery: sources=%d lib=%d manga=%d jobs=%d",
+				len(readerWin.sources), len(readerWin.library), len(readerWin.manga), len(readerWin.jobs))
+		}
+		if !hasLocalSource(t, e, admin2) || hasLocalSource(t, e, reader) {
+			t.Fatal("local source visibility mismatch after unread index recovery")
+		}
+	})
+
+	t.Run("index_write_failure_emits_sources_event_once", func(t *testing.T) {
+		dataDir := t.TempDir()
+		rootPath := makeRootDir(t, "FictionalWriteFailShelf", 1)
+		var lc *localcomic.Manager
+		e := newEnv(t, func(cfg *Config) {
+			var err error
+			lc, err = localcomic.Open(cfg.DB, dataDir, true, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.LocalComics = lc
+		})
+		admin1, admin2, reader, _ := setupTwoAdminsAndReader(t, e)
+		admin2Ch := e.sse(admin2)
+		readerCh := e.sse(reader)
+
+		// Block fsutil.WriteFileAtomic after Open so UpsertSource succeeds and replace fails.
+		index := filepath.Join(dataDir, "localcomic.json")
+		if err := os.Mkdir(index, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		var apiErr api.Error
+		e.want(http.StatusInternalServerError, "POST", "/api/v1/local/roots", admin1, api.AddLocalRoot{Path: rootPath}, &apiErr)
+
+		adminWin := collectWindow(t, e, admin2, admin2Ch, "write_fail_admin2")
+		readerWin := collectWindow(t, e, reader, readerCh, "write_fail_reader")
+		if len(adminWin.sources) != 1 {
+			t.Fatalf("admin2 EventSources on post-upsert write failure = %d, want 1", len(adminWin.sources))
+		}
+		if adminWin.sources[0].Changed == nil || len(adminWin.sources[0].Changed.MangaIDs) != 0 {
+			t.Fatalf("admin2 EventSources payload = %+v, want empty Changed", adminWin.sources[0].Changed)
+		}
+		if len(readerWin.sources) != 0 || len(readerWin.library) != 0 || len(readerWin.manga) != 0 || len(readerWin.jobs) != 0 {
+			t.Fatalf("reader unexpected events on write failure: sources=%d lib=%d manga=%d jobs=%d",
+				len(readerWin.sources), len(readerWin.library), len(readerWin.manga), len(readerWin.jobs))
+		}
+		if !hasLocalSource(t, e, admin2) {
+			t.Fatal("admin2 does not see persisted local source after write failure")
+		}
+		if hasLocalSource(t, e, reader) {
+			t.Fatal("reader unexpectedly sees local source after write failure")
+		}
+
+		// Unblock index write and retry; add succeeds without emitting a duplicate EventSources.
+		if err := os.Remove(index); err != nil {
+			t.Fatal(err)
+		}
+		var root api.LocalRoot
+		e.want(http.StatusCreated, "POST", "/api/v1/local/roots", admin1, api.AddLocalRoot{Path: rootPath}, &root)
+
+		adminWin = collectWindow(t, e, admin2, admin2Ch, "write_recover_admin2")
+		readerWin = collectWindow(t, e, reader, readerCh, "write_recover_reader")
+		if len(adminWin.sources) != 0 || len(adminWin.library) != 0 || len(adminWin.manga) != 0 {
+			t.Fatalf("admin2 unexpected events on retry add: sources=%d lib=%d manga=%d",
+				len(adminWin.sources), len(adminWin.library), len(adminWin.manga))
+		}
+		if len(readerWin.sources) != 0 || len(readerWin.library) != 0 || len(readerWin.manga) != 0 || len(readerWin.jobs) != 0 {
+			t.Fatalf("reader unexpected events on retry add: sources=%d lib=%d manga=%d jobs=%d",
+				len(readerWin.sources), len(readerWin.library), len(readerWin.manga), len(readerWin.jobs))
+		}
+	})
+}

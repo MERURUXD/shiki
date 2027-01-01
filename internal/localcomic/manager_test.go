@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -2201,6 +2202,144 @@ func TestManagerRescanChangedTracking(t *testing.T) {
 		res, err := m.Rescan(ctx, root.ID, nil)
 		if err != nil || res.Books != 0 || !res.Changed {
 			t.Fatalf("delete rescan = (%+v, %v), want Books=0 Changed=true", res, err)
+		}
+	})
+}
+
+func TestManagerAddSourceCreated(t *testing.T) {
+	t.Parallel()
+	db, dir := managerDB(t)
+	m := mustOpen(t, db, dir, true)
+
+	firstDir := t.TempDir()
+	secondDir := t.TempDir()
+
+	r1, err := m.Add(firstDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r1.SourceCreated {
+		t.Fatalf("first Add SourceCreated = false, want true")
+	}
+	raw, err := json.Marshal(r1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fields["SourceCreated"]; ok {
+		t.Fatalf("Root JSON leaked SourceCreated: %s", raw)
+	}
+	if _, ok := fields["sourceCreated"]; ok {
+		t.Fatalf("Root JSON leaked sourceCreated: %s", raw)
+	}
+
+	r1Again, err := m.Add(firstDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r1Again.SourceCreated {
+		t.Fatalf("re-add same dir SourceCreated = true, want false")
+	}
+
+	r2, err := m.Add(secondDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r2.SourceCreated {
+		t.Fatalf("second Add SourceCreated = true, want false")
+	}
+}
+
+func TestManagerAddSourceCreatedFailurePaths(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unreadable_index_leaves_no_orphan_source", func(t *testing.T) {
+		t.Parallel()
+		db, dir := managerDB(t)
+		rootDir := t.TempDir()
+		index := filepath.Join(dir, "localcomic.json")
+		// A directory at the index path fails to read on every platform, also as root.
+		if err := os.Mkdir(index, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		m := mustOpen(t, db, dir, true)
+		if m.Problem() == nil {
+			t.Fatal("expected unread index problem")
+		}
+		r, err := m.Add(rootDir)
+		if err == nil {
+			t.Fatal("Add succeeded with unreadable index")
+		}
+		if r.SourceCreated {
+			t.Fatal("Add with unreadable index reported SourceCreated = true, want false")
+		}
+		if m.SourceID() != 0 {
+			t.Fatalf("SourceID after unreadable index Add = %d, want 0", m.SourceID())
+		}
+		sources, err := db.Sources(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range sources {
+			if s.Key == SourceKey {
+				t.Fatalf("unreadable index Add left orphan local source in DB: %+v", s)
+			}
+		}
+
+		// After fixing the index and restarting, the first successful Add creates the source.
+		if err := os.Remove(index); err != nil {
+			t.Fatal(err)
+		}
+		m = mustOpen(t, db, dir, true)
+		r, err = m.Add(rootDir)
+		if err != nil {
+			t.Fatalf("Add after fixing unreadable index: %v", err)
+		}
+		if !r.SourceCreated {
+			t.Fatal("first Add after fixing unreadable index reported SourceCreated = false, want true")
+		}
+		if m.SourceID() == 0 {
+			t.Fatal("SourceID = 0 after successful Add")
+		}
+	})
+
+	t.Run("index_write_failure_reports_source_created", func(t *testing.T) {
+		t.Parallel()
+		db, dir := managerDB(t)
+		rootDir := t.TempDir()
+		m := mustOpen(t, db, dir, true)
+
+		// Block fsutil.WriteFileAtomic after Open so m.unread is false but replace fails.
+		index := filepath.Join(dir, "localcomic.json")
+		if err := os.Mkdir(index, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		r, err := m.Add(rootDir)
+		if err == nil {
+			t.Fatal("Add succeeded despite blocked index write")
+		}
+		if !r.SourceCreated {
+			t.Fatal("Add with post-upsert index write failure reported SourceCreated = false, want true")
+		}
+		if m.SourceID() == 0 {
+			t.Fatal("SourceID = 0 after UpsertSource succeeded")
+		}
+
+		// Unblock index write; retry succeeds without claiming SourceCreated a second time.
+		if err := os.Remove(index); err != nil {
+			t.Fatal(err)
+		}
+		r2, err := m.Add(rootDir)
+		if err != nil {
+			t.Fatalf("retry Add after unblocking index write: %v", err)
+		}
+		if r2.SourceCreated {
+			t.Fatal("retry Add reported SourceCreated = true, want false")
 		}
 	})
 }
