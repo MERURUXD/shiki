@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/jobs"
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/plugin"
+	"github.com/MERURUXD/shiki/internal/plugin/plugintest"
 	"github.com/MERURUXD/shiki/internal/sources"
 	"github.com/MERURUXD/shiki/internal/store"
 )
@@ -672,6 +674,298 @@ func TestForgetMissingDownloadsOverAPIOrphanQuota(t *testing.T) {
 			}
 		case <-timeout:
 			t.Fatal("timed out waiting for EventDownloader with Full=false")
+		}
+	}
+}
+
+func TestDownloadDoneNotifiesMangaAudienceAndIsolatesNonCompletion(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	startedCancel := make(chan struct{})
+	canceledFetch := make(chan struct{})
+	var startOnce, cancelOnce sync.Once
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET api.fiction.test/list", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"items":[{"id":"1","title":"Synthetic Downloaded Series","cover":"https://img.fiction.test/cover.png"}]}`)
+	})
+	mux.HandleFunc("GET api.fiction.test/manga/1", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"id":"1","title":"Synthetic Downloaded Series","cover":"https://img.fiction.test/cover.png"}`)
+	})
+	mux.HandleFunc("GET api.fiction.test/manga/1/chapters", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"chapters":[{"id":"c-ok","name":"Chapter 1"},{"id":"c-fail","name":"Chapter 2"},{"id":"c-cancel","name":"Chapter 3"}]}`)
+	})
+	mux.HandleFunc("GET api.fiction.test/chapter/c-ok", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"images":["https://img.fiction.test/ok-0.png","https://img.fiction.test/ok-1.png"]}`)
+	})
+	mux.HandleFunc("GET api.fiction.test/chapter/c-fail", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"images":["https://img.fiction.test/fail-0.png"]}`)
+	})
+	mux.HandleFunc("GET api.fiction.test/chapter/c-cancel", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"images":["https://img.fiction.test/cancel-0.png"]}`)
+	})
+	mux.HandleFunc("GET img.fiction.test/{file}", func(w http.ResponseWriter, r *http.Request) {
+		file := r.PathValue("file")
+		switch file {
+		case "fail-0.png":
+			http.Error(w, "synthetic upstream failure", http.StatusInternalServerError)
+			return
+		case "cancel-0.png":
+			startOnce.Do(func() { close(startedCancel) })
+			<-r.Context().Done()
+			cancelOnce.Do(func() { close(canceledFetch) })
+			return
+		default:
+			_, _ = w.Write([]byte("\x89PNG\r\n\x1a\n" + file))
+		}
+	})
+
+	rt, err := plugin.NewRuntime(ctx, plugin.Config{
+		CacheDir:    plugintest.CacheDir(t),
+		SharedCache: true,
+		Transport:   plugintest.Site(t, mux),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close(context.Background()) })
+
+	dir := t.TempDir()
+	var mgr *sources.Manager
+	e := newEnv(t, func(cfg *Config) {
+		var merr error
+		mgr, merr = sources.New(sources.Config{
+			DB:              cfg.DB,
+			Runtime:         rt,
+			Dir:             filepath.Join(dir, "plugins"),
+			Downloads:       filepath.Join(dir, "downloads"),
+			DownloadRetries: []time.Duration{},
+		})
+		if merr != nil {
+			t.Fatal(merr)
+		}
+		t.Cleanup(mgr.Close)
+		cfg.Sources = mgr
+	})
+
+	if _, err := mgr.InstallFile(ctx, plugintest.Fiction(t, nil)); err != nil {
+		t.Fatal(err)
+	}
+	srcs, err := e.db.Sources(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var srcID model.SourceID
+	for _, s := range srcs {
+		if s.Key == "fiction" {
+			srcID = s.ID
+			break
+		}
+	}
+	if srcID == 0 {
+		t.Fatal("fiction source not installed")
+	}
+	list, _, err := mgr.Browse(ctx, srcID, sources.BrowseRequest{Listing: sources.Popular, Page: 1})
+	if err != nil || len(list) != 1 {
+		t.Fatalf("Browse = %+v, %v", list, err)
+	}
+	targetManga := int64(list[0].ID)
+	if _, err := mgr.Refresh(ctx, list[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	chs, err := e.db.Chapters(ctx, list[0].ID)
+	if err != nil || len(chs) != 3 {
+		t.Fatalf("Chapters = %+v, %v", chs, err)
+	}
+	chByName := map[string]int64{}
+	for _, ch := range chs {
+		chByName[ch.Name] = int64(ch.ID)
+	}
+	chOK, chFail, chCancel := chByName["Chapter 1"], chByName["Chapter 2"], chByName["Chapter 3"]
+	if chOK == 0 || chFail == 0 || chCancel == 0 {
+		t.Fatalf("unexpected chapter map: %+v", chByName)
+	}
+
+	admin, reader := e.twoUsers()
+	e.want(201, "POST", "/api/v1/users", admin, api.CreateUserRequest{Name: "bystander", Password: "bystander-pass", Role: "user"}, nil)
+	bystander := e.login("bystander", "bystander-pass").AccessToken
+
+	var adminUser, readerUser, bystanderUser api.User
+	e.want(200, "GET", "/api/v1/me", admin, nil, &adminUser)
+	e.want(200, "GET", "/api/v1/me", reader, nil, &readerUser)
+	e.want(200, "GET", "/api/v1/me", bystander, nil, &bystanderUser)
+
+	primary, _ := e.seedManga("synthetic work primary", 1)
+
+	// reader directly follows targetManga.
+	e.want(204, "PUT", "/api/v1/library/"+itoa(targetManga), reader, nil, nil)
+	// admin directly follows primary and links targetManga via work_member.
+	e.want(204, "PUT", "/api/v1/library/"+itoa(primary), admin, nil, nil)
+	e.want(200, "POST", "/api/v1/works", admin, api.SaveWork{
+		PrimaryMangaID: primary,
+		MangaIDs:       []int64{primary, targetManga},
+	}, nil)
+
+	adminEvents := e.sse(admin)
+	readerEvents := e.sse(reader)
+	bystanderEvents := e.sse(bystander)
+
+	// 1. Successful download: both reader (direct) and admin (work_member) must
+	// receive EventManga with [targetManga]; bystander must receive 0 EventManga.
+	e.want(200, "POST", "/api/v1/downloads", reader, api.DownloadRequest{
+		ChapterIDs: []int64{chOK},
+	}, nil)
+
+	waitDoneAndManga := func(name string, stream <-chan api.Event) []api.Event {
+		t.Helper()
+		var gotDone bool
+		var mangaEvs []api.Event
+		deadline := time.After(5 * time.Second)
+		for !gotDone || len(mangaEvs) == 0 {
+			select {
+			case ev := <-stream:
+				switch ev.Type {
+				case api.EventDownload:
+					if ev.Download != nil && ev.Download.ChapterID == chOK && ev.Download.State == string(store.DownloadDone) {
+						gotDone = true
+					}
+				case api.EventManga:
+					mangaEvs = append(mangaEvs, ev)
+				}
+			case <-deadline:
+				t.Fatalf("%s timed out waiting for download done (%t) and EventManga (%+v)", name, gotDone, mangaEvs)
+			}
+		}
+		return mangaEvs
+	}
+
+	readerManga := waitDoneAndManga("reader", readerEvents)
+	// Immediately after receiving EventManga, reader queries library and manga detail
+	// and must observe committed downloadedCount=1 and Chapter.Downloaded=true.
+	var lib api.Library
+	e.want(200, "GET", "/api/v1/library", reader, nil, &lib)
+	if len(lib.Entries) != 1 || lib.Entries[0].Manga.ID != targetManga || lib.Entries[0].DownloadedCount != 1 {
+		t.Fatalf("reader library after EventManga = %+v, want manga %d with downloadedCount=1", lib.Entries, targetManga)
+	}
+	var detail api.MangaDetail
+	e.want(200, "GET", "/api/v1/manga/"+itoa(targetManga), reader, nil, &detail)
+	var sawDownloaded bool
+	for _, ch := range detail.Chapters {
+		if ch.ID == chOK {
+			sawDownloaded = ch.Downloaded
+		}
+	}
+	if !sawDownloaded {
+		t.Fatalf("chapter %d downloaded = false after EventManga; chapters = %+v", chOK, detail.Chapters)
+	}
+
+	adminManga := waitDoneAndManga("admin", adminEvents)
+	readerManga = append(readerManga, collectMangaEvents(t, e.s, model.UserID(readerUser.ID), readerEvents)...)
+	adminManga = append(adminManga, collectMangaEvents(t, e.s, model.UserID(adminUser.ID), adminEvents)...)
+	bystanderManga := collectMangaEvents(t, e.s, model.UserID(bystanderUser.ID), bystanderEvents)
+
+	for _, got := range []struct {
+		name string
+		evs  []api.Event
+	}{
+		{"reader", readerManga},
+		{"admin", adminManga},
+	} {
+		if len(got.evs) != 1 || got.evs[0].Changed == nil || !slices.Equal(got.evs[0].Changed.MangaIDs, []int64{targetManga}) {
+			t.Fatalf("%s manga events = %+v, want 1 event for [%d]", got.name, got.evs, targetManga)
+		}
+	}
+	if len(bystanderManga) != 0 {
+		t.Fatalf("bystander received unexpected manga events on download done: %+v", bystanderManga)
+	}
+
+	// 2. Failed download (err != nil, finished == false): must emit 0 EventManga.
+	e.want(200, "POST", "/api/v1/downloads", reader, api.DownloadRequest{
+		ChapterIDs: []int64{chFail},
+	}, nil)
+	waitFailed := func(name string, uid model.UserID, stream <-chan api.Event) []api.Event {
+		t.Helper()
+		var mangaEvs []api.Event
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case ev := <-stream:
+				switch ev.Type {
+				case api.EventDownload:
+					if ev.Download != nil && ev.Download.ChapterID == chFail && ev.Download.State == string(store.DownloadFailed) {
+						return append(mangaEvs, collectMangaEvents(t, e.s, uid, stream)...)
+					}
+				case api.EventManga:
+					mangaEvs = append(mangaEvs, ev)
+				}
+			case <-deadline:
+				t.Fatalf("%s timed out waiting for failed download event", name)
+			}
+		}
+	}
+	for _, sub := range []struct {
+		name   string
+		uid    model.UserID
+		events <-chan api.Event
+	}{
+		{"reader", model.UserID(readerUser.ID), readerEvents},
+		{"admin", model.UserID(adminUser.ID), adminEvents},
+		{"bystander", model.UserID(bystanderUser.ID), bystanderEvents},
+	} {
+		if got := waitFailed(sub.name, sub.uid, sub.events); len(got) != 0 {
+			t.Fatalf("%s received unexpected EventManga on failed download: %+v", sub.name, got)
+		}
+	}
+
+	// 3. Cancelled download while in flight (finished == false): must emit 0 EventManga.
+	e.want(200, "POST", "/api/v1/downloads", reader, api.DownloadRequest{
+		ChapterIDs: []int64{chCancel},
+	}, nil)
+	select {
+	case <-startedCancel:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cancellable download to start")
+	}
+	e.want(204, "POST", "/api/v1/downloads/cancel", reader, api.DownloadRequest{
+		ChapterIDs: []int64{chCancel},
+	}, nil)
+	select {
+	case <-canceledFetch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cancelled download fetch to abort")
+	}
+	// Wait until the cancelled chapter is no longer in the queue so the worker has settled.
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for {
+		var q []api.Download
+		e.want(200, "GET", "/api/v1/downloads", reader, nil, &q)
+		found := false
+		for _, item := range q {
+			if item.ChapterID == chCancel {
+				found = true
+				break
+			}
+		}
+		if !found {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("cancelled chapter %d still in queue: %+v", chCancel, q)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for _, sub := range []struct {
+		name   string
+		uid    model.UserID
+		events <-chan api.Event
+	}{
+		{"reader", model.UserID(readerUser.ID), readerEvents},
+		{"admin", model.UserID(adminUser.ID), adminEvents},
+		{"bystander", model.UserID(bystanderUser.ID), bystanderEvents},
+	} {
+		if got := collectMangaEvents(t, e.s, sub.uid, sub.events); len(got) != 0 {
+			t.Fatalf("%s received unexpected EventManga on cancelled download: %+v", sub.name, got)
 		}
 	}
 }
