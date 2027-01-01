@@ -197,3 +197,116 @@ func TestExportQueryPlans(t *testing.T) {
 		t.Errorf("exportDownloadedChaptersQuery does not use download_queue covering index: %s", dlPlan)
 	}
 }
+
+func TestExportExcludingSource(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := openTest(t)
+
+	u, err := db.CreateUser(ctx, "reader", model.RoleUser, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.tx(ctx, func(tx *sql.Tx) error {
+		exec := func(q string, args ...any) {
+			t.Helper()
+			if _, err := tx.ExecContext(ctx, q, args...); err != nil {
+				t.Fatalf("%s: %v", q, err)
+			}
+		}
+		// Source 1: Mihon-mapped remote; Source 2: unmapped local source.
+		exec(`INSERT INTO source (id, key, kind, name, lang) VALUES
+			(1, 'remote.src', 'plugin', 'RemoteSrc', 'en'),
+			(2, 'local.src', 'foreign', 'LocalSrc', '')`)
+		exec(`INSERT INTO source_alias (mihon_id, source_id, chapter_url_rule) VALUES (100, 1, '')`)
+		exec(`INSERT INTO manga (id, source_id, url, title, initialized, created_at) VALUES
+			(1, 1, '/r/1', 'RemoteOne', 1, 1700000000000),
+			(2, 1, '/r/2', 'RemoteTwo', 1, 1700000000000),
+			(3, 2, '/l/1', 'LocalOne', 1, 1700000000000),
+			(4, 2, '/l/2', 'LocalOutside', 1, 1700000000000)`)
+		exec(`INSERT INTO library_entry (user_id, manga_id, added_at) VALUES (?, 1, 1700000000000), (?, 3, 1700000000000)`, u.ID, u.ID)
+		exec(`INSERT INTO category (id, user_id, name, sort, flags, allow_outside_library) VALUES (10, ?, 'Shelf', 1, 0, 1)`, u.ID)
+		// Historical category_manga and track rows for both remote (1) and local (3) manga.
+		exec(`INSERT INTO category_manga (user_id, category_id, manga_id) VALUES (?, 10, 1), (?, 10, 3)`, u.ID, u.ID)
+		exec(`INSERT INTO category_external_manga (user_id, category_id, manga_id, added_at) VALUES (?, 10, 4, 1700000000000)`, u.ID)
+		exec(`INSERT INTO track (user_id, manga_id, tracker, remote_id, title, url, status, last_chapter_read, score) VALUES
+			(?, 1, 1, 501, 'RemoteTrack', 'https://example.invalid/501', 1, 2, 8),
+			(?, 3, 1, 502, 'LocalTrack', 'https://example.invalid/502', 1, 3, 9)`, u.ID, u.ID)
+		// Works: work 1 = mixed (1, 3), work 2 = pure remote (1? no, unique membership -> use 2 & remote 5), work 3 = local-only (4).
+		exec(`INSERT INTO manga (id, source_id, url, title, initialized, created_at) VALUES (5, 1, '/r/3', 'RemoteThree', 1, 1700000000000)`)
+		exec(`INSERT INTO work (id, user_id, revision) VALUES (1, ?, 1), (2, ?, 1), (3, ?, 1)`, u.ID, u.ID, u.ID)
+		exec(`INSERT INTO work_member (user_id, work_id, manga_id, is_primary) VALUES
+			(?, 1, 1, 1), (?, 1, 3, 0),
+			(?, 2, 2, 1), (?, 2, 5, 0),
+			(?, 3, 4, 1)`, u.ID, u.ID, u.ID, u.ID, u.ID)
+		// Work marks on all 3 works + legacy global meta on local manga 3 & remote manga 1 + unrelated global key.
+		exec(`INSERT INTO user_meta (user_id, scope, target_id, key, value) VALUES
+			(?, 'global', 0, 'sukimi.work.1', '{"nsfw":"1"}'),
+			(?, 'global', 0, 'sukimi.work.2', '{"nsfw":"1"}'),
+			(?, 'global', 0, 'sukimi.work.3', '{"nsfw":"1"}'),
+			(?, 'global', 0, 'sukimi.nsfw.m.3', '1'),
+			(?, 'global', 0, 'sukimi.nsfw.m.1', '1'),
+			(?, 'global', 0, 'user.theme', 'dark')`, u.ID, u.ID, u.ID, u.ID, u.ID, u.ID)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Excluding local source (2): preview hides local manga, mixed/local works, local work marks, and local external category.
+	estFiltered, err := db.MihonExportPreviewExcludingSource(ctx, u.ID, 2)
+	if err != nil {
+		t.Fatalf("MihonExportPreviewExcludingSource(2): %v", err)
+	}
+	if estFiltered.Skipped != 0 || len(estFiltered.SkippedTitles) != 0 {
+		t.Fatalf("filtered preview Skipped = %d (%v), want 0", estFiltered.Skipped, estFiltered.SkippedTitles)
+	}
+	if estFiltered.WorksOmitted != 1 || estFiltered.WorkMarksOmitted != 1 || estFiltered.OutsideLibraryOmitted != 0 {
+		t.Fatalf("filtered preview = %+v, want WorksOmitted=1 WorkMarksOmitted=1 OutsideLibraryOmitted=0", estFiltered)
+	}
+
+	// Unfiltered preview (excludeSource=0) matches MihonExportPreview and sees all works & local manga.
+	estAll, err := db.MihonExportPreview(ctx, u.ID)
+	if err != nil {
+		t.Fatalf("MihonExportPreview: %v", err)
+	}
+	if estAll.Skipped != 1 || !reflect.DeepEqual(estAll.SkippedTitles, []string{"LocalOne"}) {
+		t.Fatalf("unfiltered preview Skipped = %d (%v), want 1 ([LocalOne])", estAll.Skipped, estAll.SkippedTitles)
+	}
+	if estAll.WorksOmitted != 3 || estAll.WorkMarksOmitted != 3 || estAll.OutsideLibraryOmitted != 1 {
+		t.Fatalf("unfiltered preview = %+v, want WorksOmitted=3 WorkMarksOmitted=3 OutsideLibraryOmitted=1", estAll)
+	}
+
+	// Excluding local source (2) in ExportUserWithinExcludingSource succeeds despite historical local category_manga/track rows,
+	// omits local manga, and filters local legacy & local-only work global meta.
+	expFiltered, err := db.ExportUserWithinExcludingSource(ctx, u.ID, 0, 2)
+	if err != nil {
+		t.Fatalf("ExportUserWithinExcludingSource(2): %v", err)
+	}
+	if len(expFiltered.Manga) != 1 || expFiltered.Manga[0].ID != 1 {
+		t.Fatalf("filtered export manga = %+v, want only manga 1", expFiltered.Manga)
+	}
+	if len(expFiltered.Manga[0].Categories) != 1 || expFiltered.Manga[0].Categories[0] != 10 {
+		t.Fatalf("filtered export manga 1 categories = %v, want [10]", expFiltered.Manga[0].Categories)
+	}
+	if len(expFiltered.Manga[0].Tracks) != 1 || expFiltered.Manga[0].Tracks[0].RemoteID != 501 {
+		t.Fatalf("filtered export manga 1 tracks = %+v, want remote track 501", expFiltered.Manga[0].Tracks)
+	}
+	if _, leaked := expFiltered.GlobalMeta["sukimi.nsfw.m.3"]; leaked {
+		t.Fatalf("filtered export leaked local legacy global meta: %+v", expFiltered.GlobalMeta)
+	}
+	if _, leaked := expFiltered.GlobalMeta["sukimi.work.3"]; leaked {
+		t.Fatalf("filtered export leaked local-only work global meta: %+v", expFiltered.GlobalMeta)
+	}
+	if expFiltered.GlobalMeta["user.theme"] != "dark" {
+		t.Fatalf("filtered export missing user.theme: %+v", expFiltered.GlobalMeta)
+	}
+
+	// Unfiltered export (0) still returns both remote and local manga.
+	expAll, err := db.ExportUserWithin(ctx, u.ID, 0)
+	if err != nil {
+		t.Fatalf("ExportUserWithin: %v", err)
+	}
+	if len(expAll.Manga) != 2 {
+		t.Fatalf("unfiltered export manga len = %d, want 2", len(expAll.Manga))
+	}
+}

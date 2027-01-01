@@ -44,7 +44,11 @@ func (s *server) workTracks(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	recs, err := s.Tracking.WorkRecords(r.Context(), currentUser(r).ID, model.WorkID(id))
+	uid := currentUser(r).ID
+	if err := s.checkLocalWork(r, uid, model.WorkID(id)); err != nil {
+		return err
+	}
+	recs, err := s.Tracking.WorkRecords(r.Context(), uid, model.WorkID(id))
 	if err != nil {
 		return err
 	}
@@ -73,6 +77,9 @@ func (s *server) bindWorkTrack(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	uid := currentUser(r).ID
+	if err := s.checkLocalWork(r, uid, model.WorkID(id)); err != nil {
+		return err
+	}
 	rec, err := s.Tracking.BindWork(r.Context(), uid, model.WorkID(id), model.TrackerID(req.TrackerID), req.RemoteID, req.Private, req.LastChapterRead)
 	return s.writtenWorkTrack(w, uid, rec, err)
 }
@@ -94,6 +101,9 @@ func (s *server) patchWorkTrack(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	uid := currentUser(r).ID
+	if err := s.checkLocalWork(r, uid, id); err != nil {
+		return err
+	}
 	rec, err := s.Tracking.UpdateWork(r.Context(), uid, id, tracker, entry, p)
 	return s.writtenWorkTrack(w, uid, rec, err)
 }
@@ -104,6 +114,9 @@ func (s *server) refreshWorkTrack(w http.ResponseWriter, r *http.Request) error 
 		return err
 	}
 	uid := currentUser(r).ID
+	if err := s.checkLocalWork(r, uid, id); err != nil {
+		return err
+	}
 	rec, err := s.Tracking.RefreshWork(r.Context(), uid, id, tracker, entry)
 	return s.writtenWorkTrack(w, uid, rec, err)
 }
@@ -118,6 +131,9 @@ func (s *server) advanceWorkTrack(w http.ResponseWriter, r *http.Request) error 
 		return err
 	}
 	uid := currentUser(r).ID
+	if err := s.checkLocalWork(r, uid, id); err != nil {
+		return err
+	}
 	rec, err := s.Tracking.AdvanceWork(r.Context(), uid, id, tracker, entry, req.LastChapterRead)
 	return s.writtenWorkTrack(w, uid, rec, err)
 }
@@ -136,6 +152,9 @@ func (s *server) unbindWorkTrack(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	uid := currentUser(r).ID
+	if err := s.checkLocalWork(r, uid, id); err != nil {
+		return err
+	}
 	members, err := s.Tracking.UnbindWork(r.Context(), uid, id, tracker, entry, remote)
 	if err != nil {
 		return err

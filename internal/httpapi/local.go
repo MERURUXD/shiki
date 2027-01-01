@@ -169,3 +169,14 @@ func (s *server) checkLocalManga(r *http.Request, ids []model.MangaID) error {
 	}
 	return nil
 }
+
+func (s *server) checkLocalWork(r *http.Request, uid model.UserID, id model.WorkID) error {
+	if s.excludedSource(r) == 0 {
+		return nil
+	}
+	work, err := s.DB.Work(r.Context(), uid, id)
+	if err != nil {
+		return err
+	}
+	return s.checkLocalManga(r, work.MangaIDs)
+}

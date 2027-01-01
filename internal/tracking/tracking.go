@@ -424,7 +424,13 @@ type Record struct {
 
 // Records returns the user's records of the given manga, or of all.
 func (s *Service) Records(ctx context.Context, uid model.UserID, manga ...model.MangaID) ([]Record, error) {
-	tracks, err := s.db.Tracks(ctx, uid, manga...)
+	return s.RecordsExcludingSource(ctx, uid, 0, manga...)
+}
+
+// RecordsExcludingSource behaves like Records while excluding any manga
+// belonging to excludeSource when excludeSource is non-zero.
+func (s *Service) RecordsExcludingSource(ctx context.Context, uid model.UserID, excludeSource model.SourceID, manga ...model.MangaID) ([]Record, error) {
+	tracks, err := s.db.TracksExcludingSource(ctx, uid, excludeSource, manga...)
 	if err != nil {
 		return nil, err
 	}

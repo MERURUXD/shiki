@@ -250,7 +250,7 @@ func (s *server) exportBackup(w http.ResponseWriter, r *http.Request) error {
 		delete(s.exporting, uid)
 		s.exportMu.Unlock()
 	}()
-	file, size, skipped, err := s.encodeExport(r.Context(), uid)
+	file, size, skipped, err := s.encodeExport(r.Context(), uid, s.excludedSource(r))
 	if err != nil {
 		return err
 	}
@@ -358,7 +358,7 @@ func removeExport(file *os.File) {
 // backup turn or building the archive. The count is advisory; the export
 // file's X-Shiki-Skipped header counts what it actually skipped.
 func (s *server) previewExport(w http.ResponseWriter, r *http.Request) error {
-	estimate, err := s.DB.MihonExportPreview(r.Context(), currentUser(r).ID)
+	estimate, err := s.DB.MihonExportPreviewExcludingSource(r.Context(), currentUser(r).ID, s.excludedSource(r))
 	if err != nil {
 		return err
 	}
@@ -372,13 +372,13 @@ func (s *server) previewExport(w http.ResponseWriter, r *http.Request) error {
 	})
 }
 
-func (s *server) encodeExport(ctx context.Context, uid model.UserID) (_ *os.File, _ int64, _ int, err error) {
+func (s *server) encodeExport(ctx context.Context, uid model.UserID, excludeSource model.SourceID) (_ *os.File, _ int64, _ int, err error) {
 	release, err := s.backupTurn(ctx)
 	if err != nil {
 		return nil, 0, 0, err
 	}
 	defer release()
-	b, rep, err := backup.ExportWithin(ctx, s.DB, uid, maxBackupExport)
+	b, rep, err := backup.ExportWithinExcludingSource(ctx, s.DB, uid, maxBackupExport, excludeSource)
 	if errors.Is(err, store.ErrExportTooLarge) {
 		return nil, 0, 0, &httpError{http.StatusRequestEntityTooLarge, api.CodeTooLarge, err.Error()}
 	}
