@@ -460,9 +460,9 @@ func TestFailedScheduledUpdateIsRetriedSoon(t *testing.T) {
 func TestRealTrackersHaveApps(t *testing.T) {
 	t.Parallel()
 	for _, tr := range trackers(nil) {
-		u, err := url.Parse(tr.AuthURL())
+		u, err := url.Parse(tr.AuthURL(1))
 		if err != nil || u.Scheme != "https" || u.Query().Get("client_id") == "" {
-			t.Errorf("%s: auth URL %q", tr.Info().Name, tr.AuthURL())
+			t.Errorf("%s: invalid auth URL", tr.Info().Name)
 		}
 	}
 }

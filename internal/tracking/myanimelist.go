@@ -2,7 +2,10 @@ package tracking
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -60,18 +63,17 @@ const (
 )
 
 type myAnimeList struct {
-	c MyAnimeListConfig
-	// verifier is the PKCE verifier. MyAnimeList supports only the plain
-	// method, so it is also the challenge in AuthURL. It lasts as long as
-	// the process: a login page opened before a restart must be opened again.
-	verifier string
+	c         MyAnimeListConfig
+	legacyKey [32]byte
 }
 
 func NewMyAnimeList(c MyAnimeListConfig) Tracker {
 	if c.HTTP == nil {
 		c.HTTP = HTTPClient()
 	}
-	return &myAnimeList{c, rand.Text() + rand.Text()}
+	m := &myAnimeList{c: c}
+	rand.Read(m.legacyKey[:])
+	return m
 }
 
 func (m *myAnimeList) Info() Info {
@@ -87,12 +89,40 @@ func (m *myAnimeList) Info() Info {
 
 func (m *myAnimeList) configured() bool { return m.c.ClientID != "" && m.c.RedirectURL != "" }
 
-func (m *myAnimeList) AuthURL() string {
+func (m *myAnimeList) oauthConfigured() bool { return m.configured() }
+
+func (m *myAnimeList) oauthUsesPKCE() bool { return true }
+
+func (m *myAnimeList) oauthAuthURL(state, verifier string) string {
 	if !m.configured() {
 		return ""
 	}
-	return m.c.OAuthURL + "/authorize?" + url.Values{"client_id": {m.c.ClientID}, "response_type": {"code"},
-		"redirect_uri": {m.c.RedirectURL}, "code_challenge": {m.verifier}, "code_challenge_method": {"plain"}}.Encode()
+	q := url.Values{
+		"client_id":             {m.c.ClientID},
+		"response_type":         {"code"},
+		"redirect_uri":          {m.c.RedirectURL},
+		"code_challenge":        {verifier},
+		"code_challenge_method": {"plain"},
+	}
+	if state != "" {
+		q.Set("state", state)
+	}
+	return m.c.OAuthURL + "/authorize?" + q.Encode()
+}
+
+// Legacy desktops cache the tracker URL and supply their own state. Derive
+// a per-account challenge that stays stable for the lifetime of this process
+// without keeping a map of everyone who listed trackers; legacyKey is random
+// per process, so a cached legacy URL stops working after a restart or on
+// another instance. Authorize uses a fresh verifier per request instead.
+func (m *myAnimeList) legacyVerifier(uid model.UserID) string {
+	mac := hmac.New(sha256.New, m.legacyKey[:])
+	fmt.Fprintf(mac, "myanimelist/legacy/%d", uid)
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func (m *myAnimeList) AuthURL(uid model.UserID) string {
+	return m.oauthAuthURL("", m.legacyVerifier(uid))
 }
 
 // do sends one API request. Without a login the client ID gives access to
@@ -134,7 +164,16 @@ func (m *myAnimeList) grant(ctx context.Context, form url.Values) (model.Tracker
 	return l, nil
 }
 
-func (m *myAnimeList) LoginCallback(ctx context.Context, callbackURL string) (model.TrackerLogin, error) {
+func (m *myAnimeList) oauthExchangeCode(ctx context.Context, code, verifier string) (model.TrackerLogin, error) {
+	l, err := m.grant(ctx, url.Values{"grant_type": {"authorization_code"}, "code": {code},
+		"code_verifier": {verifier}, "redirect_uri": {m.c.RedirectURL}})
+	if err != nil {
+		return model.TrackerLogin{}, err
+	}
+	return l, m.whoami(ctx, &l)
+}
+
+func (m *myAnimeList) LoginCallback(ctx context.Context, uid model.UserID, callbackURL string) (model.TrackerLogin, error) {
 	if !m.configured() {
 		return model.TrackerLogin{}, ErrNotConfigured
 	}
@@ -146,12 +185,7 @@ func (m *myAnimeList) LoginCallback(ctx context.Context, callbackURL string) (mo
 	if code == "" {
 		return model.TrackerLogin{}, fmt.Errorf("%w: the callback URL carries no code", model.ErrInvalid)
 	}
-	l, err := m.grant(ctx, url.Values{"grant_type": {"authorization_code"}, "code": {code},
-		"code_verifier": {m.verifier}, "redirect_uri": {m.c.RedirectURL}})
-	if err != nil {
-		return model.TrackerLogin{}, err
-	}
-	return l, m.whoami(ctx, &l)
+	return m.oauthExchangeCode(ctx, code, m.legacyVerifier(uid))
 }
 
 // LoginToken takes an access token, which cannot be renewed.

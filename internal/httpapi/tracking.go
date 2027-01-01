@@ -14,6 +14,7 @@ import (
 
 func (s *server) trackingRoutes(user route) {
 	user("GET /api/v1/trackers", s.trackers)
+	user("POST /api/v1/trackers/{id}/authorize", s.trackerAuthorize)
 	user("POST /api/v1/trackers/{id}/login", s.trackerLogin)
 	user("POST /api/v1/trackers/{id}/logout", s.trackerLogout)
 	user("GET /api/v1/trackers/{id}/search", s.trackerSearch)
@@ -50,6 +51,21 @@ func toAPITracker(st tracking.State) api.Tracker {
 	return t
 }
 
+func (s *server) trackerAuthorize(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	if err := decodeOptionalEmptyJSON(w, r); err != nil {
+		return err
+	}
+	authURL, requireState, err := s.Tracking.Authorize(r.Context(), currentUser(r).ID, model.TrackerID(id))
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, http.StatusOK, api.TrackerAuth{AuthURL: authURL, RequireState: requireState})
+}
+
 func (s *server) trackerLogin(w http.ResponseWriter, r *http.Request) error {
 	id, err := pathID(r, "id")
 	if err != nil {
@@ -59,7 +75,9 @@ func (s *server) trackerLogin(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
 	}
-	st, err := s.Tracking.Login(r.Context(), currentUser(r).ID, model.TrackerID(id), req.CallbackURL, req.Token)
+	st, err := s.Tracking.LoginWithOptions(r.Context(), currentUser(r).ID, model.TrackerID(id), req.CallbackURL, req.Token, tracking.LoginOptions{
+		RequireState: req.RequireState,
+	})
 	if err != nil {
 		return err
 	}
