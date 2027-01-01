@@ -1843,25 +1843,34 @@ func TestLocalTrackingAndWorkTrackingIsolation(t *testing.T) {
 	}
 
 	t.Run("single_manga_tracks_non_admin_isolation", func(t *testing.T) {
-		// GET /api/v1/tracks (no params) must exclude local manga tracks.
+		const unknownID int64 = 999999
+
+		// GET /api/v1/tracks (no params) must exclude both local manga tracks and remote members of mixed works.
 		var list api.Tracks
 		fix.env.want(http.StatusOK, http.MethodGet, "/api/v1/tracks", fix.userToken, nil, &list)
-		for _, tr := range list.Tracks {
-			if tr.MangaID == int64(lm) {
-				t.Fatalf("GET /api/v1/tracks leaked local manga track: %+v", tr)
+		if len(list.Tracks) != 1 || list.Tracks[0].MangaID != int64(rmStandalone) {
+			t.Fatalf("GET /api/v1/tracks = %+v, want only standalone remote manga %d", list.Tracks, rmStandalone)
+		}
+
+		// GET /api/v1/tracks?manga=<local|mixedRemote|unknown> must uniformly return 200 empty list
+		// so local IDs cannot be distinguished from nonexistent IDs, and mixed-work read/write visibility matches.
+		for _, path := range []string{
+			fmt.Sprintf("/api/v1/tracks?manga=%d", lm),
+			fmt.Sprintf("/api/v1/tracks?manga=%d", rmMixed),
+			fmt.Sprintf("/api/v1/tracks?manga=%d", unknownID),
+		} {
+			var filtered api.Tracks
+			fix.env.want(http.StatusOK, http.MethodGet, path, fix.userToken, nil, &filtered)
+			if len(filtered.Tracks) != 0 {
+				t.Fatalf("GET %s = %+v, want empty list", path, filtered.Tracks)
 			}
 		}
 
-		// GET /api/v1/tracks?manga={localID} and mixed batch must return 404.
-		for _, path := range []string{
-			fmt.Sprintf("/api/v1/tracks?manga=%d", lm),
-			fmt.Sprintf("/api/v1/tracks?manga=%d&manga=%d", rmStandalone, lm),
-		} {
-			var apiErr api.Error
-			fix.env.want(http.StatusNotFound, http.MethodGet, path, fix.userToken, nil, &apiErr)
-			if apiErr.Code != api.CodeNotFound {
-				t.Fatalf("GET %s code = %q, want %q", path, apiErr.Code, api.CodeNotFound)
-			}
+		// Mixed batch query silently omits hidden local and mixed-work entries while returning standalone remote tracks.
+		var mixedBatch api.Tracks
+		fix.env.want(http.StatusOK, http.MethodGet, fmt.Sprintf("/api/v1/tracks?manga=%d&manga=%d&manga=%d", rmStandalone, lm, rmMixed), fix.userToken, nil, &mixedBatch)
+		if len(mixedBatch.Tracks) != 1 || mixedBatch.Tracks[0].MangaID != int64(rmStandalone) {
+			t.Fatalf("GET mixed batch tracks = %+v, want only standalone remote manga %d", mixedBatch.Tracks, rmStandalone)
 		}
 
 		// PATCH / refresh / DELETE on local manga's track must return 404.
@@ -1985,14 +1994,21 @@ func TestLocalBackupExportIsolation(t *testing.T) {
 	rm3 := fix.remoteManga[2]
 	lm := fix.localManga
 
-	// Add a second local-source manga outside the library to exercise category_external_manga.
-	localOutRes, err := fix.env.db.AddBrowsedManga(ctx, fix.lc.SourceID(), []model.MangaInfo{{URL: "/local/outside", Title: "SyntheticLocalOutside"}})
+	// Add a second and third local-source manga outside the library to exercise
+	// category_external_manga and a local-only work.
+	localOutRes, err := fix.env.db.AddBrowsedManga(ctx, fix.lc.SourceID(), []model.MangaInfo{
+		{URL: "/local/outside", Title: "SyntheticLocalOutside"},
+		{URL: "/local/only-a", Title: "SyntheticLocalOnlyA"},
+		{URL: "/local/only-b", Title: "SyntheticLocalOnlyB"},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	lmOutside := localOutRes[0].ID
+	lmOnlyA := localOutRes[1].ID
+	lmOnlyB := localOutRes[2].ID
 
-	seedUserData := func(t *testing.T, uid model.UserID) {
+	seedUserData := func(t *testing.T, uid model.UserID) (mixedWorkID, localOnlyWorkID model.WorkID) {
 		t.Helper()
 		// Put rmMapped and lm in library, leave lmOutside outside library.
 		if err := fix.env.db.AddToLibrary(ctx, uid, rmMapped); err != nil {
@@ -2001,13 +2017,17 @@ func TestLocalBackupExportIsolation(t *testing.T) {
 		if err := fix.env.db.AddToLibrary(ctx, uid, lm); err != nil {
 			t.Fatal(err)
 		}
-		// Seed a mixed work (remote + local in library + local outside library) with a work mark,
-		// and a pure remote work with a work mark.
+		// Seed a mixed work (remote + local), a pure remote work, and a local-only work,
+		// all with work marks.
 		mixedWork, _, err := fix.env.db.SaveWork(ctx, uid, 0, 0, rmMapped, []model.MangaID{rmMapped, lm, lmOutside})
 		if err != nil {
 			t.Fatal(err)
 		}
 		remoteWork, _, err := fix.env.db.SaveWork(ctx, uid, 0, 0, rm2, []model.MangaID{rm2, rm3})
+		if err != nil {
+			t.Fatal(err)
+		}
+		localOnlyWork, _, err := fix.env.db.SaveWork(ctx, uid, 0, 0, lmOnlyA, []model.MangaID{lmOnlyA, lmOnlyB})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2039,6 +2059,7 @@ func TestLocalBackupExportIsolation(t *testing.T) {
 		if _, err := fix.env.db.SetWorkMarks(ctx, uid, []store.WorkMarkEdit{
 			{MangaID: rmMapped, WorkID: mixedWork.ID, Feature: "nsfw", Value: "1"},
 			{MangaID: rm2, WorkID: remoteWork.ID, Feature: "nsfw", Value: "1"},
+			{MangaID: lmOnlyA, WorkID: localOnlyWork.ID, Feature: "nsfw", Value: "1"},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -2049,29 +2070,31 @@ func TestLocalBackupExportIsolation(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+		return mixedWork.ID, localOnlyWork.ID
 	}
 
-	seedUserData(t, fix.regularUser.ID)
+	_, userLocalOnlyWorkID := seedUserData(t, fix.regularUser.ID)
 	seedUserData(t, fix.adminUser.ID)
 
-	// Non-admin preview must exclude local manga, mixed work, mixed work marks, and local outside-library entry.
+	// Non-admin preview excludes local manga, local-only work, local-only work marks, and local outside-library entry,
+	// while still counting visible mixed works consistently with filterExcludedGlobalMeta.
 	var userPreview api.BackupExportPreview
 	fix.env.want(http.StatusOK, http.MethodGet, "/api/v1/backup/export/preview", fix.userToken, nil, &userPreview)
 	if userPreview.Skipped != 0 || len(userPreview.SkippedTitles) != 0 {
 		t.Fatalf("non-admin preview leaked local skipped manga: %+v", userPreview)
 	}
-	if userPreview.WorksOmitted != 1 {
-		t.Fatalf("non-admin preview WorksOmitted = %d, want 1 (only pure remote work)", userPreview.WorksOmitted)
+	if userPreview.WorksOmitted != 2 {
+		t.Fatalf("non-admin preview WorksOmitted = %d, want 2 (pure remote + mixed work; local-only excluded)", userPreview.WorksOmitted)
 	}
-	if userPreview.WorkMarksOmitted != 1 {
-		t.Fatalf("non-admin preview WorkMarksOmitted = %d, want 1 (only pure remote work mark)", userPreview.WorkMarksOmitted)
+	if userPreview.WorkMarksOmitted != 2 {
+		t.Fatalf("non-admin preview WorkMarksOmitted = %d, want 2 (pure remote + mixed work; local-only excluded)", userPreview.WorkMarksOmitted)
 	}
 	if userPreview.OutsideLibraryOmitted != 0 {
 		t.Fatalf("non-admin preview OutsideLibraryOmitted = %d, want 0", userPreview.OutsideLibraryOmitted)
 	}
 
 	// Non-admin export must succeed (not fail on local category_manga / track rows),
-	// report X-Shiki-Skipped: 0, and omit local manga and local legacy global meta.
+	// report X-Shiki-Skipped: 0, and omit local manga, local legacy global meta, and local-only work meta.
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fix.env.url+"/api/v1/backup/export", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -2099,15 +2122,18 @@ func TestLocalBackupExportIsolation(t *testing.T) {
 	if _, leaked := exported.Meta[fmt.Sprintf("sukimi.nsfw.m.%d", lm)]; leaked {
 		t.Fatalf("non-admin export leaked local legacy global meta: %+v", exported.Meta)
 	}
+	if _, leaked := exported.Meta[fmt.Sprintf("sukimi.work.%d", userLocalOnlyWorkID)]; leaked {
+		t.Fatalf("non-admin export leaked local-only work meta: %+v", exported.Meta)
+	}
 
-	// Admin preview and export retain full visibility of local manga and mixed work.
+	// Admin preview and export retain full visibility of local manga, mixed work, and local-only work.
 	var adminPreview api.BackupExportPreview
 	fix.env.want(http.StatusOK, http.MethodGet, "/api/v1/backup/export/preview", fix.adminToken, nil, &adminPreview)
 	if adminPreview.Skipped != 1 || !slices.Contains(adminPreview.SkippedTitles, "SyntheticLocalBook") {
 		t.Fatalf("admin preview = %+v, want Skipped=1 with SyntheticLocalBook", adminPreview)
 	}
-	if adminPreview.WorksOmitted != 2 || adminPreview.WorkMarksOmitted != 2 || adminPreview.OutsideLibraryOmitted != 1 {
-		t.Fatalf("admin preview counts = %+v, want WorksOmitted=2, WorkMarksOmitted=2, OutsideLibraryOmitted=1", adminPreview)
+	if adminPreview.WorksOmitted != 3 || adminPreview.WorkMarksOmitted != 3 || adminPreview.OutsideLibraryOmitted != 1 {
+		t.Fatalf("admin preview counts = %+v, want WorksOmitted=3, WorkMarksOmitted=3, OutsideLibraryOmitted=1", adminPreview)
 	}
 
 	adminReq, err := http.NewRequestWithContext(ctx, http.MethodGet, fix.env.url+"/api/v1/backup/export", nil)

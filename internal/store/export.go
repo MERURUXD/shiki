@@ -219,9 +219,15 @@ const exportPreviewLimit = 100
 const omittedWorksQuery = `SELECT count(*) FROM work WHERE user_id = ?`
 const omittedWorksExcludingSourceQuery = `SELECT count(*) FROM work w
 	WHERE w.user_id = ?1
-		AND NOT EXISTS (
-			SELECT 1 FROM work_member wm JOIN manga m ON m.id = wm.manga_id
-			WHERE wm.user_id = w.user_id AND wm.work_id = w.id AND m.source_id = ?2
+		AND (
+			EXISTS (
+				SELECT 1 FROM work_member wm JOIN manga m ON m.id = wm.manga_id
+				WHERE wm.user_id = w.user_id AND wm.work_id = w.id AND m.source_id <> ?2
+			)
+			OR NOT EXISTS (
+				SELECT 1 FROM work_member wm
+				WHERE wm.user_id = w.user_id AND wm.work_id = w.id
+			)
 		)`
 
 // exportPreviewQuery counts the candidate manga the export would skip and
@@ -253,8 +259,8 @@ func (db *DB) MihonExportPreview(ctx context.Context, uid model.UserID) (MihonEx
 }
 
 // MihonExportPreviewExcludingSource behaves like MihonExportPreview while
-// excluding manga belonging to excludeSource and works containing any member
-// in excludeSource when excludeSource is non-zero.
+// excluding manga belonging to excludeSource and works whose members all belong
+// to excludeSource when excludeSource is non-zero.
 func (db *DB) MihonExportPreviewExcludingSource(ctx context.Context, uid model.UserID, excludeSource model.SourceID) (MihonExportEstimate, error) {
 	tx, err := db.r.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -323,7 +329,7 @@ func countOmittedWorkMarks(ctx context.Context, tx *sql.Tx, uid model.UserID, ex
 	}
 	n := 0
 	for _, group := range groups {
-		if excludeSource != 0 && slices.Contains(group.SourceIDs, excludeSource) {
+		if excludeSource != 0 && len(group.SourceIDs) > 0 && !slices.ContainsFunc(group.SourceIDs, func(src model.SourceID) bool { return src != excludeSource }) {
 			continue
 		}
 		var values workMarkValues
@@ -334,7 +340,10 @@ func countOmittedWorkMarks(ctx context.Context, tx *sql.Tx, uid model.UserID, ex
 			}
 		} else {
 			legacy := make(map[string]string)
-			for _, id := range group.MangaIDs {
+			for i, id := range group.MangaIDs {
+				if excludeSource != 0 && group.SourceIDs[i] == excludeSource {
+					continue
+				}
 				maps.Copy(legacy, legacyByManga[id])
 			}
 			values = fuseLegacyWorkMarks(group.MangaIDs, legacy)
@@ -387,7 +396,7 @@ const exportCategoriesExcludingSourceQuery = `SELECT cm.manga_id, cm.category_id
 
 const exportTracksQuery = `SELECT ` + trackColumns + `, backup FROM track WHERE user_id = ? ORDER BY manga_id, tracker`
 
-const exportTracksExcludingSourceQuery = `SELECT ` + qualifiedTrackColumns + `, t.backup FROM track t
+var exportTracksExcludingSourceQuery = `SELECT ` + qualifiedTrackColumns + `, t.backup FROM track t
 	JOIN manga m ON m.id = t.manga_id
 	WHERE t.user_id = ?1 AND m.source_id <> ?2 ORDER BY t.manga_id, t.tracker`
 

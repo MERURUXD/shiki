@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -95,8 +96,15 @@ func (db *DB) DeleteTrackerLogin(ctx context.Context, uid model.UserID, tracker 
 const trackColumns = `id, user_id, manga_id, tracker, remote_id, library_id, title, url, status,
 	last_chapter_read, total_chapters, score, started_at, finished_at, private`
 
-const qualifiedTrackColumns = `t.id, t.user_id, t.manga_id, t.tracker, t.remote_id, t.library_id, t.title, t.url, t.status,
-	t.last_chapter_read, t.total_chapters, t.score, t.started_at, t.finished_at, t.private`
+func qualifyColumns(cols, alias string) string {
+	parts := strings.Split(cols, ",")
+	for i, p := range parts {
+		parts[i] = alias + "." + strings.TrimSpace(p)
+	}
+	return strings.Join(parts, ", ")
+}
+
+var qualifiedTrackColumns = qualifyColumns(trackColumns, "t")
 
 func scanTrack(sc interface{ Scan(...any) error }) (model.Track, error) {
 	var t model.Track
@@ -114,7 +122,8 @@ func (db *DB) Tracks(ctx context.Context, uid model.UserID, manga ...model.Manga
 }
 
 // TracksExcludingSource behaves like Tracks while excluding any manga
-// belonging to excludeSource when excludeSource is non-zero.
+// belonging to excludeSource, or belonging to a user work that contains a
+// member in excludeSource, when excludeSource is non-zero.
 func (db *DB) TracksExcludingSource(ctx context.Context, uid model.UserID, excludeSource model.SourceID, manga ...model.MangaID) ([]model.Track, error) {
 	var q string
 	var args []any
@@ -127,8 +136,15 @@ func (db *DB) TracksExcludingSource(ctx context.Context, uid model.UserID, exclu
 		}
 		q += ` ORDER BY manga_id, tracker`
 	} else {
-		q = `SELECT ` + qualifiedTrackColumns + ` FROM track t JOIN manga m ON m.id = t.manga_id WHERE t.user_id = ? AND m.source_id <> ?`
-		args = []any{uid, excludeSource}
+		q = `SELECT ` + qualifiedTrackColumns + ` FROM track t JOIN manga m ON m.id = t.manga_id
+			WHERE t.user_id = ? AND m.source_id <> ?
+			AND NOT EXISTS (
+				SELECT 1 FROM work_member wm
+				JOIN work_member wm2 ON wm2.user_id = wm.user_id AND wm2.work_id = wm.work_id
+				JOIN manga m2 ON m2.id = wm2.manga_id
+				WHERE wm.user_id = t.user_id AND wm.manga_id = t.manga_id AND m2.source_id = ?
+			)`
+		args = []any{uid, excludeSource, excludeSource}
 		if len(manga) > 0 {
 			q += ` AND t.manga_id IN (` + placeholders(len(manga)) + `)`
 			args = append(args, anySlice(manga)...)

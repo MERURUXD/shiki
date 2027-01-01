@@ -252,7 +252,9 @@ func TestExportExcludingSource(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Excluding local source (2): preview hides local manga, mixed/local works, local work marks, and local external category.
+	// Excluding local source (2): preview hides local manga, local-only work (work 3),
+	// local-only work marks, and local external category, while still counting visible
+	// mixed work (work 1) and pure remote work (work 2) consistently with filterExcludedGlobalMeta.
 	estFiltered, err := db.MihonExportPreviewExcludingSource(ctx, u.ID, 2)
 	if err != nil {
 		t.Fatalf("MihonExportPreviewExcludingSource(2): %v", err)
@@ -260,8 +262,8 @@ func TestExportExcludingSource(t *testing.T) {
 	if estFiltered.Skipped != 0 || len(estFiltered.SkippedTitles) != 0 {
 		t.Fatalf("filtered preview Skipped = %d (%v), want 0", estFiltered.Skipped, estFiltered.SkippedTitles)
 	}
-	if estFiltered.WorksOmitted != 1 || estFiltered.WorkMarksOmitted != 1 || estFiltered.OutsideLibraryOmitted != 0 {
-		t.Fatalf("filtered preview = %+v, want WorksOmitted=1 WorkMarksOmitted=1 OutsideLibraryOmitted=0", estFiltered)
+	if estFiltered.WorksOmitted != 2 || estFiltered.WorkMarksOmitted != 2 || estFiltered.OutsideLibraryOmitted != 0 {
+		t.Fatalf("filtered preview = %+v, want WorksOmitted=2 WorkMarksOmitted=2 OutsideLibraryOmitted=0", estFiltered)
 	}
 
 	// Unfiltered preview (excludeSource=0) matches MihonExportPreview and sees all works & local manga.
@@ -277,7 +279,7 @@ func TestExportExcludingSource(t *testing.T) {
 	}
 
 	// Excluding local source (2) in ExportUserWithinExcludingSource succeeds despite historical local category_manga/track rows,
-	// omits local manga, and filters local legacy & local-only work global meta.
+	// omits local manga, and filters local legacy & local-only work global meta while keeping mixed work meta.
 	expFiltered, err := db.ExportUserWithinExcludingSource(ctx, u.ID, 0, 2)
 	if err != nil {
 		t.Fatalf("ExportUserWithinExcludingSource(2): %v", err)
@@ -296,6 +298,9 @@ func TestExportExcludingSource(t *testing.T) {
 	}
 	if _, leaked := expFiltered.GlobalMeta["sukimi.work.3"]; leaked {
 		t.Fatalf("filtered export leaked local-only work global meta: %+v", expFiltered.GlobalMeta)
+	}
+	if expFiltered.GlobalMeta["sukimi.work.1"] == "" || expFiltered.GlobalMeta["sukimi.work.2"] == "" {
+		t.Fatalf("filtered export missing mixed/remote work global meta: %+v", expFiltered.GlobalMeta)
 	}
 	if expFiltered.GlobalMeta["user.theme"] != "dark" {
 		t.Fatalf("filtered export missing user.theme: %+v", expFiltered.GlobalMeta)
