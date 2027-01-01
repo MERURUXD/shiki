@@ -510,7 +510,15 @@ func (db *DB) History(ctx context.Context, uid model.UserID, hq HistoryQuery) (e
 		return nil, next, fmt.Errorf("%w: limit must be positive", model.ErrInvalid)
 	}
 	if hq.Work == 0 {
-		return history(ctx, db.r, uid, hq)
+		if hq.PerChapter {
+			return history(ctx, db.r, uid, hq)
+		}
+		err = db.readTx(ctx, func(tx *sql.Tx) error {
+			var err error
+			entries, next, err = historyByManga(ctx, tx, uid, hq)
+			return err
+		})
+		return entries, next, err
 	}
 	err = db.readTx(ctx, func(tx *sql.Tx) error {
 		if err := requireOwnedWork(ctx, tx, uid, hq.Work); err != nil {
@@ -521,6 +529,138 @@ func (db *DB) History(ctx context.Context, uid model.UserID, hq HistoryQuery) (e
 		return err
 	})
 	return entries, next, err
+}
+
+// historyByManga lists one page of the user's reading history with one entry
+// per manga (hq.Work == 0, !hq.PerChapter). Phase 1 walks chapter_state_history
+// as a covering index to collect at most hq.Limit+1 winning chapter IDs after
+// deduplicating by manga in Go; Phase 2 hydrates only those <= hq.Limit winning
+// chapters by primary key within the same read transaction.
+func historyByManga(ctx context.Context, db querier, uid model.UserID, hq HistoryQuery) (entries []HistoryEntry, next HistoryCursor, err error) {
+	q, args := historyIDsQuery(uid, hq)
+	rows, err := db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, next, err
+	}
+	defer rows.Close()
+
+	ids := make([]model.ChapterID, 0, hq.Limit+1)
+	listed := make(map[model.MangaID]struct{}, hq.Limit+1)
+	for len(ids) <= hq.Limit && rows.Next() {
+		var cid model.ChapterID
+		var mid model.MangaID
+		if err := rows.Scan(&cid, &mid); err != nil {
+			return nil, next, err
+		}
+		if _, ok := listed[mid]; ok {
+			continue
+		}
+		listed[mid] = struct{}{}
+		ids = append(ids, cid)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, next, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, next, err
+	}
+	if len(ids) == 0 {
+		return nil, next, nil
+	}
+	hasMore := len(ids) > hq.Limit
+	if hasMore {
+		ids = ids[:hq.Limit]
+	}
+
+	entries, err = hydrateHistoryEntries(ctx, db, uid, ids)
+	if err != nil {
+		return nil, next, err
+	}
+	if hasMore && len(entries) > 0 {
+		last := entries[len(entries)-1]
+		next = HistoryCursor{ReadAt: last.State.LastReadAt, Chapter: last.Chapter.ID}
+	}
+	meta, err := chapterMeta(ctx, db, uid, ids)
+	if err != nil {
+		return nil, next, err
+	}
+	for i := range entries {
+		entries[i].Meta = meta[entries[i].Chapter.ID]
+	}
+	return entries, next, nil
+}
+
+// historyIDsQuery selects (chapter_id, manga_id) in history order using the
+// chapter_state_history covering index without reading manga or download
+// columns unless ExcludeSource requires filtering on manga.source_id.
+func historyIDsQuery(uid model.UserID, hq HistoryQuery) (string, []any) {
+	args := []any{uid}
+	q := `SELECT h.chapter_id, c.manga_id
+		FROM chapter_state h JOIN chapter c ON c.id = h.chapter_id`
+	if hq.ExcludeSource != 0 {
+		q += ` JOIN manga m ON m.id = c.manga_id`
+	}
+	q += ` WHERE h.user_id = ?1 AND h.last_read_at IS NOT NULL`
+	if hq.ExcludeSource != 0 {
+		args = append(args, hq.ExcludeSource)
+		q += fmt.Sprintf(` AND m.source_id <> ?%d`, len(args))
+	}
+	if !hq.After.ReadAt.IsZero() {
+		args = append(args, hq.After.ReadAt.UnixMilli(), hq.After.Chapter)
+		at, ch := len(args)-1, len(args)
+		q += fmt.Sprintf(` AND (h.last_read_at, h.chapter_id) < (?%d, ?%d)`, at, ch)
+		q += fmt.Sprintf(` AND c.manga_id NOT IN (SELECT lc.manga_id FROM chapter_state ls JOIN chapter lc ON lc.id = ls.chapter_id
+			WHERE ls.user_id = ?1 AND ls.last_read_at IS NOT NULL AND (ls.last_read_at, ls.chapter_id) >= (?%d, ?%d))`, at, ch)
+	}
+	q += ` ORDER BY h.last_read_at DESC, h.chapter_id DESC`
+	return q, args
+}
+
+const historyHydrateQuery = `SELECT ` + mangaColumns + `, ` + chapterColumns + `, h.read, h.bookmarked, h.last_page, h.last_read_at, h.updated_at
+	FROM json_each(?1) j
+	CROSS JOIN chapter c ON c.id = CAST(j.value AS INTEGER)
+	JOIN manga m ON m.id = c.manga_id
+	JOIN chapter_state h ON h.user_id = ?2 AND h.chapter_id = c.id
+	ORDER BY j.key`
+
+func hydrateHistoryEntries(ctx context.Context, db querier, uid model.UserID, ids []model.ChapterID) ([]HistoryEntry, error) {
+	list, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, historyHydrateQuery, string(list), uid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	entries := make([]HistoryEntry, 0, len(ids))
+	for rows.Next() {
+		e, err := scanHistoryEntry(rows)
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return entries, rows.Close()
+}
+
+func scanHistoryEntry(rows *sql.Rows) (HistoryEntry, error) {
+	var e HistoryEntry
+	var readAt, updated int64
+	ms, cs := mangaScan{m: &e.Manga}, chapterScan{c: &e.Chapter}
+	dest := append(append(ms.dest(), cs.dest()...), &e.State.Read, &e.State.Bookmarked, &e.State.LastPage, &readAt, &updated)
+	if err := rows.Scan(dest...); err != nil {
+		return e, err
+	}
+	if err := ms.finish(); err != nil {
+		return e, err
+	}
+	cs.finish()
+	e.State.ChapterID, e.State.LastReadAt, e.State.UpdatedAt = e.Chapter.ID, fromMillis(readAt), fromMillis(updated)
+	return e, nil
 }
 
 // history lists one page of the user's reading history. Listing one entry
@@ -538,18 +678,10 @@ func history(ctx context.Context, db querier, uid model.UserID, hq HistoryQuery)
 	defer rows.Close()
 	listed := map[model.MangaID]bool{}
 	for len(entries) <= hq.Limit && rows.Next() {
-		var e HistoryEntry
-		var readAt, updated int64
-		ms, cs := mangaScan{m: &e.Manga}, chapterScan{c: &e.Chapter}
-		dest := append(append(ms.dest(), cs.dest()...), &e.State.Read, &e.State.Bookmarked, &e.State.LastPage, &readAt, &updated)
-		if err := rows.Scan(dest...); err != nil {
+		e, err := scanHistoryEntry(rows)
+		if err != nil {
 			return nil, next, err
 		}
-		if err := ms.finish(); err != nil {
-			return nil, next, err
-		}
-		cs.finish()
-		e.State.ChapterID, e.State.LastReadAt, e.State.UpdatedAt = e.Chapter.ID, fromMillis(readAt), fromMillis(updated)
 		if !hq.PerChapter {
 			if listed[e.Manga.ID] {
 				continue

@@ -509,3 +509,146 @@ func BenchmarkLibraryItemsV2(b *testing.B) {
 		})
 	}
 }
+
+type historyPattern int
+
+const (
+	historyBinge historyPattern = iota
+	historyInterleaved
+)
+
+// seedHistoryScaleDB populates a synthetic database for history pagination
+// benchmarks with realistic manga descriptions, genres JSON, downloads, and
+// read chapter_state timestamps arranged in either binge-reading or
+// interleaved order.
+func seedHistoryScaleDB(tb testing.TB, mangaCount, chaptersPerManga int, pattern historyPattern) (*DB, model.UserID) {
+	tb.Helper()
+	ctx := context.Background()
+	db := openTest(tb)
+	u, err := db.CreateUser(ctx, "reader", model.RoleUser, "")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if mangaCount == 0 || chaptersPerManga == 0 {
+		return db, u.ID
+	}
+	src, err := db.UpsertSource(ctx, model.Source{Key: "synth-hist", Kind: model.SourcePlugin, Name: "SynthHist", Lang: "en"})
+	if err != nil {
+		tb.Fatal(err)
+	}
+
+	nowMs := int64(1_700_000_000_000)
+	desc := strings.Repeat("Synthetic synopsis text for history benchmark. ", 8)
+	genres := `["Action","Adventure","Comedy","Drama","Fantasy","Slice of Life"]`
+
+	err = db.tx(ctx, func(tx *sql.Tx) error {
+		insManga, err := tx.PrepareContext(ctx, `INSERT INTO manga (source_id, url, title, author, artist, description, genres, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer insManga.Close()
+		insCh, err := tx.PrepareContext(ctx, `INSERT INTO chapter (manga_id, url, name, scanlator, number, source_order, uploaded_at, fetched_at, page_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer insCh.Close()
+		insState, err := tx.PrepareContext(ctx, `INSERT INTO chapter_state (user_id, chapter_id, read, bookmarked, last_page, last_read_at, updated_at) VALUES (?, ?, 1, ?, 18, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer insState.Close()
+		insDL, err := tx.PrepareContext(ctx, `INSERT INTO download (chapter_id, state, position, file, pages, size, queued_at, completed_at) VALUES (?, 'done', ?, ?, 20, 2048, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer insDL.Close()
+
+		dlPos := int64(1)
+		for i := range mangaCount {
+			res, err := insManga.ExecContext(ctx, src, fmt.Sprintf("/hist/%d", i), fmt.Sprintf("History Comic %d", i),
+				fmt.Sprintf("Author %d", i%30), fmt.Sprintf("Artist %d", i%30), desc, genres, nowMs+int64(i))
+			if err != nil {
+				return err
+			}
+			mid, err := res.LastInsertId()
+			if err != nil {
+				return err
+			}
+			for j := range chaptersPerManga {
+				cres, err := insCh.ExecContext(ctx, mid, fmt.Sprintf("/hist/%d/%d", i, j),
+					fmt.Sprintf("Chapter %d", j+1), "SynthGroup", float64(j+1), chaptersPerManga-1-j,
+					nowMs+int64(j)*60_000, nowMs+int64(j)*1000, 20)
+				if err != nil {
+					return err
+				}
+				cid, err := cres.LastInsertId()
+				if err != nil {
+					return err
+				}
+				var readAt int64
+				if pattern == historyBinge {
+					// All chapters of manga i are read consecutively before moving to manga i+1.
+					readAt = nowMs + int64(i*chaptersPerManga+j)*1000
+				} else {
+					// Chapter j of every manga is read in round-robin order.
+					readAt = nowMs + int64(j*mangaCount+i)*1000
+				}
+				if _, err := insState.ExecContext(ctx, u.ID, cid, j%10 == 0, readAt, readAt); err != nil {
+					return err
+				}
+				if (i+j)%8 == 0 {
+					if _, err := insDL.ExecContext(ctx, cid, dlPos, fmt.Sprintf("dl/hist-%d.cbz", cid), nowMs, nowMs); err != nil {
+						return err
+					}
+					dlPos++
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return db, u.ID
+}
+
+func BenchmarkHistory(b *testing.B) {
+	ctx := context.Background()
+	cases := []struct {
+		name     string
+		manga    int
+		chapters int
+		pattern  historyPattern
+		limit    int
+		pages    int
+	}{
+		{"empty", 0, 0, historyBinge, 50, 1},
+		{"small", 10, 5, historyBinge, 50, 1},
+		{"binge", 500, 30, historyBinge, 50, 5},
+		{"interleaved", 300, 20, historyInterleaved, 50, 5},
+		{"stress_binge", 1000, 50, historyBinge, 50, 10},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			db, uid := seedHistoryScaleDB(b, tc.manga, tc.chapters, tc.pattern)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				var after HistoryCursor
+				for range tc.pages {
+					entries, next, err := db.History(ctx, uid, HistoryQuery{After: after, Limit: tc.limit})
+					if err != nil {
+						b.Fatal(err)
+					}
+					if tc.manga > 0 && len(entries) == 0 {
+						b.Fatalf("expected non-empty page")
+					}
+					if next.ReadAt.IsZero() {
+						break
+					}
+					after = next
+				}
+			}
+		})
+	}
+}
