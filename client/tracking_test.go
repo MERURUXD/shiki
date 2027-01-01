@@ -195,3 +195,61 @@ func testTracking(t *testing.T, tcp bool) {
 		t.Fatalf("after logout = %+v", trackers[0])
 	}
 }
+
+func TestTrackingAuthorizeAndOAuthLogin(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db := storetest.Open(t)
+	set, err := settings.Open(ctx, db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mal, bgm := trackingtest.NewMyAnimeList(t), trackingtest.NewBangumi(t)
+	h := httpapi.New(httpapi.Config{
+		DB: db, Settings: set, SetupToken: "tok",
+		Tracking: tracking.New(db, nil, tracking.NewBangumi(bgm.Config()), tracking.NewMyAnimeList(mal.Config())),
+	})
+	t.Cleanup(h.Close)
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+
+	admin := client.New(srv.URL, srv.Client())
+	if _, err := admin.Setup(ctx, "admin", "admin-pass-1", "tok"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.CreateUser(ctx, api.CreateUserRequest{Name: "reader", Password: "reader-pass", Role: "user"}); err != nil {
+		t.Fatal(err)
+	}
+	reader := client.New(srv.URL, srv.Client())
+	if _, err := reader.Login(ctx, "reader", "reader-pass"); err != nil {
+		t.Fatal(err)
+	}
+
+	authA := must[api.TrackerAuth](t)(reader.AuthorizeTracker(ctx, int64(model.TrackerMyAnimeList)))
+	authAdmin := must[api.TrackerAuth](t)(admin.AuthorizeTracker(ctx, int64(model.TrackerMyAnimeList)))
+	if authA.AuthURL == "" || authAdmin.AuthURL == "" || authA.AuthURL == authAdmin.AuthURL {
+		t.Fatalf("expected distinct per-user authorize URLs, got %q vs %q", authA.AuthURL, authAdmin.AuthURL)
+	}
+	cbA := mal.Authorize(t, authA.AuthURL)
+	if _, err := admin.LoginTracker(ctx, int64(model.TrackerMyAnimeList), api.TrackerLogin{CallbackURL: cbA, RequireState: true}); !client.IsCode(err, api.CodeInvalid) {
+		t.Fatalf("cross-user login = %v, want CodeInvalid", err)
+	}
+	if mal.TokenRequests() != 0 {
+		t.Fatalf("token requests after cross-user = %d, want 0", mal.TokenRequests())
+	}
+	tr := must[api.Tracker](t)(reader.LoginTracker(ctx, int64(model.TrackerMyAnimeList), api.TrackerLogin{CallbackURL: cbA, RequireState: true}))
+	if !tr.LoggedIn {
+		t.Fatalf("reader MAL login = %+v", tr)
+	}
+	if _, err := reader.LoginTracker(ctx, int64(model.TrackerMyAnimeList), api.TrackerLogin{CallbackURL: cbA, RequireState: true}); !client.IsCode(err, api.CodeInvalid) {
+		t.Fatalf("replay login = %v, want CodeInvalid", err)
+	}
+
+	// Bangumi via AuthorizeTracker + RequireState.
+	bgmAuth := must[api.TrackerAuth](t)(reader.AuthorizeTracker(ctx, int64(model.TrackerBangumi)))
+	cbBgm := bgm.Authorize(t, bgmAuth.AuthURL)
+	trBgm := must[api.Tracker](t)(reader.LoginTracker(ctx, int64(model.TrackerBangumi), api.TrackerLogin{CallbackURL: cbBgm, RequireState: true}))
+	if !trBgm.LoggedIn {
+		t.Fatalf("reader Bangumi login = %+v", trBgm)
+	}
+}

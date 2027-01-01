@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -274,6 +275,9 @@ type Bangumi struct {
 	Secret      string
 	RedirectURL string
 	Code        string // the one valid authorization code
+	codes       map[string]bool
+	codeSeq     int
+	tokenReqs   int
 	Access      map[string]bool
 	Refresh     string // the one valid refresh token; each use rotates it
 	ExpiresIn   int64
@@ -292,7 +296,7 @@ type Bangumi struct {
 func NewBangumi(t testing.TB) *Bangumi {
 	f := &Bangumi{
 		ClientID: "bgm-test-client", Secret: "bgm-test-secret", RedirectURL: "http://127.0.0.1:4581/tracker/bangumi",
-		Code: "bgm-code", Access: map[string]bool{}, ExpiresIn: 604800,
+		Code: "bgm-code", codes: map[string]bool{}, Access: map[string]bool{}, ExpiresIn: 604800,
 		Username: "fictional_reader", Nickname: "虚构读者", UserID: 9001,
 		Subjects: map[int64]BangumiSubject{
 			2001: {Name: "Kakuu no Tsuki", NameCN: "虚构之月", Eps: 30, Platform: "漫画"},
@@ -309,6 +313,39 @@ func NewBangumi(t testing.TB) *Bangumi {
 func (f *Bangumi) Config() tracking.BangumiConfig {
 	return tracking.BangumiConfig{ClientID: f.ClientID, Secret: f.Secret, RedirectURL: f.RedirectURL,
 		APIURL: f.srv.URL, OAuthURL: f.srv.URL + "/oauth", SiteURL: "https://bangumi.example", UA: "shiki-test"}
+}
+
+// Authorize is the user agreeing on the Bangumi login page at authURL. It
+// returns the redirect URL with a fresh single-use code and echoes state.
+func (f *Bangumi) Authorize(t testing.TB, authURL string) string {
+	t.Helper()
+	u, err := url.Parse(authURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	if u.Path != "/oauth/authorize" || q.Get("client_id") != f.ClientID || q.Get("response_type") != "code" ||
+		q.Get("redirect_uri") != f.RedirectURL {
+		t.Fatalf("auth URL %q", authURL)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.codeSeq++
+	code := "bgm-code-" + strconv.Itoa(f.codeSeq)
+	f.codes[code] = true
+	redir := f.RedirectURL + "?code=" + code
+	if st := q.Get("state"); st != "" {
+		redir += "&state=" + url.QueryEscape(st)
+	}
+	return redir
+}
+
+// TokenRequests returns how many authorization_code exchange requests reached
+// the fake Bangumi /oauth/access_token endpoint.
+func (f *Bangumi) TokenRequests() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.tokenReqs
 }
 
 // SetCode makes code the one valid authorization code.
@@ -413,11 +450,17 @@ func (f *Bangumi) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		switch r.PostForm.Get("grant_type") {
 		case "authorization_code":
-			if f.Code == "" || r.PostForm.Get("code") != f.Code {
+			f.tokenReqs++
+			code := r.PostForm.Get("code")
+			switch {
+			case code != "" && f.codes[code]:
+				delete(f.codes, code)
+			case f.Code != "" && code == f.Code:
+				f.Code = "" // codes are single-use
+			default:
 				fail(http.StatusBadRequest, "invalid_grant")
 				return
 			}
-			f.Code = "" // codes are single-use
 		case "refresh_token":
 			if f.failRefresh != 0 {
 				fail(f.failRefresh, "slow_down")

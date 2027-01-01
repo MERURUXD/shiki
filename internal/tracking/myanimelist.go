@@ -87,12 +87,29 @@ func (m *myAnimeList) Info() Info {
 
 func (m *myAnimeList) configured() bool { return m.c.ClientID != "" && m.c.RedirectURL != "" }
 
-func (m *myAnimeList) AuthURL() string {
+func (m *myAnimeList) oauthConfigured() bool { return m.configured() }
+
+func (m *myAnimeList) oauthUsesPKCE() bool { return true }
+
+func (m *myAnimeList) oauthAuthURL(state, verifier string) string {
 	if !m.configured() {
 		return ""
 	}
-	return m.c.OAuthURL + "/authorize?" + url.Values{"client_id": {m.c.ClientID}, "response_type": {"code"},
-		"redirect_uri": {m.c.RedirectURL}, "code_challenge": {m.verifier}, "code_challenge_method": {"plain"}}.Encode()
+	q := url.Values{
+		"client_id":             {m.c.ClientID},
+		"response_type":         {"code"},
+		"redirect_uri":          {m.c.RedirectURL},
+		"code_challenge":        {verifier},
+		"code_challenge_method": {"plain"},
+	}
+	if state != "" {
+		q.Set("state", state)
+	}
+	return m.c.OAuthURL + "/authorize?" + q.Encode()
+}
+
+func (m *myAnimeList) AuthURL() string {
+	return m.oauthAuthURL("", m.verifier)
 }
 
 // do sends one API request. Without a login the client ID gives access to
@@ -134,6 +151,15 @@ func (m *myAnimeList) grant(ctx context.Context, form url.Values) (model.Tracker
 	return l, nil
 }
 
+func (m *myAnimeList) oauthExchangeCode(ctx context.Context, code, verifier string) (model.TrackerLogin, error) {
+	l, err := m.grant(ctx, url.Values{"grant_type": {"authorization_code"}, "code": {code},
+		"code_verifier": {verifier}, "redirect_uri": {m.c.RedirectURL}})
+	if err != nil {
+		return model.TrackerLogin{}, err
+	}
+	return l, m.whoami(ctx, &l)
+}
+
 func (m *myAnimeList) LoginCallback(ctx context.Context, callbackURL string) (model.TrackerLogin, error) {
 	if !m.configured() {
 		return model.TrackerLogin{}, ErrNotConfigured
@@ -146,12 +172,7 @@ func (m *myAnimeList) LoginCallback(ctx context.Context, callbackURL string) (mo
 	if code == "" {
 		return model.TrackerLogin{}, fmt.Errorf("%w: the callback URL carries no code", model.ErrInvalid)
 	}
-	l, err := m.grant(ctx, url.Values{"grant_type": {"authorization_code"}, "code": {code},
-		"code_verifier": {m.verifier}, "redirect_uri": {m.c.RedirectURL}})
-	if err != nil {
-		return model.TrackerLogin{}, err
-	}
-	return l, m.whoami(ctx, &l)
+	return m.oauthExchangeCode(ctx, code, m.verifier)
 }
 
 // LoginToken takes an access token, which cannot be renewed.

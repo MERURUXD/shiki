@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -121,6 +122,7 @@ type Service struct {
 	log      *slog.Logger
 	trackers []Tracker
 	now      func() time.Time
+	flows    *oauthFlowStore
 
 	mu    sync.Mutex
 	turns map[any]*turnLock // see turn
@@ -191,7 +193,9 @@ func New(db *store.DB, log *slog.Logger, trackers ...Tracker) *Service {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Service{db: db, log: log, trackers: trackers, now: time.Now, turns: map[any]*turnLock{}}
+	s := &Service{db: db, log: log, trackers: trackers, now: time.Now, turns: map[any]*turnLock{}}
+	s.flows = newOAuthFlowStore(func() time.Time { return s.now() })
+	return s
 }
 
 // HTTPClient is what tracker clients use unless given another.
@@ -250,19 +254,109 @@ func (s *Service) lapsed(l model.TrackerLogin) bool {
 	return l.RefreshToken == "" && !l.ExpiresAt.IsZero() && !s.now().Before(l.ExpiresAt)
 }
 
+// LoginOptions configures optional checks for Service.LoginWithOptions.
+type LoginOptions struct {
+	// RequireState requires an OAuth authorization-code callback URL to carry
+	// a valid, unexpired, single-use server state issued by Authorize for the
+	// same user and tracker.
+	RequireState bool
+}
+
+// Authorize starts a per-user OAuth authorization attempt for tracker id and
+// returns the authorization URL. For authorization-code trackers (such as
+// MyAnimeList and Bangumi), each call issues a fresh single-use server state
+// bound to (uid, id) and, where supported (MyAnimeList), an independent PKCE
+// code_verifier.
+func (s *Service) Authorize(_ context.Context, uid model.UserID, id model.TrackerID) (string, error) {
+	start := time.Now()
+	t, err := s.tracker(id)
+	if err != nil {
+		return "", err
+	}
+	name := t.Info().Name
+	ot, ok := t.(oauthCodeTracker)
+	if !ok {
+		u := t.AuthURL()
+		if u == "" {
+			s.log.Debug("tracking: authorize finished", "op", "tracker_authorize", "tracker", name, "duration", time.Since(start), "result", "not_configured")
+			return "", ErrNotConfigured
+		}
+		s.log.Debug("tracking: authorize finished", "op", "tracker_authorize", "tracker", name, "duration", time.Since(start), "result", "ok")
+		return u, nil
+	}
+	if !ot.oauthConfigured() {
+		s.log.Debug("tracking: authorize finished", "op", "tracker_authorize", "tracker", name, "duration", time.Since(start), "result", "not_configured")
+		return "", ErrNotConfigured
+	}
+	verifier := ""
+	if ot.oauthUsesPKCE() {
+		if verifier, err = newPKCEVerifier(); err != nil {
+			s.log.Warn("tracking: authorize finished", "op", "tracker_authorize", "tracker", name, "duration", time.Since(start), "result", "error")
+			return "", err
+		}
+	}
+	state, err := s.flows.issue(uid, id, verifier)
+	if err != nil {
+		s.log.Warn("tracking: authorize finished", "op", "tracker_authorize", "tracker", name, "duration", time.Since(start), "result", "rejected")
+		return "", err
+	}
+	s.log.Debug("tracking: authorize finished", "op", "tracker_authorize", "tracker", name, "duration", time.Since(start), "result", "ok")
+	return ot.oauthAuthURL(state, verifier), nil
+}
+
 // Login logs the user in with either the URL the tracker sent them back
 // to, or a token they pasted.
 func (s *Service) Login(ctx context.Context, uid model.UserID, id model.TrackerID, callbackURL, token string) (State, error) {
+	return s.LoginWithOptions(ctx, uid, id, callbackURL, token, LoginOptions{})
+}
+
+// LoginWithOptions logs the user in with either a callback URL or a pasted
+// token, applying opts to callback validation.
+func (s *Service) LoginWithOptions(ctx context.Context, uid model.UserID, id model.TrackerID, callbackURL, token string, opts LoginOptions) (State, error) {
+	start := time.Now()
 	t, err := s.tracker(id)
 	if err != nil {
 		return State{}, err
 	}
+	name := t.Info().Name
 	var l model.TrackerLogin
 	switch {
 	case (callbackURL == "") == (token == ""):
 		return State{}, fmt.Errorf("%w: give either a callback URL or a token", model.ErrInvalid)
+	case opts.RequireState && callbackURL == "":
+		return State{}, fmt.Errorf("%w: requireState only applies to callback URL login", model.ErrInvalid)
 	case callbackURL != "":
-		l, err = t.LoginCallback(ctx, callbackURL)
+		if ot, ok := t.(oauthCodeTracker); ok {
+			if !ot.oauthConfigured() {
+				s.log.Debug("tracking: login finished", "op", "tracker_login", "tracker", name, "duration", time.Since(start), "result", "not_configured")
+				return State{}, ErrNotConfigured
+			}
+			u, perr := url.Parse(callbackURL)
+			if perr != nil {
+				s.log.Debug("tracking: login finished", "op", "tracker_login", "tracker", name, "duration", time.Since(start), "result", "invalid_url")
+				return State{}, fmt.Errorf("%w: bad callback URL", model.ErrInvalid)
+			}
+			q := u.Query()
+			code := q.Get("code")
+			if code == "" {
+				s.log.Debug("tracking: login finished", "op", "tracker_login", "tracker", name, "duration", time.Since(start), "result", "missing_code")
+				return State{}, fmt.Errorf("%w: the callback URL carries no code", model.ErrInvalid)
+			}
+			verifier, matched, serr := s.flows.consume(q.Get("state"), uid, id, opts.RequireState)
+			if serr != nil {
+				s.log.Warn("tracking: login finished", "op", "tracker_login", "tracker", name, "duration", time.Since(start), "result", "invalid_state")
+				return State{}, serr
+			}
+			if matched {
+				l, err = ot.oauthExchangeCode(ctx, code, verifier)
+			} else {
+				// Legacy compatibility path for older clients that read AuthURL
+				// from GET /api/v1/trackers and overwrite state locally.
+				l, err = t.LoginCallback(ctx, callbackURL)
+			}
+		} else {
+			l, err = t.LoginCallback(ctx, callbackURL)
+		}
 	default:
 		l, err = t.LoginToken(ctx, token)
 	}
@@ -270,13 +364,16 @@ func (s *Service) Login(ctx context.Context, uid model.UserID, id model.TrackerI
 		err = fmt.Errorf("%w: the tracker refused the login", model.ErrInvalid)
 	}
 	if err != nil {
+		s.log.Debug("tracking: login finished", "op", "tracker_login", "tracker", name, "duration", time.Since(start), "result", "error")
 		return State{}, err
 	}
 	l.Tracker = id
 	if err := s.db.SaveTrackerLogin(ctx, uid, l); err != nil {
+		s.log.Warn("tracking: login finished", "op", "tracker_login", "tracker", name, "duration", time.Since(start), "result", "save_error")
 		return State{}, err
 	}
 	s.notifyLogin(uid)
+	s.log.Debug("tracking: login finished", "op", "tracker_login", "tracker", name, "duration", time.Since(start), "result", "ok")
 	return s.state(t, &l), nil
 }
 

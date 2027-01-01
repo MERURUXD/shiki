@@ -71,12 +71,27 @@ func (b *bangumi) configured() bool {
 	return b.c.ClientID != "" && b.c.Secret != "" && b.c.RedirectURL != ""
 }
 
-func (b *bangumi) AuthURL() string {
+func (b *bangumi) oauthConfigured() bool { return b.configured() }
+
+func (b *bangumi) oauthUsesPKCE() bool { return false }
+
+func (b *bangumi) oauthAuthURL(state, _ string) string {
 	if !b.configured() {
 		return ""
 	}
-	return b.c.OAuthURL + "/authorize?" + url.Values{"client_id": {b.c.ClientID}, "response_type": {"code"},
-		"redirect_uri": {b.c.RedirectURL}}.Encode()
+	q := url.Values{
+		"client_id":     {b.c.ClientID},
+		"response_type": {"code"},
+		"redirect_uri":  {b.c.RedirectURL},
+	}
+	if state != "" {
+		q.Set("state", state)
+	}
+	return b.c.OAuthURL + "/authorize?" + q.Encode()
+}
+
+func (b *bangumi) AuthURL() string {
+	return b.oauthAuthURL("", "")
 }
 
 func (b *bangumi) do(ctx context.Context, method, path, token string, body any, out any) error {
@@ -116,6 +131,15 @@ func (b *bangumi) login(t bgmToken, now time.Time) model.TrackerLogin {
 	return l
 }
 
+func (b *bangumi) oauthExchangeCode(ctx context.Context, code, _ string) (model.TrackerLogin, error) {
+	t, err := b.grant(ctx, url.Values{"grant_type": {"authorization_code"}, "code": {code}})
+	if err != nil {
+		return model.TrackerLogin{}, err
+	}
+	l := b.login(t, time.Now())
+	return l, b.whoami(ctx, &l)
+}
+
 func (b *bangumi) LoginCallback(ctx context.Context, callbackURL string) (model.TrackerLogin, error) {
 	if !b.configured() {
 		return model.TrackerLogin{}, ErrNotConfigured
@@ -128,12 +152,7 @@ func (b *bangumi) LoginCallback(ctx context.Context, callbackURL string) (model.
 	if code == "" {
 		return model.TrackerLogin{}, fmt.Errorf("%w: the callback URL carries no code", model.ErrInvalid)
 	}
-	t, err := b.grant(ctx, url.Values{"grant_type": {"authorization_code"}, "code": {code}})
-	if err != nil {
-		return model.TrackerLogin{}, err
-	}
-	l := b.login(t, time.Now())
-	return l, b.whoami(ctx, &l)
+	return b.oauthExchangeCode(ctx, code, "")
 }
 
 // LoginToken takes a personal access token, which cannot be renewed.

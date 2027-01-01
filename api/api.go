@@ -1393,11 +1393,26 @@ type TrackerStatus struct {
 	Name  string `json:"name"`
 }
 
+// TrackerAuth is the authorization URL for one per-user OAuth sign-in attempt,
+// returned by POST /api/v1/trackers/{id}/authorize. For authorization-code
+// trackers (such as MyAnimeList and Bangumi), the URL carries a single-use
+// server state bound to the caller and (where supported) an independent PKCE
+// challenge; clients must preserve that state and pass the redirect URL back
+// to POST /api/v1/trackers/{id}/login with RequireState set.
+type TrackerAuth struct {
+	AuthURL string `json:"authUrl"`
+}
+
 // TrackerLogin carries exactly one of the URL the tracker sent the user
 // back to after AuthURL, or a token the user got from the tracker.
 type TrackerLogin struct {
 	CallbackURL string `json:"callbackUrl,omitempty"`
 	Token       string `json:"token,omitempty"`
+	// RequireState, when true, requires an OAuth authorization-code
+	// CallbackURL to carry a valid, unexpired, single-use server state
+	// issued by POST /api/v1/trackers/{id}/authorize for the caller.
+	// Older clients that read authUrl from GET /api/v1/trackers omit it.
+	RequireState bool `json:"requireState,omitempty"`
 }
 
 // TrackSearchResult is an entry a manga can be bound to.

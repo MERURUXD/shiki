@@ -25,15 +25,16 @@ type MALManga struct {
 type MyAnimeList struct {
 	srv *httptest.Server
 
-	mu       sync.Mutex
-	manga    map[int64]MALManga
-	list     map[int64]url.Values // entry fields by manga id
-	code     string
-	verifier string // what the login page was opened with
-	access   map[string]bool
-	refresh  string
-	issued   int
-	queries  []string
+	mu        sync.Mutex
+	manga     map[int64]MALManga
+	list      map[int64]url.Values // entry fields by manga id
+	codes     map[string]string    // issued auth code -> code_challenge
+	codeSeq   int
+	tokenReqs int
+	access    map[string]bool
+	refresh   string
+	issued    int
+	queries   []string
 }
 
 const (
@@ -47,7 +48,7 @@ func NewMyAnimeList(t testing.TB) *MyAnimeList {
 			3001: {Title: "Kakuu no Tsuki", Japanese: "架空の月", Chapters: 20, MediaType: "manga"},
 			3002: {Title: "Kakuu no Tsuki (Novel)", Japanese: "架空の月", MediaType: "light_novel"},
 		},
-		list: map[int64]url.Values{}, access: map[string]bool{},
+		list: map[int64]url.Values{}, codes: map[string]string{}, access: map[string]bool{},
 	}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
@@ -75,8 +76,22 @@ func (f *MyAnimeList) Authorize(t testing.TB, authURL string) string {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.code, f.verifier = "mal-code", q.Get("code_challenge")
-	return malRedirect + "?code=" + f.code
+	f.codeSeq++
+	code := "mal-code-" + strconv.Itoa(f.codeSeq)
+	f.codes[code] = q.Get("code_challenge")
+	redir := malRedirect + "?code=" + code
+	if st := q.Get("state"); st != "" {
+		redir += "&state=" + url.QueryEscape(st)
+	}
+	return redir
+}
+
+// TokenRequests returns how many authorization_code token exchange requests
+// reached the fake MyAnimeList /oauth2/token endpoint.
+func (f *MyAnimeList) TokenRequests() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.tokenReqs
 }
 
 // Entry returns the fields of the user's entry for the manga.
@@ -154,12 +169,15 @@ func (f *MyAnimeList) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		switch r.PostForm.Get("grant_type") {
 		case "authorization_code":
-			if f.code == "" || r.PostForm.Get("code") != f.code || r.PostForm.Get("code_verifier") != f.verifier ||
+			f.tokenReqs++
+			code := r.PostForm.Get("code")
+			wantVerifier, ok := f.codes[code]
+			if !ok || r.PostForm.Get("code_verifier") != wantVerifier ||
 				r.PostForm.Get("redirect_uri") != malRedirect {
 				fail(http.StatusBadRequest, "invalid_request")
 				return
 			}
-			f.code = ""
+			delete(f.codes, code)
 		case "refresh_token":
 			if f.refresh == "" || r.PostForm.Get("refresh_token") != f.refresh {
 				fail(http.StatusUnauthorized, "invalid_request")
