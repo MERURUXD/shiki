@@ -111,8 +111,10 @@ func (m *myAnimeList) oauthAuthURL(state, verifier string) string {
 }
 
 // Legacy desktops cache the tracker URL and supply their own state. Derive
-// a stable challenge per account without keeping a map of everyone who
-// listed trackers. Authorize uses a fresh verifier per request instead.
+// a per-account challenge that stays stable for the lifetime of this process
+// without keeping a map of everyone who listed trackers; legacyKey is random
+// per process, so a cached legacy URL stops working after a restart or on
+// another instance. Authorize uses a fresh verifier per request instead.
 func (m *myAnimeList) legacyVerifier(uid model.UserID) string {
 	mac := hmac.New(sha256.New, m.legacyKey[:])
 	fmt.Fprintf(mac, "myanimelist/legacy/%d", uid)
