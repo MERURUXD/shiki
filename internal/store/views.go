@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -544,11 +545,11 @@ func historyByManga(ctx context.Context, db querier, uid model.UserID, limit int
 	}
 	defer rows.Close()
 
-	ids := make([]model.ChapterID, 0, limit+1)
-	listed := make(map[model.MangaID]struct{}, limit+1)
+	var ids []model.ChapterID
+	listed := make(map[model.MangaID]struct{})
+	var cid model.ChapterID
+	var mid model.MangaID
 	for len(ids) <= limit && rows.Next() {
-		var cid model.ChapterID
-		var mid model.MangaID
 		if err := rows.Scan(&cid, &mid); err != nil {
 			return nil, next, err
 		}
@@ -642,8 +643,9 @@ func hydrateHistoryEntries(ctx context.Context, db querier, uid model.UserID, id
 	}
 	defer rows.Close()
 	entries := make([]HistoryEntry, 0, len(ids))
+	scan := newHistoryScanner(rows)
 	for rows.Next() {
-		e, err := scanHistoryEntry(rows)
+		e, err := scan()
 		if err != nil {
 			return nil, err
 		}
@@ -655,20 +657,24 @@ func hydrateHistoryEntries(ctx context.Context, db querier, uid model.UserID, id
 	return entries, rows.Close()
 }
 
-func scanHistoryEntry(rows *sql.Rows) (HistoryEntry, error) {
+func newHistoryScanner(rows *sql.Rows) func() (HistoryEntry, error) {
 	var e HistoryEntry
 	var readAt, updated int64
 	ms, cs := mangaScan{m: &e.Manga}, chapterScan{c: &e.Chapter}
-	dest := append(append(ms.dest(), cs.dest()...), &e.State.Read, &e.State.Bookmarked, &e.State.LastPage, &readAt, &updated)
-	if err := rows.Scan(dest...); err != nil {
-		return e, err
+	dest := slices.Concat(ms.dest(), cs.dest(), []any{&e.State.Read, &e.State.Bookmarked, &e.State.LastPage, &readAt, &updated})
+	return func() (HistoryEntry, error) {
+		// Reuse the scan destinations, but never decode into a previous row's genres slice.
+		e = HistoryEntry{}
+		if err := rows.Scan(dest...); err != nil {
+			return e, err
+		}
+		if err := ms.finish(); err != nil {
+			return e, err
+		}
+		cs.finish()
+		e.State.ChapterID, e.State.LastReadAt, e.State.UpdatedAt = e.Chapter.ID, fromMillis(readAt), fromMillis(updated)
+		return e, nil
 	}
-	if err := ms.finish(); err != nil {
-		return e, err
-	}
-	cs.finish()
-	e.State.ChapterID, e.State.LastReadAt, e.State.UpdatedAt = e.Chapter.ID, fromMillis(readAt), fromMillis(updated)
-	return e, nil
 }
 
 // history lists one page of the user's reading history. Listing one entry
@@ -685,8 +691,9 @@ func history(ctx context.Context, db querier, uid model.UserID, hq HistoryQuery)
 	}
 	defer rows.Close()
 	listed := map[model.MangaID]bool{}
+	scan := newHistoryScanner(rows)
 	for len(entries) <= hq.Limit && rows.Next() {
-		e, err := scanHistoryEntry(rows)
+		e, err := scan()
 		if err != nil {
 			return nil, next, err
 		}

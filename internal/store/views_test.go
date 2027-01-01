@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
 	"sync"
@@ -656,6 +657,18 @@ func TestHistoryTwoPhaseEquivalence(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		// Both history paths share the row scanner. Check the decoded genres
+		// against the original manga, independently of the other path.
+		page, _, err := f.db.History(ctx, f.alice, HistoryQuery{Limit: len(ms)})
+		if err != nil || len(page) != len(ms) {
+			t.Fatalf("tied history length = %d, err = %v", len(page), err)
+		}
+		for i, entry := range page {
+			want := ms[len(ms)-1-i]
+			if entry.Manga.ID != want.ID || !slices.Equal(entry.Manga.Genres, want.Genres) {
+				t.Errorf("row %d: manga %d genres %v, want %d %v", i, entry.Manga.ID, entry.Manga.Genres, want.ID, want.Genres)
+			}
+		}
 		for _, limit := range []int{1, 2, 3, 5} {
 			assertMatchesLegacy(t, f.db, f.alice, HistoryQuery{Limit: limit}, 10)
 		}
@@ -665,6 +678,12 @@ func TestHistoryTwoPhaseEquivalence(t *testing.T) {
 		t.Parallel()
 		db, uid := seedHistoryScaleDB(t, 100, 20, historyBinge)
 		assertMatchesLegacy(t, db, uid, HistoryQuery{Limit: 20}, 6)
+	})
+
+	t.Run("limit_larger_than_history", func(t *testing.T) {
+		t.Parallel()
+		db, uid := seedHistoryScaleDB(t, 2, 3, historyBinge)
+		assertMatchesLegacy(t, db, uid, HistoryQuery{Limit: math.MaxInt}, 1)
 	})
 
 	t.Run("interleaved_multipage", func(t *testing.T) {
@@ -725,7 +744,7 @@ func TestHistoryTwoPhaseEquivalence(t *testing.T) {
 }
 
 // TestHistoryConcurrentReadWriteConsistency exercises two-phase per-manga
-// history pagination concurrently with chapter state updates and history clears
+// history pagination concurrently with chapter state updates
 // under -race to verify read-snapshot consistency (no duplicate manga, strictly
 // ordered entries, no errors).
 func TestHistoryConcurrentReadWriteConsistency(t *testing.T) {
@@ -763,10 +782,10 @@ func TestHistoryConcurrentReadWriteConsistency(t *testing.T) {
 	errCh := make(chan error, 8)
 	done := make(chan struct{})
 
-	// Writer goroutine continuously updates read timestamps and clears/re-reads chapters.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer close(done)
 		for step := range 40 {
 			cid := chapters[step%len(chapters)]
 			if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{cid}, StatePatch{
@@ -777,10 +796,8 @@ func TestHistoryConcurrentReadWriteConsistency(t *testing.T) {
 				return
 			}
 		}
-		close(done)
 	}()
 
-	// Reader goroutines paginate default per-manga history concurrently.
 	for range 3 {
 		wg.Add(1)
 		go func() {

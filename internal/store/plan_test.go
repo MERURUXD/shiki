@@ -269,6 +269,48 @@ func TestHistoryDefaultUsesCoveringIndexTwoPhase(t *testing.T) {
 	}
 }
 
+func TestHistorySnapshotDuringClear(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db, uid := seedHistoryScaleDB(t, 2, 1, historyBinge)
+	page := HistoryQuery{Limit: 1}
+	first, cursor, err := db.History(ctx, uid, page)
+	if err != nil || len(first) != 1 || cursor.ReadAt.IsZero() {
+		t.Fatalf("initial page = %+v, cursor = %+v, err = %v", first, cursor, err)
+	}
+	cid := first[0].Chapter.ID
+	key := model.MetaKey{Scope: model.MetaChapter, TargetID: int64(cid), Key: "note"}
+	if err := db.SetMeta(ctx, uid, map[model.MetaKey]string{key: "before"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Commit on the WAL writer after choosing IDs and before reading the page.
+	spy := &querySpyConnector{drv: db.r.Driver(), dsn: dsn(db.path, true)}
+	spy.beforeQuery = func(q string) {
+		if q != historyHydrateQuery {
+			return
+		}
+		if n, err := db.ClearHistory(ctx, uid, HistoryClear{Chapters: []model.ChapterID{cid}}); err != nil || n != 1 {
+			t.Errorf("clear = %d, %v", n, err)
+			return
+		}
+		if err := db.SetMeta(ctx, uid, map[model.MetaKey]string{key: "after"}); err != nil {
+			t.Error(err)
+		}
+	}
+	reader := sql.OpenDB(spy)
+	t.Cleanup(func() { _ = reader.Close() })
+	wrapped := &DB{r: reader, w: db.w, path: db.path}
+	got, next, err := wrapped.History(ctx, uid, page)
+	if err != nil || len(got) != 1 || got[0].Chapter.ID != cid || got[0].Meta[key.Key] != "before" || next != cursor {
+		t.Fatalf("mixed snapshots: page = %+v, cursor = %+v, err = %v", got, next, err)
+	}
+	got, next, err = db.History(ctx, uid, page)
+	if err != nil || len(got) != 1 || got[0].Chapter.ID == cid || !next.ReadAt.IsZero() {
+		t.Fatalf("page after clear = %+v, cursor = %+v, err = %v", got, next, err)
+	}
+}
+
 // TestReadDownloadsFindWorkFollowersByIndex: the work followers of a read
 // chapter's manga are looked up by manga and then by work, not scanned.
 // Whether a follower has the work's primary manga in their library is one
@@ -349,10 +391,11 @@ func TestStatsQueryPlans(t *testing.T) {
 }
 
 type querySpyConnector struct {
-	drv     driver.Driver
-	dsn     string
-	mu      sync.Mutex
-	queries []string
+	drv         driver.Driver
+	dsn         string
+	mu          sync.Mutex
+	queries     []string
+	beforeQuery func(string)
 }
 
 func (c *querySpyConnector) Connect(context.Context) (driver.Conn, error) {
@@ -399,6 +442,9 @@ func (c *querySpyConn) PrepareContext(ctx context.Context, query string) (driver
 
 func (c *querySpyConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	c.spy.record(query)
+	if c.spy.beforeQuery != nil {
+		c.spy.beforeQuery(query)
+	}
 	if qc, ok := c.Conn.(driver.QueryerContext); ok {
 		return qc.QueryContext(ctx, query, args)
 	}
