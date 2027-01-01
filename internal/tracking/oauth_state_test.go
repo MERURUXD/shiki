@@ -461,15 +461,25 @@ func TestOAuthCallbackErrorConsumesOwnStateAndRedacts(t *testing.T) {
 
 	errCB := "http://127.0.0.1:4581/tracker/myanimelist?error=access_denied&error_description=" + untrustedDesc + "&state=" + url.QueryEscape(state)
 
-	// Cross-user error callback must return ErrInvalid but leave userA's state intact.
-	if _, err := svc.LoginWithOptions(ctx, userB, model.TrackerMyAnimeList, errCB, "", tracking.LoginOptions{RequireState: true}); !errors.Is(err, model.ErrInvalid) || !strings.Contains(err.Error(), "access_denied") {
-		t.Fatalf("cross-user error callback = %v, want ErrInvalid with access_denied", err)
+	// Cross-user error callback in strict mode must fail with a state validation
+	// error (not oauth_error) and leave userA's state intact.
+	if _, err := svc.LoginWithOptions(ctx, userB, model.TrackerMyAnimeList, errCB, "", tracking.LoginOptions{RequireState: true}); !errors.Is(err, model.ErrInvalid) || !strings.Contains(err.Error(), "state") {
+		t.Fatalf("cross-user error callback = %v, want ErrInvalid state error", err)
+	}
+	if !strings.Contains(logs.String(), "result=invalid_state") {
+		t.Fatalf("cross-user error callback logs missing result=invalid_state:\n%s", logs.String())
+	}
+
+	// Missing state on an error callback in strict mode is also rejected as a state error.
+	missingStateErrCB := "http://127.0.0.1:4581/tracker/myanimelist?error=access_denied"
+	if _, err := svc.LoginWithOptions(ctx, userA, model.TrackerMyAnimeList, missingStateErrCB, "", tracking.LoginOptions{RequireState: true}); !errors.Is(err, model.ErrInvalid) || !strings.Contains(err.Error(), "state") {
+		t.Fatalf("missing-state error callback = %v, want ErrInvalid state error", err)
 	}
 
 	// userA's own error callback returns ErrInvalid with access_denied and consumes state.
-	ownErrCB, err := svc.LoginWithOptions(ctx, userA, model.TrackerMyAnimeList, errCB, "", tracking.LoginOptions{RequireState: true})
-	if !errors.Is(err, model.ErrInvalid) || !strings.Contains(err.Error(), "access_denied") || ownErrCB.LoggedIn {
-		t.Fatalf("own error callback = (%+v, %v), want ErrInvalid with access_denied", ownErrCB, err)
+	ownErrCB, ownErr := svc.LoginWithOptions(ctx, userA, model.TrackerMyAnimeList, errCB, "", tracking.LoginOptions{RequireState: true})
+	if !errors.Is(ownErr, model.ErrInvalid) || !strings.Contains(ownErr.Error(), "access_denied") || ownErrCB.LoggedIn {
+		t.Fatalf("own error callback = (%+v, %v), want ErrInvalid with access_denied", ownErrCB, ownErr)
 	}
 
 	// Because userA's state was consumed by the error callback, a later valid code
@@ -482,15 +492,20 @@ func TestOAuthCallbackErrorConsumesOwnStateAndRedacts(t *testing.T) {
 		t.Fatalf("MAL token requests after error callback = %d, want 0", got)
 	}
 
-	// Untrusted error code with whitespace/newline is not echoed verbatim.
-	badErrCB := "http://127.0.0.1:4581/tracker/myanimelist?error=" + url.QueryEscape("bad error\nforged")
+	// Untrusted error code with whitespace/newline is not echoed verbatim (tested with a valid state).
+	authURL2, _, err := svc.Authorize(ctx, userA, model.TrackerMyAnimeList)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state2 := parseQuery(t, authURL2).Get("state")
+	badErrCB := "http://127.0.0.1:4581/tracker/myanimelist?error=" + url.QueryEscape("bad error\nforged") + "&state=" + url.QueryEscape(state2)
 	_, badErr := svc.LoginWithOptions(ctx, userA, model.TrackerMyAnimeList, badErrCB, "", tracking.LoginOptions{RequireState: true})
 	if !errors.Is(badErr, model.ErrInvalid) || strings.Contains(badErr.Error(), "forged") {
 		t.Fatalf("malformed error code = %v, want sanitized ErrInvalid", badErr)
 	}
 
 	// Neither error_description nor state may leak into logs or returned errors.
-	combined := logs.String() + "\n" + err.Error() + "\n" + badErr.Error()
+	combined := logs.String() + "\n" + ownErr.Error() + "\n" + badErr.Error()
 	if strings.Contains(combined, untrustedDesc) {
 		t.Fatalf("untrusted error_description leaked into logs or error")
 	}

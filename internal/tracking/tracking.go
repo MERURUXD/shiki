@@ -348,7 +348,10 @@ func (s *Service) LoginWithOptions(ctx context.Context, uid model.UserID, id mod
 			if q.Has("error") {
 				// A denial ends only the caller's matching attempt, even if
 				// the provider also returned a code.
-				_, _, _ = s.flows.consume(q.Get("state"), uid, id, opts.RequireState)
+				if _, _, serr := s.flows.consume(q.Get("state"), uid, id, opts.RequireState); serr != nil {
+					s.log.Warn("tracking: login finished", "op", "tracker_login", "tracker", name, "duration", time.Since(start), "result", "invalid_state")
+					return State{}, serr
+				}
 				s.log.Debug("tracking: login finished", "op", "tracker_login", "tracker", name, "duration", time.Since(start), "result", "oauth_error")
 				return State{}, oauthCallbackError(q.Get("error"))
 			}
