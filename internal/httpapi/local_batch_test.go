@@ -6,15 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/MERURUXD/shiki/api"
+	"github.com/MERURUXD/shiki/internal/backup/mihon"
 	"github.com/MERURUXD/shiki/internal/localcomic"
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/plugin"
@@ -1771,6 +1774,410 @@ func TestLocalReadEndpointsIsolation(t *testing.T) {
 			t.Fatalf("admin local manga meta = %+v, want local-secret", adminMangaMeta.Entries)
 		}
 	})
+}
+
+func TestLocalTrackingAndWorkTrackingIsolation(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	al := trackingtest.NewAniList(t)
+	fix := newLocalBatchFixture(t, false, 4, 2, func(cfg *Config) {
+		cfg.Tracking = tracking.New(cfg.DB, nil, tracking.NewAniList(al.Config()))
+	})
+
+	rmStandalone := fix.remoteManga[0]
+	rmMixed := fix.remoteManga[1]
+	rmWork1 := fix.remoteManga[2]
+	rmWork2 := fix.remoteManga[3]
+	lm := fix.localManga
+
+	// Log both users into AniList test double.
+	fix.env.want(http.StatusOK, http.MethodPost, fmt.Sprintf("/api/v1/trackers/%d/login", model.TrackerAniList), fix.userToken, api.TrackerLogin{Token: "al-token"}, nil)
+	fix.env.want(http.StatusOK, http.MethodPost, fmt.Sprintf("/api/v1/trackers/%d/login", model.TrackerAniList), fix.adminToken, api.TrackerLogin{Token: "al-token"}, nil)
+
+	// Seed a standalone remote track and a pre-existing local track for the regular user.
+	var userRemoteTrack api.Track
+	fix.env.want(http.StatusOK, http.MethodPost, fmt.Sprintf("/api/v1/manga/%d/tracks", rmStandalone), fix.userToken, api.TrackBind{
+		TrackerID: int64(model.TrackerAniList), RemoteID: 1001,
+	}, &userRemoteTrack)
+	userLocalTrack, err := fix.env.db.SaveTrack(ctx, model.Track{
+		UserID:          fix.regularUser.ID,
+		MangaID:         lm,
+		Tracker:         model.TrackerAniList,
+		RemoteID:        1002,
+		Title:           "SyntheticLocalBook",
+		Status:          1,
+		LastChapterRead: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a mixed work (remote + local) and a pure remote work for the regular user.
+	mixedWork, _, err := fix.env.db.SaveWork(ctx, fix.regularUser.ID, 0, 0, rmMixed, []model.MangaID{rmMixed, lm})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteWork, _, err := fix.env.db.SaveWork(ctx, fix.regularUser.ID, 0, 0, rmWork1, []model.MangaID{rmWork1, rmWork2})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a pre-existing track on rmMixed so single-manga patch/refresh/unbind on a mixed work member can be tested.
+	userMixedRemoteTrack, err := fix.env.db.SaveTrack(ctx, model.Track{
+		UserID:          fix.regularUser.ID,
+		MangaID:         rmMixed,
+		Tracker:         model.TrackerAniList,
+		RemoteID:        1002,
+		Title:           "SyntheticMixedTrack",
+		Status:          1,
+		LastChapterRead: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed admin mixed work and local track to verify admin retains full access.
+	adminMixedWork, _, err := fix.env.db.SaveWork(ctx, fix.adminUser.ID, 0, 0, rmMixed, []model.MangaID{rmMixed, lm})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("single_manga_tracks_non_admin_isolation", func(t *testing.T) {
+		const unknownID int64 = 999999
+		before := al.OpsSeen()
+
+		// GET /api/v1/tracks (no params) must exclude both local manga tracks and remote members of mixed works.
+		var list api.Tracks
+		fix.env.want(http.StatusOK, http.MethodGet, "/api/v1/tracks", fix.userToken, nil, &list)
+		if len(list.Tracks) != 1 || list.Tracks[0].MangaID != int64(rmStandalone) {
+			t.Fatalf("GET /api/v1/tracks = %+v, want only standalone remote manga %d", list.Tracks, rmStandalone)
+		}
+
+		// GET /api/v1/tracks?manga=<local|mixedRemote|unknown> must uniformly return 200 empty list
+		// so local IDs cannot be distinguished from nonexistent IDs, and mixed-work read/write visibility matches.
+		for _, path := range []string{
+			fmt.Sprintf("/api/v1/tracks?manga=%d", lm),
+			fmt.Sprintf("/api/v1/tracks?manga=%d", rmMixed),
+			fmt.Sprintf("/api/v1/tracks?manga=%d", unknownID),
+		} {
+			var filtered api.Tracks
+			fix.env.want(http.StatusOK, http.MethodGet, path, fix.userToken, nil, &filtered)
+			if len(filtered.Tracks) != 0 {
+				t.Fatalf("GET %s = %+v, want empty list", path, filtered.Tracks)
+			}
+		}
+
+		// Mixed batch query silently omits hidden local and mixed-work entries while returning standalone remote tracks.
+		var mixedBatch api.Tracks
+		fix.env.want(http.StatusOK, http.MethodGet, fmt.Sprintf("/api/v1/tracks?manga=%d&manga=%d&manga=%d", rmStandalone, lm, rmMixed), fix.userToken, nil, &mixedBatch)
+		if len(mixedBatch.Tracks) != 1 || mixedBatch.Tracks[0].MangaID != int64(rmStandalone) {
+			t.Fatalf("GET mixed batch tracks = %+v, want only standalone remote manga %d", mixedBatch.Tracks, rmStandalone)
+		}
+
+		// PATCH / refresh / DELETE on local manga's track must return 404.
+		fix.env.want(http.StatusNotFound, http.MethodPatch, fmt.Sprintf("/api/v1/tracks/%d", userLocalTrack.ID), fix.userToken, api.TrackPatch{
+			LastChapterRead: ptr(5.0),
+		}, nil)
+		fix.env.want(http.StatusNotFound, http.MethodPost, fmt.Sprintf("/api/v1/tracks/%d/refresh", userLocalTrack.ID), fix.userToken, nil, nil)
+		fix.env.want(http.StatusNotFound, http.MethodDelete, fmt.Sprintf("/api/v1/tracks/%d", userLocalTrack.ID), fix.userToken, nil, nil)
+
+		// Verify the local track was not modified or deleted.
+		afterLocal, err := fix.env.db.Track(ctx, fix.regularUser.ID, userLocalTrack.ID)
+		if err != nil {
+			t.Fatalf("local track should remain untouched, got err: %v", err)
+		}
+		if afterLocal.LastChapterRead != 1 {
+			t.Fatalf("local track LastChapterRead = %v, want 1", afterLocal.LastChapterRead)
+		}
+
+		// Single-manga bind/patch/refresh/unbind on remote member of a mixed work must return 404
+		// to prevent SaveMangaTrack/DeleteMangaTrack from writing local member or leaking local ID via SSE.
+		fix.env.want(http.StatusNotFound, http.MethodPost, fmt.Sprintf("/api/v1/manga/%d/tracks", rmMixed), fix.userToken, api.TrackBind{
+			TrackerID: int64(model.TrackerAniList), RemoteID: 1002,
+		}, nil)
+		fix.env.want(http.StatusNotFound, http.MethodPatch, fmt.Sprintf("/api/v1/tracks/%d", userMixedRemoteTrack.ID), fix.userToken, api.TrackPatch{
+			LastChapterRead: ptr(6.0),
+		}, nil)
+		fix.env.want(http.StatusNotFound, http.MethodPost, fmt.Sprintf("/api/v1/tracks/%d/refresh", userMixedRemoteTrack.ID), fix.userToken, nil, nil)
+		fix.env.want(http.StatusNotFound, http.MethodDelete, fmt.Sprintf("/api/v1/tracks/%d", userMixedRemoteTrack.ID), fix.userToken, nil, nil)
+		if got := al.OpsSeen(); !slices.Equal(got, before) {
+			t.Fatalf("hidden manga contacted tracker: before %v, after %v", before, got)
+		}
+
+		// Standalone remote manga track operations continue to work for non-admin.
+		var patched api.Track
+		fix.env.want(http.StatusOK, http.MethodPatch, fmt.Sprintf("/api/v1/tracks/%d", userRemoteTrack.ID), fix.userToken, api.TrackPatch{
+			LastChapterRead: ptr(4.0),
+		}, &patched)
+		if patched.LastChapterRead != 4 {
+			t.Fatalf("standalone remote patch LastChapterRead = %v, want 4", patched.LastChapterRead)
+		}
+	})
+
+	t.Run("work_tracks_non_admin_isolation", func(t *testing.T) {
+		before := al.OpsSeen()
+		// All 6 work tracking endpoints on a mixed work must return 404 for non-admin.
+		fix.env.want(http.StatusNotFound, http.MethodGet, fmt.Sprintf("/api/v1/works/%d/tracks", mixedWork.ID), fix.userToken, nil, nil)
+		fix.env.want(http.StatusNotFound, http.MethodPost, fmt.Sprintf("/api/v1/works/%d/tracks", mixedWork.ID), fix.userToken, api.WorkTrackBind{
+			TrackerID: int64(model.TrackerAniList), RemoteID: 1002,
+		}, nil)
+		fix.env.want(http.StatusNotFound, http.MethodPatch, fmt.Sprintf("/api/v1/works/%d/tracks/%d/%d", mixedWork.ID, model.TrackerAniList, 1002), fix.userToken, api.TrackPatch{
+			LastChapterRead: ptr(7.0),
+		}, nil)
+		fix.env.want(http.StatusNotFound, http.MethodPost, fmt.Sprintf("/api/v1/works/%d/tracks/%d/%d/refresh", mixedWork.ID, model.TrackerAniList, 1002), fix.userToken, nil, nil)
+		fix.env.want(http.StatusNotFound, http.MethodPost, fmt.Sprintf("/api/v1/works/%d/tracks/%d/%d/progress", mixedWork.ID, model.TrackerAniList, 1002), fix.userToken, api.TrackProgress{
+			LastChapterRead: 8,
+		}, nil)
+		fix.env.want(http.StatusNotFound, http.MethodDelete, fmt.Sprintf("/api/v1/works/%d/tracks/%d/%d", mixedWork.ID, model.TrackerAniList, 1002), fix.userToken, nil, nil)
+		if got := al.OpsSeen(); !slices.Equal(got, before) {
+			t.Fatalf("hidden work contacted tracker: before %v, after %v", before, got)
+		}
+
+		// Pure remote work tracking continues to work for all 6 endpoints for non-admin.
+		var bound api.WorkTrack
+		fix.env.want(http.StatusOK, http.MethodPost, fmt.Sprintf("/api/v1/works/%d/tracks", remoteWork.ID), fix.userToken, api.WorkTrackBind{
+			TrackerID: int64(model.TrackerAniList), RemoteID: 1002,
+		}, &bound)
+		if !slices.Contains(bound.MangaIDs, int64(rmWork1)) || !slices.Contains(bound.MangaIDs, int64(rmWork2)) {
+			t.Fatalf("pure remote work bind MangaIDs = %v", bound.MangaIDs)
+		}
+		var wt api.WorkTracks
+		fix.env.want(http.StatusOK, http.MethodGet, fmt.Sprintf("/api/v1/works/%d/tracks", remoteWork.ID), fix.userToken, nil, &wt)
+		if len(wt.Tracks) != 1 {
+			t.Fatalf("pure remote work tracks len = %d, want 1", len(wt.Tracks))
+		}
+		fix.env.want(http.StatusOK, http.MethodPatch, fmt.Sprintf("/api/v1/works/%d/tracks/%d/%d", remoteWork.ID, model.TrackerAniList, 1002), fix.userToken, api.TrackPatch{
+			LastChapterRead: ptr(3.0),
+		}, nil)
+		fix.env.want(http.StatusOK, http.MethodPost, fmt.Sprintf("/api/v1/works/%d/tracks/%d/%d/refresh", remoteWork.ID, model.TrackerAniList, 1002), fix.userToken, nil, nil)
+		fix.env.want(http.StatusOK, http.MethodPost, fmt.Sprintf("/api/v1/works/%d/tracks/%d/%d/progress", remoteWork.ID, model.TrackerAniList, 1002), fix.userToken, api.TrackProgress{
+			LastChapterRead: 5,
+		}, nil)
+		fix.env.want(http.StatusNoContent, http.MethodDelete, fmt.Sprintf("/api/v1/works/%d/tracks/%d/%d", remoteWork.ID, model.TrackerAniList, 1002), fix.userToken, nil, nil)
+	})
+
+	t.Run("admin_full_access", func(t *testing.T) {
+		// Admin can bind, read, patch, refresh, advance, and unbind a mixed work containing local manga.
+		var bound api.WorkTrack
+		fix.env.want(http.StatusOK, http.MethodPost, fmt.Sprintf("/api/v1/works/%d/tracks", adminMixedWork.ID), fix.adminToken, api.WorkTrackBind{
+			TrackerID: int64(model.TrackerAniList), RemoteID: 1002,
+		}, &bound)
+		if !slices.Contains(bound.MangaIDs, int64(lm)) {
+			t.Fatalf("admin mixed work bind MangaIDs = %v, want local manga %d", bound.MangaIDs, lm)
+		}
+
+		// Admin GET /api/v1/tracks?manga={localID} returns the local track.
+		var list api.Tracks
+		fix.env.want(http.StatusOK, http.MethodGet, fmt.Sprintf("/api/v1/tracks?manga=%d", lm), fix.adminToken, nil, &list)
+		if len(list.Tracks) != 1 || list.Tracks[0].MangaID != int64(lm) {
+			t.Fatalf("admin local tracks = %+v, want 1 local track", list.Tracks)
+		}
+		localTrackID := list.Tracks[0].ID
+
+		fix.env.want(http.StatusOK, http.MethodPatch, fmt.Sprintf("/api/v1/tracks/%d", localTrackID), fix.adminToken, api.TrackPatch{
+			LastChapterRead: ptr(2.0),
+		}, nil)
+		fix.env.want(http.StatusOK, http.MethodPost, fmt.Sprintf("/api/v1/tracks/%d/refresh", localTrackID), fix.adminToken, nil, nil)
+		fix.env.want(http.StatusNoContent, http.MethodDelete, fmt.Sprintf("/api/v1/works/%d/tracks/%d/%d", adminMixedWork.ID, model.TrackerAniList, 1002), fix.adminToken, nil, nil)
+	})
+}
+
+func TestLocalBackupExportIsolation(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	fix := newLocalBatchFixture(t, false, 3, 2)
+
+	// Add a Mihon-mapped remote manga so remote data exports cleanly without skipping,
+	// while the local source has no Mihon source alias.
+	mappedSrc, err := fix.env.db.ResolveMihonSource(ctx, 777001, "MappedRemote")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mappedRes, err := fix.env.db.AddBrowsedManga(ctx, mappedSrc, []model.MangaInfo{{URL: "/mapped/1", Title: "Synthetic Mapped Manga"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rmMapped := mappedRes[0].ID
+	rm2 := fix.remoteManga[1]
+	rm3 := fix.remoteManga[2]
+	lm := fix.localManga
+
+	localOutRes, err := fix.env.db.AddBrowsedManga(ctx, fix.lc.SourceID(), []model.MangaInfo{
+		{URL: "/local/outside", Title: "SyntheticLocalOutside"},
+		{URL: "/local/only-a", Title: "SyntheticLocalOnlyA"},
+		{URL: "/local/only-b", Title: "SyntheticLocalOnlyB"},
+		{URL: "/local/standalone", Title: "SyntheticLocalStandalone"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lmOutside := localOutRes[0].ID
+	lmOnlyA := localOutRes[1].ID
+	lmOnlyB := localOutRes[2].ID
+	localKey := fmt.Sprintf("sukimi.nsfw.m.%d", localOutRes[3].ID)
+	remoteKey := fmt.Sprintf("sukimi.nsfw.m.%d", fix.remoteManga[0])
+
+	seedUserData := func(t *testing.T, uid model.UserID) (mixedWorkID, localOnlyWorkID model.WorkID) {
+		t.Helper()
+		// Put rmMapped and lm in library, leave lmOutside outside library.
+		if err := fix.env.db.AddToLibrary(ctx, uid, rmMapped); err != nil {
+			t.Fatal(err)
+		}
+		if err := fix.env.db.AddToLibrary(ctx, uid, lm); err != nil {
+			t.Fatal(err)
+		}
+		// Seed a mixed work (remote + local), a pure remote work, and a local-only work,
+		// all with work marks.
+		mixedWork, _, err := fix.env.db.SaveWork(ctx, uid, 0, 0, rmMapped, []model.MangaID{rmMapped, lm, lmOutside})
+		if err != nil {
+			t.Fatal(err)
+		}
+		remoteWork, _, err := fix.env.db.SaveWork(ctx, uid, 0, 0, rm2, []model.MangaID{rm2, rm3})
+		if err != nil {
+			t.Fatal(err)
+		}
+		localOnlyWork, _, err := fix.env.db.SaveWork(ctx, uid, 0, 0, lmOnlyA, []model.MangaID{lmOnlyA, lmOnlyB})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Create a category allowing outside-library members; setting it on rmMapped expands across
+		// mixedWork, placing rmMapped & lm in category_manga and lmOutside in category_external_manga.
+		cat, err := fix.env.db.CreateCategory(ctx, uid, "Shelf")
+		if err != nil {
+			t.Fatal(err)
+		}
+		allowOutside := true
+		rev := cat.Revision
+		if _, err := fix.env.db.UpdateCategory(ctx, uid, cat.ID, store.CategoryPatch{AllowOutsideLibrary: &allowOutside, Revision: &rev}); err != nil {
+			t.Fatal(err)
+		}
+		if err := fix.env.db.SetMangaCategories(ctx, uid, rmMapped, []model.CategoryID{cat.ID}); err != nil {
+			t.Fatal(err)
+		}
+		// Seed historical track rows for both remote and local manga.
+		if _, err := fix.env.db.SaveTrack(ctx, model.Track{
+			UserID: uid, MangaID: rmMapped, Tracker: model.TrackerAniList, RemoteID: 2001, Title: "RemoteTrack", Status: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fix.env.db.SaveTrack(ctx, model.Track{
+			UserID: uid, MangaID: lm, Tracker: model.TrackerAniList, RemoteID: 2002, Title: "LocalTrack", Status: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fix.env.db.SetWorkMarks(ctx, uid, []store.WorkMarkEdit{
+			{MangaID: rmMapped, WorkID: mixedWork.ID, Feature: "nsfw", Value: "1"},
+			{MangaID: rm2, WorkID: remoteWork.ID, Feature: "nsfw", Value: "1"},
+			{MangaID: lmOnlyA, WorkID: localOnlyWork.ID, Feature: "nsfw", Value: "1"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Grouped legacy marks are already omitted even for admins.
+		if err := fix.env.db.SetMeta(ctx, uid, map[model.MetaKey]string{
+			{Scope: model.MetaGlobal, Key: localKey}:                                  "1",
+			{Scope: model.MetaGlobal, Key: remoteKey}:                                 "0",
+			{Scope: model.MetaGlobal, Key: fmt.Sprintf("sukimi.nsfw.m.%d", lm)}:       "1",
+			{Scope: model.MetaGlobal, Key: fmt.Sprintf("sukimi.nsfw.m.%d", rmMapped)}: "1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return mixedWork.ID, localOnlyWork.ID
+	}
+
+	_, userLocalOnlyWorkID := seedUserData(t, fix.regularUser.ID)
+	seedUserData(t, fix.adminUser.ID)
+
+	// Non-admin preview excludes local manga, local-only work, local-only work marks, and local outside-library entry,
+	// while still counting visible mixed works consistently with filterExcludedGlobalMeta.
+	var userPreview api.BackupExportPreview
+	fix.env.want(http.StatusOK, http.MethodGet, "/api/v1/backup/export/preview", fix.userToken, nil, &userPreview)
+	if userPreview.Skipped != 0 || len(userPreview.SkippedTitles) != 0 {
+		t.Fatalf("non-admin preview leaked local skipped manga: %+v", userPreview)
+	}
+	if userPreview.WorksOmitted != 2 {
+		t.Fatalf("non-admin preview WorksOmitted = %d, want 2 (pure remote + mixed work; local-only excluded)", userPreview.WorksOmitted)
+	}
+	if userPreview.WorkMarksOmitted != 2 {
+		t.Fatalf("non-admin preview WorkMarksOmitted = %d, want 2 (pure remote + mixed work; local-only excluded)", userPreview.WorkMarksOmitted)
+	}
+	if userPreview.OutsideLibraryOmitted != 0 {
+		t.Fatalf("non-admin preview OutsideLibraryOmitted = %d, want 0", userPreview.OutsideLibraryOmitted)
+	}
+
+	// Non-admin export must succeed (not fail on local category_manga / track rows),
+	// report X-Shiki-Skipped: 0, and omit local manga, local legacy global meta, and local-only work meta.
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fix.env.url+"/api/v1/backup/export", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+fix.userToken)
+	resp, err := fix.env.hc.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("non-admin export status = %d, body = %s", resp.StatusCode, string(body))
+	}
+	if got := resp.Header.Get("X-Shiki-Skipped"); got != "0" {
+		t.Fatalf("non-admin export X-Shiki-Skipped = %q, want \"0\"", got)
+	}
+	exported, err := mihon.Decode(resp.Body, 1<<20)
+	if err != nil {
+		t.Fatalf("decode non-admin backup: %v", err)
+	}
+	if len(exported.Manga) != 1 || exported.Manga[0].Title != "Synthetic Mapped Manga" {
+		t.Fatalf("non-admin exported manga = %+v, want only Synthetic Mapped Manga", exported.Manga)
+	}
+	tracks, _, err := mihon.SplitTracking(exported.Manga[0].Unknown, func(mihon.Tracking) bool { return true })
+	if err != nil || len(tracks) != 1 || tracks[0].MediaID != 2001 {
+		t.Fatalf("mixed work export tracks = %+v, %v, want only remote track 2001", tracks, err)
+	}
+	if _, found := exported.Meta[localKey]; found || exported.Meta[remoteKey] != "0" {
+		t.Fatalf("non-admin standalone marks = %+v, want only remote mark", exported.Meta)
+	}
+	if _, leaked := exported.Meta[fmt.Sprintf("sukimi.nsfw.m.%d", lm)]; leaked {
+		t.Fatalf("non-admin export leaked local legacy global meta: %+v", exported.Meta)
+	}
+	if _, leaked := exported.Meta[fmt.Sprintf("sukimi.work.%d", userLocalOnlyWorkID)]; leaked {
+		t.Fatalf("non-admin export leaked local-only work meta: %+v", exported.Meta)
+	}
+
+	// Admin preview and export retain full visibility of local manga, mixed work, and local-only work.
+	var adminPreview api.BackupExportPreview
+	fix.env.want(http.StatusOK, http.MethodGet, "/api/v1/backup/export/preview", fix.adminToken, nil, &adminPreview)
+	if adminPreview.Skipped != 1 || !slices.Contains(adminPreview.SkippedTitles, "SyntheticLocalBook") {
+		t.Fatalf("admin preview = %+v, want Skipped=1 with SyntheticLocalBook", adminPreview)
+	}
+	if adminPreview.WorksOmitted != 3 || adminPreview.WorkMarksOmitted != 3 || adminPreview.OutsideLibraryOmitted != 1 {
+		t.Fatalf("admin preview counts = %+v, want WorksOmitted=3, WorkMarksOmitted=3, OutsideLibraryOmitted=1", adminPreview)
+	}
+
+	adminReq, err := http.NewRequestWithContext(ctx, http.MethodGet, fix.env.url+"/api/v1/backup/export", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminReq.Header.Set("Authorization", "Bearer "+fix.adminToken)
+	adminResp, err := fix.env.hc.Do(adminReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer adminResp.Body.Close()
+	if adminResp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(adminResp.Body)
+		t.Fatalf("admin export status = %d, body = %s", adminResp.StatusCode, string(body))
+	}
+	if got := adminResp.Header.Get("X-Shiki-Skipped"); got != "1" {
+		t.Fatalf("admin export X-Shiki-Skipped = %q, want \"1\"", got)
+	}
+	adminExport, err := mihon.Decode(adminResp.Body, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adminExport.Meta[localKey] != "1" || adminExport.Meta[remoteKey] != "0" {
+		t.Fatalf("admin standalone marks = %+v, want both marks", adminExport.Meta)
+	}
 }
 
 func BenchmarkCheckLocalState(b *testing.B) {

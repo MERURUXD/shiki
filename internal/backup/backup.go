@@ -436,8 +436,14 @@ func Export(ctx context.Context, db *store.DB, uid model.UserID) (*mihon.Backup,
 
 // ExportWithin builds a backup after checking the store's export budget.
 func ExportWithin(ctx context.Context, db *store.DB, uid model.UserID, budget int64) (*mihon.Backup, ExportReport, error) {
+	return ExportWithinExcludingSource(ctx, db, uid, budget, 0)
+}
+
+// ExportWithinExcludingSource behaves like ExportWithin while excluding manga
+// belonging to excludeSource when excludeSource is non-zero.
+func ExportWithinExcludingSource(ctx context.Context, db *store.DB, uid model.UserID, budget int64, excludeSource model.SourceID) (*mihon.Backup, ExportReport, error) {
 	var rep ExportReport
-	data, err := db.ExportUserWithin(ctx, uid, budget)
+	data, err := db.ExportUserWithinExcludingSource(ctx, uid, budget, excludeSource)
 	if err != nil {
 		return nil, rep, err
 	}

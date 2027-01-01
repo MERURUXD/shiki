@@ -98,6 +98,13 @@ func (b *exportBudget) add(bytes int) error {
 // a single read transaction, aborting immediately if the estimated footprint
 // exceeds budget.
 func (db *DB) ExportUserWithin(ctx context.Context, uid model.UserID, budget int64) (*UserExport, error) {
+	return db.ExportUserWithinExcludingSource(ctx, uid, budget, 0)
+}
+
+// ExportUserWithinExcludingSource behaves like ExportUserWithin while excluding
+// any manga belonging to excludeSource (and its legacy global meta) when
+// excludeSource is non-zero.
+func (db *DB) ExportUserWithinExcludingSource(ctx context.Context, uid model.UserID, budget int64, excludeSource model.SourceID) (*UserExport, error) {
 	tx, err := db.r.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
@@ -122,6 +129,11 @@ func (db *DB) ExportUserWithin(ctx context.Context, uid model.UserID, budget int
 	}
 	if err := excludeGroupedLegacyMarks(ctx, tx, uid, out.GlobalMeta); err != nil {
 		return nil, err
+	}
+	if excludeSource != 0 && len(out.GlobalMeta) > 0 {
+		if err := filterExcludedGlobalMetaMap(ctx, tx, uid, excludeSource, out.GlobalMeta); err != nil {
+			return nil, err
+		}
 	}
 
 	err = tx.QueryRowContext(ctx, `SELECT data FROM backup_residue WHERE user_id = ?`, uid).Scan(&out.BackupResidue)
@@ -170,10 +182,29 @@ func (db *DB) ExportUserWithin(ctx context.Context, uid model.UserID, budget int
 		return nil, err
 	}
 
-	if out.Manga, err = exportLibrary(ctx, tx, uid, meta, orphanHistory, b); err != nil {
+	if out.Manga, err = exportLibrary(ctx, tx, uid, excludeSource, meta, orphanHistory, b); err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+func filterExcludedGlobalMetaMap(ctx context.Context, q querier, uid model.UserID, excludeSource model.SourceID, global map[string]string) error {
+	if excludeSource == 0 || len(global) == 0 {
+		return nil
+	}
+	keyed := make(map[model.MetaKey]string, len(global))
+	for k, v := range global {
+		keyed[model.MetaKey{Scope: model.MetaGlobal, Key: k}] = v
+	}
+	if err := filterExcludedGlobalMeta(ctx, q, uid, excludeSource, keyed); err != nil {
+		return err
+	}
+	for k := range global {
+		if _, ok := keyed[model.MetaKey{Scope: model.MetaGlobal, Key: k}]; !ok {
+			delete(global, k)
+		}
+	}
+	return nil
 }
 
 const exportedMangaQuery = `SELECT manga_id FROM library_entry WHERE user_id = ?1
@@ -186,13 +217,34 @@ const exportedMangaQuery = `SELECT manga_id FROM library_entry WHERE user_id = ?
 
 const exportPreviewLimit = 100
 const omittedWorksQuery = `SELECT count(*) FROM work WHERE user_id = ?`
+const omittedWorksExcludingSourceQuery = `SELECT count(*) FROM work w
+	WHERE w.user_id = ?1
+		AND (
+			EXISTS (
+				SELECT 1 FROM work_member wm JOIN manga m ON m.id = wm.manga_id
+				WHERE wm.user_id = w.user_id AND wm.work_id = w.id AND m.source_id <> ?2
+			)
+			OR NOT EXISTS (
+				SELECT 1 FROM work_member wm
+				WHERE wm.user_id = w.user_id AND wm.work_id = w.id
+			)
+		)`
 
 // exportPreviewQuery counts the candidate manga the export would skip and
 // lists the first ones by manga id. A source maps to Mihon when it has any
 // alias, so a Mihon id of zero still counts as mapped.
-const exportPreviewQuery = `WITH manga_ids(id) AS (` + exportedMangaQuery + `)
-	SELECT count(*) OVER (), m.title FROM manga m JOIN manga_ids x ON x.id = m.id
-	WHERE NOT EXISTS (SELECT 1 FROM source_alias WHERE source_id = m.source_id AND chapter_url_rule = '')
+const exportPreviewSelect = `WITH manga_ids(id) AS (` + exportedMangaQuery + `)
+	SELECT count(*) OVER (), m.title FROM manga m JOIN manga_ids x ON x.id = m.id`
+
+const exportPreviewUnmapped = `NOT EXISTS (SELECT 1 FROM source_alias WHERE source_id = m.source_id AND chapter_url_rule = '')`
+
+const exportPreviewQuery = exportPreviewSelect + `
+	WHERE ` + exportPreviewUnmapped + `
+	ORDER BY m.id LIMIT ?2`
+
+const exportPreviewExcludingSourceQuery = exportPreviewSelect + `
+	WHERE m.source_id <> ?3
+		AND ` + exportPreviewUnmapped + `
 	ORDER BY m.id LIMIT ?2`
 
 type MihonExportEstimate struct {
@@ -206,25 +258,46 @@ type MihonExportEstimate struct {
 // MihonExportPreview counts the user's omitted work groupings and manga
 // without a Mihon source, with up to exportPreviewLimit of those manga titles.
 func (db *DB) MihonExportPreview(ctx context.Context, uid model.UserID) (MihonExportEstimate, error) {
+	return db.MihonExportPreviewExcludingSource(ctx, uid, 0)
+}
+
+// MihonExportPreviewExcludingSource behaves like MihonExportPreview while
+// excluding manga belonging to excludeSource and works whose members all belong
+// to excludeSource when excludeSource is non-zero.
+func (db *DB) MihonExportPreviewExcludingSource(ctx context.Context, uid model.UserID, excludeSource model.SourceID) (MihonExportEstimate, error) {
 	tx, err := db.r.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return MihonExportEstimate{}, err
 	}
 	defer tx.Rollback()
 	out := MihonExportEstimate{SkippedTitles: make([]string, 0, exportPreviewLimit)}
-	if err := tx.QueryRowContext(ctx, omittedWorksQuery, uid).Scan(&out.WorksOmitted); err != nil {
-		return MihonExportEstimate{}, err
-	}
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM category_external_manga WHERE user_id = ?`, uid).Scan(&out.OutsideLibraryOmitted); err != nil {
-		return MihonExportEstimate{}, err
+	if excludeSource == 0 {
+		if err := tx.QueryRowContext(ctx, omittedWorksQuery, uid).Scan(&out.WorksOmitted); err != nil {
+			return MihonExportEstimate{}, err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM category_external_manga WHERE user_id = ?`, uid).Scan(&out.OutsideLibraryOmitted); err != nil {
+			return MihonExportEstimate{}, err
+		}
+	} else {
+		if err := tx.QueryRowContext(ctx, omittedWorksExcludingSourceQuery, uid, excludeSource).Scan(&out.WorksOmitted); err != nil {
+			return MihonExportEstimate{}, err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM category_external_manga cem JOIN manga m ON m.id = cem.manga_id WHERE cem.user_id = ?1 AND m.source_id <> ?2`, uid, excludeSource).Scan(&out.OutsideLibraryOmitted); err != nil {
+			return MihonExportEstimate{}, err
+		}
 	}
 	if out.WorksOmitted > 0 {
-		out.WorkMarksOmitted, err = countOmittedWorkMarks(ctx, tx, uid)
+		out.WorkMarksOmitted, err = countOmittedWorkMarks(ctx, tx, uid, excludeSource)
 		if err != nil {
 			return MihonExportEstimate{}, err
 		}
 	}
-	rows, err := tx.QueryContext(ctx, exportPreviewQuery, uid, exportPreviewLimit)
+	var rows *sql.Rows
+	if excludeSource == 0 {
+		rows, err = tx.QueryContext(ctx, exportPreviewQuery, uid, exportPreviewLimit)
+	} else {
+		rows, err = tx.QueryContext(ctx, exportPreviewExcludingSourceQuery, uid, exportPreviewLimit, excludeSource)
+	}
 	if err != nil {
 		return MihonExportEstimate{}, err
 	}
@@ -239,7 +312,7 @@ func (db *DB) MihonExportPreview(ctx context.Context, uid model.UserID) (MihonEx
 	return out, rows.Err()
 }
 
-func countOmittedWorkMarks(ctx context.Context, tx *sql.Tx, uid model.UserID) (int, error) {
+func countOmittedWorkMarks(ctx context.Context, tx *sql.Tx, uid model.UserID, excludeSource model.SourceID) (int, error) {
 	groups, err := readWorkMarkGroups(ctx, tx, uid)
 	if err != nil {
 		return 0, err
@@ -259,6 +332,9 @@ func countOmittedWorkMarks(ctx context.Context, tx *sql.Tx, uid model.UserID) (i
 	}
 	n := 0
 	for _, group := range groups {
+		if excludeSource != 0 && len(group.SourceIDs) > 0 && !slices.ContainsFunc(group.SourceIDs, func(src model.SourceID) bool { return src != excludeSource }) {
+			continue
+		}
 		var values workMarkValues
 		if raw, ok := meta[workMarkKey(group.ID)]; ok {
 			values, err = decodeWorkMarks(raw)
@@ -267,10 +343,15 @@ func countOmittedWorkMarks(ctx context.Context, tx *sql.Tx, uid model.UserID) (i
 			}
 		} else {
 			legacy := make(map[string]string)
-			for _, id := range group.MangaIDs {
+			visible := make([]model.MangaID, 0, len(group.MangaIDs))
+			for i, id := range group.MangaIDs {
+				if excludeSource != 0 && group.SourceIDs[i] == excludeSource {
+					continue
+				}
+				visible = append(visible, id)
 				maps.Copy(legacy, legacyByManga[id])
 			}
-			values = fuseLegacyWorkMarks(group.MangaIDs, legacy)
+			values = fuseLegacyWorkMarks(visible, legacy)
 		}
 		if len(values) > 0 {
 			n++
@@ -281,7 +362,7 @@ func countOmittedWorkMarks(ctx context.Context, tx *sql.Tx, uid model.UserID) (i
 
 // The export reads each table once for the whole library, in manga id
 // order, instead of running a set of queries for every manga.
-const exportMangaQuery = `WITH manga_ids(id) AS MATERIALIZED (` + exportedMangaQuery + `),
+const exportMangaBaseQuery = `WITH manga_ids(id) AS MATERIALIZED (` + exportedMangaQuery + `),
 	mihon_sources(source_id, mihon_id) AS (
 		SELECT source_id, min(mihon_id) FROM source_alias WHERE chapter_url_rule = '' GROUP BY source_id
 	)
@@ -291,15 +372,32 @@ const exportMangaQuery = `WITH manga_ids(id) AS MATERIALIZED (` + exportedMangaQ
 	FROM manga_ids x JOIN manga m ON m.id = x.id JOIN source s ON s.id = m.source_id
 	LEFT JOIN mihon_sources ms ON ms.source_id = s.id
 	LEFT JOIN library_entry l ON l.user_id = ?1 AND l.manga_id = m.id
-	LEFT JOIN manga_residue r ON r.user_id = ?1 AND r.manga_id = m.id
+	LEFT JOIN manga_residue r ON r.user_id = ?1 AND r.manga_id = m.id`
+
+const exportMangaQuery = exportMangaBaseQuery + `
+	ORDER BY m.id`
+
+const exportMangaExcludingSourceQuery = exportMangaBaseQuery + `
+	WHERE m.source_id <> ?2
 	ORDER BY m.id`
 
 // Mihon categories need a library entry, so outside-library shelf members are
 // not exported; MihonExportPreview reports the omitted later entries.
-const exportCategoriesQuery = `SELECT cm.manga_id, cm.category_id FROM category_manga cm JOIN category c ON c.id = cm.category_id
+const exportCategoriesSelect = `SELECT cm.manga_id, cm.category_id FROM category_manga cm
+	JOIN category c ON c.id = cm.category_id`
+
+const exportCategoriesQuery = exportCategoriesSelect + `
 	WHERE cm.user_id = ? ORDER BY cm.manga_id, c.sort`
 
+const exportCategoriesExcludingSourceQuery = exportCategoriesSelect + `
+	JOIN manga m ON m.id = cm.manga_id
+	WHERE cm.user_id = ?1 AND m.source_id <> ?2 ORDER BY cm.manga_id, c.sort`
+
 const exportTracksQuery = `SELECT ` + trackColumns + `, backup FROM track WHERE user_id = ? ORDER BY manga_id, tracker`
+
+const exportTracksExcludingSourceQuery = `SELECT ` + qualifiedTrackColumns + `, t.backup FROM track t
+	JOIN manga m ON m.id = t.manga_id
+	WHERE t.user_id = ?1 AND m.source_id <> ?2 ORDER BY t.manga_id, t.tracker`
 
 // userReadEventsQuery walks every read event of one user through the
 // read_event_chapter covering index in (chapter_id, read_at, imported) order,
@@ -418,9 +516,15 @@ func encodeMangaIDsJSON(manga []ExportManga) string {
 }
 
 // exportLibrary loads every manga the export covers, sorted by id.
-func exportLibrary(ctx context.Context, tx *sql.Tx, uid model.UserID, meta map[metaTarget]map[string]string,
+func exportLibrary(ctx context.Context, tx *sql.Tx, uid model.UserID, excludeSource model.SourceID, meta map[metaTarget]map[string]string,
 	orphanHistory map[model.MangaID]map[string][]byte, b *exportBudget) ([]ExportManga, error) {
-	rows, err := tx.QueryContext(ctx, exportMangaQuery, uid)
+	var rows *sql.Rows
+	var err error
+	if excludeSource == 0 {
+		rows, err = tx.QueryContext(ctx, exportMangaQuery, uid)
+	} else {
+		rows, err = tx.QueryContext(ctx, exportMangaExcludingSourceQuery, uid, excludeSource)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -469,7 +573,11 @@ func exportLibrary(ctx context.Context, tx *sql.Tx, uid model.UserID, meta map[m
 	}
 
 	cur := exportCursor{manga: out}
-	rows, err = tx.QueryContext(ctx, exportCategoriesQuery, uid)
+	if excludeSource == 0 {
+		rows, err = tx.QueryContext(ctx, exportCategoriesQuery, uid)
+	} else {
+		rows, err = tx.QueryContext(ctx, exportCategoriesExcludingSourceQuery, uid, excludeSource)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -497,7 +605,11 @@ func exportLibrary(ctx context.Context, tx *sql.Tx, uid model.UserID, meta map[m
 	}
 
 	cur = exportCursor{manga: out}
-	rows, err = tx.QueryContext(ctx, exportTracksQuery, uid)
+	if excludeSource == 0 {
+		rows, err = tx.QueryContext(ctx, exportTracksQuery, uid)
+	} else {
+		rows, err = tx.QueryContext(ctx, exportTracksExcludingSourceQuery, uid, excludeSource)
+	}
 	if err != nil {
 		return nil, err
 	}

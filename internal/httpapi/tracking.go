@@ -169,11 +169,39 @@ func (s *server) tracks(w http.ResponseWriter, r *http.Request) error {
 	if len(raw) > 0 && len(ids) == 0 {
 		return badRequest("no manga")
 	}
-	recs, err := s.Tracking.Records(r.Context(), currentUser(r).ID, ids...)
+	recs, err := s.Tracking.RecordsExcludingSource(r.Context(), currentUser(r).ID, s.excludedSource(r), ids...)
 	if err != nil {
 		return err
 	}
 	return writeTracks(w, recs)
+}
+
+func (s *server) checkLocalTrackManga(r *http.Request, uid model.UserID, manga model.MangaID) error {
+	if s.excludedSource(r) == 0 {
+		return nil
+	}
+	if err := s.checkLocalManga(r, []model.MangaID{manga}); err != nil {
+		return err
+	}
+	work, err := s.DB.WorkForManga(r.Context(), uid, manga)
+	if err != nil {
+		if errors.Is(err, model.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	return s.checkLocalManga(r, work.MangaIDs)
+}
+
+func (s *server) checkLocalTrack(r *http.Request, uid model.UserID, id model.TrackID) error {
+	if s.excludedSource(r) == 0 {
+		return nil
+	}
+	tr, err := s.DB.Track(r.Context(), uid, id)
+	if err != nil {
+		return err
+	}
+	return s.checkLocalTrackManga(r, uid, tr.MangaID)
 }
 
 func (s *server) trackChanged(ctx context.Context, uid model.UserID, manga model.MangaID) {
@@ -198,10 +226,10 @@ func (s *server) bindTrack(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(w, r, &req); err != nil {
 		return err
 	}
-	if err := s.checkLocalManga(r, []model.MangaID{model.MangaID(id)}); err != nil {
+	uid := currentUser(r).ID
+	if err := s.checkLocalTrackManga(r, uid, model.MangaID(id)); err != nil {
 		return err
 	}
-	uid := currentUser(r).ID
 	rec, err := s.Tracking.Bind(r.Context(), uid, model.MangaID(id), model.TrackerID(req.TrackerID), req.RemoteID, req.Private)
 	if err != nil {
 		return err
@@ -227,6 +255,9 @@ func (s *server) patchTrack(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	uid := currentUser(r).ID
+	if err := s.checkLocalTrack(r, uid, model.TrackID(id)); err != nil {
+		return err
+	}
 	rec, err := s.Tracking.Update(r.Context(), uid, model.TrackID(id), p)
 	if err != nil {
 		return err
@@ -241,6 +272,9 @@ func (s *server) refreshTrack(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	uid := currentUser(r).ID
+	if err := s.checkLocalTrack(r, uid, model.TrackID(id)); err != nil {
+		return err
+	}
 	rec, err := s.Tracking.Refresh(r.Context(), uid, model.TrackID(id))
 	if err != nil {
 		return err
@@ -265,6 +299,9 @@ func (s *server) unbindTrack(w http.ResponseWriter, r *http.Request) error {
 	uid := currentUser(r).ID
 	tr, err := s.DB.Track(r.Context(), uid, model.TrackID(id))
 	if err != nil {
+		return err
+	}
+	if err := s.checkLocalTrackManga(r, uid, tr.MangaID); err != nil {
 		return err
 	}
 	if err := s.Tracking.Unbind(r.Context(), uid, model.TrackID(id), remote); err != nil {
