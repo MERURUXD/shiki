@@ -1149,9 +1149,13 @@ func (c *Client) Trackers(ctx context.Context) ([]api.Tracker, error) {
 }
 
 // AuthorizeTracker starts a per-user OAuth sign-in attempt for tracker and
-// returns its authorization URL carrying a single-use server state (and an
-// independent PKCE challenge where supported). Clients should preserve the
-// state and submit the callback URL to LoginTracker with RequireState set.
+// returns its authorization URL (requires ServerInfo.APILevel >= 32). For
+// authorization-code trackers the URL carries a single-use server state (and
+// an independent PKCE challenge where supported) and TrackerAuth.RequireState
+// is true; clients should preserve that state and submit the callback URL to
+// LoginTracker with RequireState set to auth.RequireState. Implicit-grant
+// trackers (such as AniList, where RequireState is false) and pasted-token
+// logins must leave RequireState false.
 func (c *Client) AuthorizeTracker(ctx context.Context, tracker int64) (api.TrackerAuth, error) {
 	var v api.TrackerAuth
 	return v, c.call(ctx, "POST", fmt.Sprintf("/api/v1/trackers/%d/authorize", tracker), body{}, &v)

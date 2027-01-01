@@ -263,15 +263,17 @@ type LoginOptions struct {
 }
 
 // Authorize starts a per-user OAuth authorization attempt for tracker id and
-// returns the authorization URL. For authorization-code trackers (such as
+// returns the authorization URL along with whether a single-use server state
+// was issued (requireState). For authorization-code trackers (such as
 // MyAnimeList and Bangumi), each call issues a fresh single-use server state
 // bound to (uid, id) and, where supported (MyAnimeList), an independent PKCE
-// code_verifier.
-func (s *Service) Authorize(_ context.Context, uid model.UserID, id model.TrackerID) (string, error) {
+// code_verifier, returning requireState=true. For implicit-grant trackers
+// (such as AniList), it returns the tracker's AuthURL with requireState=false.
+func (s *Service) Authorize(_ context.Context, uid model.UserID, id model.TrackerID) (authURL string, requireState bool, err error) {
 	start := time.Now()
 	t, err := s.tracker(id)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	name := t.Info().Name
 	ot, ok := t.(oauthCodeTracker)
@@ -279,29 +281,29 @@ func (s *Service) Authorize(_ context.Context, uid model.UserID, id model.Tracke
 		u := t.AuthURL()
 		if u == "" {
 			s.log.Debug("tracking: authorize finished", "op", "tracker_authorize", "tracker", name, "duration", time.Since(start), "result", "not_configured")
-			return "", ErrNotConfigured
+			return "", false, ErrNotConfigured
 		}
 		s.log.Debug("tracking: authorize finished", "op", "tracker_authorize", "tracker", name, "duration", time.Since(start), "result", "ok")
-		return u, nil
+		return u, false, nil
 	}
 	if !ot.oauthConfigured() {
 		s.log.Debug("tracking: authorize finished", "op", "tracker_authorize", "tracker", name, "duration", time.Since(start), "result", "not_configured")
-		return "", ErrNotConfigured
+		return "", false, ErrNotConfigured
 	}
 	verifier := ""
 	if ot.oauthUsesPKCE() {
 		if verifier, err = newPKCEVerifier(); err != nil {
 			s.log.Warn("tracking: authorize finished", "op", "tracker_authorize", "tracker", name, "duration", time.Since(start), "result", "error")
-			return "", err
+			return "", false, err
 		}
 	}
 	state, err := s.flows.issue(uid, id, verifier)
 	if err != nil {
 		s.log.Warn("tracking: authorize finished", "op", "tracker_authorize", "tracker", name, "duration", time.Since(start), "result", "rejected")
-		return "", err
+		return "", false, err
 	}
 	s.log.Debug("tracking: authorize finished", "op", "tracker_authorize", "tracker", name, "duration", time.Since(start), "result", "ok")
-	return ot.oauthAuthURL(state, verifier), nil
+	return ot.oauthAuthURL(state, verifier), true, nil
 }
 
 // Login logs the user in with either the URL the tracker sent them back

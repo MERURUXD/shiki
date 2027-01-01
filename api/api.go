@@ -122,7 +122,9 @@ const (
 //	30: POST /downloads/completed/delete checks the confirmed task before deletion
 //	31: GET /downloads/completed/{id}/pages?taskId=… and its image URLs
 //	    read only the confirmed download, without cache or source fallback
-const Level = 31
+//	32: POST /trackers/{id}/authorize and TrackerLogin.RequireState for
+//	    per-user OAuth state and PKCE
+const Level = 32
 
 type ServerInfo struct {
 	Name    string `json:"name"`
@@ -1394,13 +1396,16 @@ type TrackerStatus struct {
 }
 
 // TrackerAuth is the authorization URL for one per-user OAuth sign-in attempt,
-// returned by POST /api/v1/trackers/{id}/authorize. For authorization-code
-// trackers (such as MyAnimeList and Bangumi), the URL carries a single-use
-// server state bound to the caller and (where supported) an independent PKCE
-// challenge; clients must preserve that state and pass the redirect URL back
-// to POST /api/v1/trackers/{id}/login with RequireState set.
+// returned by POST /api/v1/trackers/{id}/authorize (API level 32). For
+// authorization-code trackers (such as MyAnimeList and Bangumi), AuthURL
+// carries a single-use server state bound to the caller and (where supported)
+// an independent PKCE challenge, and RequireState is true; clients should
+// preserve that state and pass the redirect URL back to
+// POST /api/v1/trackers/{id}/login with RequireState set to this value. For
+// implicit-grant trackers (such as AniList), RequireState is false.
 type TrackerAuth struct {
-	AuthURL string `json:"authUrl"`
+	AuthURL      string `json:"authUrl"`
+	RequireState bool   `json:"requireState,omitempty"`
 }
 
 // TrackerLogin carries exactly one of the URL the tracker sent the user
@@ -1410,8 +1415,11 @@ type TrackerLogin struct {
 	Token       string `json:"token,omitempty"`
 	// RequireState, when true, requires an OAuth authorization-code
 	// CallbackURL to carry a valid, unexpired, single-use server state
-	// issued by POST /api/v1/trackers/{id}/authorize for the caller.
-	// Older clients that read authUrl from GET /api/v1/trackers omit it.
+	// issued by POST /api/v1/trackers/{id}/authorize for the caller. It
+	// must only be set for CallbackURL logins where TrackerAuth.RequireState
+	// is true; setting it together with Token or on an implicit-grant
+	// tracker (such as AniList) is rejected with CodeInvalid. Older clients
+	// that read authUrl from GET /api/v1/trackers omit it.
 	RequireState bool `json:"requireState,omitempty"`
 }
 

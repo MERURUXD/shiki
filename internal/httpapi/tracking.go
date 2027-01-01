@@ -59,11 +59,11 @@ func (s *server) trackerAuthorize(w http.ResponseWriter, r *http.Request) error 
 	if err := decodeOptionalEmptyJSON(w, r); err != nil {
 		return err
 	}
-	authURL, err := s.Tracking.Authorize(r.Context(), currentUser(r).ID, model.TrackerID(id))
+	authURL, requireState, err := s.Tracking.Authorize(r.Context(), currentUser(r).ID, model.TrackerID(id))
 	if err != nil {
 		return err
 	}
-	return writeJSON(w, http.StatusOK, api.TrackerAuth{AuthURL: authURL})
+	return writeJSON(w, http.StatusOK, api.TrackerAuth{AuthURL: authURL, RequireState: requireState})
 }
 
 func (s *server) trackerLogin(w http.ResponseWriter, r *http.Request) error {

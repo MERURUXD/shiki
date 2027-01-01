@@ -204,16 +204,19 @@ func TestTrackingAuthorizeAndOAuthLogin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mal, bgm := trackingtest.NewMyAnimeList(t), trackingtest.NewBangumi(t)
+	mal, bgm, al := trackingtest.NewMyAnimeList(t), trackingtest.NewBangumi(t), trackingtest.NewAniList(t)
 	h := httpapi.New(httpapi.Config{
 		DB: db, Settings: set, SetupToken: "tok",
-		Tracking: tracking.New(db, nil, tracking.NewBangumi(bgm.Config()), tracking.NewMyAnimeList(mal.Config())),
+		Tracking: tracking.New(db, nil, tracking.NewAniList(al.Config()), tracking.NewBangumi(bgm.Config()), tracking.NewMyAnimeList(mal.Config())),
 	})
 	t.Cleanup(h.Close)
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 
 	admin := client.New(srv.URL, srv.Client())
+	if info := must[api.ServerInfo](t)(admin.Info(ctx)); info.APILevel < 32 {
+		t.Fatalf("tracker authorize requires API level 32, got %d", info.APILevel)
+	}
 	if _, err := admin.Setup(ctx, "admin", "admin-pass-1", "tok"); err != nil {
 		t.Fatal(err)
 	}
@@ -230,26 +233,43 @@ func TestTrackingAuthorizeAndOAuthLogin(t *testing.T) {
 	if authA.AuthURL == "" || authAdmin.AuthURL == "" || authA.AuthURL == authAdmin.AuthURL {
 		t.Fatalf("expected distinct per-user authorize URLs, got %q vs %q", authA.AuthURL, authAdmin.AuthURL)
 	}
+	if !authA.RequireState || !authAdmin.RequireState {
+		t.Fatalf("expected RequireState=true for MAL, got reader=%v admin=%v", authA.RequireState, authAdmin.RequireState)
+	}
 	cbA := mal.Authorize(t, authA.AuthURL)
-	if _, err := admin.LoginTracker(ctx, int64(model.TrackerMyAnimeList), api.TrackerLogin{CallbackURL: cbA, RequireState: true}); !client.IsCode(err, api.CodeInvalid) {
+	if _, err := admin.LoginTracker(ctx, int64(model.TrackerMyAnimeList), api.TrackerLogin{CallbackURL: cbA, RequireState: authA.RequireState}); !client.IsCode(err, api.CodeInvalid) {
 		t.Fatalf("cross-user login = %v, want CodeInvalid", err)
 	}
 	if mal.TokenRequests() != 0 {
 		t.Fatalf("token requests after cross-user = %d, want 0", mal.TokenRequests())
 	}
-	tr := must[api.Tracker](t)(reader.LoginTracker(ctx, int64(model.TrackerMyAnimeList), api.TrackerLogin{CallbackURL: cbA, RequireState: true}))
+	tr := must[api.Tracker](t)(reader.LoginTracker(ctx, int64(model.TrackerMyAnimeList), api.TrackerLogin{CallbackURL: cbA, RequireState: authA.RequireState}))
 	if !tr.LoggedIn {
 		t.Fatalf("reader MAL login = %+v", tr)
 	}
-	if _, err := reader.LoginTracker(ctx, int64(model.TrackerMyAnimeList), api.TrackerLogin{CallbackURL: cbA, RequireState: true}); !client.IsCode(err, api.CodeInvalid) {
+	if _, err := reader.LoginTracker(ctx, int64(model.TrackerMyAnimeList), api.TrackerLogin{CallbackURL: cbA, RequireState: authA.RequireState}); !client.IsCode(err, api.CodeInvalid) {
 		t.Fatalf("replay login = %v, want CodeInvalid", err)
 	}
 
 	// Bangumi via AuthorizeTracker + RequireState.
 	bgmAuth := must[api.TrackerAuth](t)(reader.AuthorizeTracker(ctx, int64(model.TrackerBangumi)))
+	if !bgmAuth.RequireState {
+		t.Fatalf("expected RequireState=true for Bangumi, got %+v", bgmAuth)
+	}
 	cbBgm := bgm.Authorize(t, bgmAuth.AuthURL)
-	trBgm := must[api.Tracker](t)(reader.LoginTracker(ctx, int64(model.TrackerBangumi), api.TrackerLogin{CallbackURL: cbBgm, RequireState: true}))
+	trBgm := must[api.Tracker](t)(reader.LoginTracker(ctx, int64(model.TrackerBangumi), api.TrackerLogin{CallbackURL: cbBgm, RequireState: bgmAuth.RequireState}))
 	if !trBgm.LoggedIn {
 		t.Fatalf("reader Bangumi login = %+v", trBgm)
+	}
+
+	// AniList (implicit grant) reports RequireState=false so passing auth.RequireState succeeds.
+	alAuth := must[api.TrackerAuth](t)(reader.AuthorizeTracker(ctx, int64(model.TrackerAniList)))
+	if alAuth.AuthURL == "" || alAuth.RequireState {
+		t.Fatalf("AniList AuthorizeTracker = %+v, want non-empty AuthURL with RequireState=false", alAuth)
+	}
+	alCB := "http://127.0.0.1:4581/tracker/anilist#access_token=" + al.Token + "&expires_in=3600"
+	trAL := must[api.Tracker](t)(reader.LoginTracker(ctx, int64(model.TrackerAniList), api.TrackerLogin{CallbackURL: alCB, RequireState: alAuth.RequireState}))
+	if !trAL.LoggedIn {
+		t.Fatalf("reader AniList login = %+v", trAL)
 	}
 }

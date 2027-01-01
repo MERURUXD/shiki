@@ -72,17 +72,17 @@ func TestOAuthPKCEAndStateIsolation(t *testing.T) {
 	t.Parallel()
 	ctx, svc, mal, bgm, userA, userB, _, _ := newOAuthTestEnv(t)
 
-	authA1, err := svc.Authorize(ctx, userA, model.TrackerMyAnimeList)
-	if err != nil {
-		t.Fatal(err)
+	authA1, reqA1, err := svc.Authorize(ctx, userA, model.TrackerMyAnimeList)
+	if err != nil || !reqA1 {
+		t.Fatalf("authorize A1: req=%v err=%v", reqA1, err)
 	}
-	authA2, err := svc.Authorize(ctx, userA, model.TrackerMyAnimeList)
-	if err != nil {
-		t.Fatal(err)
+	authA2, reqA2, err := svc.Authorize(ctx, userA, model.TrackerMyAnimeList)
+	if err != nil || !reqA2 {
+		t.Fatalf("authorize A2: req=%v err=%v", reqA2, err)
 	}
-	authB, err := svc.Authorize(ctx, userB, model.TrackerMyAnimeList)
-	if err != nil {
-		t.Fatal(err)
+	authB, reqB, err := svc.Authorize(ctx, userB, model.TrackerMyAnimeList)
+	if err != nil || !reqB {
+		t.Fatalf("authorize B: req=%v err=%v", reqB, err)
 	}
 
 	qA1, qA2, qB := parseQuery(t, authA1), parseQuery(t, authA2), parseQuery(t, authB)
@@ -116,17 +116,17 @@ func TestOAuthPKCEAndStateIsolation(t *testing.T) {
 	}
 
 	// Bangumi also issues distinct per-user, per-attempt states.
-	bgmA1, err := svc.Authorize(ctx, userA, model.TrackerBangumi)
-	if err != nil {
-		t.Fatal(err)
+	bgmA1, bgmReq1, err := svc.Authorize(ctx, userA, model.TrackerBangumi)
+	if err != nil || !bgmReq1 {
+		t.Fatalf("authorize bgm A1: req=%v err=%v", bgmReq1, err)
 	}
-	bgmA2, err := svc.Authorize(ctx, userA, model.TrackerBangumi)
-	if err != nil {
-		t.Fatal(err)
+	bgmA2, bgmReq2, err := svc.Authorize(ctx, userA, model.TrackerBangumi)
+	if err != nil || !bgmReq2 {
+		t.Fatalf("authorize bgm A2: req=%v err=%v", bgmReq2, err)
 	}
-	bgmB, err := svc.Authorize(ctx, userB, model.TrackerBangumi)
-	if err != nil {
-		t.Fatal(err)
+	bgmB, bgmReqB, err := svc.Authorize(ctx, userB, model.TrackerBangumi)
+	if err != nil || !bgmReqB {
+		t.Fatalf("authorize bgm B: req=%v err=%v", bgmReqB, err)
 	}
 	bsA1, bsA2, bsB := parseQuery(t, bgmA1).Get("state"), parseQuery(t, bgmA2).Get("state"), parseQuery(t, bgmB).Get("state")
 	if bsA1 == "" || bsA2 == "" || bsB == "" || bsA1 == bsA2 || bsA1 == bsB || bsA2 == bsB {
@@ -143,7 +143,7 @@ func TestOAuthStateUserBindingAndReplay(t *testing.T) {
 	ctx, svc, mal, bgm, userA, userB, _, _ := newOAuthTestEnv(t)
 
 	// MyAnimeList: userB submits userA's callback URL (both strict and legacy modes).
-	authMAL, err := svc.Authorize(ctx, userA, model.TrackerMyAnimeList)
+	authMAL, _, err := svc.Authorize(ctx, userA, model.TrackerMyAnimeList)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +184,7 @@ func TestOAuthStateUserBindingAndReplay(t *testing.T) {
 	}
 
 	// Bangumi: userB submits userA's callback URL, then userA succeeds once, then replay fails.
-	authBGM, err := svc.Authorize(ctx, userA, model.TrackerBangumi)
+	authBGM, _, err := svc.Authorize(ctx, userA, model.TrackerBangumi)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,12 +233,12 @@ func TestOAuthStateMissingForgedAndExpired(t *testing.T) {
 	}
 
 	// Expired state rejected for both MAL and Bangumi before touching upstream.
-	authMAL, err := svc.Authorize(ctx, userA, model.TrackerMyAnimeList)
+	authMAL, _, err := svc.Authorize(ctx, userA, model.TrackerMyAnimeList)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cbMAL := mal.Authorize(t, authMAL)
-	authBGM, err := svc.Authorize(ctx, userA, model.TrackerBangumi)
+	authBGM, _, err := svc.Authorize(ctx, userA, model.TrackerBangumi)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +268,7 @@ func TestOAuthFlowPerUserCapAndConcurrency(t *testing.T) {
 	// Per-user cap (5): issuing 6 states evicts the 1st while keeping 2..6.
 	cbs := make([]string, tracking.MaxPendingFlowsPerUserForTest+1)
 	for i := range cbs {
-		authURL, err := svc.Authorize(ctx, userA, model.TrackerMyAnimeList)
+		authURL, _, err := svc.Authorize(ctx, userA, model.TrackerMyAnimeList)
 		if err != nil {
 			t.Fatalf("authorize %d: %v", i, err)
 		}
@@ -288,7 +288,7 @@ func TestOAuthFlowPerUserCapAndConcurrency(t *testing.T) {
 
 	// Concurrent race on the same state: exactly one goroutine succeeds.
 	beforeReqs := mal.TokenRequests()
-	authURL, err := svc.Authorize(ctx, userA, model.TrackerMyAnimeList)
+	authURL, _, err := svc.Authorize(ctx, userA, model.TrackerMyAnimeList)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -378,7 +378,7 @@ func TestOAuthLogsAndErrorsRedactSecrets(t *testing.T) {
 	t.Parallel()
 	ctx, svc, mal, _, userA, userB, logs, _ := newOAuthTestEnv(t)
 
-	authURL, err := svc.Authorize(ctx, userA, model.TrackerMyAnimeList)
+	authURL, _, err := svc.Authorize(ctx, userA, model.TrackerMyAnimeList)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -426,13 +426,21 @@ func TestOAuthRequireStateRejectedOnUnsupportedTracker(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	authURL, requireState, err := svc.Authorize(ctx, user.ID, model.TrackerAniList)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if authURL == "" || requireState {
+		t.Fatalf("AniList Authorize = (%q, requireState=%v), want non-empty URL with requireState=false", authURL, requireState)
+	}
+
 	cb := "http://127.0.0.1:4581/tracker/anilist#access_token=" + al.Token + "&expires_in=3600"
 	if _, err := svc.LoginWithOptions(ctx, user.ID, model.TrackerAniList, cb, "", tracking.LoginOptions{RequireState: true}); !errors.Is(err, model.ErrInvalid) || !strings.Contains(err.Error(), "tracker does not support OAuth state") {
 		t.Fatalf("AniList with RequireState=true = %v, want ErrInvalid (unsupported OAuth state)", err)
 	}
 
-	// Without RequireState, AniList implicit callback login continues to work.
-	if st, err := svc.LoginWithOptions(ctx, user.ID, model.TrackerAniList, cb, "", tracking.LoginOptions{RequireState: false}); err != nil || !st.LoggedIn {
+	// Using RequireState from Authorize (false), AniList implicit callback login continues to work.
+	if st, err := svc.LoginWithOptions(ctx, user.ID, model.TrackerAniList, cb, "", tracking.LoginOptions{RequireState: requireState}); err != nil || !st.LoggedIn {
 		t.Fatalf("AniList with RequireState=false = (%+v, %v)", st, err)
 	}
 	if !strings.Contains(logs.String(), "mode=callback") {
@@ -444,7 +452,7 @@ func TestOAuthCallbackErrorConsumesOwnStateAndRedacts(t *testing.T) {
 	t.Parallel()
 	ctx, svc, mal, _, userA, userB, logs, _ := newOAuthTestEnv(t)
 
-	authURL, err := svc.Authorize(ctx, userA, model.TrackerMyAnimeList)
+	authURL, _, err := svc.Authorize(ctx, userA, model.TrackerMyAnimeList)
 	if err != nil {
 		t.Fatal(err)
 	}

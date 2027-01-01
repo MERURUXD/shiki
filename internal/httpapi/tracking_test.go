@@ -100,8 +100,10 @@ func TestTrackerAuthorizeAndOAuthLogin(t *testing.T) {
 	t.Parallel()
 	mal := trackingtest.NewMyAnimeList(t)
 	bgm := trackingtest.NewBangumi(t)
+	al := trackingtest.NewAniList(t)
 	e := newEnv(t, func(cfg *Config) {
 		cfg.Tracking = tracking.New(cfg.DB, nil,
+			tracking.NewAniList(al.Config()),
 			tracking.NewBangumi(bgm.Config()),
 			tracking.NewMyAnimeList(mal.Config()),
 		)
@@ -113,11 +115,18 @@ func TestTrackerAuthorizeAndOAuthLogin(t *testing.T) {
 	readerTok := e.login("reader", "reader-pass").AccessToken
 
 	// Authorize accepts empty body and {}, rejects unknown fields and unknown tracker.
-	var authA, authB api.TrackerAuth
+	var authA, authB, authAL api.TrackerAuth
 	e.want(http.StatusOK, http.MethodPost, fmt.Sprintf("/api/v1/trackers/%d/authorize", model.TrackerMyAnimeList), readerTok, nil, &authA)
 	e.want(http.StatusOK, http.MethodPost, fmt.Sprintf("/api/v1/trackers/%d/authorize", model.TrackerMyAnimeList), adminTok, "{}", &authB)
+	e.want(http.StatusOK, http.MethodPost, fmt.Sprintf("/api/v1/trackers/%d/authorize", model.TrackerAniList), readerTok, nil, &authAL)
 	e.want(http.StatusBadRequest, http.MethodPost, fmt.Sprintf("/api/v1/trackers/%d/authorize", model.TrackerMyAnimeList), readerTok, `{"extra":1}`, nil)
 	e.want(http.StatusNotFound, http.MethodPost, "/api/v1/trackers/99/authorize", readerTok, nil, nil)
+	if !authA.RequireState || !authB.RequireState {
+		t.Fatalf("MAL authorize must set requireState=true, got A=%v B=%v", authA.RequireState, authB.RequireState)
+	}
+	if authAL.AuthURL == "" || authAL.RequireState {
+		t.Fatalf("AniList authorize = %+v, want non-empty authUrl with requireState=false", authAL)
+	}
 
 	uA, err := url.Parse(authA.AuthURL)
 	if err != nil {
