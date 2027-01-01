@@ -916,20 +916,15 @@ func TestDeleteUserCancelsUnreferencedDownloadAhead(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	var gated atomic.Bool
-	var hits atomic.Int32
-	var dropped atomic.Int32
-	var gateMu sync.Mutex
-	gate := make(chan struct{})
-	getGate := func() chan struct{} {
-		gateMu.Lock()
-		defer gateMu.Unlock()
-		return gate
+	// The last cancellation from one chapter can arrive after the next
+	// chapter starts fetching. Each chapter must own its gate and counters.
+	type fetchGate struct {
+		ready         chan struct{}
+		hits, dropped atomic.Int32
 	}
-	resetGate := func() {
-		gateMu.Lock()
-		gate = make(chan struct{})
-		gateMu.Unlock()
+	gates := map[string]*fetchGate{
+		"/c/c1": {ready: make(chan struct{})},
+		"/c/c2": {ready: make(chan struct{})},
 	}
 
 	mux := http.NewServeMux()
@@ -943,17 +938,16 @@ func TestDeleteUserCancelsUnreferencedDownloadAhead(t *testing.T) {
 		fmt.Fprint(w, `{"chapters":[{"id":"c1","name":"第1话"},{"id":"c2","name":"第2话"}]}`)
 	})
 	mux.HandleFunc("GET api.fiction.test/chapter/{id}", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"images":["https://img.fiction.test/p0.png","https://img.fiction.test/p1.png"]}`)
+		fmt.Fprintf(w, `{"images":["https://img.fiction.test/%[1]s/p0.png","https://img.fiction.test/%[1]s/p1.png"]}`, r.PathValue("id"))
 	})
-	mux.HandleFunc("GET img.fiction.test/{file}", func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		if gated.Load() {
-			select {
-			case <-getGate():
-			case <-r.Context().Done():
-				dropped.Add(1)
-				return
-			}
+	mux.HandleFunc("GET img.fiction.test/{chapter}/{file}", func(w http.ResponseWriter, r *http.Request) {
+		g := gates["/c/"+r.PathValue("chapter")]
+		g.hits.Add(1)
+		select {
+		case <-g.ready:
+		case <-r.Context().Done():
+			g.dropped.Add(1)
+			return
 		}
 		w.Write([]byte("\x89PNG\r\n\x1a\n" + r.PathValue("file")))
 	})
@@ -1012,6 +1006,10 @@ func TestDeleteUserCancelsUnreferencedDownloadAhead(t *testing.T) {
 		t.Fatalf("Chapters = %+v, %v", chs, err)
 	}
 	c1, c2 := chs[0].ID, chs[1].ID
+	exclusive, shared := gates[chs[0].URL], gates[chs[1].URL]
+	if exclusive == nil || shared == nil || exclusive == shared {
+		t.Fatalf("unexpected chapter URLs: %q, %q", chs[0].URL, chs[1].URL)
+	}
 
 	admin := e.setupAdmin().AccessToken
 	var victim1, victim2, bystander api.User
@@ -1046,15 +1044,14 @@ func TestDeleteUserCancelsUnreferencedDownloadAhead(t *testing.T) {
 
 	// Case 1: victim1 exclusively holds in-flight download_ahead for c1.
 	// Deleting victim1 must immediately cancel the download and leave no orphan CBZ.
-	gated.Store(true)
 	if _, _, err := mgr.SetDownloadAhead(ctx, model.UserID(victim1.ID), 0, []store.DownloadChoice{{Chapter: c1}}); err != nil {
 		t.Fatal(err)
 	}
-	waitCond("c1 in-flight fetch", func() bool { return hits.Load() > 0 })
+	waitCond("c1 in-flight fetch", func() bool { return exclusive.hits.Load() > 0 })
 
 	e.want(204, "DELETE", "/api/v1/users/"+itoa(victim1.ID), admin, nil, nil)
 
-	waitCond("c1 upstream cancelled", func() bool { return dropped.Load() > 0 })
+	waitCond("c1 upstream cancelled", func() bool { return exclusive.dropped.Load() > 0 })
 	waitCond("c1 download row removed", func() bool {
 		_, derr := e.db.Download(ctx, c1)
 		return errors.Is(derr, model.ErrNotFound)
@@ -1065,27 +1062,27 @@ func TestDeleteUserCancelsUnreferencedDownloadAhead(t *testing.T) {
 
 	// Case 2: victim2 and bystander share in-flight download_ahead for c2.
 	// Deleting victim2 must NOT cancel c2; opening the gate lets it finish.
-	close(getGate())
-	resetGate()
-	droppedBefore := dropped.Load()
-	hitsBefore := hits.Load()
+	close(exclusive.ready)
 	if _, _, err := mgr.SetDownloadAhead(ctx, model.UserID(victim2.ID), 0, []store.DownloadChoice{{Chapter: c2}}); err != nil {
 		t.Fatal(err)
 	}
-	waitCond("c2 in-flight fetch", func() bool { return hits.Load() > hitsBefore })
+	waitCond("c2 in-flight fetch", func() bool { return shared.hits.Load() > 0 })
 	if _, _, err := mgr.SetDownloadAhead(ctx, model.UserID(bystander.ID), 0, []store.DownloadChoice{{Chapter: c2}}); err != nil {
 		t.Fatal(err)
 	}
 
 	e.want(204, "DELETE", "/api/v1/users/"+itoa(victim2.ID), admin, nil, nil)
-	if dropped.Load() != droppedBefore {
-		t.Fatalf("shared download c2 was cancelled on victim2 deletion: dropped=%d->%d", droppedBefore, dropped.Load())
+	if n := shared.dropped.Load(); n != 0 {
+		t.Fatalf("shared download c2 cancelled on victim2 deletion: %d dropped requests", n)
 	}
-	close(getGate())
+	close(shared.ready)
 	waitCond("c2 finished", func() bool {
 		d, derr := e.db.Download(ctx, c2)
 		return derr == nil && d.State == store.DownloadDone
 	})
+	if n := shared.dropped.Load(); n != 0 {
+		t.Fatalf("shared download c2 lost %d requests before completion", n)
+	}
 	if n := cbzCount(); n != 1 {
 		t.Fatalf("cbz files after shared c2 finished = %d, want 1", n)
 	}
