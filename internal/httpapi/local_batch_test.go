@@ -1844,6 +1844,7 @@ func TestLocalTrackingAndWorkTrackingIsolation(t *testing.T) {
 
 	t.Run("single_manga_tracks_non_admin_isolation", func(t *testing.T) {
 		const unknownID int64 = 999999
+		before := al.OpsSeen()
 
 		// GET /api/v1/tracks (no params) must exclude both local manga tracks and remote members of mixed works.
 		var list api.Tracks
@@ -1899,6 +1900,9 @@ func TestLocalTrackingAndWorkTrackingIsolation(t *testing.T) {
 		}, nil)
 		fix.env.want(http.StatusNotFound, http.MethodPost, fmt.Sprintf("/api/v1/tracks/%d/refresh", userMixedRemoteTrack.ID), fix.userToken, nil, nil)
 		fix.env.want(http.StatusNotFound, http.MethodDelete, fmt.Sprintf("/api/v1/tracks/%d", userMixedRemoteTrack.ID), fix.userToken, nil, nil)
+		if got := al.OpsSeen(); !slices.Equal(got, before) {
+			t.Fatalf("hidden manga contacted tracker: before %v, after %v", before, got)
+		}
 
 		// Standalone remote manga track operations continue to work for non-admin.
 		var patched api.Track
@@ -1911,6 +1915,7 @@ func TestLocalTrackingAndWorkTrackingIsolation(t *testing.T) {
 	})
 
 	t.Run("work_tracks_non_admin_isolation", func(t *testing.T) {
+		before := al.OpsSeen()
 		// All 6 work tracking endpoints on a mixed work must return 404 for non-admin.
 		fix.env.want(http.StatusNotFound, http.MethodGet, fmt.Sprintf("/api/v1/works/%d/tracks", mixedWork.ID), fix.userToken, nil, nil)
 		fix.env.want(http.StatusNotFound, http.MethodPost, fmt.Sprintf("/api/v1/works/%d/tracks", mixedWork.ID), fix.userToken, api.WorkTrackBind{
@@ -1924,6 +1929,9 @@ func TestLocalTrackingAndWorkTrackingIsolation(t *testing.T) {
 			LastChapterRead: 8,
 		}, nil)
 		fix.env.want(http.StatusNotFound, http.MethodDelete, fmt.Sprintf("/api/v1/works/%d/tracks/%d/%d", mixedWork.ID, model.TrackerAniList, 1002), fix.userToken, nil, nil)
+		if got := al.OpsSeen(); !slices.Equal(got, before) {
+			t.Fatalf("hidden work contacted tracker: before %v, after %v", before, got)
+		}
 
 		// Pure remote work tracking continues to work for all 6 endpoints for non-admin.
 		var bound api.WorkTrack
@@ -1994,12 +2002,11 @@ func TestLocalBackupExportIsolation(t *testing.T) {
 	rm3 := fix.remoteManga[2]
 	lm := fix.localManga
 
-	// Add a second and third local-source manga outside the library to exercise
-	// category_external_manga and a local-only work.
 	localOutRes, err := fix.env.db.AddBrowsedManga(ctx, fix.lc.SourceID(), []model.MangaInfo{
 		{URL: "/local/outside", Title: "SyntheticLocalOutside"},
 		{URL: "/local/only-a", Title: "SyntheticLocalOnlyA"},
 		{URL: "/local/only-b", Title: "SyntheticLocalOnlyB"},
+		{URL: "/local/standalone", Title: "SyntheticLocalStandalone"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2007,6 +2014,8 @@ func TestLocalBackupExportIsolation(t *testing.T) {
 	lmOutside := localOutRes[0].ID
 	lmOnlyA := localOutRes[1].ID
 	lmOnlyB := localOutRes[2].ID
+	localKey := fmt.Sprintf("sukimi.nsfw.m.%d", localOutRes[3].ID)
+	remoteKey := fmt.Sprintf("sukimi.nsfw.m.%d", fix.remoteManga[0])
 
 	seedUserData := func(t *testing.T, uid model.UserID) (mixedWorkID, localOnlyWorkID model.WorkID) {
 		t.Helper()
@@ -2063,8 +2072,10 @@ func TestLocalBackupExportIsolation(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		// Seed legacy global meta for local manga and remote manga.
+		// Grouped legacy marks are already omitted even for admins.
 		if err := fix.env.db.SetMeta(ctx, uid, map[model.MetaKey]string{
+			{Scope: model.MetaGlobal, Key: localKey}:                                  "1",
+			{Scope: model.MetaGlobal, Key: remoteKey}:                                 "0",
 			{Scope: model.MetaGlobal, Key: fmt.Sprintf("sukimi.nsfw.m.%d", lm)}:       "1",
 			{Scope: model.MetaGlobal, Key: fmt.Sprintf("sukimi.nsfw.m.%d", rmMapped)}: "1",
 		}); err != nil {
@@ -2119,6 +2130,13 @@ func TestLocalBackupExportIsolation(t *testing.T) {
 	if len(exported.Manga) != 1 || exported.Manga[0].Title != "Synthetic Mapped Manga" {
 		t.Fatalf("non-admin exported manga = %+v, want only Synthetic Mapped Manga", exported.Manga)
 	}
+	tracks, _, err := mihon.SplitTracking(exported.Manga[0].Unknown, func(mihon.Tracking) bool { return true })
+	if err != nil || len(tracks) != 1 || tracks[0].MediaID != 2001 {
+		t.Fatalf("mixed work export tracks = %+v, %v, want only remote track 2001", tracks, err)
+	}
+	if _, found := exported.Meta[localKey]; found || exported.Meta[remoteKey] != "0" {
+		t.Fatalf("non-admin standalone marks = %+v, want only remote mark", exported.Meta)
+	}
 	if _, leaked := exported.Meta[fmt.Sprintf("sukimi.nsfw.m.%d", lm)]; leaked {
 		t.Fatalf("non-admin export leaked local legacy global meta: %+v", exported.Meta)
 	}
@@ -2152,6 +2170,13 @@ func TestLocalBackupExportIsolation(t *testing.T) {
 	}
 	if got := adminResp.Header.Get("X-Shiki-Skipped"); got != "1" {
 		t.Fatalf("admin export X-Shiki-Skipped = %q, want \"1\"", got)
+	}
+	adminExport, err := mihon.Decode(adminResp.Body, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adminExport.Meta[localKey] != "1" || adminExport.Meta[remoteKey] != "0" {
+		t.Fatalf("admin standalone marks = %+v, want both marks", adminExport.Meta)
 	}
 }
 
