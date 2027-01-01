@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"math"
 	"reflect"
@@ -747,6 +748,25 @@ func TestHistoryTwoPhaseEquivalence(t *testing.T) {
 		checkPages(t, f.db, f.alice, HistoryQuery{Limit: 1, Work: work.ID})
 		checkPages(t, f.db, f.alice, HistoryQuery{Limit: 1, Work: work.ID, ExcludeSource: otherSrc})
 	})
+}
+
+func TestHistoryRejectsIncompletePage(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+	if err := f.db.PatchChapterStates(ctx, f.alice, f.chapters[:1], StatePatch{Read: ptr(true), ReadAt: time.Unix(100, 0)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.readTx(ctx, func(tx *sql.Tx) error {
+		// Only the first chapter has history. A missing row must not look like the last page.
+		entries, err := hydrateHistoryEntries(ctx, tx, f.alice, f.chapters[:2])
+		if err == nil || len(entries) != 0 {
+			t.Errorf("incomplete page returned %d entries, err = %v", len(entries), err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // TestHistoryConcurrentReadWriteConsistency exercises two-phase per-manga

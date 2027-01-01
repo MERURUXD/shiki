@@ -497,6 +497,7 @@ type HistoryCursor struct {
 // HistoryQuery asks for one page of history.
 type HistoryQuery struct {
 	After HistoryCursor
+	// Limit is the positive page size. Use math.MaxInt to read all remaining entries.
 	Limit int
 	Work  model.WorkID
 	// PerChapter lists every read chapter; otherwise only the last read
@@ -576,7 +577,7 @@ func historyByManga(ctx context.Context, tx *sql.Tx, uid model.UserID, limit int
 	if err != nil {
 		return nil, next, err
 	}
-	if hasMore && len(entries) > 0 {
+	if hasMore {
 		last := entries[len(entries)-1]
 		next = HistoryCursor{ReadAt: last.State.LastReadAt, Chapter: last.Chapter.ID}
 	}
@@ -652,6 +653,9 @@ func hydrateHistoryEntries(ctx context.Context, tx *sql.Tx, uid model.UserID, id
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	if len(entries) != len(ids) {
+		return nil, fmt.Errorf("history: loaded %d of %d selected chapters", len(entries), len(ids))
 	}
 	return entries, rows.Close()
 }
