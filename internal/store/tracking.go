@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -96,15 +95,8 @@ func (db *DB) DeleteTrackerLogin(ctx context.Context, uid model.UserID, tracker 
 const trackColumns = `id, user_id, manga_id, tracker, remote_id, library_id, title, url, status,
 	last_chapter_read, total_chapters, score, started_at, finished_at, private`
 
-func qualifyColumns(cols, alias string) string {
-	parts := strings.Split(cols, ",")
-	for i, p := range parts {
-		parts[i] = alias + "." + strings.TrimSpace(p)
-	}
-	return strings.Join(parts, ", ")
-}
-
-var qualifiedTrackColumns = qualifyColumns(trackColumns, "t")
+const qualifiedTrackColumns = `t.id, t.user_id, t.manga_id, t.tracker, t.remote_id, t.library_id, t.title, t.url, t.status,
+	t.last_chapter_read, t.total_chapters, t.score, t.started_at, t.finished_at, t.private`
 
 func scanTrack(sc interface{ Scan(...any) error }) (model.Track, error) {
 	var t model.Track

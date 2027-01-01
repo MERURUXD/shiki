@@ -232,21 +232,29 @@ func TestExportExcludingSource(t *testing.T) {
 		exec(`INSERT INTO track (user_id, manga_id, tracker, remote_id, title, url, status, last_chapter_read, score) VALUES
 			(?, 1, 1, 501, 'RemoteTrack', 'https://example.invalid/501', 1, 2, 8),
 			(?, 3, 1, 502, 'LocalTrack', 'https://example.invalid/502', 1, 3, 9)`, u.ID, u.ID)
-		// Works: work 1 = mixed (1, 3), work 2 = pure remote (1? no, unique membership -> use 2 & remote 5), work 3 = local-only (4).
-		exec(`INSERT INTO manga (id, source_id, url, title, initialized, created_at) VALUES (5, 1, '/r/3', 'RemoteThree', 1, 1700000000000)`)
-		exec(`INSERT INTO work (id, user_id, revision) VALUES (1, ?, 1), (2, ?, 1), (3, ?, 1)`, u.ID, u.ID, u.ID)
+		// Works: work 1 = mixed (1, 3), work 2 = pure remote (2, 5), work 3 = local-only (4),
+		// work 4 = mixed legacy-only (6, 7) with nsfw:"0" on both members and no sukimi.work.4 row.
+		exec(`INSERT INTO manga (id, source_id, url, title, initialized, created_at) VALUES
+			(5, 1, '/r/3', 'RemoteThree', 1, 1700000000000),
+			(6, 1, '/r/4', 'RemoteFour', 1, 1700000000000),
+			(7, 2, '/l/3', 'LocalThree', 1, 1700000000000)`)
+		exec(`INSERT INTO work (id, user_id, revision) VALUES (1, ?, 1), (2, ?, 1), (3, ?, 1), (4, ?, 1)`, u.ID, u.ID, u.ID, u.ID)
 		exec(`INSERT INTO work_member (user_id, work_id, manga_id, is_primary) VALUES
 			(?, 1, 1, 1), (?, 1, 3, 0),
 			(?, 2, 2, 1), (?, 2, 5, 0),
-			(?, 3, 4, 1)`, u.ID, u.ID, u.ID, u.ID, u.ID)
-		// Work marks on all 3 works + legacy global meta on local manga 3 & remote manga 1 + unrelated global key.
+			(?, 3, 4, 1),
+			(?, 4, 6, 1), (?, 4, 7, 0)`, u.ID, u.ID, u.ID, u.ID, u.ID, u.ID, u.ID)
+		// Work marks on works 1-3 + legacy-only nsfw:"0" marks on work 4 (manga 6 & 7) +
+		// legacy global meta on local manga 3 & remote manga 1 + unrelated global key.
 		exec(`INSERT INTO user_meta (user_id, scope, target_id, key, value) VALUES
 			(?, 'global', 0, 'sukimi.work.1', '{"nsfw":"1"}'),
 			(?, 'global', 0, 'sukimi.work.2', '{"nsfw":"1"}'),
 			(?, 'global', 0, 'sukimi.work.3', '{"nsfw":"1"}'),
+			(?, 'global', 0, 'sukimi.nsfw.m.6', '0'),
+			(?, 'global', 0, 'sukimi.nsfw.m.7', '0'),
 			(?, 'global', 0, 'sukimi.nsfw.m.3', '1'),
 			(?, 'global', 0, 'sukimi.nsfw.m.1', '1'),
-			(?, 'global', 0, 'user.theme', 'dark')`, u.ID, u.ID, u.ID, u.ID, u.ID, u.ID)
+			(?, 'global', 0, 'user.theme', 'dark')`, u.ID, u.ID, u.ID, u.ID, u.ID, u.ID, u.ID, u.ID)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -254,7 +262,8 @@ func TestExportExcludingSource(t *testing.T) {
 
 	// Excluding local source (2): preview hides local manga, local-only work (work 3),
 	// local-only work marks, and local external category, while still counting visible
-	// mixed work (work 1) and pure remote work (work 2) consistently with filterExcludedGlobalMeta.
+	// mixed works (work 1 and legacy-only work 4) and pure remote work (work 2)
+	// consistently with filterExcludedGlobalMeta.
 	estFiltered, err := db.MihonExportPreviewExcludingSource(ctx, u.ID, 2)
 	if err != nil {
 		t.Fatalf("MihonExportPreviewExcludingSource(2): %v", err)
@@ -262,8 +271,8 @@ func TestExportExcludingSource(t *testing.T) {
 	if estFiltered.Skipped != 0 || len(estFiltered.SkippedTitles) != 0 {
 		t.Fatalf("filtered preview Skipped = %d (%v), want 0", estFiltered.Skipped, estFiltered.SkippedTitles)
 	}
-	if estFiltered.WorksOmitted != 2 || estFiltered.WorkMarksOmitted != 2 || estFiltered.OutsideLibraryOmitted != 0 {
-		t.Fatalf("filtered preview = %+v, want WorksOmitted=2 WorkMarksOmitted=2 OutsideLibraryOmitted=0", estFiltered)
+	if estFiltered.WorksOmitted != 3 || estFiltered.WorkMarksOmitted != 3 || estFiltered.OutsideLibraryOmitted != 0 {
+		t.Fatalf("filtered preview = %+v, want WorksOmitted=3 WorkMarksOmitted=3 OutsideLibraryOmitted=0", estFiltered)
 	}
 
 	// Unfiltered preview (excludeSource=0) matches MihonExportPreview and sees all works & local manga.
@@ -274,8 +283,8 @@ func TestExportExcludingSource(t *testing.T) {
 	if estAll.Skipped != 1 || !reflect.DeepEqual(estAll.SkippedTitles, []string{"LocalOne"}) {
 		t.Fatalf("unfiltered preview Skipped = %d (%v), want 1 ([LocalOne])", estAll.Skipped, estAll.SkippedTitles)
 	}
-	if estAll.WorksOmitted != 3 || estAll.WorkMarksOmitted != 3 || estAll.OutsideLibraryOmitted != 1 {
-		t.Fatalf("unfiltered preview = %+v, want WorksOmitted=3 WorkMarksOmitted=3 OutsideLibraryOmitted=1", estAll)
+	if estAll.WorksOmitted != 4 || estAll.WorkMarksOmitted != 4 || estAll.OutsideLibraryOmitted != 1 {
+		t.Fatalf("unfiltered preview = %+v, want WorksOmitted=4 WorkMarksOmitted=4 OutsideLibraryOmitted=1", estAll)
 	}
 
 	// Excluding local source (2) in ExportUserWithinExcludingSource succeeds despite historical local category_manga/track rows,

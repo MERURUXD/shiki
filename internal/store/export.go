@@ -233,15 +233,18 @@ const omittedWorksExcludingSourceQuery = `SELECT count(*) FROM work w
 // exportPreviewQuery counts the candidate manga the export would skip and
 // lists the first ones by manga id. A source maps to Mihon when it has any
 // alias, so a Mihon id of zero still counts as mapped.
-const exportPreviewQuery = `WITH manga_ids(id) AS (` + exportedMangaQuery + `)
-	SELECT count(*) OVER (), m.title FROM manga m JOIN manga_ids x ON x.id = m.id
-	WHERE NOT EXISTS (SELECT 1 FROM source_alias WHERE source_id = m.source_id AND chapter_url_rule = '')
+const exportPreviewSelect = `WITH manga_ids(id) AS (` + exportedMangaQuery + `)
+	SELECT count(*) OVER (), m.title FROM manga m JOIN manga_ids x ON x.id = m.id`
+
+const exportPreviewUnmapped = `NOT EXISTS (SELECT 1 FROM source_alias WHERE source_id = m.source_id AND chapter_url_rule = '')`
+
+const exportPreviewQuery = exportPreviewSelect + `
+	WHERE ` + exportPreviewUnmapped + `
 	ORDER BY m.id LIMIT ?2`
 
-const exportPreviewExcludingSourceQuery = `WITH manga_ids(id) AS (` + exportedMangaQuery + `)
-	SELECT count(*) OVER (), m.title FROM manga m JOIN manga_ids x ON x.id = m.id
+const exportPreviewExcludingSourceQuery = exportPreviewSelect + `
 	WHERE m.source_id <> ?3
-		AND NOT EXISTS (SELECT 1 FROM source_alias WHERE source_id = m.source_id AND chapter_url_rule = '')
+		AND ` + exportPreviewUnmapped + `
 	ORDER BY m.id LIMIT ?2`
 
 type MihonExportEstimate struct {
@@ -340,13 +343,15 @@ func countOmittedWorkMarks(ctx context.Context, tx *sql.Tx, uid model.UserID, ex
 			}
 		} else {
 			legacy := make(map[string]string)
+			visible := make([]model.MangaID, 0, len(group.MangaIDs))
 			for i, id := range group.MangaIDs {
 				if excludeSource != 0 && group.SourceIDs[i] == excludeSource {
 					continue
 				}
+				visible = append(visible, id)
 				maps.Copy(legacy, legacyByManga[id])
 			}
-			values = fuseLegacyWorkMarks(group.MangaIDs, legacy)
+			values = fuseLegacyWorkMarks(visible, legacy)
 		}
 		if len(values) > 0 {
 			n++
@@ -357,7 +362,7 @@ func countOmittedWorkMarks(ctx context.Context, tx *sql.Tx, uid model.UserID, ex
 
 // The export reads each table once for the whole library, in manga id
 // order, instead of running a set of queries for every manga.
-const exportMangaQuery = `WITH manga_ids(id) AS MATERIALIZED (` + exportedMangaQuery + `),
+const exportMangaBaseQuery = `WITH manga_ids(id) AS MATERIALIZED (` + exportedMangaQuery + `),
 	mihon_sources(source_id, mihon_id) AS (
 		SELECT source_id, min(mihon_id) FROM source_alias WHERE chapter_url_rule = '' GROUP BY source_id
 	)
@@ -367,36 +372,30 @@ const exportMangaQuery = `WITH manga_ids(id) AS MATERIALIZED (` + exportedMangaQ
 	FROM manga_ids x JOIN manga m ON m.id = x.id JOIN source s ON s.id = m.source_id
 	LEFT JOIN mihon_sources ms ON ms.source_id = s.id
 	LEFT JOIN library_entry l ON l.user_id = ?1 AND l.manga_id = m.id
-	LEFT JOIN manga_residue r ON r.user_id = ?1 AND r.manga_id = m.id
+	LEFT JOIN manga_residue r ON r.user_id = ?1 AND r.manga_id = m.id`
+
+const exportMangaQuery = exportMangaBaseQuery + `
 	ORDER BY m.id`
 
-const exportMangaExcludingSourceQuery = `WITH manga_ids(id) AS MATERIALIZED (` + exportedMangaQuery + `),
-	mihon_sources(source_id, mihon_id) AS (
-		SELECT source_id, min(mihon_id) FROM source_alias WHERE chapter_url_rule = '' GROUP BY source_id
-	)
-	SELECT ` + mangaColumns + `, s.name,
-		ms.mihon_id,
-		l.added_at, r.manga_id IS NOT NULL, r.data, (SELECT count(*) FROM chapter WHERE manga_id = m.id)
-	FROM manga_ids x JOIN manga m ON m.id = x.id JOIN source s ON s.id = m.source_id
-	LEFT JOIN mihon_sources ms ON ms.source_id = s.id
-	LEFT JOIN library_entry l ON l.user_id = ?1 AND l.manga_id = m.id
-	LEFT JOIN manga_residue r ON r.user_id = ?1 AND r.manga_id = m.id
+const exportMangaExcludingSourceQuery = exportMangaBaseQuery + `
 	WHERE m.source_id <> ?2
 	ORDER BY m.id`
 
 // Mihon categories need a library entry, so outside-library shelf members are
 // not exported; MihonExportPreview reports the omitted later entries.
-const exportCategoriesQuery = `SELECT cm.manga_id, cm.category_id FROM category_manga cm JOIN category c ON c.id = cm.category_id
+const exportCategoriesSelect = `SELECT cm.manga_id, cm.category_id FROM category_manga cm
+	JOIN category c ON c.id = cm.category_id`
+
+const exportCategoriesQuery = exportCategoriesSelect + `
 	WHERE cm.user_id = ? ORDER BY cm.manga_id, c.sort`
 
-const exportCategoriesExcludingSourceQuery = `SELECT cm.manga_id, cm.category_id FROM category_manga cm
-	JOIN category c ON c.id = cm.category_id
+const exportCategoriesExcludingSourceQuery = exportCategoriesSelect + `
 	JOIN manga m ON m.id = cm.manga_id
 	WHERE cm.user_id = ?1 AND m.source_id <> ?2 ORDER BY cm.manga_id, c.sort`
 
 const exportTracksQuery = `SELECT ` + trackColumns + `, backup FROM track WHERE user_id = ? ORDER BY manga_id, tracker`
 
-var exportTracksExcludingSourceQuery = `SELECT ` + qualifiedTrackColumns + `, t.backup FROM track t
+const exportTracksExcludingSourceQuery = `SELECT ` + qualifiedTrackColumns + `, t.backup FROM track t
 	JOIN manga m ON m.id = t.manga_id
 	WHERE t.user_id = ?1 AND m.source_id <> ?2 ORDER BY t.manga_id, t.tracker`
 
