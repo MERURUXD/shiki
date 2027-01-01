@@ -509,9 +509,16 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 		if nv.Compare(ov) <= 0 {
 			return Installed{}, fmt.Errorf("%w: %s %s is not newer than installed %s", model.ErrConflict, man.ID, man.Version, old.Version)
 		}
+		// Another repository cannot replace this plugin, even if its stored
+		// manifest is unreadable. The database enforces this again on commit.
+		if old.RepoID != repoID {
+			return Installed{}, fmt.Errorf("%w: plugin %s is installed from another repository", model.ErrConflict, old.ID)
+		}
 		oldMan, err := Manifest(old)
-		if err != nil {
-			return Installed{}, fmt.Errorf("stored manifest of %s: %w", old.ID, err)
+		// Without the installed declarations we cannot tell which stored
+		// values must stay secret. Decoding JSON null also yields no error.
+		if err != nil || oldMan.ID != old.ID || oldMan.Version != old.Version || len(oldMan.Sources) == 0 {
+			return Installed{}, fmt.Errorf("%w: cannot upgrade %s because its stored manifest is unreadable or inconsistent", model.ErrInvalid, old.ID)
 		}
 		priorSecrets = manifestSecretPreferences(oldMan)
 	}
@@ -1265,7 +1272,10 @@ func (m *Manager) invalidatePageLists(sourceIDs ...model.SourceID) {
 // The form itself is handed to the plugin and forgotten.
 func (m *Manager) Login(ctx context.Context, id model.SourceID, form map[string]string) error {
 	var keep map[string]string
+	var issuer *plugin.Plugin
+	var key string
 	err := m.withSource(ctx, id, func(src model.Source, p *plugin.Plugin, info plugin.SourceInfo) (err error) {
+		issuer, key = p, src.Key
 		keep, err = m.login(ctx, src, p, info, form)
 		return err
 	})
@@ -1284,7 +1294,19 @@ func (m *Manager) Login(ctx context.Context, id model.SourceID, form map[string]
 		if len(info.Login) == 0 {
 			return fmt.Errorf("%w: %s has no login", model.ErrInvalid, src.Name)
 		}
-		return validateSettingsPatch(info, patch, true)
+		if err := validateSettingsPatch(info, patch, true); err != nil {
+			return err
+		}
+		// A retired plugin may finish an in-flight call. The source ID and
+		// even the module version can be reused after an uninstall. Check
+		// the installed record and the live instance in the write transaction.
+		m.mu.Lock()
+		current := m.loaded[src.PluginID]
+		m.mu.Unlock()
+		if current != issuer || src.Key != key || rec.Version != issuer.Manifest().Version {
+			return fmt.Errorf("%w: source changed during login", model.ErrConflict)
+		}
+		return nil
 	})
 }
 

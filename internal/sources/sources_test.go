@@ -873,8 +873,7 @@ func TestInstallUpgradePrunesDowngradedSecretSettings(t *testing.T) {
 			t.Fatalf("stored after rename+downgrade = %v, want only mirror=m1", stored)
 		}
 
-		// When all declared preferences are downgraded, PreferenceKeys must be
-		// non-nil empty so pruneSourceSettings clears every migrated row.
+		// A rename can downgrade every preference at once.
 		v3 := plugintest.ManifestStub(`{
 			"abi": 1,
 			"id": "sec-rename-all",
@@ -1290,9 +1289,6 @@ func TestInstallUpgradePrunesDowngradedSecretSettings(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { raw.Close() })
-		if _, err := raw.Exec(`UPDATE plugin SET manifest = '{corrupt' WHERE id = 'sec-corrupt'`); err != nil {
-			t.Fatal(err)
-		}
 		v2 := plugintest.ManifestStub(`{
 			"abi": 1,
 			"id": "sec-corrupt",
@@ -1306,10 +1302,107 @@ func TestInstallUpgradePrunesDowngradedSecretSettings(t *testing.T) {
 				]
 			}]
 		}`)
-		if _, err := e.m.InstallFile(e.ctx, v2); err == nil {
-			t.Fatalf("expected upgrade with corrupt old manifest to fail")
+		// null and a mismatched manifest both decode without an error.
+		for _, broken := range []string{"{corrupt", "null", `{"id":"other","version":"1.0.0","sources":[{"key":"x"}]}`} {
+			if _, err := raw.Exec(`UPDATE plugin SET manifest = ? WHERE id = 'sec-corrupt'`, broken); err != nil {
+				t.Fatal(err)
+			}
+			_, err := e.m.InstallFile(e.ctx, v2)
+			if !errors.Is(err, model.ErrInvalid) || !strings.Contains(err.Error(), "sec-corrupt") {
+				t.Errorf("upgrade should identify the unreadable installed manifest: %v", err)
+			}
+			rec, err := e.db.Plugin(e.ctx, "sec-corrupt")
+			if err != nil || rec.Version != "1.0.0" {
+				t.Fatalf("upgrade changed the installed version: %q, %v", rec.Version, err)
+			}
+			settings, err := e.db.SourceSettings(e.ctx, src)
+			if err != nil || settings["token"] != "synthetic-corrupt-secret" {
+				t.Fatalf("upgrade changed existing settings: %v", err)
+			}
 		}
 	})
+}
+
+func TestInstallUpgradeKeepsSettingsByOrigin(t *testing.T) {
+	t.Parallel()
+	source := func(key string, kind plugin.FieldType, ids ...int64) plugin.SourceInfo {
+		return plugin.SourceInfo{Key: key, Name: key, Lang: "en", MihonIDs: ids,
+			Preferences: []plugin.Field{{Key: "mirror", Name: "Mirror", Type: kind}}}
+	}
+	module := func(t *testing.T, id, version string, srcs ...plugin.SourceInfo) []byte {
+		t.Helper()
+		raw, err := json.Marshal(plugin.Manifest{ABI: 1, ID: id, Version: version, Sources: srcs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return plugintest.ManifestStub(string(raw))
+	}
+	install := func(t *testing.T, e *env, version string, srcs ...plugin.SourceInfo) {
+		t.Helper()
+		_, err := e.m.InstallFile(e.ctx, module(t, "fiction", version, srcs...))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	set := func(t *testing.T, e *env, key, value string) {
+		t.Helper()
+		if err := e.m.SetSettings(e.ctx, e.sourceID(t, key), map[string]*string{"mirror": &value}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(t *testing.T, e *env, key, want string) {
+		t.Helper()
+		id := e.sourceID(t, key)
+		stored, err := e.db.SourceSettings(e.ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if value, set := stored["mirror"]; set != (want != "") || value != want {
+			t.Errorf("%s: wrong stored setting after upgrade (set=%t)", key, set)
+		}
+		got, err := e.m.Settings(e.ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].Set != (want != "") || got[0].Value != want {
+			t.Errorf("%s: expected mirror to be set=%t with its own value", key, want != "")
+		}
+	}
+
+	e := newEnv(t)
+	old := source("sensitive", plugin.FieldSecret, 11)
+	old.MihonImportAliases = []plugin.MihonImportAlias{{ID: 10, ChapterURLRule: "comic-uuid-path"}}
+	plain := source("plain", plugin.FieldText, 20)
+	install(t, e, "1.0.0", old, plain)
+	oldID := e.sourceID(t, old.Key)
+	set(t, e, old.Key, "synthetic")
+	set(t, e, plain.Key, "keep")
+
+	// Both input settings have been processed by the time the third ID
+	// collides. The old mappings, value and masking must roll back together.
+	if _, err := e.m.InstallFile(e.ctx, module(t, "another", "1.0.0", source("other", plugin.FieldText, 30))); err != nil {
+		t.Fatal(err)
+	}
+	bad := module(t, "fiction", "1.1.0", source("merged", plugin.FieldText, 10, 20, 30))
+	if _, err := e.m.InstallFile(e.ctx, bad); !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("upgrade error = %v, want conflict", err)
+	}
+	if id, err := e.db.ResolveMihonSource(e.ctx, 10, ""); err != nil || id != oldID {
+		t.Fatalf("original source = %d, %v, want %d", id, err, oldID)
+	}
+	if got, err := e.m.Settings(e.ctx, oldID); err != nil || len(got) != 1 || !got[0].Set || got[0].Value != "" {
+		t.Fatalf("original setting should still be masked: %v", err)
+	}
+	check(t, e, plain.Key, "keep")
+
+	// The first input is now public and its secret must be removed before
+	// the second input's ordinary value is merged into the same key.
+	merged := source("merged", plugin.FieldText, 10)
+	merged.MihonImportAliases = []plugin.MihonImportAlias{{ID: 20, ChapterURLRule: "comic-uuid-path"}}
+	install(t, e, "1.1.0", merged)
+	check(t, e, merged.Key, "keep")
+	install(t, e, "1.2.0", merged, source(old.Key, plugin.FieldText, 11))
+	check(t, e, old.Key, "")
 }
 
 func TestLoginConcurrentUpgradeRace(t *testing.T) {
@@ -1443,6 +1536,57 @@ func TestLoginConcurrentUpgradeRace(t *testing.T) {
 			t.Fatalf("token was written after login removal: %v", stored)
 		}
 	})
+
+	// A source can keep its database ID across an uninstall. Neither a new
+	// owner nor a fresh installation should inherit an earlier login.
+	for _, replacement := range []string{"other", "fiction"} {
+		t.Run("source reclaimed by "+replacement, func(t *testing.T) {
+			e, inLogin, releaseLogin := newLoginEnv(t)
+			if _, err := e.m.InstallFile(e.ctx, fictionV1); err != nil {
+				t.Fatal(err)
+			}
+			src := e.sourceID(t, "fiction")
+			release := sync.OnceFunc(func() { close(releaseLogin) })
+			defer release()
+			result := make(chan error, 1)
+			go func() {
+				result <- e.m.Login(e.ctx, src, map[string]string{"user": "alice", "password": "pw"})
+			}()
+			select {
+			case <-inLogin:
+			case err := <-result:
+				t.Fatalf("login exited before the request: %v", err)
+			case <-time.After(15 * time.Second):
+				t.Fatal("login did not reach the test site")
+			}
+			if err := e.m.Uninstall(e.ctx, "fiction"); err != nil {
+				t.Fatal(err)
+			}
+			module := fictionV1
+			if replacement != "fiction" {
+				module = plugintest.ManifestStub(`{
+					"abi":1, "id":"other", "version":"1.0.0",
+					"sources":[{"key":"fiction", "name":"Replacement", "lang":"en",
+						"login":[{"key":"user", "type":"text", "name":"User"}],
+						"preferences":[{"key":"token","type":"secret","name":"Token"}]}]
+				}`)
+			}
+			if _, err := e.m.InstallFile(e.ctx, module); err != nil {
+				t.Fatal(err)
+			}
+			if e.sourceID(t, "fiction") != src {
+				t.Fatal("source was not reclaimed")
+			}
+			release()
+			if err := <-result; !errors.Is(err, model.ErrConflict) {
+				t.Errorf("login result = %v, want conflict", err)
+			}
+			stored, err := e.db.SourceSettings(e.ctx, src)
+			if err != nil || len(stored) != 0 {
+				t.Fatalf("replacement received settings from a previous login: %v", err)
+			}
+		})
+	}
 
 	t.Run("uninstall during login", func(t *testing.T) {
 		e, inLogin, releaseLogin := newLoginEnv(t)
