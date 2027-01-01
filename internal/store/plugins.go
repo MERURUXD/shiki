@@ -92,13 +92,27 @@ type PluginSource struct {
 	ContentRating      string
 	MihonIDs           []int64
 	MihonImportAliases []MihonImportAlias
-	// PreferenceKeys lists the preference keys whose stored source_setting
-	// values may be retained after install or upgrade. When non-nil,
-	// InstallPlugin deletes stored source_setting rows whose key is not in
-	// this list — including removed keys and downgraded secret keys — and an
-	// empty non-nil slice clears all stored settings. A nil slice leaves
-	// existing settings untouched.
+	// PreferenceKeys lists the preference keys the source declares. When
+	// non-nil, InstallPlugin deletes stored source_setting rows whose key
+	// is not in this list, and an empty non-nil slice clears all stored
+	// settings. A nil slice leaves existing settings untouched.
 	PreferenceKeys []string
+	// SecretPreferenceKeys lists the preference keys declared as FieldSecret
+	// on the installing source. During an upgrade, any key listed in
+	// InstallPluginOption.PriorSecretPreferences for a prior source of the
+	// same plugin that is not listed here is deleted before settings are
+	// remapped or retained.
+	SecretPreferenceKeys []string
+}
+
+// InstallPluginOption configures optional InstallPlugin behavior.
+type InstallPluginOption struct {
+	// PriorSecretPreferences maps each prior source key of the plugin being
+	// upgraded to the preference keys that were previously declared as
+	// FieldSecret. Any stored setting for one of those keys is deleted if
+	// the source retaining or receiving it via remap no longer declares that
+	// key in PluginSource.SecretPreferenceKeys.
+	PriorSecretPreferences map[string][]string
 }
 
 type MihonImportAlias struct {
@@ -138,9 +152,21 @@ func (rec PluginRecord) CheckManifestSize() error {
 // is released, and a Mihon id it no longer declares is given up. When a
 // dropped source's ids go to several sources, the one claiming its smallest
 // id takes its manga.
-func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []PluginSource) (InstallResult, error) {
+func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []PluginSource, opts ...InstallPluginOption) (InstallResult, error) {
 	if err := rec.CheckManifestSize(); err != nil {
 		return InstallResult{}, err
+	}
+	var priorSecrets map[string][]string
+	for _, opt := range opts {
+		for srcKey, keys := range opt.PriorSecretPreferences {
+			if len(keys) == 0 {
+				continue
+			}
+			if priorSecrets == nil {
+				priorSecrets = map[string][]string{}
+			}
+			priorSecrets[srcKey] = append(priorSecrets[srcKey], keys...)
+		}
 	}
 	var res InstallResult
 	err := db.tx(ctx, func(tx *sql.Tx) error {
@@ -166,8 +192,16 @@ func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []Plu
 		// claimed maps each Mihon id the plugin declares to its source key.
 		claimed, keep := map[int64]string{}, map[string]bool{}
 		rules := map[int64]string{}
+		newSecrets := make(map[string]map[string]struct{}, len(sources))
 		for _, s := range sources {
 			keep[s.Key] = true
+			if len(s.SecretPreferenceKeys) > 0 {
+				sec := make(map[string]struct{}, len(s.SecretPreferenceKeys))
+				for _, k := range s.SecretPreferenceKeys {
+					sec[k] = struct{}{}
+				}
+				newSecrets[s.Key] = sec
+			}
 			for _, mihon := range s.MihonIDs {
 				if other, dup := claimed[mihon]; dup {
 					return fmt.Errorf("%w: plugin %s claims Mihon source %d for both %s and %s", model.ErrConflict, rec.ID, mihon, other, s.Key)
@@ -198,6 +232,13 @@ func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []Plu
 				return err
 			}
 			affected[model.SourceID(ids[s.Key])] = struct{}{}
+			// Delete downgraded secret rows belonging to this retained source
+			// before any dropped source remaps settings into it.
+			if downgraded := downgradedSecretKeys(priorSecrets[s.Key], newSecrets[s.Key]); len(downgraded) > 0 {
+				if err := deleteSourceSettings(ctx, tx, ids[s.Key], downgraded); err != nil {
+					return err
+				}
+			}
 		}
 		// In the order of the ids, not of the manifest: when a dropped
 		// source's ids go to several sources, the first to claim one takes
@@ -205,8 +246,9 @@ func (db *DB) InstallPlugin(ctx context.Context, rec PluginRecord, sources []Plu
 		remaps := map[model.SourceID]model.SourceID{}
 		var affectedDownloads []model.ChapterID
 		for _, mihon := range slices.Sorted(maps.Keys(claimed)) {
-			target := ids[claimed[mihon]]
-			moved, merged, remappedFrom, dlAffected, err := claimMihonID(ctx, tx, rec.ID, keep, target, mihon)
+			targetKey := claimed[mihon]
+			target := ids[targetKey]
+			moved, merged, remappedFrom, dlAffected, err := claimMihonID(ctx, tx, rec.ID, keep, target, mihon, priorSecrets, newSecrets[targetKey])
 			if err != nil {
 				return err
 			}
@@ -301,6 +343,28 @@ func pruneSourceSettings(ctx context.Context, tx *sql.Tx, source int64, keys []s
 	return err
 }
 
+func deleteSourceSettings(ctx context.Context, tx *sql.Tx, source int64, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	raw, err := json.Marshal(keys)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `DELETE FROM source_setting WHERE source_id = ? AND key IN (SELECT value FROM json_each(?))`, source, string(raw))
+	return err
+}
+
+func downgradedSecretKeys(prior []string, current map[string]struct{}) []string {
+	var out []string
+	for _, k := range prior {
+		if _, ok := current[k]; !ok {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
 // droppedSources returns the id and key of the plugin's sources whose key
 // it no longer serves.
 func droppedSources(ctx context.Context, tx *sql.Tx, plugin string, keep map[string]bool) (map[int64]string, error) {
@@ -387,7 +451,7 @@ func claimSource(ctx context.Context, tx *sql.Tx, plugin string, s PluginSource)
 // plugin serves after this install. When a prior source is remapped into
 // source, remappedFrom reports that source's id and affectedDownloads lists
 // any active download chapters merged or remapped out of it.
-func claimMihonID(ctx context.Context, tx *sql.Tx, plugin string, keep map[string]bool, source, mihon int64) (moved, merged int, remappedFrom model.SourceID, affectedDownloads []model.ChapterID, err error) {
+func claimMihonID(ctx context.Context, tx *sql.Tx, plugin string, keep map[string]bool, source, mihon int64, priorSecrets map[string][]string, targetSecrets map[string]struct{}) (moved, merged int, remappedFrom model.SourceID, affectedDownloads []model.ChapterID, err error) {
 	var cur int64
 	var key string
 	var owner sql.NullString
@@ -408,6 +472,18 @@ func claimMihonID(ctx context.Context, tx *sql.Tx, plugin string, keep map[strin
 		// manga stay put: nothing tells which Mihon id brought them.
 		_, err = tx.ExecContext(ctx, `UPDATE source_alias SET source_id = ? WHERE mihon_id = ?`, source, mihon)
 		return 0, 0, 0, nil, err
+	}
+	// If cur is a dropped source of the plugin being upgraded, strip any
+	// previously secret preference that is no longer secret on the target
+	// source before remapSource moves rows into target. Doing so on cur
+	// avoids migrating downgraded secrets while never touching the target
+	// source's own non-secret preferences with the same key.
+	if owner.Valid && owner.String == plugin {
+		if downgraded := downgradedSecretKeys(priorSecrets[key], targetSecrets); len(downgraded) > 0 {
+			if err := deleteSourceSettings(ctx, tx, cur, downgraded); err != nil {
+				return 0, 0, 0, nil, err
+			}
+		}
 	}
 	// A foreign source, a plugin source left behind by an uninstalled
 	// plugin, or one this plugin renamed: its manga carry the Mihon

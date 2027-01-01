@@ -1137,6 +1137,132 @@ func TestInstallUpgradePrunesDowngradedSecretSettings(t *testing.T) {
 		}
 	})
 
+	t.Run("dropped secret remapped into retained source preserves target non-secret and drops migrated secret", func(t *testing.T) {
+		// Case 1: retained src-b already has its own non-secret value for "token";
+		// dropped src-a had secret "token" and remaps directly into src-b.
+		// src-b's own non-secret value must be preserved while src-a's secret is discarded.
+		e := newEnv(t)
+		v1 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-remap-collision",
+			"version": "1.0.0",
+			"sources": [
+				{
+					"key": "src-a",
+					"name": "Source A",
+					"lang": "zh",
+					"mihonIds": [92101],
+					"preferences": [
+						{"key": "token", "type": "secret", "name": "Secret Token"},
+						{"key": "extra_a", "type": "text", "name": "Extra A"}
+					]
+				},
+				{
+					"key": "src-b",
+					"name": "Source B",
+					"lang": "zh",
+					"mihonIds": [92102],
+					"preferences": [
+						{"key": "token", "type": "text", "name": "Public Token"},
+						{"key": "extra_a", "type": "text", "name": "Extra A"}
+					]
+				}
+			]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		aID := e.sourceID(t, "src-a")
+		bID := e.sourceID(t, "src-b")
+		if err := e.m.SetSettings(e.ctx, aID, map[string]*string{
+			"token":   ptr("synthetic-a-secret-token"),
+			"extra_a": ptr("migrated-from-a"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.m.SetSettings(e.ctx, bID, map[string]*string{
+			"token": ptr("b-public-value"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		v2 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-remap-collision",
+			"version": "1.1.0",
+			"sources": [
+				{
+					"key": "src-b",
+					"name": "Source B",
+					"lang": "zh",
+					"mihonIds": [92101, 92102],
+					"preferences": [
+						{"key": "token", "type": "text", "name": "Public Token"},
+						{"key": "extra_a", "type": "text", "name": "Extra A"}
+					]
+				}
+			]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v2); err != nil {
+			t.Fatal(err)
+		}
+
+		bStored, err := e.db.SourceSettings(e.ctx, bID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bStored["token"] != "b-public-value" {
+			t.Fatalf("src-b stored settings = %v, want token=b-public-value preserved", bStored)
+		}
+		if bStored["extra_a"] != "migrated-from-a" {
+			t.Fatalf("src-b stored settings = %v, want extra_a=migrated-from-a migrated from src-a", bStored)
+		}
+		bSettings, err := e.m.Settings(e.ctx, bID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundToken := false
+		for _, s := range bSettings {
+			if s.Key == "token" {
+				foundToken = true
+				if !s.Set || s.Value != "b-public-value" {
+					t.Fatalf("src-b token setting = {Value:%q Set:%v}, want {Value:\"b-public-value\" Set:true}", s.Value, s.Set)
+				}
+			}
+		}
+		if !foundToken {
+			t.Fatalf("src-b missing token setting in %+v", bSettings)
+		}
+
+		// Case 2: retained src-b has NO stored value for "token"; dropped src-a's
+		// downgraded secret "token" must NOT be migrated into src-b.
+		e2 := newEnv(t)
+		if _, err := e2.m.InstallFile(e2.ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		aID2 := e2.sourceID(t, "src-a")
+		bID2 := e2.sourceID(t, "src-b")
+		if err := e2.m.SetSettings(e2.ctx, aID2, map[string]*string{
+			"token":   ptr("synthetic-a-secret-token"),
+			"extra_a": ptr("migrated-from-a"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e2.m.InstallFile(e2.ctx, v2); err != nil {
+			t.Fatal(err)
+		}
+		bStored2, err := e2.db.SourceSettings(e2.ctx, bID2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, leaked := bStored2["token"]; leaked {
+			t.Fatalf("src-b leaked dropped src-a secret token: %v", bStored2)
+		}
+		if bStored2["extra_a"] != "migrated-from-a" {
+			t.Fatalf("src-b stored settings = %v, want extra_a=migrated-from-a", bStored2)
+		}
+	})
+
 	t.Run("corrupt old manifest fails safely on upgrade", func(t *testing.T) {
 		e := newEnv(t)
 		v1 := plugintest.ManifestStub(`{
