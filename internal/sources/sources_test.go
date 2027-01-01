@@ -923,6 +923,220 @@ func TestInstallUpgradePrunesDowngradedSecretSettings(t *testing.T) {
 		}
 	})
 
+	t.Run("split mihon ids only prunes actual remap destination", func(t *testing.T) {
+		e := newEnv(t)
+		v1 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-split",
+			"version": "1.0.0",
+			"sources": [
+				{
+					"key": "src-a",
+					"name": "Source A",
+					"lang": "zh",
+					"mihonIds": [92001, 92002],
+					"preferences": [
+						{"key": "mirror", "type": "secret", "name": "Mirror Secret"},
+						{"key": "keep_a", "type": "text", "name": "Keep A"}
+					]
+				},
+				{
+					"key": "src-b",
+					"name": "Source B",
+					"lang": "zh",
+					"mihonIds": [92003],
+					"preferences": [
+						{"key": "mirror", "type": "text", "name": "Mirror URL"}
+					]
+				}
+			]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		aID := e.sourceID(t, "src-a")
+		bID := e.sourceID(t, "src-b")
+		if err := e.m.SetSettings(e.ctx, aID, map[string]*string{
+			"mirror": ptr("synthetic-a-secret"),
+			"keep_a": ptr("from-a"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.m.SetSettings(e.ctx, bID, map[string]*string{
+			"mirror": ptr("https://b.example"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Upgrade drops src-a and splits its Mihon IDs: src-c takes 92001
+		// (smallest ID -> receives remapSource from src-a), while retained
+		// src-b takes 92002 (only repoints source_alias, receives no settings).
+		v2 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-split",
+			"version": "1.1.0",
+			"sources": [
+				{
+					"key": "src-b",
+					"name": "Source B",
+					"lang": "zh",
+					"mihonIds": [92002, 92003],
+					"preferences": [
+						{"key": "mirror", "type": "text", "name": "Mirror URL"}
+					]
+				},
+				{
+					"key": "src-c",
+					"name": "Source C",
+					"lang": "zh",
+					"mihonIds": [92001],
+					"preferences": [
+						{"key": "mirror", "type": "text", "name": "Mirror URL"},
+						{"key": "keep_a", "type": "text", "name": "Keep A"}
+					]
+				}
+			]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v2); err != nil {
+			t.Fatal(err)
+		}
+
+		cID := e.sourceID(t, "src-c")
+		cStored, err := e.db.SourceSettings(e.ctx, cID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cStored) != 1 || cStored["keep_a"] != "from-a" {
+			t.Fatalf("src-c stored settings = %v, want only keep_a=from-a (downgraded mirror pruned)", cStored)
+		}
+		cSettings, err := e.m.Settings(e.ctx, cID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range cSettings {
+			if s.Key == "mirror" && (s.Set || s.Value != "") {
+				t.Fatalf("src-c leaked downgraded secret mirror: %+v", s)
+			}
+		}
+
+		bStored, err := e.db.SourceSettings(e.ctx, bID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bStored["mirror"] != "https://b.example" {
+			t.Fatalf("src-b stored settings = %v, want mirror=https://b.example preserved", bStored)
+		}
+		bSettings, err := e.m.Settings(e.ctx, bID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundB := false
+		for _, s := range bSettings {
+			if s.Key == "mirror" {
+				foundB = true
+				if !s.Set || s.Value != "https://b.example" {
+					t.Fatalf("src-b mirror setting = {Value:%q Set:%v}, want {Value:\"https://b.example\" Set:true}", s.Value, s.Set)
+				}
+			}
+		}
+		if !foundB {
+			t.Fatalf("src-b missing mirror setting in %+v", bSettings)
+		}
+	})
+
+	t.Run("split mihon import alias only prunes actual remap destination", func(t *testing.T) {
+		e := newEnv(t)
+		v1 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-split-alias",
+			"version": "1.0.0",
+			"sources": [
+				{
+					"key": "src-a",
+					"name": "Source A",
+					"lang": "zh",
+					"mihonIds": [92020],
+					"mihonImportAliases": [{"id": 92010, "chapterUrlRule": "comic-uuid-path"}],
+					"preferences": [
+						{"key": "mirror", "type": "secret", "name": "Mirror Secret"}
+					]
+				},
+				{
+					"key": "src-b",
+					"name": "Source B",
+					"lang": "zh",
+					"mihonIds": [92030],
+					"preferences": [
+						{"key": "mirror", "type": "text", "name": "Mirror URL"}
+					]
+				}
+			]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		aID := e.sourceID(t, "src-a")
+		bID := e.sourceID(t, "src-b")
+		if err := e.m.SetSettings(e.ctx, aID, map[string]*string{
+			"mirror": ptr("synthetic-alias-secret"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.m.SetSettings(e.ctx, bID, map[string]*string{
+			"mirror": ptr("https://b-alias.example"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// src-c claims the smaller import alias 92010 (receives remapSource),
+		// while retained src-b claims the larger canonical ID 92020.
+		v2 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-split-alias",
+			"version": "1.1.0",
+			"sources": [
+				{
+					"key": "src-b",
+					"name": "Source B",
+					"lang": "zh",
+					"mihonIds": [92020, 92030],
+					"preferences": [
+						{"key": "mirror", "type": "text", "name": "Mirror URL"}
+					]
+				},
+				{
+					"key": "src-c",
+					"name": "Source C",
+					"lang": "zh",
+					"mihonIds": [92099],
+					"mihonImportAliases": [{"id": 92010, "chapterUrlRule": "comic-uuid-path"}],
+					"preferences": [
+						{"key": "mirror", "type": "text", "name": "Mirror URL"}
+					]
+				}
+			]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v2); err != nil {
+			t.Fatal(err)
+		}
+
+		cID := e.sourceID(t, "src-c")
+		cStored, err := e.db.SourceSettings(e.ctx, cID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cStored) != 0 {
+			t.Fatalf("src-c stored settings = %v, want empty (downgraded mirror pruned)", cStored)
+		}
+		bStored, err := e.db.SourceSettings(e.ctx, bID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bStored["mirror"] != "https://b-alias.example" {
+			t.Fatalf("src-b stored settings = %v, want mirror=https://b-alias.example preserved", bStored)
+		}
+	})
+
 	t.Run("corrupt old manifest fails safely on upgrade", func(t *testing.T) {
 		e := newEnv(t)
 		v1 := plugintest.ManifestStub(`{

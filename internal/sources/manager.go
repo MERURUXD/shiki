@@ -501,8 +501,7 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 	if err := man.ValidateLangs(); err != nil {
 		return Installed{}, fmt.Errorf("%w: plugin manifest: %v", model.ErrInvalid, err)
 	}
-	var oldSecretsByKey map[string]map[string]struct{}
-	var oldSecretsByMihon map[int64]map[string]struct{}
+	var priorSecrets map[string]map[string]struct{}
 	if installed {
 		// Only ever forward, so a replayed old index cannot roll back.
 		ov, _ := plugin.ParseVersion(old.Version)
@@ -514,7 +513,7 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 		if err != nil {
 			return Installed{}, fmt.Errorf("stored manifest of %s: %w", old.ID, err)
 		}
-		oldSecretsByKey, oldSecretsByMihon = priorSecretPreferences(oldMan, man)
+		priorSecrets = priorSecretPreferences(oldMan, man)
 	}
 	path := m.modulePath(man.ID, sum)
 	reusesModule := old.SHA256 == sum
@@ -542,11 +541,14 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 	}
 	var srcs []store.PluginSource
 	for _, s := range man.Sources {
+		prior := priorSecrets[s.Key]
 		prefFields := plugin.ValueFields(s.Preferences)
 		prefKeys := make([]string, 0, len(prefFields))
 		for _, f := range prefFields {
-			if installed && f.Type != plugin.FieldSecret && wasSecretPreference(s, f.Key, oldSecretsByKey, oldSecretsByMihon) {
-				continue
+			if f.Type != plugin.FieldSecret {
+				if _, downgraded := prior[f.Key]; downgraded {
+					continue
+				}
 			}
 			prefKeys = append(prefKeys, f.Key)
 		}
@@ -1329,21 +1331,29 @@ func declaredSource(src model.Source, rec store.PluginRecord) (plugin.SourceInfo
 	return plugin.SourceInfo{}, fmt.Errorf("%w: plugin %s no longer serves %s", model.ErrUnavailable, src.PluginID, src.Key)
 }
 
-// priorSecretPreferences indexes previously FieldSecret preference keys of
-// oldMan by source key and, for sources dropped in newMan, by their Mihon IDs
-// and import aliases whose settings DB.InstallPlugin remaps onto new sources.
-func priorSecretPreferences(oldMan, newMan plugin.Manifest) (byKey map[string]map[string]struct{}, byMihon map[int64]map[string]struct{}) {
+// priorSecretPreferences returns, for each source key in newMan, the
+// previously FieldSecret preference keys of every oldMan source whose stored
+// source_setting rows end up on that new source after DB.InstallPlugin: the
+// same-key source (when retained) plus any dropped old source that
+// claimMihonID remaps into it.
+func priorSecretPreferences(oldMan, newMan plugin.Manifest) map[string]map[string]struct{} {
+	claimed := make(map[int64]string)
 	newKeys := make(map[string]bool, len(newMan.Sources))
 	for _, s := range newMan.Sources {
 		newKeys[s.Key] = true
+		for _, id := range s.MihonIDs {
+			claimed[id] = s.Key
+		}
+		for _, a := range s.MihonImportAliases {
+			claimed[a.ID] = s.Key
+		}
 	}
-	byKey = make(map[string]map[string]struct{}, len(oldMan.Sources))
-	byMihon = map[int64]map[string]struct{}{}
-	addMihon := func(id int64, secrets map[string]struct{}) {
-		dst := byMihon[id]
+	byTarget := make(map[string]map[string]struct{}, len(newMan.Sources))
+	addSecrets := func(targetKey string, secrets map[string]struct{}) {
+		dst := byTarget[targetKey]
 		if dst == nil {
 			dst = make(map[string]struct{}, len(secrets))
-			byMihon[id] = dst
+			byTarget[targetKey] = dst
 		}
 		for k := range secrets {
 			dst[k] = struct{}{}
@@ -1354,17 +1364,42 @@ func priorSecretPreferences(oldMan, newMan plugin.Manifest) (byKey map[string]ma
 		if len(secrets) == 0 {
 			continue
 		}
-		byKey[s.Key] = secrets
-		if !newKeys[s.Key] {
-			for _, id := range s.MihonIDs {
-				addMihon(id, secrets)
+		if newKeys[s.Key] {
+			addSecrets(s.Key, secrets)
+			continue
+		}
+		// Mirror DB.InstallPlugin: claimed Mihon IDs (including import
+		// aliases) are processed in ascending int64 order, so a dropped old
+		// source is remapped at most once, into the source claiming its
+		// smallest claimed ID; later claims on its other IDs only repoint
+		// source_alias without moving source_setting rows.
+		var (
+			found  bool
+			minID  int64
+			target string
+		)
+		consider := func(id int64) {
+			dst, ok := claimed[id]
+			if !ok {
+				return
 			}
-			for _, a := range s.MihonImportAliases {
-				addMihon(a.ID, secrets)
+			if !found || id < minID {
+				found = true
+				minID = id
+				target = dst
 			}
 		}
+		for _, id := range s.MihonIDs {
+			consider(id)
+		}
+		for _, a := range s.MihonImportAliases {
+			consider(a.ID)
+		}
+		if found {
+			addSecrets(target, secrets)
+		}
 	}
-	return byKey, byMihon
+	return byTarget
 }
 
 func secretPreferenceKeys(fields []plugin.Field) map[string]struct{} {
@@ -1378,21 +1413,4 @@ func secretPreferenceKeys(fields []plugin.Field) map[string]struct{} {
 		}
 	}
 	return out
-}
-
-func wasSecretPreference(s plugin.SourceInfo, key string, byKey map[string]map[string]struct{}, byMihon map[int64]map[string]struct{}) bool {
-	if _, ok := byKey[s.Key][key]; ok {
-		return true
-	}
-	for _, id := range s.MihonIDs {
-		if _, ok := byMihon[id][key]; ok {
-			return true
-		}
-	}
-	for _, a := range s.MihonImportAliases {
-		if _, ok := byMihon[a.ID][key]; ok {
-			return true
-		}
-	}
-	return false
 }
