@@ -46,6 +46,10 @@ const (
 
 	calendarForecastMemberCount = `SELECT COUNT(*) FROM (SELECT 1 FROM (` + shelfMemberRows + `) LIMIT ?2)`
 
+	calendarReleaseAt = `min(?7, max(?6, CASE
+		WHEN c.fetched_at > 0 AND c.fetched_at < c.uploaded_at THEN c.fetched_at
+		ELSE c.uploaded_at END))`
+
 	calendarForecastMembers = `WITH all_members AS (` + shelfMemberRows + `),
 	matched_members AS MATERIALIZED (
 		SELECT b.work_id, b.mid
@@ -53,19 +57,10 @@ const (
 		JOIN manga m ON m.id = b.mid
 		WHERE EXISTS (
 			SELECT 1 FROM chapter c
-			WHERE c.manga_id = b.mid
-				AND c.missing_since IS NULL
-				AND c.uploaded_at IS NOT NULL
-				AND (CASE WHEN c.fetched_at > 0 AND c.fetched_at < c.uploaded_at THEN c.fetched_at ELSE c.uploaded_at END) <= ?2
-				AND (
-					(
-						(CASE WHEN c.fetched_at > 0 AND c.fetched_at < c.uploaded_at THEN c.fetched_at ELSE c.uploaded_at END) >= ?3
-						AND (CASE WHEN c.fetched_at > 0 AND c.fetched_at < c.uploaded_at THEN c.fetched_at ELSE c.uploaded_at END) < ?4
-					)
-					OR (
-						m.status NOT IN (?6, ?7, ?8, ?9)
-						AND (CASE WHEN c.fetched_at > 0 AND c.fetched_at < c.uploaded_at THEN c.fetched_at ELSE c.uploaded_at END) >= ?5
-					)
+			WHERE c.manga_id = b.mid AND c.missing_since IS NULL AND c.uploaded_at IS NOT NULL
+				AND ` + calendarReleaseAt + ` <= ?2 AND (
+					(` + calendarReleaseAt + ` >= ?3 AND ` + calendarReleaseAt + ` < ?4)
+					OR (m.status NOT IN (?8, ?9, ?10, ?11) AND ` + calendarReleaseAt + ` >= ?5)
 				)
 		)
 	),
@@ -115,20 +110,19 @@ func (db *DB) CalendarForecasts(ctx context.Context, uid model.UserID, since, un
 			return db.forecasts(ctx, uid, 0, 0, at, keep)
 		}
 	}
-	// Relax upper bounds by +1 ms so sub-millisecond timestamps are never
-	// dropped in SQL before Go's exact mayShow filter runs.
-	args := []any{
-		uid,
-		at.UnixMilli() + 1,
-		since.UnixMilli(),
-		until.UnixMilli() + 1,
-		at.Add(-maxForecastReach).UnixMilli(),
+	return db.queryForecasts(ctx, calendarForecastMembers, calendarForecastArgs(uid, since, until, at), at, false, keep)
+}
+
+// The prefilter uses the same UTC range as fromMillis after redating a reupload.
+func calendarForecastArgs(uid model.UserID, since, until, at time.Time) []any {
+	return []any{
+		uid, at.UnixMilli(), readingBound(since), readingBound(until), readingBound(at.Add(-maxForecastReach)),
+		minMillis, maxMillis,
 		calendarForecastExcludedStatuses[0],
 		calendarForecastExcludedStatuses[1],
 		calendarForecastExcludedStatuses[2],
 		calendarForecastExcludedStatuses[3],
 	}
-	return db.queryForecasts(ctx, calendarForecastMembers, args, at, false, keep)
 }
 
 func (db *DB) forecasts(ctx context.Context, uid model.UserID, work model.WorkID, manga model.MangaID, at time.Time, keep func(*forecastCard) bool) ([]Forecast, error) {

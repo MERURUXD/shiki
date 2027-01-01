@@ -470,21 +470,7 @@ func TestCalendarForecastsQueryPlan(t *testing.T) {
 	if chapterQuery == "" {
 		t.Fatal("CalendarForecasts did not execute a forecast query for 40-entry library")
 	}
-	// Run EXPLAIN QUERY PLAN on the captured query with placeholder-compatible args.
-	args := []any{
-		alice.ID,
-		at.UnixMilli() + 1,
-		since.UnixMilli(),
-		until.UnixMilli() + 1,
-		at.Add(-maxForecastReach).UnixMilli(),
-		calendarForecastExcludedStatuses[0],
-		calendarForecastExcludedStatuses[1],
-		calendarForecastExcludedStatuses[2],
-		calendarForecastExcludedStatuses[3],
-	}
-	if !strings.Contains(chapterQuery, "?2") {
-		args = args[:1]
-	}
+	args := calendarForecastArgs(alice.ID, since, until, at)
 	plan := queryPlan(t, db, chapterQuery, args...)
 	t.Logf("CalendarForecasts plan: %s", plan)
 	if !strings.Contains(plan, "MATERIALIZE matched_members") {
@@ -600,6 +586,33 @@ func TestCalendarForecastsEquivalence(t *testing.T) {
 			name: "small", manga: 10, chapters: 20, activePct: 100,
 		})
 		assertEqual(t, db, uid, since, until, at)
+	})
+
+	t.Run("prediction_status_and_missing_dates", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t)
+		// A withdrawn dated chapter and a live undated one cannot qualify a card.
+		forecastSync(t, f, f.manga, forecastChapters(-1, 0))
+		forecastSync(t, f, f.manga, forecastChapters(-1))
+		for status := model.StatusUnknown; status.Valid(); status++ {
+			id := addWorkManga(t, f.db, f.source, fmt.Sprintf("/status/%d", status))
+			if err := f.db.UpdateMangaDetails(ctx, id, model.MangaInfo{Title: "Status", Status: status}); err != nil {
+				t.Fatal(err)
+			}
+			forecastSync(t, f, id, forecastChapters(0, 7, 14, 21))
+			if err := f.db.AddToLibrary(ctx, f.alice, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// No release falls in this future window. Compare SQL candidates before
+		// mayShow can hide an extra status admitted by the prediction predicate.
+		at := forecastEpoch.AddDate(0, 0, 24)
+		since, until := at.AddDate(0, 0, 1), at.AddDate(0, 0, 8)
+		want := reference(t, f.db, f.alice, since, until, at)
+		got, err := f.db.queryForecasts(ctx, calendarForecastMembers, calendarForecastArgs(f.alice, since, until, at), at, false, nil)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("prediction candidates = %+v, %v, want %+v", got, err, want)
+		}
 	})
 
 	t.Run("typical_sparse_and_multisource", func(t *testing.T) {
@@ -734,6 +747,19 @@ func TestCalendarForecastsEquivalence(t *testing.T) {
 		assertEqual(t, db, alice.ID, since, until, at)
 		// Also test when until == at with sub-millisecond precision.
 		assertEqual(t, db, alice.ID, since, at, at)
+
+		// An RFC 3339 source date with a positive offset can precede year 0 in UTC.
+		early := addWorkManga(t, db, src, "/early")
+		if err := db.AddToLibrary(ctx, alice.ID, early); err != nil {
+			t.Fatal(err)
+		}
+		first := time.UnixMilli(minMillis).UTC()
+		if _, err := db.SyncChapters(ctx, early, []model.ChapterInfo{
+			{URL: "/early/1", Name: "Chapter 1", Number: 1, UploadedAt: first.Add(-time.Hour)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		assertEqual(t, db, alice.ID, first, first.Add(time.Hour), at)
 	})
 
 	t.Run("all_manga_statuses_prefilter_equivalence", func(t *testing.T) {
