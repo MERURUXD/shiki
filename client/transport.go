@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -25,8 +26,17 @@ func (t inProcess) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		return nil, err
 	}
+	if req.URL == nil {
+		if req.Body != nil {
+			req.Body.Close()
+		}
+		return nil, errors.New("http: nil Request.URL")
+	}
 	ctx, cancel := context.WithCancel(req.Context())
 	sreq := req.Clone(ctx)
+	if sreq.Method == "" {
+		sreq.Method = http.MethodGet
+	}
 	if sreq.Body == nil {
 		sreq.Body = http.NoBody
 	}
