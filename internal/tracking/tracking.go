@@ -334,27 +334,26 @@ func (s *Service) LoginWithOptions(ctx context.Context, uid model.UserID, id mod
 				s.log.Debug("tracking: login finished", "op", "tracker_login", "tracker", name, "duration", time.Since(start), "result", "not_configured")
 				return State{}, ErrNotConfigured
 			}
+			// URL.Query discards malformed fields. A partial or ambiguous
+			// response must not choose a login mode or spend a state.
+			var q url.Values
 			u, perr := url.Parse(callbackURL)
-			if perr != nil {
+			if perr == nil {
+				q, perr = url.ParseQuery(u.RawQuery)
+			}
+			if perr != nil || len(q["state"]) > 1 || len(q["code"]) > 1 || len(q["error"]) > 1 {
 				s.log.Debug("tracking: login finished", "op", "tracker_login", "tracker", name, "duration", time.Since(start), "result", "invalid_url")
 				return State{}, fmt.Errorf("%w: bad callback URL", model.ErrInvalid)
 			}
-			q := u.Query()
+			if q.Has("error") {
+				// A denial ends only the caller's matching attempt, even if
+				// the provider also returned a code.
+				_, _, _ = s.flows.consume(q.Get("state"), uid, id, opts.RequireState)
+				s.log.Debug("tracking: login finished", "op", "tracker_login", "tracker", name, "duration", time.Since(start), "result", "oauth_error")
+				return State{}, oauthCallbackError(q.Get("error"))
+			}
 			code := q.Get("code")
 			if code == "" {
-				if oauthErr := q.Get("error"); oauthErr != "" {
-					if state := q.Get("state"); state != "" {
-						// Best-effort cleanup of the caller's own valid pending state
-						// so a denied/failed authorization does not leave it dangling.
-						// Cross-user/cross-tracker states are left untouched by consume.
-						_, _, _ = s.flows.consume(state, uid, id, false)
-					}
-					s.log.Debug("tracking: login finished", "op", "tracker_login", "tracker", name, "duration", time.Since(start), "result", "oauth_error")
-					if safeErr := sanitizeOAuthErrorCode(oauthErr); safeErr != "" {
-						return State{}, fmt.Errorf("%w: tracker authorization failed (%s)", model.ErrInvalid, safeErr)
-					}
-					return State{}, fmt.Errorf("%w: tracker authorization failed", model.ErrInvalid)
-				}
 				s.log.Debug("tracking: login finished", "op", "tracker_login", "tracker", name, "duration", time.Since(start), "result", "missing_code")
 				return State{}, fmt.Errorf("%w: the callback URL carries no code", model.ErrInvalid)
 			}
@@ -401,21 +400,14 @@ func (s *Service) LoginWithOptions(ctx context.Context, uid model.UserID, id mod
 	return s.state(t, &l), nil
 }
 
-// sanitizeOAuthErrorCode returns raw if it is a short ASCII OAuth error code
-// (RFC 6749 style token), or "" otherwise so untrusted callback parameters are
-// never echoed verbatim.
-func sanitizeOAuthErrorCode(raw string) string {
-	if raw == "" || len(raw) > 64 {
-		return ""
+// Only the standard authorization errors are safe to include in client replies.
+func oauthCallbackError(code string) error {
+	switch code {
+	case "invalid_request", "unauthorized_client", "access_denied", "unsupported_response_type",
+		"invalid_scope", "server_error", "temporarily_unavailable":
+		return fmt.Errorf("%w: tracker authorization failed (%s)", model.ErrInvalid, code)
 	}
-	for i := 0; i < len(raw); i++ {
-		c := raw[i]
-		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-		if !isAlphaNum && c != '_' && c != '-' && c != '.' {
-			return ""
-		}
-	}
-	return raw
+	return fmt.Errorf("%w: tracker authorization failed", model.ErrInvalid)
 }
 
 // Logout forgets the user's login. Their track records stay.

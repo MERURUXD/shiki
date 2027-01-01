@@ -498,3 +498,66 @@ func TestOAuthCallbackErrorConsumesOwnStateAndRedacts(t *testing.T) {
 		t.Fatalf("OAuth state leaked into logs or error")
 	}
 }
+
+func TestOAuthFailedCallbackNeverExchangesCode(t *testing.T) {
+	t.Parallel()
+	ctx, svc, mal, bgm, userA, userB, logs, _ := newOAuthTestEnv(t)
+	opts := tracking.LoginOptions{RequireState: true}
+	auth, _, err := svc.Authorize(ctx, userA, model.TrackerMyAnimeList)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb := mal.Authorize(t, auth)
+	denied := cb + "&error=access_denied"
+	if _, err := svc.LoginWithOptions(ctx, userA, model.TrackerMyAnimeList, denied, "", opts); !errors.Is(err, model.ErrInvalid) {
+		t.Error("a callback reporting denial must fail even when it contains a code")
+	}
+	if _, err := svc.Login(ctx, userA, model.TrackerMyAnimeList, cb, ""); !errors.Is(err, model.ErrInvalid) {
+		t.Error("the denied attempt should be spent")
+	}
+	if got := mal.TokenRequests(); got != 0 {
+		t.Errorf("token requests after denial = %d, want 0", got)
+	}
+
+	auth, _, err = svc.Authorize(ctx, userA, model.TrackerBangumi)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := parseQuery(t, auth).Get("state")
+	const detail = "fictional-private-detail"
+	failed := bgm.RedirectURL + "?error=" + detail + "&state=" + url.QueryEscape(state)
+	for _, other := range []struct {
+		user    model.UserID
+		tracker model.TrackerID
+	}{{userB, model.TrackerBangumi}, {userA, model.TrackerMyAnimeList}} {
+		_, err := svc.LoginWithOptions(ctx, other.user, other.tracker, failed, "", opts)
+		if !errors.Is(err, model.ErrInvalid) || strings.Contains(err.Error(), detail) || strings.Contains(logs.String(), detail) {
+			t.Error("unrecognized tracker error must be rejected without echoing callback data")
+		}
+	}
+	if st, err := svc.LoginWithOptions(ctx, userA, model.TrackerBangumi, bgm.Authorize(t, auth), "", opts); err != nil || !st.LoggedIn {
+		t.Errorf("an unrelated failure consumed the owner's attempt: %v", err)
+	}
+}
+
+func TestOAuthCallbackRequiresUnambiguousQuery(t *testing.T) {
+	t.Parallel()
+	ctx, svc, _, bgm, user, _, _, _ := newOAuthTestEnv(t)
+	for _, suffix := range []string{"&state=duplicate", "&code=duplicate", "&error=one&error=two", "&error=%"} {
+		auth, _, err := svc.Authorize(ctx, user, model.TrackerBangumi)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cb := bgm.Authorize(t, auth)
+		before := bgm.TokenRequests()
+		if _, err := svc.Login(ctx, user, model.TrackerBangumi, cb+suffix, ""); !errors.Is(err, model.ErrInvalid) {
+			t.Errorf("malformed callback with %q should be rejected", suffix)
+		}
+		if got := bgm.TokenRequests() - before; got != 0 {
+			t.Errorf("token requests for malformed callback = %d, want 0", got)
+		}
+		if st, err := svc.Login(ctx, user, model.TrackerBangumi, cb, ""); err != nil || !st.LoggedIn {
+			t.Errorf("valid callback should still complete sign-in: %v", err)
+		}
+	}
+}
