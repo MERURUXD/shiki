@@ -82,6 +82,16 @@ func (ix *Index) normalizeRatings() {
 	}
 }
 
+func (ix *Index) normalizeLangs() {
+	for i := range ix.Plugins {
+		for j := range ix.Plugins[i].Sources {
+			if lang, ok := plugin.NormalizeLang(ix.Plugins[i].Sources[j].Lang); ok {
+				ix.Plugins[i].Sources[j].Lang = lang
+			}
+		}
+	}
+}
+
 // Entry returns the index entry of a plugin.
 func (ix Index) Entry(id string) (IndexEntry, bool) {
 	for _, e := range ix.Plugins {
@@ -135,12 +145,21 @@ func VerifyIndex(key ed25519.PublicKey, data, sig []byte) (Index, error) {
 	if ix.Sequence < 0 {
 		return Index{}, fmt.Errorf("repository index: negative sequence %d", ix.Sequence)
 	}
-	for _, e := range ix.Plugins {
+	seenPlugins := make(map[string]struct{}, len(ix.Plugins))
+	for i := range ix.Plugins {
+		e := &ix.Plugins[i]
 		if !plugin.ValidID(e.ID) {
 			return Index{}, fmt.Errorf("repository index: invalid plugin id %q", e.ID)
 		}
+		if _, dup := seenPlugins[e.ID]; dup {
+			return Index{}, fmt.Errorf("%w: repository index: duplicate plugin id %q", model.ErrInvalid, e.ID)
+		}
+		seenPlugins[e.ID] = struct{}{}
 		if _, err := plugin.ParseVersion(e.Version); err != nil {
 			return Index{}, fmt.Errorf("repository index: plugin %s: %w", e.ID, err)
+		}
+		if !isSHA256(e.SHA256) {
+			return Index{}, fmt.Errorf("%w: repository index: plugin %s: invalid SHA-256", model.ErrInvalid, e.ID)
 		}
 		if _, err := parseRelativeRef(e.URL); err != nil {
 			return Index{}, fmt.Errorf("repository index: plugin %s: %w", e.ID, err)
@@ -152,6 +171,22 @@ func VerifyIndex(key ed25519.PublicKey, data, sig []byte) (Index, error) {
 			if _, err := parseRelativeRef(e.Icon.URL); err != nil {
 				return Index{}, fmt.Errorf("repository index: plugin %s: icon: %w", e.ID, err)
 			}
+		}
+		seenKeys := make(map[string]struct{}, len(e.Sources))
+		for j := range e.Sources {
+			s := &e.Sources[j]
+			if !plugin.ValidID(s.Key) {
+				return Index{}, fmt.Errorf("%w: repository index: plugin %s: invalid source key %q", model.ErrInvalid, e.ID, s.Key)
+			}
+			if _, dup := seenKeys[s.Key]; dup {
+				return Index{}, fmt.Errorf("%w: repository index: plugin %s: duplicate source key %q", model.ErrInvalid, e.ID, s.Key)
+			}
+			seenKeys[s.Key] = struct{}{}
+			lang, ok := plugin.NormalizeLang(s.Lang)
+			if !ok {
+				return Index{}, fmt.Errorf("%w: repository index: plugin %s: source %s: invalid language %q", model.ErrInvalid, e.ID, s.Key, s.Lang)
+			}
+			s.Lang = lang
 		}
 	}
 	ix.normalizeRatings()
@@ -181,7 +216,11 @@ func isSHA256(s string) bool {
 func IndexEntryFor(m plugin.Manifest, sha256 string, size int64, url string) IndexEntry {
 	e := IndexEntry{ID: m.ID, Version: m.Version, ABI: m.ABI, SHA256: sha256, Size: size, URL: url}
 	for _, s := range m.Sources {
-		src := IndexSource{Key: s.Key, Name: s.Name, Lang: s.Lang, NSFW: s.NSFW, ContentRating: s.ContentRating}
+		lang := s.Lang
+		if norm, ok := plugin.NormalizeLang(lang); ok {
+			lang = norm
+		}
+		src := IndexSource{Key: s.Key, Name: s.Name, Lang: lang, NSFW: s.NSFW, ContentRating: s.ContentRating}
 		src.normalizeRating()
 		e.Sources = append(e.Sources, src)
 	}
