@@ -576,43 +576,49 @@ func TestHistoryExcludeSource(t *testing.T) {
 	}
 }
 
-// TestHistoryTwoPhaseEquivalence verifies that the two-phase per-manga history
-// path produces identical entries (including manga, chapter, state, meta) and
-// next cursors as the single-query history() implementation across empty DB,
-// tied last_read_at timestamps, binge-reading multi-page, interleaved
-// multi-page, ExcludeSource, PerChapter, and Work scopes.
+// Compare each page and cursor with the full chapter history, deduplicated
+// here independently of both the index scan and the work-specific SQL.
 func TestHistoryTwoPhaseEquivalence(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 
-	assertMatchesLegacy := func(t *testing.T, db *DB, uid model.UserID, baseHQ HistoryQuery, maxPages int) {
+	checkPages := func(t *testing.T, db *DB, uid model.UserID, q HistoryQuery) {
 		t.Helper()
-		var afterGot, afterWant HistoryCursor
-		for page := range maxPages {
-			hqGot := baseHQ
-			hqGot.After = afterGot
-			got, nextGot, err := db.History(ctx, uid, hqGot)
+		all, end, err := db.History(ctx, uid, HistoryQuery{
+			Limit: math.MaxInt, PerChapter: true, Work: q.Work, ExcludeSource: q.ExcludeSource,
+		})
+		if err != nil || end != (HistoryCursor{}) {
+			t.Fatalf("full chapter history: cursor=%+v, err=%v", end, err)
+		}
+		var want []HistoryEntry
+		seen := make(map[model.MangaID]bool)
+		for _, e := range all {
+			if q.PerChapter || !seen[e.Manga.ID] {
+				want = append(want, e)
+				seen[e.Manga.ID] = true
+			}
+		}
+		for page := 0; ; page++ {
+			got, next, err := db.History(ctx, uid, q)
 			if err != nil {
-				t.Fatalf("page %d: db.History: %v", page, err)
+				t.Fatalf("page %d: %v", page, err)
 			}
-
-			hqWant := baseHQ
-			hqWant.After = afterWant
-			want, nextWant, err := history(ctx, db.r, uid, hqWant)
-			if err != nil {
-				t.Fatalf("page %d: legacy history: %v", page, err)
+			n := min(q.Limit, len(want))
+			if !reflect.DeepEqual(got, want[:n]) {
+				t.Fatalf("page %d: entries differ (got %d, want %d)", page, len(got), n)
 			}
-
-			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("page %d: entries mismatch:\ngot  len=%d\nwant len=%d", page, len(got), len(want))
+			var cursor HistoryCursor
+			if n < len(want) {
+				last := want[n-1]
+				cursor = HistoryCursor{ReadAt: last.State.LastReadAt, Chapter: last.Chapter.ID}
 			}
-			if nextGot != nextWant {
-				t.Fatalf("page %d: next cursor = %+v, want %+v", page, nextGot, nextWant)
+			if next != cursor {
+				t.Fatalf("page %d: next cursor = %+v, want %+v", page, next, cursor)
 			}
-			if nextGot.ReadAt.IsZero() {
-				break
+			if n == len(want) {
+				return
 			}
-			afterGot, afterWant = nextGot, nextWant
+			want, q.After = want[n:], next
 		}
 	}
 
@@ -623,7 +629,7 @@ func TestHistoryTwoPhaseEquivalence(t *testing.T) {
 		if err != nil || len(got) != 0 || !next.ReadAt.IsZero() {
 			t.Fatalf("empty History = %d entries, next=%+v, err=%v", len(got), next, err)
 		}
-		assertMatchesLegacy(t, db, uid, HistoryQuery{Limit: 20}, 2)
+		checkPages(t, db, uid, HistoryQuery{Limit: 20})
 	})
 
 	t.Run("tied_last_read_at_and_meta", func(t *testing.T) {
@@ -670,26 +676,26 @@ func TestHistoryTwoPhaseEquivalence(t *testing.T) {
 			}
 		}
 		for _, limit := range []int{1, 2, 3, 5} {
-			assertMatchesLegacy(t, f.db, f.alice, HistoryQuery{Limit: limit}, 10)
+			checkPages(t, f.db, f.alice, HistoryQuery{Limit: limit})
 		}
 	})
 
 	t.Run("binge_multipage", func(t *testing.T) {
 		t.Parallel()
 		db, uid := seedHistoryScaleDB(t, 100, 20, historyBinge)
-		assertMatchesLegacy(t, db, uid, HistoryQuery{Limit: 20}, 6)
+		checkPages(t, db, uid, HistoryQuery{Limit: 20})
 	})
 
 	t.Run("limit_larger_than_history", func(t *testing.T) {
 		t.Parallel()
 		db, uid := seedHistoryScaleDB(t, 2, 3, historyBinge)
-		assertMatchesLegacy(t, db, uid, HistoryQuery{Limit: math.MaxInt}, 1)
+		checkPages(t, db, uid, HistoryQuery{Limit: math.MaxInt})
 	})
 
 	t.Run("interleaved_multipage", func(t *testing.T) {
 		t.Parallel()
 		db, uid := seedHistoryScaleDB(t, 60, 10, historyInterleaved)
-		assertMatchesLegacy(t, db, uid, HistoryQuery{Limit: 15}, 5)
+		checkPages(t, db, uid, HistoryQuery{Limit: 15})
 	})
 
 	t.Run("exclude_source_per_chapter_and_work", func(t *testing.T) {
@@ -736,10 +742,10 @@ func TestHistoryTwoPhaseEquivalence(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		assertMatchesLegacy(t, f.db, f.alice, HistoryQuery{Limit: 1, ExcludeSource: otherSrc}, 5)
-		assertMatchesLegacy(t, f.db, f.alice, HistoryQuery{Limit: 2, PerChapter: true, ExcludeSource: otherSrc}, 10)
-		assertMatchesLegacy(t, f.db, f.alice, HistoryQuery{Limit: 1, Work: work.ID}, 5)
-		assertMatchesLegacy(t, f.db, f.alice, HistoryQuery{Limit: 1, Work: work.ID, ExcludeSource: otherSrc}, 5)
+		checkPages(t, f.db, f.alice, HistoryQuery{Limit: 1, ExcludeSource: otherSrc})
+		checkPages(t, f.db, f.alice, HistoryQuery{Limit: 2, PerChapter: true, ExcludeSource: otherSrc})
+		checkPages(t, f.db, f.alice, HistoryQuery{Limit: 1, Work: work.ID})
+		checkPages(t, f.db, f.alice, HistoryQuery{Limit: 1, Work: work.ID, ExcludeSource: otherSrc})
 	})
 }
 
