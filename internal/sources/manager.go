@@ -501,6 +501,8 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 	if err := man.ValidateLangs(); err != nil {
 		return Installed{}, fmt.Errorf("%w: plugin manifest: %v", model.ErrInvalid, err)
 	}
+	var oldSecretsByKey map[string]map[string]struct{}
+	var oldSecretsByMihon map[int64]map[string]struct{}
 	if installed {
 		// Only ever forward, so a replayed old index cannot roll back.
 		ov, _ := plugin.ParseVersion(old.Version)
@@ -508,6 +510,11 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 		if nv.Compare(ov) <= 0 {
 			return Installed{}, fmt.Errorf("%w: %s %s is not newer than installed %s", model.ErrConflict, man.ID, man.Version, old.Version)
 		}
+		oldMan, err := Manifest(old)
+		if err != nil {
+			return Installed{}, fmt.Errorf("stored manifest of %s: %w", old.ID, err)
+		}
+		oldSecretsByKey, oldSecretsByMihon = priorSecretPreferences(oldMan, man)
 	}
 	path := m.modulePath(man.ID, sum)
 	reusesModule := old.SHA256 == sum
@@ -538,6 +545,9 @@ func (m *Manager) install(ctx context.Context, repoID int64, wasm []byte, want *
 		prefFields := plugin.ValueFields(s.Preferences)
 		prefKeys := make([]string, 0, len(prefFields))
 		for _, f := range prefFields {
+			if installed && f.Type != plugin.FieldSecret && wasSecretPreference(s, f.Key, oldSecretsByKey, oldSecretsByMihon) {
+				continue
+			}
 			prefKeys = append(prefKeys, f.Key)
 		}
 		src := store.PluginSource{
@@ -1187,7 +1197,7 @@ func (m *Manager) Settings(ctx context.Context, id model.SourceID) ([]Setting, e
 // SetSettings changes preference values: a nil value resets a key to its
 // default. Keys not mentioned keep their values.
 func (m *Manager) SetSettings(ctx context.Context, id model.SourceID, patch map[string]*string) error {
-	err := m.cfg.DB.PatchSourceSettings(ctx, id, patch, func(src model.Source, rec store.PluginRecord) error {
+	return m.patchSettings(ctx, id, patch, func(src model.Source, rec store.PluginRecord) error {
 		info, err := declaredSource(src, rec)
 		if err != nil {
 			return err
@@ -1203,6 +1213,10 @@ func (m *Manager) SetSettings(ctx context.Context, id model.SourceID, patch map[
 		}
 		return nil
 	})
+}
+
+func (m *Manager) patchSettings(ctx context.Context, id model.SourceID, patch map[string]*string, validate func(model.Source, store.PluginRecord) error) error {
+	err := m.cfg.DB.PatchSourceSettings(ctx, id, patch, validate)
 	if err == nil {
 		m.invalidatePageLists(id)
 	}
@@ -1242,7 +1256,28 @@ func (m *Manager) Login(ctx context.Context, id model.SourceID, form map[string]
 	for k, v := range keep {
 		patch[k] = &v
 	}
-	return m.SetSettings(ctx, id, patch)
+	return m.patchSettings(ctx, id, patch, func(src model.Source, rec store.PluginRecord) error {
+		info, err := declaredSource(src, rec)
+		if err != nil {
+			return err
+		}
+		if len(info.Login) == 0 {
+			return fmt.Errorf("%w: %s has no login", model.ErrInvalid, src.Name)
+		}
+		for k, v := range patch {
+			f, ok := findField(info.Preferences, k)
+			if !ok {
+				return fmt.Errorf("%w: unknown preference %q", model.ErrInvalid, k)
+			}
+			if v == nil || f.Type != plugin.FieldSecret {
+				return fmt.Errorf("%w: login preference %q is not a secret preference", model.ErrInvalid, k)
+			}
+			if !f.ValidValue(*v) {
+				return fmt.Errorf("%w: invalid value for preference %q", model.ErrInvalid, k)
+			}
+		}
+		return nil
+	})
 }
 
 func (m *Manager) login(ctx context.Context, src model.Source, p *plugin.Plugin, info plugin.SourceInfo, form map[string]string) (map[string]string, error) {
@@ -1291,4 +1326,72 @@ func declaredSource(src model.Source, rec store.PluginRecord) (plugin.SourceInfo
 		}
 	}
 	return plugin.SourceInfo{}, fmt.Errorf("%w: plugin %s no longer serves %s", model.ErrUnavailable, src.PluginID, src.Key)
+}
+
+// priorSecretPreferences indexes previously FieldSecret preference keys of
+// oldMan by source key and, for sources dropped in newMan, by their Mihon IDs
+// and import aliases whose settings DB.InstallPlugin remaps onto new sources.
+func priorSecretPreferences(oldMan, newMan plugin.Manifest) (byKey map[string]map[string]struct{}, byMihon map[int64]map[string]struct{}) {
+	newKeys := make(map[string]bool, len(newMan.Sources))
+	for _, s := range newMan.Sources {
+		newKeys[s.Key] = true
+	}
+	byKey = make(map[string]map[string]struct{}, len(oldMan.Sources))
+	byMihon = map[int64]map[string]struct{}{}
+	addMihon := func(id int64, secrets map[string]struct{}) {
+		dst := byMihon[id]
+		if dst == nil {
+			dst = make(map[string]struct{}, len(secrets))
+			byMihon[id] = dst
+		}
+		for k := range secrets {
+			dst[k] = struct{}{}
+		}
+	}
+	for _, s := range oldMan.Sources {
+		secrets := secretPreferenceKeys(s.Preferences)
+		if len(secrets) == 0 {
+			continue
+		}
+		byKey[s.Key] = secrets
+		if !newKeys[s.Key] {
+			for _, id := range s.MihonIDs {
+				addMihon(id, secrets)
+			}
+			for _, a := range s.MihonImportAliases {
+				addMihon(a.ID, secrets)
+			}
+		}
+	}
+	return byKey, byMihon
+}
+
+func secretPreferenceKeys(fields []plugin.Field) map[string]struct{} {
+	var out map[string]struct{}
+	for _, f := range plugin.ValueFields(fields) {
+		if f.Type == plugin.FieldSecret {
+			if out == nil {
+				out = map[string]struct{}{}
+			}
+			out[f.Key] = struct{}{}
+		}
+	}
+	return out
+}
+
+func wasSecretPreference(s plugin.SourceInfo, key string, byKey map[string]map[string]struct{}, byMihon map[int64]map[string]struct{}) bool {
+	if _, ok := byKey[s.Key][key]; ok {
+		return true
+	}
+	for _, id := range s.MihonIDs {
+		if _, ok := byMihon[id][key]; ok {
+			return true
+		}
+	}
+	for _, a := range s.MihonImportAliases {
+		if _, ok := byMihon[a.ID][key]; ok {
+			return true
+		}
+	}
+	return false
 }

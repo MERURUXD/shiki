@@ -630,6 +630,510 @@ func TestInstallUpgradePrunesOrphanedSettings(t *testing.T) {
 	}
 }
 
+func TestInstallUpgradePrunesDowngradedSecretSettings(t *testing.T) {
+	t.Parallel()
+
+	t.Run("downgrade secret to non-secret types", func(t *testing.T) {
+		e := newEnv(t)
+		v1 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-downgrade",
+			"version": "1.0.0",
+			"sources": [{
+				"key": "sec-src",
+				"name": "Secret Site",
+				"lang": "zh",
+				"preferences": [
+					{"key": "sec_text", "type": "secret", "name": "Secret Text"},
+					{"key": "sec_select", "type": "secret", "name": "Secret Select"},
+					{"key": "sec_toggle", "type": "secret", "name": "Secret Toggle"},
+					{"key": "sec_multi", "type": "secret", "name": "Secret Multi"},
+					{"key": "keep_secret", "type": "secret", "name": "Keep Secret"},
+					{"key": "plain_keep", "type": "text", "name": "Plain Keep"},
+					{"key": "upgrade_to_secret", "type": "text", "name": "Upgrade Secret"}
+				]
+			}]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		src := e.sourceID(t, "sec-src")
+		if err := e.m.SetSettings(e.ctx, src, map[string]*string{
+			"sec_text":          ptr("synthetic-secret-text"),
+			"sec_select":        ptr("a"),
+			"sec_toggle":        ptr("true"),
+			"sec_multi":         ptr(`["x"]`),
+			"keep_secret":       ptr("synthetic-keep-secret"),
+			"plain_keep":        ptr("plain-v1"),
+			"upgrade_to_secret": ptr("upgraded-v1"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		v2 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-downgrade",
+			"version": "1.1.0",
+			"sources": [{
+				"key": "sec-src",
+				"name": "Secret Site",
+				"lang": "zh",
+				"preferences": [
+					{"key": "sec_text", "type": "text", "name": "Secret Text"},
+					{"key": "sec_select", "type": "select", "name": "Secret Select", "default": "b", "options": [{"value": "a", "name": "A"}, {"value": "b", "name": "B"}]},
+					{"key": "sec_toggle", "type": "toggle", "name": "Secret Toggle", "default": "false"},
+					{"key": "sec_multi", "type": "multi", "name": "Secret Multi", "default": "[\"y\"]", "options": [{"value": "x", "name": "X"}, {"value": "y", "name": "Y"}]},
+					{"key": "keep_secret", "type": "secret", "name": "Keep Secret"},
+					{"key": "plain_keep", "type": "text", "name": "Plain Keep"},
+					{"key": "upgrade_to_secret", "type": "secret", "name": "Upgrade Secret"}
+				]
+			}]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v2); err != nil {
+			t.Fatal(err)
+		}
+
+		stored, err := e.db.SourceSettings(e.ctx, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantStored := map[string]string{
+			"keep_secret":       "synthetic-keep-secret",
+			"plain_keep":        "plain-v1",
+			"upgrade_to_secret": "upgraded-v1",
+		}
+		if len(stored) != len(wantStored) {
+			t.Fatalf("stored settings after downgrade = %v, want %v", stored, wantStored)
+		}
+		for k, want := range wantStored {
+			if stored[k] != want {
+				t.Fatalf("stored[%q] = %q, want %q", k, stored[k], want)
+			}
+		}
+
+		got, err := e.m.Settings(e.ctx, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		byKey := map[string]sources.Setting{}
+		for _, s := range got {
+			if s.Key != "" {
+				byKey[s.Key] = s
+			}
+		}
+		for _, tc := range []struct {
+			key   string
+			value string
+			set   bool
+		}{
+			{"sec_text", "", false},
+			{"sec_select", "b", false},
+			{"sec_toggle", "false", false},
+			{"sec_multi", `["y"]`, false},
+			{"keep_secret", "", true},
+			{"plain_keep", "plain-v1", true},
+			{"upgrade_to_secret", "", true},
+		} {
+			s, ok := byKey[tc.key]
+			if !ok {
+				t.Fatalf("missing setting %q in %+v", tc.key, got)
+			}
+			if s.Set != tc.set || s.Value != tc.value {
+				t.Fatalf("setting %q = {Value:%q Set:%v}, want {Value:%q Set:%v}", tc.key, s.Value, s.Set, tc.value, tc.set)
+			}
+		}
+	})
+
+	t.Run("downgrade secret nested in stored old FieldGroup", func(t *testing.T) {
+		e := newEnv(t)
+		v1 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-group",
+			"version": "1.0.0",
+			"sources": [{
+				"key": "grp-src",
+				"name": "Group Site",
+				"lang": "zh",
+				"preferences": [
+					{"key": "grp_sec", "type": "secret", "name": "Group Secret"},
+					{"key": "plain_keep", "type": "text", "name": "Plain Keep"}
+				]
+			}]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		src := e.sourceID(t, "grp-src")
+		if err := e.m.SetSettings(e.ctx, src, map[string]*string{
+			"grp_sec":    ptr("synthetic-group-secret"),
+			"plain_keep": ptr("keep-me"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate an existing stored manifest where grp_sec was nested inside a FieldGroup.
+		raw, err := sql.Open("sqlite", filepath.Join(filepath.Dir(e.dir), "shiki.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { raw.Close() })
+		groupedOld := `{"abi":1,"id":"sec-group","version":"1.0.0","sources":[{"key":"grp-src","name":"Group Site","lang":"zh","preferences":[{"type":"group","name":"Auth","fields":[{"key":"grp_sec","type":"secret","name":"Group Secret"}]},{"key":"plain_keep","type":"text","name":"Plain Keep"}]}]}`
+		if _, err := raw.Exec(`UPDATE plugin SET manifest = ? WHERE id = 'sec-group'`, groupedOld); err != nil {
+			t.Fatal(err)
+		}
+
+		v2 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-group",
+			"version": "1.1.0",
+			"sources": [{
+				"key": "grp-src",
+				"name": "Group Site",
+				"lang": "zh",
+				"preferences": [
+					{"key": "grp_sec", "type": "text", "name": "Group Secret"},
+					{"key": "plain_keep", "type": "text", "name": "Plain Keep"}
+				]
+			}]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v2); err != nil {
+			t.Fatal(err)
+		}
+		stored, err := e.db.SourceSettings(e.ctx, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(stored) != 1 || stored["plain_keep"] != "keep-me" {
+			t.Fatalf("stored after group-secret downgrade = %v, want only plain_keep=keep-me", stored)
+		}
+		got, err := e.m.Settings(e.ctx, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range got {
+			if s.Key == "grp_sec" && (s.Set || s.Value != "") {
+				t.Fatalf("downgraded group secret leaked in Settings: %+v", s)
+			}
+		}
+	})
+
+	t.Run("source rename via mihon ids prunes downgraded secrets", func(t *testing.T) {
+		e := newEnv(t)
+		v1 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-rename",
+			"version": "1.0.0",
+			"sources": [{
+				"key": "old-src",
+				"name": "Old",
+				"lang": "zh",
+				"mihonIds": [91001],
+				"preferences": [
+					{"key": "token", "type": "secret", "name": "Token"},
+					{"key": "mirror", "type": "text", "name": "Mirror"}
+				]
+			}]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		oldID := e.sourceID(t, "old-src")
+		if err := e.m.SetSettings(e.ctx, oldID, map[string]*string{
+			"token":  ptr("synthetic-rename-secret"),
+			"mirror": ptr("m1"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		v2 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-rename",
+			"version": "1.1.0",
+			"sources": [{
+				"key": "new-src",
+				"name": "New",
+				"lang": "zh",
+				"mihonIds": [91001],
+				"preferences": [
+					{"key": "token", "type": "text", "name": "Token"},
+					{"key": "mirror", "type": "text", "name": "Mirror"}
+				]
+			}]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v2); err != nil {
+			t.Fatal(err)
+		}
+		newID := e.sourceID(t, "new-src")
+		stored, err := e.db.SourceSettings(e.ctx, newID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(stored) != 1 || stored["mirror"] != "m1" {
+			t.Fatalf("stored after rename+downgrade = %v, want only mirror=m1", stored)
+		}
+
+		// When all declared preferences are downgraded, PreferenceKeys must be
+		// non-nil empty so pruneSourceSettings clears every migrated row.
+		v3 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-rename-all",
+			"version": "1.0.0",
+			"sources": [{
+				"key": "only-sec",
+				"name": "OnlySec",
+				"lang": "zh",
+				"mihonIds": [91002],
+				"preferences": [
+					{"key": "token", "type": "secret", "name": "Token"}
+				]
+			}]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v3); err != nil {
+			t.Fatal(err)
+		}
+		onlyID := e.sourceID(t, "only-sec")
+		if err := e.m.SetSettings(e.ctx, onlyID, map[string]*string{"token": ptr("synthetic-only-secret")}); err != nil {
+			t.Fatal(err)
+		}
+		v4 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-rename-all",
+			"version": "1.1.0",
+			"sources": [{
+				"key": "only-sec-renamed",
+				"name": "OnlySecRenamed",
+				"lang": "zh",
+				"mihonIds": [91002],
+				"preferences": [
+					{"key": "token", "type": "text", "name": "Token"}
+				]
+			}]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v4); err != nil {
+			t.Fatal(err)
+		}
+		renamedID := e.sourceID(t, "only-sec-renamed")
+		stored, err = e.db.SourceSettings(e.ctx, renamedID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(stored) != 0 {
+			t.Fatalf("stored after all-downgraded rename = %v, want empty", stored)
+		}
+	})
+
+	t.Run("corrupt old manifest fails safely on upgrade", func(t *testing.T) {
+		e := newEnv(t)
+		v1 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-corrupt",
+			"version": "1.0.0",
+			"sources": [{
+				"key": "corrupt-src",
+				"name": "Corrupt",
+				"lang": "zh",
+				"preferences": [
+					{"key": "token", "type": "secret", "name": "Token"}
+				]
+			}]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v1); err != nil {
+			t.Fatal(err)
+		}
+		src := e.sourceID(t, "corrupt-src")
+		if err := e.m.SetSettings(e.ctx, src, map[string]*string{"token": ptr("synthetic-corrupt-secret")}); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := sql.Open("sqlite", filepath.Join(filepath.Dir(e.dir), "shiki.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { raw.Close() })
+		if _, err := raw.Exec(`UPDATE plugin SET manifest = '{corrupt' WHERE id = 'sec-corrupt'`); err != nil {
+			t.Fatal(err)
+		}
+		v2 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "sec-corrupt",
+			"version": "1.1.0",
+			"sources": [{
+				"key": "corrupt-src",
+				"name": "Corrupt",
+				"lang": "zh",
+				"preferences": [
+					{"key": "token", "type": "text", "name": "Token"}
+				]
+			}]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v2); err == nil {
+			t.Fatalf("expected upgrade with corrupt old manifest to fail")
+		}
+	})
+}
+
+func TestLoginConcurrentUpgradeRace(t *testing.T) {
+	t.Parallel()
+	fictionV1 := plugintest.Fiction(t, nil)
+
+	newLoginEnv := func(t *testing.T) (*env, chan struct{}, chan struct{}) {
+		t.Helper()
+		ctx := context.Background()
+		dir := t.TempDir()
+		db := storetest.OpenAt(t, filepath.Join(dir, "shiki.db"))
+		inLogin := make(chan struct{})
+		releaseLogin := make(chan struct{})
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
+			close(inLogin)
+			<-releaseLogin
+			fmt.Fprint(w, `{"token":"synthetic-login-token"}`)
+		})
+		rt, err := plugin.NewRuntime(ctx, plugin.Config{
+			CacheDir:    plugintest.CacheDir(t),
+			SharedCache: true,
+			Transport:   plugintest.Site(t, mux),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { rt.Close(ctx) })
+		e := &env{ctx: ctx, db: db, rt: rt, dir: filepath.Join(dir, "plugins")}
+		e.m = e.manager(t)
+		return e, inLogin, releaseLogin
+	}
+
+	t.Run("upgrade downgrades token to text during login", func(t *testing.T) {
+		e, inLogin, releaseLogin := newLoginEnv(t)
+		if _, err := e.m.InstallFile(e.ctx, fictionV1); err != nil {
+			t.Fatal(err)
+		}
+		src := e.sourceID(t, "fiction")
+
+		loginErr := make(chan error, 1)
+		go func() {
+			loginErr <- e.m.Login(e.ctx, src, map[string]string{"user": "alice", "password": "pw"})
+		}()
+		<-inLogin
+
+		v2 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "fiction",
+			"version": "1.1.0",
+			"sources": [{
+				"key": "fiction",
+				"name": "Race",
+				"lang": "zh",
+				"preferences": [
+					{"key": "token", "type": "text", "name": "Token"},
+					{"key": "other_secret", "type": "secret", "name": "Other"}
+				],
+				"login": [
+					{"key": "user", "type": "text", "name": "User"}
+				]
+			}]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v2); err != nil {
+			close(releaseLogin)
+			t.Fatal(err)
+		}
+		close(releaseLogin)
+
+		if err := <-loginErr; !errors.Is(err, model.ErrInvalid) {
+			t.Fatalf("Login err = %v, want ErrInvalid", err)
+		}
+		stored, err := e.db.SourceSettings(e.ctx, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := stored["token"]; ok {
+			t.Fatalf("downgraded token was written to source_setting: %v", stored)
+		}
+		got, err := e.m.Settings(e.ctx, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range got {
+			if s.Key == "token" && (s.Set || s.Value != "") {
+				t.Fatalf("downgraded token leaked in Settings: %+v", s)
+			}
+		}
+	})
+
+	t.Run("upgrade removes login during login", func(t *testing.T) {
+		e, inLogin, releaseLogin := newLoginEnv(t)
+		if _, err := e.m.InstallFile(e.ctx, fictionV1); err != nil {
+			t.Fatal(err)
+		}
+		src := e.sourceID(t, "fiction")
+
+		loginErr := make(chan error, 1)
+		go func() {
+			loginErr <- e.m.Login(e.ctx, src, map[string]string{"user": "alice", "password": "pw"})
+		}()
+		<-inLogin
+
+		v2 := plugintest.ManifestStub(`{
+			"abi": 1,
+			"id": "fiction",
+			"version": "1.1.0",
+			"sources": [{
+				"key": "fiction",
+				"name": "Race",
+				"lang": "zh",
+				"preferences": [
+					{"key": "token", "type": "secret", "name": "Token"}
+				]
+			}]
+		}`)
+		if _, err := e.m.InstallFile(e.ctx, v2); err != nil {
+			close(releaseLogin)
+			t.Fatal(err)
+		}
+		close(releaseLogin)
+
+		if err := <-loginErr; !errors.Is(err, model.ErrInvalid) {
+			t.Fatalf("Login err = %v, want ErrInvalid", err)
+		}
+		stored, err := e.db.SourceSettings(e.ctx, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := stored["token"]; ok {
+			t.Fatalf("token was written after login removal: %v", stored)
+		}
+	})
+
+	t.Run("uninstall during login", func(t *testing.T) {
+		e, inLogin, releaseLogin := newLoginEnv(t)
+		if _, err := e.m.InstallFile(e.ctx, fictionV1); err != nil {
+			t.Fatal(err)
+		}
+		src := e.sourceID(t, "fiction")
+
+		loginErr := make(chan error, 1)
+		go func() {
+			loginErr <- e.m.Login(e.ctx, src, map[string]string{"user": "alice", "password": "pw"})
+		}()
+		<-inLogin
+
+		if err := e.m.Uninstall(e.ctx, "fiction"); err != nil {
+			close(releaseLogin)
+			t.Fatal(err)
+		}
+		close(releaseLogin)
+
+		if err := <-loginErr; !errors.Is(err, model.ErrUnavailable) {
+			t.Fatalf("Login err = %v, want ErrUnavailable", err)
+		}
+		stored, err := e.db.SourceSettings(e.ctx, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(stored) != 0 {
+			t.Fatalf("settings written after uninstall: %v", stored)
+		}
+	})
+}
+
 func ptr[T any](v T) *T { return &v }
 
 func sha(b []byte) string {

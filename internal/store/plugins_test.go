@@ -705,6 +705,61 @@ func TestInstallPluginPrunesOrphanedSourceSettings(t *testing.T) {
 			t.Fatalf("settings after rename = %v, want only mirror=keep-me", got)
 		}
 	})
+
+	t.Run("excluding downgraded keys prunes them while keeping other declared keys", func(t *testing.T) {
+		f := newFixture(t)
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.0.0"}, []PluginSource{
+			{Key: "site", Name: "站点", MihonIDs: []int64{43}, PreferenceKeys: []string{"mirror", "token", "api_key"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		site, err := f.db.ResolveMihonSource(ctx, 43, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range map[string]string{
+			"mirror":  "b",
+			"token":   "synthetic-downgraded-token",
+			"api_key": "synthetic-kept-secret",
+		} {
+			if _, err := f.db.w.ExecContext(ctx, `INSERT INTO source_setting (source_id, key, value) VALUES (?, ?, ?)`, site, k, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Same-key upgrade excludes downgraded "token" from PreferenceKeys.
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.1.0"}, []PluginSource{
+			{Key: "site", Name: "站点", MihonIDs: []int64{43}, PreferenceKeys: []string{"mirror", "api_key"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := f.db.SourceSettings(ctx, site)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 2 || got["mirror"] != "b" || got["api_key"] != "synthetic-kept-secret" {
+			t.Fatalf("settings after downgrade prune = %v, want mirror and api_key only", got)
+		}
+
+		// Rename via MihonIDs with all remaining keys excluded (non-nil empty slice)
+		// atomically clears all migrated rows.
+		if _, err := f.db.InstallPlugin(ctx, PluginRecord{ID: "p", Version: "1.2.0"}, []PluginSource{
+			{Key: "site-renamed", Name: "站点新", MihonIDs: []int64{43}, PreferenceKeys: []string{}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		renamed, err := f.db.ResolveMihonSource(ctx, 43, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err = f.db.SourceSettings(ctx, renamed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("settings after rename with empty non-nil PreferenceKeys = %v, want empty", got)
+		}
+	})
 }
 
 func TestMihonIDsExcludesImportAliases(t *testing.T) {

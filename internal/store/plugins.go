@@ -92,10 +92,12 @@ type PluginSource struct {
 	ContentRating      string
 	MihonIDs           []int64
 	MihonImportAliases []MihonImportAlias
-	// PreferenceKeys lists the preference keys the source declares. When
-	// non-nil, InstallPlugin deletes stored source_setting rows whose key is
-	// not in this list (an empty non-nil slice clears all stored settings).
-	// A nil slice leaves existing settings untouched.
+	// PreferenceKeys lists the preference keys whose stored source_setting
+	// values may be retained after install or upgrade. When non-nil,
+	// InstallPlugin deletes stored source_setting rows whose key is not in
+	// this list — including removed keys and downgraded secret keys — and an
+	// empty non-nil slice clears all stored settings. A nil slice leaves
+	// existing settings untouched.
 	PreferenceKeys []string
 }
 
