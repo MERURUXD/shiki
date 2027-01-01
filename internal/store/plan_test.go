@@ -180,7 +180,7 @@ func TestHistoryWalksIndex(t *testing.T) {
 		{Limit: 50}, {Limit: 50, After: after},
 		{Limit: 50, ExcludeSource: 7}, {Limit: 50, After: after, ExcludeSource: 7},
 	} {
-		q, args := historyIDsQuery(1, hq)
+		q, args := historyIDsQuery(1, hq.ExcludeSource, hq.After)
 		plan := queryPlan(t, db, q, args...)
 		if !strings.HasPrefix(plan, "SEARCH h USING COVERING INDEX chapter_state_history ") || strings.Contains(plan, "TEMP B-TREE") {
 			t.Errorf("%+v: phase 1 history does not walk covering index: %s", hq, plan)

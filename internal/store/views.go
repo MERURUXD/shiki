@@ -515,7 +515,7 @@ func (db *DB) History(ctx context.Context, uid model.UserID, hq HistoryQuery) (e
 		}
 		err = db.readTx(ctx, func(tx *sql.Tx) error {
 			var err error
-			entries, next, err = historyByManga(ctx, tx, uid, hq)
+			entries, next, err = historyByManga(ctx, tx, uid, hq.Limit, hq.ExcludeSource, hq.After)
 			return err
 		})
 		return entries, next, err
@@ -532,21 +532,21 @@ func (db *DB) History(ctx context.Context, uid model.UserID, hq HistoryQuery) (e
 }
 
 // historyByManga lists one page of the user's reading history with one entry
-// per manga (hq.Work == 0, !hq.PerChapter). Phase 1 walks chapter_state_history
-// as a covering index to collect at most hq.Limit+1 winning chapter IDs after
-// deduplicating by manga in Go; Phase 2 hydrates only those <= hq.Limit winning
+// per manga (work == 0, !perChapter). Phase 1 walks chapter_state_history
+// as a covering index to collect at most limit+1 winning chapter IDs after
+// deduplicating by manga in Go; Phase 2 hydrates only those <= limit winning
 // chapters by primary key within the same read transaction.
-func historyByManga(ctx context.Context, db querier, uid model.UserID, hq HistoryQuery) (entries []HistoryEntry, next HistoryCursor, err error) {
-	q, args := historyIDsQuery(uid, hq)
+func historyByManga(ctx context.Context, db querier, uid model.UserID, limit int, excludeSource model.SourceID, after HistoryCursor) (entries []HistoryEntry, next HistoryCursor, err error) {
+	q, args := historyIDsQuery(uid, excludeSource, after)
 	rows, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, next, err
 	}
 	defer rows.Close()
 
-	ids := make([]model.ChapterID, 0, hq.Limit+1)
-	listed := make(map[model.MangaID]struct{}, hq.Limit+1)
-	for len(ids) <= hq.Limit && rows.Next() {
+	ids := make([]model.ChapterID, 0, limit+1)
+	listed := make(map[model.MangaID]struct{}, limit+1)
+	for len(ids) <= limit && rows.Next() {
 		var cid model.ChapterID
 		var mid model.MangaID
 		if err := rows.Scan(&cid, &mid); err != nil {
@@ -567,9 +567,9 @@ func historyByManga(ctx context.Context, db querier, uid model.UserID, hq Histor
 	if len(ids) == 0 {
 		return nil, next, nil
 	}
-	hasMore := len(ids) > hq.Limit
+	hasMore := len(ids) > limit
 	if hasMore {
-		ids = ids[:hq.Limit]
+		ids = ids[:limit]
 	}
 
 	entries, err = hydrateHistoryEntries(ctx, db, uid, ids)
@@ -592,25 +592,33 @@ func historyByManga(ctx context.Context, db querier, uid model.UserID, hq Histor
 
 // historyIDsQuery selects (chapter_id, manga_id) in history order using the
 // chapter_state_history covering index without reading manga or download
-// columns unless ExcludeSource requires filtering on manga.source_id.
-func historyIDsQuery(uid model.UserID, hq HistoryQuery) (string, []any) {
-	args := []any{uid}
+// columns unless excludeSource requires filtering on manga.source_id.
+func historyIDsQuery(uid model.UserID, excludeSource model.SourceID, after HistoryCursor) (string, []any) {
 	q := `SELECT h.chapter_id, c.manga_id
 		FROM chapter_state h JOIN chapter c ON c.id = h.chapter_id`
-	if hq.ExcludeSource != 0 {
+	if excludeSource != 0 {
 		q += ` JOIN manga m ON m.id = c.manga_id`
 	}
-	q += ` WHERE h.user_id = ?1 AND h.last_read_at IS NOT NULL`
-	if hq.ExcludeSource != 0 {
-		args = append(args, hq.ExcludeSource)
+	whereOrder, args := historyFilterOrder([]any{uid}, ``, excludeSource, after, true)
+	return q + whereOrder, args
+}
+
+// historyFilterOrder builds the shared WHERE predicates and ORDER BY clause
+// used by both historyIDsQuery and historyQuery. args must start with uid (?1).
+func historyFilterOrder(args []any, scope string, excludeSource model.SourceID, after HistoryCursor, excludeEarlierManga bool) (string, []any) {
+	q := ` WHERE h.user_id = ?1 AND h.last_read_at IS NOT NULL` + scope
+	if excludeSource != 0 {
+		args = append(args, excludeSource)
 		q += fmt.Sprintf(` AND m.source_id <> ?%d`, len(args))
 	}
-	if !hq.After.ReadAt.IsZero() {
-		args = append(args, hq.After.ReadAt.UnixMilli(), hq.After.Chapter)
+	if !after.ReadAt.IsZero() {
+		args = append(args, after.ReadAt.UnixMilli(), after.Chapter)
 		at, ch := len(args)-1, len(args)
 		q += fmt.Sprintf(` AND (h.last_read_at, h.chapter_id) < (?%d, ?%d)`, at, ch)
-		q += fmt.Sprintf(` AND c.manga_id NOT IN (SELECT lc.manga_id FROM chapter_state ls JOIN chapter lc ON lc.id = ls.chapter_id
-			WHERE ls.user_id = ?1 AND ls.last_read_at IS NOT NULL AND (ls.last_read_at, ls.chapter_id) >= (?%d, ?%d))`, at, ch)
+		if excludeEarlierManga {
+			q += fmt.Sprintf(` AND c.manga_id NOT IN (SELECT lc.manga_id FROM chapter_state ls JOIN chapter lc ON lc.id = ls.chapter_id
+				WHERE ls.user_id = ?1 AND ls.last_read_at IS NOT NULL AND (ls.last_read_at, ls.chapter_id) >= (?%d, ?%d))`, at, ch)
+		}
 	}
 	q += ` ORDER BY h.last_read_at DESC, h.chapter_id DESC`
 	return q, args
@@ -730,22 +738,9 @@ func historyQuery(uid model.UserID, hq HistoryQuery) (string, []any) {
 		scope = ` AND h.rn = 1`
 	}
 	q := `SELECT ` + mangaColumns + `, ` + chapterColumns + `, h.read, h.bookmarked, h.last_page, h.last_read_at, h.updated_at
-		FROM ` + from + ` JOIN chapter c ON c.id = h.chapter_id JOIN manga m ON m.id = c.manga_id
-		WHERE h.user_id = ?1 AND h.last_read_at IS NOT NULL` + scope
-	if hq.ExcludeSource != 0 {
-		args = append(args, hq.ExcludeSource)
-		q += fmt.Sprintf(` AND m.source_id <> ?%d`, len(args))
-	}
-	if !hq.After.ReadAt.IsZero() {
-		args = append(args, hq.After.ReadAt.UnixMilli(), hq.After.Chapter)
-		at, ch := len(args)-1, len(args)
-		q += fmt.Sprintf(` AND (h.last_read_at, h.chapter_id) < (?%d, ?%d)`, at, ch)
-		if !hq.PerChapter && !byWork {
-			q += fmt.Sprintf(` AND c.manga_id NOT IN (SELECT lc.manga_id FROM chapter_state ls JOIN chapter lc ON lc.id = ls.chapter_id
-				WHERE ls.user_id = ?1 AND ls.last_read_at IS NOT NULL AND (ls.last_read_at, ls.chapter_id) >= (?%d, ?%d))`, at, ch)
-		}
-	}
-	q += ` ORDER BY h.last_read_at DESC, h.chapter_id DESC`
+		FROM ` + from + ` JOIN chapter c ON c.id = h.chapter_id JOIN manga m ON m.id = c.manga_id`
+	whereOrder, args := historyFilterOrder(args, scope, hq.ExcludeSource, hq.After, !hq.PerChapter && !byWork)
+	q += whereOrder
 	if hq.PerChapter || byWork {
 		q += fmt.Sprintf(` LIMIT %d`, hq.Limit+1)
 	}
