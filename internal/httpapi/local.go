@@ -42,14 +42,14 @@ func (s *server) addLocalRoot(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	root, err := s.LocalComics.Add(req.Path)
+	if root.SourceCreated {
+		s.bus.PublishAdmins(changeEvent(api.EventSources, nil))
+	}
 	if err != nil {
 		if errors.Is(err, localcomic.ErrRoot) {
 			return badRequest("directory unavailable or not authorized")
 		}
 		return err
-	}
-	if root.SourceCreated {
-		s.bus.PublishAdmins(changeEvent(api.EventSources, nil))
 	}
 	return writeJSON(w, http.StatusCreated, toLocalRoot(root))
 }

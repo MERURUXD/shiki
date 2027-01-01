@@ -1062,4 +1062,133 @@ func TestLocalRootSSERouting(t *testing.T) {
 				len(readerWin.sources), len(readerWin.library), len(readerWin.manga), len(readerWin.jobs))
 		}
 	})
+
+	t.Run("unread_index_add_failure_no_orphan_source_or_event", func(t *testing.T) {
+		dataDir := t.TempDir()
+		rootPath := makeRootDir(t, "FictionalUnreadShelf", 1)
+		index := filepath.Join(dataDir, "localcomic.json")
+		if err := os.Mkdir(index, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		var lc *localcomic.Manager
+		e := newEnv(t, func(cfg *Config) {
+			var err error
+			lc, err = localcomic.Open(cfg.DB, dataDir, true, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.LocalComics = lc
+		})
+		admin1, admin2, reader, _ := setupTwoAdminsAndReader(t, e)
+		admin2Ch := e.sse(admin2)
+		readerCh := e.sse(reader)
+
+		var apiErr api.Error
+		e.want(http.StatusInternalServerError, "POST", "/api/v1/local/roots", admin1, api.AddLocalRoot{Path: rootPath}, &apiErr)
+
+		adminWin := collectWindow(t, e, admin2, admin2Ch, "unread_fail_admin2")
+		readerWin := collectWindow(t, e, reader, readerCh, "unread_fail_reader")
+		if len(adminWin.sources) != 0 || len(adminWin.library) != 0 || len(adminWin.manga) != 0 {
+			t.Fatalf("admin2 unexpected events on unread index failure: sources=%d lib=%d manga=%d",
+				len(adminWin.sources), len(adminWin.library), len(adminWin.manga))
+		}
+		if len(readerWin.sources) != 0 || len(readerWin.library) != 0 || len(readerWin.manga) != 0 || len(readerWin.jobs) != 0 {
+			t.Fatalf("reader unexpected events on unread index failure: sources=%d lib=%d manga=%d jobs=%d",
+				len(readerWin.sources), len(readerWin.library), len(readerWin.manga), len(readerWin.jobs))
+		}
+		if lc.SourceID() != 0 || hasLocalSource(t, e, admin2) {
+			t.Fatalf("unread index failure left orphan local source: sourceID=%d", lc.SourceID())
+		}
+
+		// Fix the unreadable index and reopen manager on the same DB; subsequent add emits EventSources.
+		if err := os.Remove(index); err != nil {
+			t.Fatal(err)
+		}
+		lc.Close()
+		lc2, err := localcomic.Open(e.db, dataDir, true, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.s.LocalComics = lc2
+
+		var root api.LocalRoot
+		e.want(http.StatusCreated, "POST", "/api/v1/local/roots", admin1, api.AddLocalRoot{Path: rootPath}, &root)
+
+		adminWin = collectWindow(t, e, admin2, admin2Ch, "unread_recover_admin2")
+		readerWin = collectWindow(t, e, reader, readerCh, "unread_recover_reader")
+		if len(adminWin.sources) != 1 {
+			t.Fatalf("admin2 EventSources after unread index recovery = %d, want 1", len(adminWin.sources))
+		}
+		if len(readerWin.sources) != 0 || len(readerWin.library) != 0 || len(readerWin.manga) != 0 || len(readerWin.jobs) != 0 {
+			t.Fatalf("reader unexpected events after unread index recovery: sources=%d lib=%d manga=%d jobs=%d",
+				len(readerWin.sources), len(readerWin.library), len(readerWin.manga), len(readerWin.jobs))
+		}
+		if !hasLocalSource(t, e, admin2) || hasLocalSource(t, e, reader) {
+			t.Fatal("local source visibility mismatch after unread index recovery")
+		}
+	})
+
+	t.Run("index_write_failure_emits_sources_event_once", func(t *testing.T) {
+		dataDir := t.TempDir()
+		rootPath := makeRootDir(t, "FictionalWriteFailShelf", 1)
+		var lc *localcomic.Manager
+		e := newEnv(t, func(cfg *Config) {
+			var err error
+			lc, err = localcomic.Open(cfg.DB, dataDir, true, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.LocalComics = lc
+		})
+		admin1, admin2, reader, _ := setupTwoAdminsAndReader(t, e)
+		admin2Ch := e.sse(admin2)
+		readerCh := e.sse(reader)
+
+		// Block fsutil.WriteFileAtomic after Open so UpsertSource succeeds and replace fails.
+		index := filepath.Join(dataDir, "localcomic.json")
+		if err := os.Mkdir(index, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		var apiErr api.Error
+		e.want(http.StatusInternalServerError, "POST", "/api/v1/local/roots", admin1, api.AddLocalRoot{Path: rootPath}, &apiErr)
+
+		adminWin := collectWindow(t, e, admin2, admin2Ch, "write_fail_admin2")
+		readerWin := collectWindow(t, e, reader, readerCh, "write_fail_reader")
+		if len(adminWin.sources) != 1 {
+			t.Fatalf("admin2 EventSources on post-upsert write failure = %d, want 1", len(adminWin.sources))
+		}
+		if adminWin.sources[0].Changed == nil || len(adminWin.sources[0].Changed.MangaIDs) != 0 {
+			t.Fatalf("admin2 EventSources payload = %+v, want empty Changed", adminWin.sources[0].Changed)
+		}
+		if len(readerWin.sources) != 0 || len(readerWin.library) != 0 || len(readerWin.manga) != 0 || len(readerWin.jobs) != 0 {
+			t.Fatalf("reader unexpected events on write failure: sources=%d lib=%d manga=%d jobs=%d",
+				len(readerWin.sources), len(readerWin.library), len(readerWin.manga), len(readerWin.jobs))
+		}
+		if !hasLocalSource(t, e, admin2) {
+			t.Fatal("admin2 does not see persisted local source after write failure")
+		}
+		if hasLocalSource(t, e, reader) {
+			t.Fatal("reader unexpectedly sees local source after write failure")
+		}
+
+		// Unblock index write and retry; add succeeds without emitting a duplicate EventSources.
+		if err := os.Remove(index); err != nil {
+			t.Fatal(err)
+		}
+		var root api.LocalRoot
+		e.want(http.StatusCreated, "POST", "/api/v1/local/roots", admin1, api.AddLocalRoot{Path: rootPath}, &root)
+
+		adminWin = collectWindow(t, e, admin2, admin2Ch, "write_recover_admin2")
+		readerWin = collectWindow(t, e, reader, readerCh, "write_recover_reader")
+		if len(adminWin.sources) != 0 || len(adminWin.library) != 0 || len(adminWin.manga) != 0 {
+			t.Fatalf("admin2 unexpected events on retry add: sources=%d lib=%d manga=%d",
+				len(adminWin.sources), len(adminWin.library), len(adminWin.manga))
+		}
+		if len(readerWin.sources) != 0 || len(readerWin.library) != 0 || len(readerWin.manga) != 0 || len(readerWin.jobs) != 0 {
+			t.Fatalf("reader unexpected events on retry add: sources=%d lib=%d manga=%d jobs=%d",
+				len(readerWin.sources), len(readerWin.library), len(readerWin.manga), len(readerWin.jobs))
+		}
+	})
 }

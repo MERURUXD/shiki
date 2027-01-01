@@ -347,6 +347,10 @@ func (m *Manager) withRootLock(rootID string, fn func(exists bool)) {
 	m.mu.RUnlock()
 }
 
+// Add authorizes path as a local comic root. Root.SourceCreated reports whether
+// this call persisted the local source row for the first time, including when a
+// subsequent index write fails, so callers can keep source-list events in sync
+// with the database.
 func (m *Manager) Add(path string) (Root, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -367,6 +371,9 @@ func (m *Manager) Add(path string) (Root, error) {
 	if old != nil && old.Identity != identity {
 		return Root{}, errRoot
 	}
+	if old == nil && m.unread {
+		return Root{}, errInvalid
+	}
 	ctx := context.Background()
 	sourceCreated := false
 	if m.source == 0 {
@@ -378,13 +385,13 @@ func (m *Manager) Add(path string) (Root, error) {
 		sourceCreated = true
 	}
 	if err = m.checkSource(ctx); err != nil {
-		return Root{}, err
+		return Root{SourceCreated: sourceCreated}, err
 	}
 	if old != nil {
 		return Root{ID: id, Path: path, Offline: false, Books: len(old.Books), SourceCreated: sourceCreated}, nil
 	}
 	if err = m.replace(id, g); err != nil {
-		return Root{}, err
+		return Root{SourceCreated: sourceCreated}, err
 	}
 	return Root{ID: id, Path: path, SourceCreated: sourceCreated}, nil
 }
