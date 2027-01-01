@@ -41,12 +41,73 @@ func (db *DB) Forecasts(ctx context.Context, uid model.UserID, work model.WorkID
 	return db.forecasts(ctx, uid, work, manga, at, nil)
 }
 
+const (
+	calendarForecastPrefilterThreshold = 32
+
+	calendarForecastMembers = `WITH all_members AS (` + shelfMemberRows + `),
+	matched_members AS MATERIALIZED (
+		SELECT b.work_id, b.mid
+		FROM all_members b
+		JOIN manga m ON m.id = b.mid
+		WHERE EXISTS (
+			SELECT 1 FROM chapter c
+			WHERE c.manga_id = b.mid
+				AND c.missing_since IS NULL
+				AND c.uploaded_at IS NOT NULL
+				AND (CASE WHEN c.fetched_at > 0 AND c.fetched_at < c.uploaded_at THEN c.fetched_at ELSE c.uploaded_at END) <= ?2
+				AND (
+					(
+						(CASE WHEN c.fetched_at > 0 AND c.fetched_at < c.uploaded_at THEN c.fetched_at ELSE c.uploaded_at END) >= ?3
+						AND (CASE WHEN c.fetched_at > 0 AND c.fetched_at < c.uploaded_at THEN c.fetched_at ELSE c.uploaded_at END) < ?4
+					)
+					OR (
+						m.status NOT IN (?6, ?7, ?8, ?9)
+						AND (CASE WHEN c.fetched_at > 0 AND c.fetched_at < c.uploaded_at THEN c.fetched_at ELSE c.uploaded_at END) >= ?5
+					)
+				)
+		)
+	),
+	members AS (
+		SELECT b.work_id, b.mid, b.preferred
+		FROM all_members b
+		WHERE (b.work_id = 0 AND b.mid IN (SELECT mid FROM matched_members WHERE work_id = 0))
+			OR (b.work_id <> 0 AND b.work_id IN (SELECT work_id FROM matched_members WHERE work_id <> 0))
+	) `
+)
+
 // CalendarForecasts selects library cards and leaves out those that have
 // neither a release from since until before until nor a predicted window.
 // Most of a large library ended or went quiet long ago, and matching the
 // chapters of those cards took most of the time a calendar page needed.
 func (db *DB) CalendarForecasts(ctx context.Context, uid model.UserID, since, until, at time.Time) ([]Forecast, error) {
-	return db.forecasts(ctx, uid, 0, 0, at, func(c *forecastCard) bool { return c.mayShow(since, until, at) })
+	var n int
+	if err := db.r.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM (SELECT 1 FROM library_entry WHERE user_id = ?1 LIMIT ?2)`,
+		uid, calendarForecastPrefilterThreshold,
+	).Scan(&n); err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	keep := func(c *forecastCard) bool { return c.mayShow(since, until, at) }
+	if n < calendarForecastPrefilterThreshold {
+		return db.forecasts(ctx, uid, 0, 0, at, keep)
+	}
+	// Relax upper bounds by +1 ms so sub-millisecond timestamps are never
+	// dropped in SQL before Go's exact mayShow filter runs.
+	args := []any{
+		uid,
+		at.UnixMilli() + 1,
+		since.UnixMilli(),
+		until.UnixMilli() + 1,
+		at.Add(-maxForecastReach).UnixMilli(),
+		model.StatusCompleted,
+		model.StatusPublishingFinished,
+		model.StatusCancelled,
+		model.StatusOnHiatus,
+	}
+	return db.queryForecasts(ctx, calendarForecastMembers, args, at, false, keep)
 }
 
 func (db *DB) forecasts(ctx context.Context, uid model.UserID, work model.WorkID, manga model.MangaID, at time.Time, keep func(*forecastCard) bool) ([]Forecast, error) {
@@ -70,6 +131,10 @@ func (db *DB) forecasts(ctx context.Context, uid model.UserID, work model.WorkID
 		) `
 		args = append(args, manga)
 	}
+	return db.queryForecasts(ctx, members, args, at, work != 0 || manga != 0, keep)
+}
+
+func (db *DB) queryForecasts(ctx context.Context, members string, args []any, at time.Time, requireFound bool, keep func(*forecastCard) bool) ([]Forecast, error) {
 	rows, err := db.r.QueryContext(ctx, members+`
 		SELECT b.work_id, b.mid, b.preferred, m.source_id, m.title, m.status,
 			coalesce(c.id, 0), coalesce(c.name, ''), coalesce(c.scanlator, ''),
@@ -142,7 +207,7 @@ func (db *DB) forecasts(ctx context.Context, uid model.UserID, work model.WorkID
 	}
 	if last != 0 {
 		finish()
-	} else if work != 0 || manga != 0 {
+	} else if requireFound {
 		return nil, model.ErrNotFound
 	}
 	return out, nil
