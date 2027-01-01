@@ -272,13 +272,15 @@ func TestLegacySignedRatings(t *testing.T) {
 		t.Fatal(err)
 	}
 	const manifest = `{"id":"fiction","version":"1.0.0","sources":[{"key":"fiction","nsfw":true}]}`
-	data := []byte(`{"format":1,"plugins":[{"id":"fiction","version":"1.0.0","url":"fiction-1.0.0.wasm","sources":[{"key":"fiction","nsfw":true}]}]}`)
+	legacyData := []byte(`{"format":1,"plugins":[{"id":"fiction","version":"1.0.0","url":"fiction-1.0.0.wasm","sources":[{"key":"fiction","nsfw":true}]}]}`)
+	validSum := sha([]byte("legacy-fiction-wasm"))
+	data := []byte(fmt.Sprintf(`{"format":1,"plugins":[{"id":"fiction","version":"1.0.0","sha256":%q,"url":"fiction-1.0.0.wasm","sources":[{"key":"fiction","nsfw":true}]}]}`, validSum))
 	sig := []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(key, data)))
 	ix, err := sources.VerifyIndex(pub, data, sig)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, index := range []sources.Index{ix, sources.StoredIndex(store.Repo{Index: data})} {
+	for _, index := range []sources.Index{ix, sources.StoredIndex(store.Repo{Index: legacyData})} {
 		if got := index.Plugins[0].Sources[0]; got.ContentRating != model.RatingMixed || !got.NSFW {
 			t.Fatalf("legacy index: %+v", got)
 		}
@@ -1363,5 +1365,231 @@ func TestInstalledPluginInvalidLangStillLoads(t *testing.T) {
 	}
 	if legacyMan.Sources[0].Lang != "zh-Hant" || legacyMan.Sources[1].Lang != "" {
 		t.Fatalf("sources.Manifest langs = %q, %q; want %q, %q", legacyMan.Sources[0].Lang, legacyMan.Sources[1].Lang, "zh-Hant", "")
+	}
+}
+
+func TestVerifyIndexContractAndLangNormalization(t *testing.T) {
+	t.Parallel()
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validSum := sha([]byte("synthetic-wasm-payload"))
+	validEntry := func(id string) sources.IndexEntry {
+		return sources.IndexEntry{
+			ID:      id,
+			Version: "1.0.0",
+			ABI:     1,
+			SHA256:  validSum,
+			Size:    22,
+			URL:     id + "-1.0.0.wasm",
+			Sources: []sources.IndexSource{{
+				Key:  "main",
+				Name: "Synthetic Source",
+				Lang: "en",
+			}},
+		}
+	}
+
+	rejectCases := []struct {
+		name string
+		ix   sources.Index
+	}{
+		{
+			name: "duplicate plugin id",
+			ix: sources.Index{
+				Name: "synthetic-repo",
+				Plugins: []sources.IndexEntry{
+					validEntry("dup-plugin"),
+					func() sources.IndexEntry {
+						e := validEntry("dup-plugin")
+						e.Version = "1.1.0"
+						e.URL = "dup-plugin-1.1.0.wasm"
+						return e
+					}(),
+				},
+			},
+		},
+		{
+			name: "empty module sha256",
+			ix: sources.Index{
+				Name: "synthetic-repo",
+				Plugins: []sources.IndexEntry{func() sources.IndexEntry {
+					e := validEntry("alpha")
+					e.SHA256 = ""
+					return e
+				}()},
+			},
+		},
+		{
+			name: "non-hex module sha256",
+			ix: sources.Index{
+				Name: "synthetic-repo",
+				Plugins: []sources.IndexEntry{func() sources.IndexEntry {
+					e := validEntry("alpha")
+					e.SHA256 = "NOT-A-VALID-SHA256"
+					return e
+				}()},
+			},
+		},
+		{
+			name: "uppercase module sha256",
+			ix: sources.Index{
+				Name: "synthetic-repo",
+				Plugins: []sources.IndexEntry{func() sources.IndexEntry {
+					e := validEntry("alpha")
+					e.SHA256 = strings.ToUpper(validSum)
+					return e
+				}()},
+			},
+		},
+		{
+			name: "empty source key",
+			ix: sources.Index{
+				Name: "synthetic-repo",
+				Plugins: []sources.IndexEntry{func() sources.IndexEntry {
+					e := validEntry("alpha")
+					e.Sources[0].Key = ""
+					return e
+				}()},
+			},
+		},
+		{
+			name: "invalid source key",
+			ix: sources.Index{
+				Name: "synthetic-repo",
+				Plugins: []sources.IndexEntry{func() sources.IndexEntry {
+					e := validEntry("alpha")
+					e.Sources[0].Key = "BAD KEY!"
+					return e
+				}()},
+			},
+		},
+		{
+			name: "duplicate source key within plugin",
+			ix: sources.Index{
+				Name: "synthetic-repo",
+				Plugins: []sources.IndexEntry{func() sources.IndexEntry {
+					e := validEntry("alpha")
+					e.Sources = append(e.Sources, sources.IndexSource{
+						Key:  "main",
+						Name: "Duplicate Key",
+						Lang: "ja",
+					})
+					return e
+				}()},
+			},
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			data, sig, err := sources.SignIndex(priv, tc.ix)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sources.VerifyIndex(pub, data, sig); !errors.Is(err, model.ErrInvalid) {
+				t.Fatalf("VerifyIndex(%s) = %v, want model.ErrInvalid", tc.name, err)
+			}
+		})
+	}
+
+	// Distinct plugins may share the same source key; valid BCP-47 tags are
+	// canonicalized while empty/non-standard legacy tags are preserved intact.
+	validIx := sources.Index{
+		Name: "synthetic-repo",
+		Plugins: []sources.IndexEntry{
+			{
+				ID:      "plugin-a",
+				Version: "1.0.0",
+				ABI:     1,
+				SHA256:  validSum,
+				Size:    22,
+				URL:     "plugin-a-1.0.0.wasm",
+				Sources: []sources.IndexSource{
+					{Key: "main", Name: "A Main", Lang: "ZH-HANT"},
+					{Key: "alt", Name: "A Alt", Lang: "en-us"},
+					{Key: "legacy-empty", Name: "A Legacy Empty", Lang: ""},
+					{Key: "legacy-raw", Name: "A Legacy Raw", Lang: "not_a_lang"},
+				},
+			},
+			{
+				ID:      "plugin-b",
+				Version: "1.0.0",
+				ABI:     1,
+				SHA256:  validSum,
+				Size:    22,
+				URL:     "plugin-b-1.0.0.wasm",
+				Sources: []sources.IndexSource{
+					{Key: "main", Name: "B Main", Lang: "JA"},
+				},
+			},
+		},
+	}
+	data, sig, err := sources.SignIndex(priv, validIx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := sources.VerifyIndex(pub, data, sig)
+	if err != nil {
+		t.Fatalf("VerifyIndex(valid) = %v", err)
+	}
+	gotLangs := []string{
+		got.Plugins[0].Sources[0].Lang,
+		got.Plugins[0].Sources[1].Lang,
+		got.Plugins[0].Sources[2].Lang,
+		got.Plugins[0].Sources[3].Lang,
+		got.Plugins[1].Sources[0].Lang,
+	}
+	wantLangs := []string{"zh-Hant", "en-US", "", "not_a_lang", "ja"}
+	for i := range wantLangs {
+		if gotLangs[i] != wantLangs[i] {
+			t.Fatalf("VerifyIndex langs = %q, want %q", gotLangs, wantLangs)
+		}
+	}
+}
+
+func TestIndexEntryForNormalizesLang(t *testing.T) {
+	t.Parallel()
+	man := plugin.Manifest{
+		ID:      "synthetic-plugin",
+		Version: "1.0.0",
+		ABI:     1,
+		Sources: []plugin.SourceInfo{
+			{Key: "a", Name: "A", Lang: "ZH-HANT"},
+			{Key: "b", Name: "B", Lang: "en-us"},
+			{Key: "c", Name: "C", Lang: ""},
+		},
+	}
+	sum := sha([]byte("synthetic-wasm"))
+	entry := sources.IndexEntryFor(man, sum, 14, "synthetic-plugin-1.0.0.wasm")
+	if len(entry.Sources) != 3 {
+		t.Fatalf("len(Sources) = %d, want 3", len(entry.Sources))
+	}
+	if entry.Sources[0].Lang != "zh-Hant" || entry.Sources[1].Lang != "en-US" || entry.Sources[2].Lang != "" {
+		t.Fatalf("IndexEntryFor langs = [%q, %q, %q], want [zh-Hant, en-US, \"\"]",
+			entry.Sources[0].Lang, entry.Sources[1].Lang, entry.Sources[2].Lang)
+	}
+}
+
+func TestStoredIndexNormalizesLangTolerantly(t *testing.T) {
+	t.Parallel()
+	legacy := []byte(`{"format":1,"name":"legacy-repo","plugins":[{"id":"legacy-plugin","version":"1.0.0","url":"legacy-1.0.0.wasm","sources":[{"key":"a","name":"A","lang":"ZH-HANT","nsfw":true},{"key":"b","name":"B","lang":"en-us"},{"key":"c","name":"C","lang":""},{"key":"d","name":"D","lang":"not_a_lang"}]}]}`)
+	ix := sources.StoredIndex(store.Repo{Index: legacy})
+	if len(ix.Plugins) != 1 || len(ix.Plugins[0].Sources) != 4 {
+		t.Fatalf("StoredIndex plugins = %+v", ix.Plugins)
+	}
+	srcs := ix.Plugins[0].Sources
+	if srcs[0].Lang != "zh-Hant" || srcs[0].ContentRating != model.RatingMixed || !srcs[0].NSFW {
+		t.Fatalf("source[0] = %+v, want lang=zh-Hant rating=mixed nsfw=true", srcs[0])
+	}
+	if srcs[1].Lang != "en-US" {
+		t.Fatalf("source[1].Lang = %q, want en-US", srcs[1].Lang)
+	}
+	if srcs[2].Lang != "" {
+		t.Fatalf("source[2].Lang = %q, want empty", srcs[2].Lang)
+	}
+	if srcs[3].Lang != "not_a_lang" {
+		t.Fatalf("source[3].Lang = %q, want not_a_lang preserved", srcs[3].Lang)
 	}
 }
