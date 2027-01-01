@@ -274,7 +274,7 @@ func TestLegacySignedRatings(t *testing.T) {
 	const manifest = `{"id":"fiction","version":"1.0.0","sources":[{"key":"fiction","nsfw":true}]}`
 	legacyData := []byte(`{"format":1,"plugins":[{"id":"fiction","version":"1.0.0","url":"fiction-1.0.0.wasm","sources":[{"key":"fiction","nsfw":true}]}]}`)
 	validSum := sha([]byte("legacy-fiction-wasm"))
-	data := []byte(fmt.Sprintf(`{"format":1,"plugins":[{"id":"fiction","version":"1.0.0","sha256":%q,"url":"fiction-1.0.0.wasm","sources":[{"key":"fiction","lang":"en","nsfw":true}]}]}`, validSum))
+	data := []byte(fmt.Sprintf(`{"format":1,"plugins":[{"id":"fiction","version":"1.0.0","sha256":%q,"url":"fiction-1.0.0.wasm","sources":[{"key":"fiction","nsfw":true}]}]}`, validSum))
 	sig := []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(key, data)))
 	ix, err := sources.VerifyIndex(pub, data, sig)
 	if err != nil {
@@ -976,28 +976,6 @@ func TestVerifyIndexContractAndLangNormalization(t *testing.T) {
 				}()},
 			},
 		},
-		{
-			name: "empty source lang",
-			ix: sources.Index{
-				Name: "synthetic-repo",
-				Plugins: []sources.IndexEntry{func() sources.IndexEntry {
-					e := validEntry("alpha")
-					e.Sources[0].Lang = ""
-					return e
-				}()},
-			},
-		},
-		{
-			name: "invalid source lang",
-			ix: sources.Index{
-				Name: "synthetic-repo",
-				Plugins: []sources.IndexEntry{func() sources.IndexEntry {
-					e := validEntry("alpha")
-					e.Sources[0].Lang = "not_a_lang"
-					return e
-				}()},
-			},
-		},
 	}
 
 	for _, tc := range rejectCases {
@@ -1012,7 +990,8 @@ func TestVerifyIndexContractAndLangNormalization(t *testing.T) {
 		})
 	}
 
-	// Distinct plugins may share the same source key, and valid BCP-47 tags are canonicalized.
+	// Distinct plugins may share the same source key; valid BCP-47 tags are
+	// canonicalized while empty/non-standard legacy tags are preserved intact.
 	validIx := sources.Index{
 		Name: "synthetic-repo",
 		Plugins: []sources.IndexEntry{
@@ -1026,6 +1005,8 @@ func TestVerifyIndexContractAndLangNormalization(t *testing.T) {
 				Sources: []sources.IndexSource{
 					{Key: "main", Name: "A Main", Lang: "ZH-HANT"},
 					{Key: "alt", Name: "A Alt", Lang: "en-us"},
+					{Key: "legacy-empty", Name: "A Legacy Empty", Lang: ""},
+					{Key: "legacy-raw", Name: "A Legacy Raw", Lang: "not_a_lang"},
 				},
 			},
 			{
@@ -1049,9 +1030,18 @@ func TestVerifyIndexContractAndLangNormalization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifyIndex(valid) = %v", err)
 	}
-	if got.Plugins[0].Sources[0].Lang != "zh-Hant" || got.Plugins[0].Sources[1].Lang != "en-US" || got.Plugins[1].Sources[0].Lang != "ja" {
-		t.Fatalf("VerifyIndex langs = [%q, %q, %q], want [zh-Hant, en-US, ja]",
-			got.Plugins[0].Sources[0].Lang, got.Plugins[0].Sources[1].Lang, got.Plugins[1].Sources[0].Lang)
+	gotLangs := []string{
+		got.Plugins[0].Sources[0].Lang,
+		got.Plugins[0].Sources[1].Lang,
+		got.Plugins[0].Sources[2].Lang,
+		got.Plugins[0].Sources[3].Lang,
+		got.Plugins[1].Sources[0].Lang,
+	}
+	wantLangs := []string{"zh-Hant", "en-US", "", "not_a_lang", "ja"}
+	for i := range wantLangs {
+		if gotLangs[i] != wantLangs[i] {
+			t.Fatalf("VerifyIndex langs = %q, want %q", gotLangs, wantLangs)
+		}
 	}
 }
 

@@ -182,14 +182,10 @@ func VerifyIndex(key ed25519.PublicKey, data, sig []byte) (Index, error) {
 				return Index{}, fmt.Errorf("%w: repository index: plugin %s: duplicate source key %q", model.ErrInvalid, e.ID, s.Key)
 			}
 			seenKeys[s.Key] = struct{}{}
-			lang, ok := plugin.NormalizeLang(s.Lang)
-			if !ok {
-				return Index{}, fmt.Errorf("%w: repository index: plugin %s: source %s: invalid language %q", model.ErrInvalid, e.ID, s.Key, s.Lang)
-			}
-			s.Lang = lang
 		}
 	}
 	ix.normalizeRatings()
+	ix.normalizeLangs()
 	return ix, nil
 }
 
