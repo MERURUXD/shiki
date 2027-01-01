@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -389,6 +390,163 @@ func TestInProcessRequestBodyContract(t *testing.T) {
 			t.Fatalf("RoundTrip err = %v, want context.Canceled", err)
 		}
 		body.waitClosed(t, "in-process")
+	})
+
+	t.Run("empty method defaults to GET without mutating request", func(t *testing.T) {
+		var sawMethod string
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, r *http.Request) {
+			sawMethod = r.Method
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		})
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+
+		for _, tc := range []struct {
+			name   string
+			rt     http.RoundTripper
+			rawURL string
+		}{
+			{"tcp", http.DefaultTransport, srv.URL + "/api/v1/health"},
+			{"in-process", client.InProcess(mux), "http://in-process/api/v1/health"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sawMethod = ""
+				u, err := url.Parse(tc.rawURL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req := (&http.Request{
+					Method: "",
+					URL:    u,
+					Header: http.Header{},
+				}).WithContext(t.Context())
+				resp, err := tc.rt.RoundTrip(req)
+				if err != nil {
+					t.Fatalf("%s: RoundTrip err = %v", tc.name, err)
+				}
+				b, readErr := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if readErr != nil {
+					t.Fatalf("%s: read body err = %v", tc.name, readErr)
+				}
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("%s: status = %d, body = %q, want %d", tc.name, resp.StatusCode, b, http.StatusOK)
+				}
+				if string(b) != `{"status":"ok"}` {
+					t.Fatalf("%s: body = %q, want %q", tc.name, b, `{"status":"ok"}`)
+				}
+				if sawMethod != http.MethodGet {
+					t.Fatalf("%s: handler saw method %q, want %q", tc.name, sawMethod, http.MethodGet)
+				}
+				if req.Method != "" {
+					t.Fatalf("%s: caller req.Method mutated to %q, want empty", tc.name, req.Method)
+				}
+			})
+		}
+	})
+
+	t.Run("nil URL returns error without panicking and closes body", func(t *testing.T) {
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+
+		for _, tc := range []struct {
+			name string
+			rt   http.RoundTripper
+		}{
+			{"tcp", http.DefaultTransport},
+			{"in-process", client.InProcess(mux)},
+		} {
+			t.Run(tc.name+"/with body", func(t *testing.T) {
+				body := newTrackingBody("fictional payload")
+				req := (&http.Request{
+					Method: http.MethodGet,
+					URL:    nil,
+					Body:   body,
+				}).WithContext(t.Context())
+
+				var (
+					resp *http.Response
+					err  error
+				)
+				func() {
+					defer func() {
+						if p := recover(); p != nil {
+							t.Fatalf("%s: RoundTrip panicked: %v", tc.name, p)
+						}
+					}()
+					resp, err = tc.rt.RoundTrip(req)
+				}()
+				if resp != nil {
+					resp.Body.Close()
+				}
+				if err == nil {
+					t.Fatalf("%s: RoundTrip err = nil, want non-nil error", tc.name)
+				}
+				body.waitClosed(t, tc.name)
+			})
+
+			t.Run(tc.name+"/nil body", func(t *testing.T) {
+				req := (&http.Request{
+					Method: http.MethodGet,
+					URL:    nil,
+					Body:   nil,
+				}).WithContext(t.Context())
+
+				var (
+					resp *http.Response
+					err  error
+				)
+				func() {
+					defer func() {
+						if p := recover(); p != nil {
+							t.Fatalf("%s: RoundTrip panicked: %v", tc.name, p)
+						}
+					}()
+					resp, err = tc.rt.RoundTrip(req)
+				}()
+				if resp != nil {
+					resp.Body.Close()
+				}
+				if err == nil {
+					t.Fatalf("%s: RoundTrip err = nil, want non-nil error", tc.name)
+				}
+			})
+
+			t.Run(tc.name+"/canceled context and nil URL", func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				body := newTrackingBody("fictional payload")
+				req := (&http.Request{
+					Method: http.MethodGet,
+					URL:    nil,
+					Body:   body,
+				}).WithContext(ctx)
+
+				var (
+					resp *http.Response
+					err  error
+				)
+				func() {
+					defer func() {
+						if p := recover(); p != nil {
+							t.Fatalf("%s: RoundTrip panicked: %v", tc.name, p)
+						}
+					}()
+					resp, err = tc.rt.RoundTrip(req)
+				}()
+				if resp != nil {
+					resp.Body.Close()
+				}
+				if err == nil {
+					t.Fatalf("%s: RoundTrip err = nil, want non-nil error", tc.name)
+				}
+				body.waitClosed(t, tc.name)
+			})
+		}
 	})
 }
 

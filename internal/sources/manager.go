@@ -642,6 +642,7 @@ func StoredIndex(r store.Repo) Index {
 		}
 	}
 	ix.normalizeRatings()
+	ix.normalizeLangs()
 	return ix
 }
 
