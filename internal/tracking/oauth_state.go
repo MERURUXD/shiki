@@ -92,7 +92,8 @@ func (s *oauthFlowStore) issue(uid model.UserID, trackerID model.TrackerID, veri
 	now := s.now()
 	s.pruneLocked(now)
 
-	// Enforce per-user cap by evicting the oldest pending flow for this user.
+	// Compute per-user eviction candidate before checking the global cap so a
+	// rejected issue never destroys the caller's existing pending attempt.
 	userCount := 0
 	var oldestKey string
 	var oldest oauthFlow
@@ -105,13 +106,18 @@ func (s *oauthFlowStore) issue(uid model.UserID, trackerID model.TrackerID, veri
 			oldestKey, oldest = k, v
 		}
 	}
-	if userCount >= s.maxPerUser && oldestKey != "" {
-		delete(s.entries, oldestKey)
+	willEvictOwn := userCount >= s.maxPerUser && oldestKey != ""
+	projected := len(s.entries) + 1
+	if willEvictOwn {
+		projected--
 	}
 
 	// Enforce global cap without evicting other users' active attempts.
-	if len(s.entries) >= s.maxGlobal {
+	if projected > s.maxGlobal {
 		return "", fmt.Errorf("%w: too many pending tracker logins", model.ErrUnavailable)
+	}
+	if willEvictOwn {
+		delete(s.entries, oldestKey)
 	}
 
 	s.seq++

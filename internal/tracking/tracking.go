@@ -320,6 +320,7 @@ func (s *Service) LoginWithOptions(ctx context.Context, uid model.UserID, id mod
 	}
 	name := t.Info().Name
 	var l model.TrackerLogin
+	mode := ""
 	switch {
 	case (callbackURL == "") == (token == ""):
 		return State{}, fmt.Errorf("%w: give either a callback URL or a token", model.ErrInvalid)
@@ -339,6 +340,19 @@ func (s *Service) LoginWithOptions(ctx context.Context, uid model.UserID, id mod
 			q := u.Query()
 			code := q.Get("code")
 			if code == "" {
+				if oauthErr := q.Get("error"); oauthErr != "" {
+					if state := q.Get("state"); state != "" {
+						// Best-effort cleanup of the caller's own valid pending state
+						// so a denied/failed authorization does not leave it dangling.
+						// Cross-user/cross-tracker states are left untouched by consume.
+						_, _, _ = s.flows.consume(state, uid, id, false)
+					}
+					s.log.Debug("tracking: login finished", "op", "tracker_login", "tracker", name, "duration", time.Since(start), "result", "oauth_error")
+					if safeErr := sanitizeOAuthErrorCode(oauthErr); safeErr != "" {
+						return State{}, fmt.Errorf("%w: tracker authorization failed (%s)", model.ErrInvalid, safeErr)
+					}
+					return State{}, fmt.Errorf("%w: tracker authorization failed", model.ErrInvalid)
+				}
 				s.log.Debug("tracking: login finished", "op", "tracker_login", "tracker", name, "duration", time.Since(start), "result", "missing_code")
 				return State{}, fmt.Errorf("%w: the callback URL carries no code", model.ErrInvalid)
 			}
@@ -348,33 +362,58 @@ func (s *Service) LoginWithOptions(ctx context.Context, uid model.UserID, id mod
 				return State{}, serr
 			}
 			if matched {
+				mode = "state"
 				l, err = ot.oauthExchangeCode(ctx, code, verifier)
 			} else {
 				// Legacy compatibility path for older clients that read AuthURL
 				// from GET /api/v1/trackers and overwrite state locally.
+				mode = "legacy"
 				l, err = t.LoginCallback(ctx, callbackURL)
 			}
 		} else {
+			if opts.RequireState {
+				s.log.Debug("tracking: login finished", "op", "tracker_login", "tracker", name, "duration", time.Since(start), "result", "unsupported_state")
+				return State{}, fmt.Errorf("%w: tracker does not support OAuth state", model.ErrInvalid)
+			}
+			mode = "callback"
 			l, err = t.LoginCallback(ctx, callbackURL)
 		}
 	default:
+		mode = "token"
 		l, err = t.LoginToken(ctx, token)
 	}
 	if errors.Is(err, ErrExpired) {
 		err = fmt.Errorf("%w: the tracker refused the login", model.ErrInvalid)
 	}
 	if err != nil {
-		s.log.Debug("tracking: login finished", "op", "tracker_login", "tracker", name, "duration", time.Since(start), "result", "error")
+		s.log.Debug("tracking: login finished", "op", "tracker_login", "tracker", name, "mode", mode, "duration", time.Since(start), "result", "error")
 		return State{}, err
 	}
 	l.Tracker = id
 	if err := s.db.SaveTrackerLogin(ctx, uid, l); err != nil {
-		s.log.Warn("tracking: login finished", "op", "tracker_login", "tracker", name, "duration", time.Since(start), "result", "save_error")
+		s.log.Warn("tracking: login finished", "op", "tracker_login", "tracker", name, "mode", mode, "duration", time.Since(start), "result", "save_error")
 		return State{}, err
 	}
 	s.notifyLogin(uid)
-	s.log.Debug("tracking: login finished", "op", "tracker_login", "tracker", name, "duration", time.Since(start), "result", "ok")
+	s.log.Debug("tracking: login finished", "op", "tracker_login", "tracker", name, "mode", mode, "duration", time.Since(start), "result", "ok")
 	return s.state(t, &l), nil
+}
+
+// sanitizeOAuthErrorCode returns raw if it is a short ASCII OAuth error code
+// (RFC 6749 style token), or "" otherwise so untrusted callback parameters are
+// never echoed verbatim.
+func sanitizeOAuthErrorCode(raw string) string {
+	if raw == "" || len(raw) > 64 {
+		return ""
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '_' && c != '-' && c != '.' {
+			return ""
+		}
+	}
+	return raw
 }
 
 // Logout forgets the user's login. Their track records stay.

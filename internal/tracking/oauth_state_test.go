@@ -323,7 +323,7 @@ func TestOAuthFlowPerUserCapAndConcurrency(t *testing.T) {
 
 func TestOAuthLegacyDesktopClientCompatibility(t *testing.T) {
 	t.Parallel()
-	ctx, svc, mal, bgm, userA, _, _, _ := newOAuthTestEnv(t)
+	ctx, svc, mal, bgm, userA, _, logs, _ := newOAuthTestEnv(t)
 
 	// Simulate legacy sukimi-desktop:
 	// 1. Read AuthURL from Trackers() (GET /api/v1/trackers).
@@ -368,6 +368,10 @@ func TestOAuthLegacyDesktopClientCompatibility(t *testing.T) {
 	if st, err := svc.Login(ctx, userA, model.TrackerBangumi, cbBGM, ""); err != nil || !st.LoggedIn {
 		t.Fatalf("legacy Bangumi login: %+v, %v", st, err)
 	}
+
+	if !strings.Contains(logs.String(), "mode=legacy") {
+		t.Fatalf("legacy login logs missing mode=legacy:\n%s", logs.String())
+	}
 }
 
 func TestOAuthLogsAndErrorsRedactSecrets(t *testing.T) {
@@ -392,6 +396,9 @@ func TestOAuthLogsAndErrorsRedactSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if !strings.Contains(logs.String(), "mode=state") {
+		t.Fatalf("state login logs missing mode=state:\n%s", logs.String())
+	}
 	logged := logs.String() + "\n" + crossErr.Error()
 	for name, secret := range map[string]string{
 		"state":        state,
@@ -403,5 +410,83 @@ func TestOAuthLogsAndErrorsRedactSecrets(t *testing.T) {
 		if secret != "" && strings.Contains(logged, secret) {
 			t.Fatalf("%s leaked into logs or error message", name)
 		}
+	}
+}
+
+func TestOAuthRequireStateRejectedOnUnsupportedTracker(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db := storetest.Open(t)
+	al := trackingtest.NewAniList(t)
+	logs := &bytes.Buffer{}
+	log := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	svc := tracking.New(db, log, tracking.NewAniList(al.Config()))
+	user, err := db.CreateUser(ctx, "alice", model.RoleUser, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cb := "http://127.0.0.1:4581/tracker/anilist#access_token=" + al.Token + "&expires_in=3600"
+	if _, err := svc.LoginWithOptions(ctx, user.ID, model.TrackerAniList, cb, "", tracking.LoginOptions{RequireState: true}); !errors.Is(err, model.ErrInvalid) || !strings.Contains(err.Error(), "tracker does not support OAuth state") {
+		t.Fatalf("AniList with RequireState=true = %v, want ErrInvalid (unsupported OAuth state)", err)
+	}
+
+	// Without RequireState, AniList implicit callback login continues to work.
+	if st, err := svc.LoginWithOptions(ctx, user.ID, model.TrackerAniList, cb, "", tracking.LoginOptions{RequireState: false}); err != nil || !st.LoggedIn {
+		t.Fatalf("AniList with RequireState=false = (%+v, %v)", st, err)
+	}
+	if !strings.Contains(logs.String(), "mode=callback") {
+		t.Fatalf("AniList callback login logs missing mode=callback:\n%s", logs.String())
+	}
+}
+
+func TestOAuthCallbackErrorConsumesOwnStateAndRedacts(t *testing.T) {
+	t.Parallel()
+	ctx, svc, mal, _, userA, userB, logs, _ := newOAuthTestEnv(t)
+
+	authURL, err := svc.Authorize(ctx, userA, model.TrackerMyAnimeList)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := parseQuery(t, authURL).Get("state")
+	const untrustedDesc = "untrusted-secret-description-payload"
+
+	errCB := "http://127.0.0.1:4581/tracker/myanimelist?error=access_denied&error_description=" + untrustedDesc + "&state=" + url.QueryEscape(state)
+
+	// Cross-user error callback must return ErrInvalid but leave userA's state intact.
+	if _, err := svc.LoginWithOptions(ctx, userB, model.TrackerMyAnimeList, errCB, "", tracking.LoginOptions{RequireState: true}); !errors.Is(err, model.ErrInvalid) || !strings.Contains(err.Error(), "access_denied") {
+		t.Fatalf("cross-user error callback = %v, want ErrInvalid with access_denied", err)
+	}
+
+	// userA's own error callback returns ErrInvalid with access_denied and consumes state.
+	ownErrCB, err := svc.LoginWithOptions(ctx, userA, model.TrackerMyAnimeList, errCB, "", tracking.LoginOptions{RequireState: true})
+	if !errors.Is(err, model.ErrInvalid) || !strings.Contains(err.Error(), "access_denied") || ownErrCB.LoggedIn {
+		t.Fatalf("own error callback = (%+v, %v), want ErrInvalid with access_denied", ownErrCB, err)
+	}
+
+	// Because userA's state was consumed by the error callback, a later valid code
+	// callback reusing that state must be rejected before reaching upstream.
+	validCB := mal.Authorize(t, authURL)
+	if _, err := svc.LoginWithOptions(ctx, userA, model.TrackerMyAnimeList, validCB, "", tracking.LoginOptions{RequireState: true}); !errors.Is(err, model.ErrInvalid) {
+		t.Fatalf("reusing state after error callback = %v, want ErrInvalid", err)
+	}
+	if got := mal.TokenRequests(); got != 0 {
+		t.Fatalf("MAL token requests after error callback = %d, want 0", got)
+	}
+
+	// Untrusted error code with whitespace/newline is not echoed verbatim.
+	badErrCB := "http://127.0.0.1:4581/tracker/myanimelist?error=" + url.QueryEscape("bad error\nforged")
+	_, badErr := svc.LoginWithOptions(ctx, userA, model.TrackerMyAnimeList, badErrCB, "", tracking.LoginOptions{RequireState: true})
+	if !errors.Is(badErr, model.ErrInvalid) || strings.Contains(badErr.Error(), "forged") {
+		t.Fatalf("malformed error code = %v, want sanitized ErrInvalid", badErr)
+	}
+
+	// Neither error_description nor state may leak into logs or returned errors.
+	combined := logs.String() + "\n" + err.Error() + "\n" + badErr.Error()
+	if strings.Contains(combined, untrustedDesc) {
+		t.Fatalf("untrusted error_description leaked into logs or error")
+	}
+	if strings.Contains(combined, state) {
+		t.Fatalf("OAuth state leaked into logs or error")
 	}
 }
