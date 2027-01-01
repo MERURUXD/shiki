@@ -981,6 +981,7 @@ func (m *Manager) download(ctx context.Context, d store.Download, gen uint64) {
 	if err == nil {
 		if finished {
 			m.reportChapter(id, gen, DownloadProgress{ChapterID: id, State: store.DownloadDone, Done: pages, Total: pages}, true)
+			m.mangaChanged([]model.MangaID{d.MangaID})
 		} else if m.ctx.Err() == nil {
 			m.reportReload()
 		}

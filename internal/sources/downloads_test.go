@@ -2211,11 +2211,18 @@ func TestVerifyDownloadsEarlyReturnWakesAndNotifies(t *testing.T) {
 		if !hasReloadSince(&rep, before) {
 			t.Fatal("OnDownload did not receive empty DownloadProgress{} reload signal after early cancel")
 		}
+		// One OnMangaChange from VerifyDownloads requeuing ch1, and one from
+		// Manager.download completing the re-download of ch1.
+		waitFor(t, "OnMangaChange for verify and re-download", func() bool {
+			mangaMu.Lock()
+			defer mangaMu.Unlock()
+			return len(mangaCalls) >= 2
+		})
 		mangaMu.Lock()
 		gotManga := slices.Clone(mangaCalls)
 		mangaMu.Unlock()
-		if len(gotManga) != 1 || !slices.Equal(gotManga[0], []model.MangaID{e.manga}) {
-			t.Fatalf("OnMangaChange calls = %v, want [[%d]]", gotManga, e.manga)
+		if len(gotManga) != 2 || !slices.Equal(gotManga[0], []model.MangaID{e.manga}) || !slices.Equal(gotManga[1], []model.MangaID{e.manga}) {
+			t.Fatalf("OnMangaChange calls = %v, want [[%d] [%d]]", gotManga, e.manga, e.manga)
 		}
 	})
 
@@ -2276,11 +2283,18 @@ func TestVerifyDownloadsEarlyReturnWakesAndNotifies(t *testing.T) {
 		if !hasReloadSince(&rep, before) {
 			t.Fatal("OnDownload did not receive empty DownloadProgress{} reload signal after requeueDamaged error")
 		}
+		// One OnMangaChange from VerifyDownloads requeuing ch1, and one from
+		// Manager.download completing the re-download of ch1.
+		waitFor(t, "OnMangaChange for verify and re-download", func() bool {
+			mangaMu.Lock()
+			defer mangaMu.Unlock()
+			return len(mangaCalls) >= 2
+		})
 		mangaMu.Lock()
 		gotManga := slices.Clone(mangaCalls)
 		mangaMu.Unlock()
-		if len(gotManga) != 1 || !slices.Equal(gotManga[0], []model.MangaID{e.manga}) {
-			t.Fatalf("OnMangaChange calls = %v, want [[%d]]", gotManga, e.manga)
+		if len(gotManga) != 2 || !slices.Equal(gotManga[0], []model.MangaID{e.manga}) || !slices.Equal(gotManga[1], []model.MangaID{e.manga}) {
+			t.Fatalf("OnMangaChange calls = %v, want [[%d] [%d]]", gotManga, e.manga, e.manga)
 		}
 	})
 
@@ -2330,6 +2344,10 @@ func TestVerifyDownloadsEarlyReturnWakesAndNotifies(t *testing.T) {
 		mangaMu.Unlock()
 
 		// Corrupt both chapters of the same manga: OnMangaChange must deduplicate e.manga.
+		// Pause downloads while verifying so re-download completion cannot race the check.
+		if err := e.m.PauseDownloads(); err != nil {
+			t.Fatal(err)
+		}
 		corruptDownload(t, e, old1)
 		corruptDownload(t, e, old2)
 		before = reportCount(&rep)
@@ -2345,6 +2363,9 @@ func TestVerifyDownloadsEarlyReturnWakesAndNotifies(t *testing.T) {
 		mangaMu.Unlock()
 		if len(gotManga) != 1 || !slices.Equal(gotManga[0], []model.MangaID{e.manga}) {
 			t.Fatalf("OnMangaChange calls = %v, want deduplicated [[%d]]", gotManga, e.manga)
+		}
+		if err := e.m.ResumeDownloads(); err != nil {
+			t.Fatal(err)
 		}
 		_ = waitChapterDone(t, e, ch1, old1.File)
 		_ = waitChapterDone(t, e, ch2, old2.File)
