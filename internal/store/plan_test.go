@@ -178,9 +178,36 @@ func TestHistoryWalksIndex(t *testing.T) {
 	after := HistoryCursor{ReadAt: time.UnixMilli(1700000000000), Chapter: 3}
 	for _, hq := range []HistoryQuery{
 		{Limit: 50}, {Limit: 50, After: after},
+		{Limit: 50, ExcludeSource: 7}, {Limit: 50, After: after, ExcludeSource: 7},
+	} {
+		q, args := historyIDsQuery(1, hq.ExcludeSource, hq.After)
+		plan := queryPlan(t, db, q, args...)
+		if !strings.HasPrefix(plan, "SEARCH h USING COVERING INDEX chapter_state_history ") || strings.Contains(plan, "TEMP B-TREE") {
+			t.Errorf("%+v: phase 1 history does not walk covering index: %s", hq, plan)
+		}
+		if hq.ExcludeSource == 0 && strings.Contains(plan, "manga") {
+			t.Errorf("%+v: phase 1 should not join manga without ExcludeSource: %s", hq, plan)
+		}
+	}
+	hydratePlan := queryPlan(t, db, historyHydrateQuery, `[1,2]`, 1)
+	for _, want := range []string{
+		"SEARCH c USING INTEGER PRIMARY KEY",
+		"SEARCH m USING INTEGER PRIMARY KEY",
+		"SEARCH h USING PRIMARY KEY (user_id=? AND chapter_id=?)",
+	} {
+		if !strings.Contains(hydratePlan, want) {
+			t.Errorf("history hydrate plan missing %q: %s", want, hydratePlan)
+		}
+	}
+	for _, bad := range []string{"SCAN c", "SCAN m", "SCAN h"} {
+		if strings.Contains(hydratePlan, bad) {
+			t.Errorf("history hydrate plan performs table scan %q: %s", bad, hydratePlan)
+		}
+	}
+
+	for _, hq := range []HistoryQuery{
 		{Limit: 50, PerChapter: true}, {Limit: 50, PerChapter: true, After: after},
 		{Limit: 50, PerChapter: true, Work: 2, After: after},
-		{Limit: 50, ExcludeSource: 7}, {Limit: 50, After: after, ExcludeSource: 7},
 		{Limit: 50, PerChapter: true, ExcludeSource: 7}, {Limit: 50, PerChapter: true, After: after, ExcludeSource: 7},
 		{Limit: 50, PerChapter: true, Work: 2, After: after, ExcludeSource: 7},
 	} {
@@ -189,6 +216,98 @@ func TestHistoryWalksIndex(t *testing.T) {
 		if !strings.HasPrefix(plan, "SEARCH h USING INDEX chapter_state_history ") || strings.Contains(plan, "TEMP B-TREE") {
 			t.Errorf("%+v: history is not read in index order: %s", hq, plan)
 		}
+	}
+}
+
+// TestHistoryDefaultUsesCoveringIndexTwoPhase verifies that default per-manga
+// history pagination executes Phase 1 via COVERING INDEX chapter_state_history
+// without touching manga/download columns, and short-circuits when empty.
+func TestHistoryDefaultUsesCoveringIndexTwoPhase(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+	if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{f.chapters[0]}, StatePatch{
+		Read:   ptr(true),
+		ReadAt: time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	spy := &querySpyConnector{drv: f.db.r.Driver(), dsn: dsn(f.db.path, true)}
+	spyDB := sql.OpenDB(spy)
+	t.Cleanup(func() { _ = spyDB.Close() })
+	wrapped := &DB{r: spyDB, w: f.db.w, path: f.db.path}
+
+	// Non-empty default per-manga page: Phase 1 must be covering-index scan without manga/download hydration,
+	// followed by Phase 2 PK hydration.
+	spy.reset()
+	entries, _, err := wrapped.History(ctx, f.alice, HistoryQuery{Limit: 10})
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("History(alice) = %d entries, err=%v", len(entries), err)
+	}
+	qs := spy.reset()
+	if len(qs) < 2 {
+		t.Fatalf("expected two-phase queries for non-empty history, got %d: %v", len(qs), qs)
+	}
+	if strings.Contains(qs[0], "m.genres") || strings.Contains(qs[0], "FROM download") {
+		t.Fatalf("phase 1 should not hydrate manga/download columns: %s", qs[0])
+	}
+	plan := queryPlan(t, f.db, qs[0], f.alice)
+	if !strings.HasPrefix(plan, "SEARCH h USING COVERING INDEX chapter_state_history ") || strings.Contains(plan, "TEMP B-TREE") {
+		t.Fatalf("phase 1 does not walk chapter_state_history as covering index: %s", plan)
+	}
+
+	// Empty history (bob): must short-circuit after Phase 1 without running Phase 2 or user_meta.
+	spy.reset()
+	entries, _, err = wrapped.History(ctx, f.bob, HistoryQuery{Limit: 10})
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("History(bob) = %d entries, err=%v", len(entries), err)
+	}
+	qs = spy.reset()
+	if len(qs) != 1 {
+		t.Fatalf("expected empty history to short-circuit after phase 1, got %d queries: %v", len(qs), qs)
+	}
+}
+
+func TestHistorySnapshotDuringClear(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db, uid := seedHistoryScaleDB(t, 2, 1, historyBinge)
+	page := HistoryQuery{Limit: 1}
+	first, cursor, err := db.History(ctx, uid, page)
+	if err != nil || len(first) != 1 || cursor.ReadAt.IsZero() {
+		t.Fatalf("initial page = %+v, cursor = %+v, err = %v", first, cursor, err)
+	}
+	cid := first[0].Chapter.ID
+	key := model.MetaKey{Scope: model.MetaChapter, TargetID: int64(cid), Key: "note"}
+	if err := db.SetMeta(ctx, uid, map[model.MetaKey]string{key: "before"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Commit on the WAL writer after choosing IDs and before reading the page.
+	spy := &querySpyConnector{drv: db.r.Driver(), dsn: dsn(db.path, true)}
+	spy.beforeQuery = func(q string) {
+		if q != historyHydrateQuery {
+			return
+		}
+		if n, err := db.ClearHistory(ctx, uid, HistoryClear{Chapters: []model.ChapterID{cid}}); err != nil || n != 1 {
+			t.Errorf("clear = %d, %v", n, err)
+			return
+		}
+		if err := db.SetMeta(ctx, uid, map[model.MetaKey]string{key: "after"}); err != nil {
+			t.Error(err)
+		}
+	}
+	reader := sql.OpenDB(spy)
+	t.Cleanup(func() { _ = reader.Close() })
+	wrapped := &DB{r: reader, w: db.w, path: db.path}
+	got, next, err := wrapped.History(ctx, uid, page)
+	if err != nil || len(got) != 1 || got[0].Chapter.ID != cid || got[0].Meta[key.Key] != "before" || next != cursor {
+		t.Fatalf("mixed snapshots: page = %+v, cursor = %+v, err = %v", got, next, err)
+	}
+	got, next, err = db.History(ctx, uid, page)
+	if err != nil || len(got) != 1 || got[0].Chapter.ID == cid || !next.ReadAt.IsZero() {
+		t.Fatalf("page after clear = %+v, cursor = %+v, err = %v", got, next, err)
 	}
 }
 
@@ -272,10 +391,11 @@ func TestStatsQueryPlans(t *testing.T) {
 }
 
 type querySpyConnector struct {
-	drv     driver.Driver
-	dsn     string
-	mu      sync.Mutex
-	queries []string
+	drv         driver.Driver
+	dsn         string
+	mu          sync.Mutex
+	queries     []string
+	beforeQuery func(string)
 }
 
 func (c *querySpyConnector) Connect(context.Context) (driver.Conn, error) {
@@ -322,6 +442,9 @@ func (c *querySpyConn) PrepareContext(ctx context.Context, query string) (driver
 
 func (c *querySpyConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	c.spy.record(query)
+	if c.spy.beforeQuery != nil {
+		c.spy.beforeQuery(query)
+	}
 	if qc, ok := c.Conn.(driver.QueryerContext); ok {
 		return qc.QueryContext(ctx, query, args)
 	}

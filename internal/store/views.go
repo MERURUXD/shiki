@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"slices"
 	"time"
 
 	"github.com/MERURUXD/shiki/internal/model"
@@ -495,6 +497,7 @@ type HistoryCursor struct {
 // HistoryQuery asks for one page of history.
 type HistoryQuery struct {
 	After HistoryCursor
+	// Limit is the positive page size. Use math.MaxInt to read all remaining entries.
 	Limit int
 	Work  model.WorkID
 	// PerChapter lists every read chapter; otherwise only the last read
@@ -510,7 +513,15 @@ func (db *DB) History(ctx context.Context, uid model.UserID, hq HistoryQuery) (e
 		return nil, next, fmt.Errorf("%w: limit must be positive", model.ErrInvalid)
 	}
 	if hq.Work == 0 {
-		return history(ctx, db.r, uid, hq)
+		if hq.PerChapter {
+			return history(ctx, db.r, uid, hq)
+		}
+		err = db.readTx(ctx, func(tx *sql.Tx) error {
+			var err error
+			entries, next, err = historyByManga(ctx, tx, uid, hq.Limit, hq.ExcludeSource, hq.After)
+			return err
+		})
+		return entries, next, err
 	}
 	err = db.readTx(ctx, func(tx *sql.Tx) error {
 		if err := requireOwnedWork(ctx, tx, uid, hq.Work); err != nil {
@@ -523,12 +534,154 @@ func (db *DB) History(ctx context.Context, uid model.UserID, hq HistoryQuery) (e
 	return entries, next, err
 }
 
-// history lists one page of the user's reading history. Listing one entry
-// per manga, it keeps the first chapter it meets of each manga, which is the
-// manga's last read one; on a later page the query leaves out the manga that
-// have a chapter read at or after the cursor, since an earlier page listed
-// them. Picking the last read chapter of every manga before sorting took half
-// a second for each page of a library of a few thousand manga.
+// historyByManga selects the newest chapter IDs per manga in index order.
+// Keep selection, hydration and metadata in the same snapshot so a concurrent
+// update cannot change the entries or their cursor between reads.
+func historyByManga(ctx context.Context, tx *sql.Tx, uid model.UserID, limit int, excludeSource model.SourceID, after HistoryCursor) (entries []HistoryEntry, next HistoryCursor, err error) {
+	q, args := historyIDsQuery(uid, excludeSource, after)
+	rows, err := tx.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, next, err
+	}
+	defer rows.Close()
+
+	var ids []model.ChapterID
+	listed := make(map[model.MangaID]struct{})
+	var cid model.ChapterID
+	var mid model.MangaID
+	for len(ids) <= limit && rows.Next() {
+		if err := rows.Scan(&cid, &mid); err != nil {
+			return nil, next, err
+		}
+		if _, ok := listed[mid]; ok {
+			continue
+		}
+		listed[mid] = struct{}{}
+		ids = append(ids, cid)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, next, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, next, err
+	}
+	if len(ids) == 0 {
+		return nil, next, nil
+	}
+	hasMore := len(ids) > limit
+	if hasMore {
+		ids = ids[:limit]
+	}
+
+	entries, err = hydrateHistoryEntries(ctx, tx, uid, ids)
+	if err != nil {
+		return nil, next, err
+	}
+	if hasMore {
+		last := entries[len(entries)-1]
+		next = HistoryCursor{ReadAt: last.State.LastReadAt, Chapter: last.Chapter.ID}
+	}
+	meta, err := chapterMeta(ctx, tx, uid, ids)
+	if err != nil {
+		return nil, next, err
+	}
+	for i := range entries {
+		entries[i].Meta = meta[entries[i].Chapter.ID]
+	}
+	return entries, next, nil
+}
+
+// historyIDsQuery selects (chapter_id, manga_id) in history order using the
+// chapter_state_history covering index without reading manga or download
+// columns unless excludeSource requires filtering on manga.source_id.
+func historyIDsQuery(uid model.UserID, excludeSource model.SourceID, after HistoryCursor) (string, []any) {
+	q := `SELECT h.chapter_id, c.manga_id
+		FROM chapter_state h JOIN chapter c ON c.id = h.chapter_id`
+	if excludeSource != 0 {
+		q += ` JOIN manga m ON m.id = c.manga_id`
+	}
+	whereOrder, args := historyFilterOrder([]any{uid}, ``, excludeSource, after, true)
+	return q + whereOrder, args
+}
+
+// historyFilterOrder builds the shared WHERE predicates and ORDER BY clause
+// used by both historyIDsQuery and historyQuery. args must start with uid (?1).
+func historyFilterOrder(args []any, scope string, excludeSource model.SourceID, after HistoryCursor, excludeEarlierManga bool) (string, []any) {
+	q := ` WHERE h.user_id = ?1 AND h.last_read_at IS NOT NULL` + scope
+	if excludeSource != 0 {
+		args = append(args, excludeSource)
+		q += fmt.Sprintf(` AND m.source_id <> ?%d`, len(args))
+	}
+	if !after.ReadAt.IsZero() {
+		args = append(args, after.ReadAt.UnixMilli(), after.Chapter)
+		at, ch := len(args)-1, len(args)
+		q += fmt.Sprintf(` AND (h.last_read_at, h.chapter_id) < (?%d, ?%d)`, at, ch)
+		if excludeEarlierManga {
+			q += fmt.Sprintf(` AND c.manga_id NOT IN (SELECT lc.manga_id FROM chapter_state ls JOIN chapter lc ON lc.id = ls.chapter_id
+				WHERE ls.user_id = ?1 AND ls.last_read_at IS NOT NULL AND (ls.last_read_at, ls.chapter_id) >= (?%d, ?%d))`, at, ch)
+		}
+	}
+	q += ` ORDER BY h.last_read_at DESC, h.chapter_id DESC`
+	return q, args
+}
+
+const historyHydrateQuery = `SELECT ` + mangaColumns + `, ` + chapterColumns + `, h.read, h.bookmarked, h.last_page, h.last_read_at, h.updated_at
+	FROM json_each(?1) j
+	CROSS JOIN chapter c ON c.id = CAST(j.value AS INTEGER)
+	JOIN manga m ON m.id = c.manga_id
+	JOIN chapter_state h ON h.user_id = ?2 AND h.chapter_id = c.id
+	ORDER BY j.key`
+
+func hydrateHistoryEntries(ctx context.Context, tx *sql.Tx, uid model.UserID, ids []model.ChapterID) ([]HistoryEntry, error) {
+	list, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, historyHydrateQuery, string(list), uid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	entries := make([]HistoryEntry, 0, len(ids))
+	scan := newHistoryScanner(rows)
+	for rows.Next() {
+		e, err := scan()
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(entries) != len(ids) {
+		return nil, fmt.Errorf("history: loaded %d of %d selected chapters", len(entries), len(ids))
+	}
+	return entries, rows.Close()
+}
+
+func newHistoryScanner(rows *sql.Rows) func() (HistoryEntry, error) {
+	var e HistoryEntry
+	var readAt, updated int64
+	ms, cs := mangaScan{m: &e.Manga}, chapterScan{c: &e.Chapter}
+	dest := slices.Concat(ms.dest(), cs.dest(), []any{&e.State.Read, &e.State.Bookmarked, &e.State.LastPage, &readAt, &updated})
+	return func() (HistoryEntry, error) {
+		// Reuse the scan destinations, but never decode into a previous row's genres slice.
+		e = HistoryEntry{}
+		if err := rows.Scan(dest...); err != nil {
+			return e, err
+		}
+		if err := ms.finish(); err != nil {
+			return e, err
+		}
+		cs.finish()
+		e.State.ChapterID, e.State.LastReadAt, e.State.UpdatedAt = e.Chapter.ID, fromMillis(readAt), fromMillis(updated)
+		return e, nil
+	}
+}
+
+// history reads per-chapter and work-scoped pages. The query has already
+// selected the winning chapters for a work. Unscoped manga pages use historyByManga.
 func history(ctx context.Context, db querier, uid model.UserID, hq HistoryQuery) (entries []HistoryEntry, next HistoryCursor, err error) {
 	q, args := historyQuery(uid, hq)
 	rows, err := db.QueryContext(ctx, q, args...)
@@ -536,25 +689,11 @@ func history(ctx context.Context, db querier, uid model.UserID, hq HistoryQuery)
 		return nil, next, err
 	}
 	defer rows.Close()
-	listed := map[model.MangaID]bool{}
-	for len(entries) <= hq.Limit && rows.Next() {
-		var e HistoryEntry
-		var readAt, updated int64
-		ms, cs := mangaScan{m: &e.Manga}, chapterScan{c: &e.Chapter}
-		dest := append(append(ms.dest(), cs.dest()...), &e.State.Read, &e.State.Bookmarked, &e.State.LastPage, &readAt, &updated)
-		if err := rows.Scan(dest...); err != nil {
+	scan := newHistoryScanner(rows)
+	for rows.Next() {
+		e, err := scan()
+		if err != nil {
 			return nil, next, err
-		}
-		if err := ms.finish(); err != nil {
-			return nil, next, err
-		}
-		cs.finish()
-		e.State.ChapterID, e.State.LastReadAt, e.State.UpdatedAt = e.Chapter.ID, fromMillis(readAt), fromMillis(updated)
-		if !hq.PerChapter {
-			if listed[e.Manga.ID] {
-				continue
-			}
-			listed[e.Manga.ID] = true
 		}
 		entries = append(entries, e)
 	}
@@ -583,11 +722,8 @@ func history(ctx context.Context, db querier, uid model.UserID, hq HistoryQuery)
 	return entries, next, nil
 }
 
-// historyQuery selects the history after hq.After newest first. Without a
-// work it reads the user's whole history by index and leaves the page limit
-// to history when listing one entry per manga. A work's history is small, so
-// its query picks each manga's last read chapter before sorting; walking the
-// whole history for a few manga took a quarter of a second.
+// A work's history is small, so pick each manga's last read chapter before
+// sorting. Walking the whole history for a few manga took a quarter of a second.
 func historyQuery(uid model.UserID, hq HistoryQuery) (string, []any) {
 	scope, args := workChapterScope(hq.Work, []any{uid})
 	from, byWork := `chapter_state h`, !hq.PerChapter && hq.Work != 0
@@ -598,23 +734,10 @@ func historyQuery(uid model.UserID, hq HistoryQuery) (string, []any) {
 		scope = ` AND h.rn = 1`
 	}
 	q := `SELECT ` + mangaColumns + `, ` + chapterColumns + `, h.read, h.bookmarked, h.last_page, h.last_read_at, h.updated_at
-		FROM ` + from + ` JOIN chapter c ON c.id = h.chapter_id JOIN manga m ON m.id = c.manga_id
-		WHERE h.user_id = ?1 AND h.last_read_at IS NOT NULL` + scope
-	if hq.ExcludeSource != 0 {
-		args = append(args, hq.ExcludeSource)
-		q += fmt.Sprintf(` AND m.source_id <> ?%d`, len(args))
-	}
-	if !hq.After.ReadAt.IsZero() {
-		args = append(args, hq.After.ReadAt.UnixMilli(), hq.After.Chapter)
-		at, ch := len(args)-1, len(args)
-		q += fmt.Sprintf(` AND (h.last_read_at, h.chapter_id) < (?%d, ?%d)`, at, ch)
-		if !hq.PerChapter && !byWork {
-			q += fmt.Sprintf(` AND c.manga_id NOT IN (SELECT lc.manga_id FROM chapter_state ls JOIN chapter lc ON lc.id = ls.chapter_id
-				WHERE ls.user_id = ?1 AND ls.last_read_at IS NOT NULL AND (ls.last_read_at, ls.chapter_id) >= (?%d, ?%d))`, at, ch)
-		}
-	}
-	q += ` ORDER BY h.last_read_at DESC, h.chapter_id DESC`
-	if hq.PerChapter || byWork {
+		FROM ` + from + ` JOIN chapter c ON c.id = h.chapter_id JOIN manga m ON m.id = c.manga_id`
+	whereOrder, args := historyFilterOrder(args, scope, hq.ExcludeSource, hq.After, false)
+	q += whereOrder
+	if hq.Limit < math.MaxInt {
 		q += fmt.Sprintf(` LIMIT %d`, hq.Limit+1)
 	}
 	return q, args

@@ -2,9 +2,12 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -571,6 +574,299 @@ func TestHistoryExcludeSource(t *testing.T) {
 		if err != nil || len(empty) != 0 || !next.ReadAt.IsZero() {
 			t.Fatalf("all-hidden perChapter=%v: got %d entries, next=%+v, err=%v", perChapter, len(empty), next, err)
 		}
+	}
+}
+
+// Compare each page and cursor with the full chapter history, deduplicated
+// here independently of both the index scan and the work-specific SQL.
+func TestHistoryTwoPhaseEquivalence(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	checkPages := func(t *testing.T, db *DB, uid model.UserID, q HistoryQuery) {
+		t.Helper()
+		all, end, err := db.History(ctx, uid, HistoryQuery{
+			Limit: math.MaxInt, PerChapter: true, Work: q.Work, ExcludeSource: q.ExcludeSource,
+		})
+		if err != nil || end != (HistoryCursor{}) {
+			t.Fatalf("full chapter history: cursor=%+v, err=%v", end, err)
+		}
+		var want []HistoryEntry
+		seen := make(map[model.MangaID]bool)
+		for _, e := range all {
+			if q.PerChapter || !seen[e.Manga.ID] {
+				want = append(want, e)
+				seen[e.Manga.ID] = true
+			}
+		}
+		for page := 0; ; page++ {
+			got, next, err := db.History(ctx, uid, q)
+			if err != nil {
+				t.Fatalf("page %d: %v", page, err)
+			}
+			n := min(q.Limit, len(want))
+			if !reflect.DeepEqual(got, want[:n]) {
+				t.Fatalf("page %d: entries differ (got %d, want %d)", page, len(got), n)
+			}
+			var cursor HistoryCursor
+			if n < len(want) {
+				last := want[n-1]
+				cursor = HistoryCursor{ReadAt: last.State.LastReadAt, Chapter: last.Chapter.ID}
+			}
+			if next != cursor {
+				t.Fatalf("page %d: next cursor = %+v, want %+v", page, next, cursor)
+			}
+			if n == len(want) {
+				return
+			}
+			want, q.After = want[n:], next
+		}
+	}
+
+	t.Run("empty", func(t *testing.T) {
+		t.Parallel()
+		db, uid := seedHistoryScaleDB(t, 0, 0, historyBinge)
+		got, next, err := db.History(ctx, uid, HistoryQuery{Limit: 20})
+		if err != nil || len(got) != 0 || !next.ReadAt.IsZero() {
+			t.Fatalf("empty History = %d entries, next=%+v, err=%v", len(got), next, err)
+		}
+		checkPages(t, db, uid, HistoryQuery{Limit: 20})
+	})
+
+	t.Run("tied_last_read_at_and_meta", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t)
+		ms, err := f.db.AddBrowsedManga(ctx, f.source, []model.MangaInfo{
+			{URL: "/tie/1", Title: "Tie 1", Genres: []string{"Action", "Drama"}},
+			{URL: "/tie/2", Title: "Tie 2", Genres: []string{"Comedy"}},
+			{URL: "/tie/3", Title: "Tie 3", Genres: []string{"Sci-Fi"}},
+			{URL: "/tie/4", Title: "Tie 4"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tiedAt := time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
+		for i, m := range ms {
+			res, err := f.db.SyncChapters(ctx, m.ID, []model.ChapterInfo{
+				{URL: fmt.Sprintf("tie/%d/1", i), Name: "Ch 1", Number: 1, SourceOrder: 1},
+				{URL: fmt.Sprintf("tie/%d/2", i), Name: "Ch 2", Number: 2, SourceOrder: 0},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Mark both chapters with the exact same last_read_at to test tie-breaking by chapter_id DESC.
+			if err := f.db.PatchChapterStates(ctx, f.alice, res.IDs, StatePatch{Read: ptr(true), ReadAt: tiedAt}); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.db.SetMeta(ctx, f.alice, map[model.MetaKey]string{
+				{Scope: model.MetaChapter, TargetID: int64(res.IDs[1]), Key: "note"}: fmt.Sprintf("m%d", i),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Both history paths share the row scanner. Check the decoded genres
+		// against the original manga, independently of the other path.
+		page, _, err := f.db.History(ctx, f.alice, HistoryQuery{Limit: len(ms)})
+		if err != nil || len(page) != len(ms) {
+			t.Fatalf("tied history length = %d, err = %v", len(page), err)
+		}
+		for i, entry := range page {
+			want := ms[len(ms)-1-i]
+			if entry.Manga.ID != want.ID || !slices.Equal(entry.Manga.Genres, want.Genres) {
+				t.Errorf("row %d: manga %d genres %v, want %d %v", i, entry.Manga.ID, entry.Manga.Genres, want.ID, want.Genres)
+			}
+		}
+		for _, limit := range []int{1, 2, 3, 5} {
+			checkPages(t, f.db, f.alice, HistoryQuery{Limit: limit})
+		}
+	})
+
+	t.Run("binge_multipage", func(t *testing.T) {
+		t.Parallel()
+		db, uid := seedHistoryScaleDB(t, 100, 20, historyBinge)
+		checkPages(t, db, uid, HistoryQuery{Limit: 20})
+	})
+
+	t.Run("limit_larger_than_history", func(t *testing.T) {
+		t.Parallel()
+		db, uid := seedHistoryScaleDB(t, 2, 3, historyBinge)
+		checkPages(t, db, uid, HistoryQuery{Limit: math.MaxInt})
+	})
+
+	t.Run("interleaved_multipage", func(t *testing.T) {
+		t.Parallel()
+		db, uid := seedHistoryScaleDB(t, 60, 10, historyInterleaved)
+		checkPages(t, db, uid, HistoryQuery{Limit: 15})
+	})
+
+	t.Run("exclude_source_per_chapter_and_work", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t)
+		otherSrc, err := f.db.UpsertSource(ctx, model.Source{Key: "synth-other", Kind: model.SourcePlugin, Name: "Other", Lang: "en"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mA, err := f.db.AddBrowsedManga(ctx, f.source, []model.MangaInfo{
+			{URL: "/eq/a1", Title: "A1", Genres: []string{"A"}},
+			{URL: "/eq/a2", Title: "A2", Genres: []string{"B"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mB, err := f.db.AddBrowsedManga(ctx, otherSrc, []model.MangaInfo{
+			{URL: "/eq/b1", Title: "B1", Genres: []string{"C"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := time.Date(2026, 11, 6, 0, 0, 0, 0, time.UTC)
+		allManga := []model.MangaID{mA[0].ID, mA[1].ID, mB[0].ID}
+		for idx, mid := range allManga {
+			res, err := f.db.SyncChapters(ctx, mid, []model.ChapterInfo{
+				{URL: fmt.Sprintf("eq/%d/1", idx), Name: "Ch 1", Number: 1, SourceOrder: 2},
+				{URL: fmt.Sprintf("eq/%d/2", idx), Name: "Ch 2", Number: 2, SourceOrder: 1},
+				{URL: fmt.Sprintf("eq/%d/3", idx), Name: "Ch 3", Number: 3, SourceOrder: 0},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for j, cid := range res.IDs {
+				if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{cid}, StatePatch{
+					Read:   ptr(true),
+					ReadAt: base.Add(time.Duration(idx*10+j) * time.Minute),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		work, _, err := f.db.SaveWork(ctx, f.alice, 0, 0, mA[0].ID, []model.MangaID{mA[0].ID, mB[0].ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkPages(t, f.db, f.alice, HistoryQuery{Limit: 1, ExcludeSource: otherSrc})
+		checkPages(t, f.db, f.alice, HistoryQuery{Limit: 2, PerChapter: true, ExcludeSource: otherSrc})
+		checkPages(t, f.db, f.alice, HistoryQuery{Limit: 1, Work: work.ID})
+		checkPages(t, f.db, f.alice, HistoryQuery{Limit: 1, Work: work.ID, ExcludeSource: otherSrc})
+	})
+}
+
+func TestHistoryRejectsIncompletePage(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+	if err := f.db.PatchChapterStates(ctx, f.alice, f.chapters[:1], StatePatch{Read: ptr(true), ReadAt: time.Unix(100, 0)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.readTx(ctx, func(tx *sql.Tx) error {
+		// Only the first chapter has history. A missing row must not look like the last page.
+		entries, err := hydrateHistoryEntries(ctx, tx, f.alice, f.chapters[:2])
+		if err == nil || len(entries) != 0 {
+			t.Errorf("incomplete page returned %d entries, err = %v", len(entries), err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestHistoryConcurrentReadWriteConsistency exercises two-phase per-manga
+// history pagination concurrently with chapter state updates
+// under -race to verify read-snapshot consistency (no duplicate manga, strictly
+// ordered entries, no errors).
+func TestHistoryConcurrentReadWriteConsistency(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+	var chapters []model.ChapterID
+	for i := range 20 {
+		ms, err := f.db.AddBrowsedManga(ctx, f.source, []model.MangaInfo{
+			{URL: fmt.Sprintf("/conc/%d", i), Title: fmt.Sprintf("Conc %d", i)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := f.db.SyncChapters(ctx, ms[0].ID, []model.ChapterInfo{
+			{URL: fmt.Sprintf("conc/%d/1", i), Name: "Ch 1", Number: 1, SourceOrder: 1},
+			{URL: fmt.Sprintf("conc/%d/2", i), Name: "Ch 2", Number: 2, SourceOrder: 0},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chapters = append(chapters, res.IDs...)
+	}
+	base := time.Date(2026, 11, 7, 0, 0, 0, 0, time.UTC)
+	for i, cid := range chapters {
+		if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{cid}, StatePatch{
+			Read:   ptr(true),
+			ReadAt: base.Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	done := make(chan struct{})
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(done)
+		for step := range 40 {
+			cid := chapters[step%len(chapters)]
+			if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{cid}, StatePatch{
+				Read:   ptr(true),
+				ReadAt: base.Add(time.Duration(100+step) * time.Second),
+			}); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				entries, next, err := f.db.History(ctx, f.alice, HistoryQuery{Limit: 10})
+				if err != nil {
+					errCh <- err
+					return
+				}
+				seen := make(map[model.MangaID]bool, len(entries))
+				for i, e := range entries {
+					if seen[e.Manga.ID] {
+						errCh <- fmt.Errorf("duplicate manga %d in single page", e.Manga.ID)
+						return
+					}
+					seen[e.Manga.ID] = true
+					if i > 0 {
+						prev := entries[i-1]
+						if e.State.LastReadAt.After(prev.State.LastReadAt) ||
+							(e.State.LastReadAt.Equal(prev.State.LastReadAt) && e.Chapter.ID >= prev.Chapter.ID) {
+							errCh <- fmt.Errorf("entries out of order at %d", i)
+							return
+						}
+					}
+				}
+				if !next.ReadAt.IsZero() && len(entries) != 10 {
+					errCh <- fmt.Errorf("non-zero next cursor with %d entries", len(entries))
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }
 
