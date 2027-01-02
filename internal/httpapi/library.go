@@ -171,6 +171,9 @@ func (s *server) removeFromLibrary(w http.ResponseWriter, r *http.Request) error
 		return err
 	}
 	uid := currentUser(r).ID
+	if err := s.checkLocalManga(r, []model.MangaID{model.MangaID(id)}); err != nil {
+		return err
+	}
 	if err := s.DB.RemoveFromLibrary(r.Context(), uid, model.MangaID(id)); err != nil {
 		return err
 	}
@@ -192,7 +195,10 @@ func (s *server) setMangaCategories(w http.ResponseWriter, r *http.Request) erro
 		return badRequest("categoryIds must list at most %d categories", maxBatch)
 	}
 	uid := currentUser(r).ID
-	metaChanged, err := s.DB.SetMangaCategoriesWithMeta(r.Context(), uid, model.MangaID(id), typed[model.CategoryID](req.CategoryIDs))
+	if err := s.checkLocalManga(r, []model.MangaID{model.MangaID(id)}); err != nil {
+		return err
+	}
+	metaChanged, err := s.DB.SetMangaCategoriesWithMetaExcludingSource(r.Context(), uid, model.MangaID(id), typed[model.CategoryID](req.CategoryIDs), s.excludedSource(r))
 	if err != nil {
 		return err
 	}
@@ -221,6 +227,9 @@ func (s *server) removeManyFromLibrary(w http.ResponseWriter, r *http.Request) e
 		return nil
 	}
 	uid, manga := currentUser(r).ID, typed[model.MangaID](req.IDs)
+	if err := s.checkLocalManga(r, manga); err != nil {
+		return err
+	}
 	if err := s.DB.RemoveFromLibrary(r.Context(), uid, manga...); err != nil {
 		return err
 	}
@@ -242,8 +251,11 @@ func (s *server) changeCategories(w http.ResponseWriter, r *http.Request) error 
 		return nil
 	}
 	uid, manga := currentUser(r).ID, typed[model.MangaID](req.MangaIDs)
-	metaChanged, err := s.DB.ChangeMangaCategoriesWithMeta(r.Context(), uid, manga,
-		typed[model.CategoryID](req.Add), typed[model.CategoryID](req.Remove))
+	if err := s.checkLocalManga(r, manga); err != nil {
+		return err
+	}
+	metaChanged, err := s.DB.ChangeMangaCategoriesWithMetaExcludingSource(r.Context(), uid, manga,
+		typed[model.CategoryID](req.Add), typed[model.CategoryID](req.Remove), s.excludedSource(r))
 	if err != nil {
 		return err
 	}
@@ -556,6 +568,13 @@ func (s *server) deleteHistory(w http.ResponseWriter, r *http.Request) error {
 	if picked != 1 || len(req.ChapterIDs) > maxBatch || len(req.MangaIDs) > maxBatch {
 		return badRequest("give exactly one of chapterIds and mangaIds, each at most %d, or all", maxBatch)
 	}
+	if err := s.checkLocalChapters(r, c.Chapters); err != nil {
+		return err
+	}
+	if err := s.checkLocalManga(r, c.Manga); err != nil {
+		return err
+	}
+	c.ExcludeSource = s.excludedSource(r)
 	uid := currentUser(r).ID
 	n, changed, err := s.DB.ClearHistoryWithActivity(r.Context(), uid, c)
 	if err != nil {

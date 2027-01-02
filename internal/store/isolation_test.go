@@ -273,3 +273,102 @@ func TestDeletedUserIDsAreNotReused(t *testing.T) {
 		t.Fatalf("local user id %d, want %d", local.ID, c.ID+1)
 	}
 }
+
+func TestCategoriesExcludingSourceIsolatesMixedWorks(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+
+	localSrc, err := f.db.UpsertSource(ctx, model.Source{Key: "synthetic.local", Kind: model.SourcePlugin, Name: "SyntheticLocal", Lang: "zh"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localMangaList, err := f.db.AddBrowsedManga(ctx, localSrc, []model.MangaInfo{{URL: "/local/mixed", Title: "Synthetic Local Mixed"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localM := localMangaList[0].ID
+	if err := f.db.AddToLibrary(ctx, f.alice, localM); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.db.SaveWork(ctx, f.alice, 0, 0, f.manga, []model.MangaID{f.manga, localM}); err != nil {
+		t.Fatal(err)
+	}
+
+	catA, err := f.db.CreateCategory(ctx, f.alice, "CatA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	catB, err := f.db.CreateCategory(ctx, f.alice, "CatB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Put both members into catA initially (ExcludeSource=0).
+	if _, err := f.db.SetMangaCategoriesWithMeta(ctx, f.alice, f.manga, []model.CategoryID{catA.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	catsOf := func(mid model.MangaID) []model.CategoryID {
+		t.Helper()
+		lib, err := f.db.Library(ctx, f.alice)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range lib {
+			if item.MangaID == mid {
+				return item.Categories
+			}
+		}
+		t.Fatalf("manga %d missing from library", mid)
+		return nil
+	}
+
+	// SetMangaCategoriesWithMetaExcludingSource on remote member updates remote only.
+	if _, err := f.db.SetMangaCategoriesWithMetaExcludingSource(ctx, f.alice, f.manga, []model.CategoryID{catB.ID}, localSrc); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(catsOf(f.manga), []model.CategoryID{catB.ID}) {
+		t.Fatalf("remote categories = %v, want [%d]", catsOf(f.manga), catB.ID)
+	}
+	if !slices.Equal(catsOf(localM), []model.CategoryID{catA.ID}) {
+		t.Fatalf("local categories changed on excluded SetMangaCategories: %v, want [%d]", catsOf(localM), catA.ID)
+	}
+
+	// Direct SetMangaCategoriesWithMetaExcludingSource on excluded local manga returns ErrNotFound.
+	if _, err := f.db.SetMangaCategoriesWithMetaExcludingSource(ctx, f.alice, localM, []model.CategoryID{catB.ID}, localSrc); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("direct excluded SetMangaCategories err = %v, want ErrNotFound", err)
+	}
+	if !slices.Equal(catsOf(f.manga), []model.CategoryID{catB.ID}) || !slices.Equal(catsOf(localM), []model.CategoryID{catA.ID}) {
+		t.Fatalf("failed excluded SetMangaCategories mutated state: remote=%v local=%v", catsOf(f.manga), catsOf(localM))
+	}
+
+	// ChangeMangaCategoriesWithMetaExcludingSource on remote member updates remote only.
+	if _, err := f.db.ChangeMangaCategoriesWithMetaExcludingSource(ctx, f.alice, []model.MangaID{f.manga}, []model.CategoryID{catA.ID}, []model.CategoryID{catB.ID}, localSrc); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(catsOf(f.manga), []model.CategoryID{catA.ID}) || !slices.Equal(catsOf(localM), []model.CategoryID{catA.ID}) {
+		t.Fatalf("after excluded ChangeMangaCategories: remote=%v local=%v", catsOf(f.manga), catsOf(localM))
+	}
+	if _, err := f.db.ChangeMangaCategoriesWithMetaExcludingSource(ctx, f.alice, []model.MangaID{f.manga}, nil, []model.CategoryID{catA.ID}, localSrc); err != nil {
+		t.Fatal(err)
+	}
+	if len(catsOf(f.manga)) != 0 || !slices.Equal(catsOf(localM), []model.CategoryID{catA.ID}) {
+		t.Fatalf("excluded ChangeMangaCategories remove affected local member: remote=%v local=%v", catsOf(f.manga), catsOf(localM))
+	}
+
+	// Mixed list containing excluded local manga returns ErrNotFound without partial writes.
+	if _, err := f.db.ChangeMangaCategoriesWithMetaExcludingSource(ctx, f.alice, []model.MangaID{f.manga, localM}, []model.CategoryID{catB.ID}, nil, localSrc); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("mixed excluded ChangeMangaCategories err = %v, want ErrNotFound", err)
+	}
+	if len(catsOf(f.manga)) != 0 || !slices.Equal(catsOf(localM), []model.CategoryID{catA.ID}) {
+		t.Fatalf("rejected mixed ChangeMangaCategories mutated state: remote=%v local=%v", catsOf(f.manga), catsOf(localM))
+	}
+
+	// ExcludeSource=0 still fans out across all members of the mixed work.
+	if _, err := f.db.ChangeMangaCategoriesWithMeta(ctx, f.alice, []model.MangaID{f.manga}, []model.CategoryID{catB.ID}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(catsOf(f.manga), []model.CategoryID{catB.ID}) || !slices.Equal(catsOf(localM), []model.CategoryID{catA.ID, catB.ID}) {
+		t.Fatalf("unexcluded ChangeMangaCategories did not fan out: remote=%v local=%v", catsOf(f.manga), catsOf(localM))
+	}
+}

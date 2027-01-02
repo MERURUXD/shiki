@@ -196,16 +196,33 @@ func (db *DB) SetMangaCategories(ctx context.Context, uid model.UserID, manga mo
 // SetMangaCategoriesWithMeta also reports whether any favorite/later preset
 // membership changed.
 func (db *DB) SetMangaCategoriesWithMeta(ctx context.Context, uid model.UserID, manga model.MangaID, cats []model.CategoryID) (bool, error) {
+	return db.SetMangaCategoriesWithMetaExcludingSource(ctx, uid, manga, cats, 0)
+}
+
+// SetMangaCategoriesWithMetaExcludingSource behaves like
+// SetMangaCategoriesWithMeta while excluding manga from excludeSource during
+// library membership checks and work member expansion.
+func (db *DB) SetMangaCategoriesWithMetaExcludingSource(ctx context.Context, uid model.UserID, manga model.MangaID, cats []model.CategoryID, excludeSource model.SourceID) (bool, error) {
 	var metaChanged bool
 	err := db.tx(ctx, func(tx *sql.Tx) error {
 		var inLibrary bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM library_entry WHERE user_id=? AND manga_id=?)`, uid, manga).Scan(&inLibrary); err != nil {
-			return err
+		if excludeSource == 0 {
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM library_entry WHERE user_id=? AND manga_id=?)`, uid, manga).Scan(&inLibrary); err != nil {
+				return err
+			}
+		} else {
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+				SELECT 1 FROM library_entry l
+				JOIN manga m ON m.id = l.manga_id
+				WHERE l.user_id = ?1 AND l.manga_id = ?2 AND m.source_id != ?3
+			)`, uid, manga, excludeSource).Scan(&inLibrary); err != nil {
+				return err
+			}
 		}
 		if !inLibrary {
 			return fmt.Errorf("%w: manga %d is not in the library", model.ErrNotFound, manga)
 		}
-		members, err := expandWorkMembers(ctx, tx, uid, []model.MangaID{manga})
+		members, err := expandWorkMembersExcludingSource(ctx, tx, uid, []model.MangaID{manga}, excludeSource)
 		if err != nil {
 			return err
 		}
@@ -222,15 +239,29 @@ const maxExpandedMembers = 50_000
 // expandWorkMembers resolves the given manga to every member of their works in
 // one query, keeping ungrouped manga as they are.
 func expandWorkMembers(ctx context.Context, tx *sql.Tx, uid model.UserID, manga []model.MangaID) ([]model.MangaID, error) {
+	return expandWorkMembersExcludingSource(ctx, tx, uid, manga, 0)
+}
+
+func expandWorkMembersExcludingSource(ctx context.Context, tx *sql.Tx, uid model.UserID, manga []model.MangaID, excludeSource model.SourceID) ([]model.MangaID, error) {
 	list, err := json.Marshal(nonNil(manga))
 	if err != nil {
 		return nil, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT coalesce(o.manga_id, x.value)
-		FROM json_each(?2) x
-		LEFT JOIN work_member w ON w.user_id = ?1 AND w.manga_id = x.value
-		LEFT JOIN work_member o ON o.user_id = ?1 AND o.work_id = w.work_id
-		ORDER BY 1 LIMIT ?3`, uid, string(list), maxExpandedMembers+1)
+	var rows *sql.Rows
+	if excludeSource == 0 {
+		rows, err = tx.QueryContext(ctx, `SELECT DISTINCT coalesce(o.manga_id, x.value)
+			FROM json_each(?2) x
+			LEFT JOIN work_member w ON w.user_id = ?1 AND w.manga_id = x.value
+			LEFT JOIN work_member o ON o.user_id = ?1 AND o.work_id = w.work_id
+			ORDER BY 1 LIMIT ?3`, uid, string(list), maxExpandedMembers+1)
+	} else {
+		rows, err = tx.QueryContext(ctx, `SELECT DISTINCT m.id
+			FROM json_each(?2) x
+			LEFT JOIN work_member w ON w.user_id = ?1 AND w.manga_id = x.value
+			LEFT JOIN work_member o ON o.user_id = ?1 AND o.work_id = w.work_id
+			JOIN manga m ON m.id = coalesce(o.manga_id, x.value) AND m.source_id != ?4
+			ORDER BY 1 LIMIT ?3`, uid, string(list), maxExpandedMembers+1, excludeSource)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -516,9 +547,16 @@ func (db *DB) ChangeMangaCategories(ctx context.Context, uid model.UserID, manga
 // ChangeMangaCategoriesWithMeta also reports whether any favorite/later preset
 // membership changed.
 func (db *DB) ChangeMangaCategoriesWithMeta(ctx context.Context, uid model.UserID, manga []model.MangaID, add, remove []model.CategoryID) (bool, error) {
+	return db.ChangeMangaCategoriesWithMetaExcludingSource(ctx, uid, manga, add, remove, 0)
+}
+
+// ChangeMangaCategoriesWithMetaExcludingSource behaves like
+// ChangeMangaCategoriesWithMeta while excluding manga from excludeSource during
+// library membership checks and work member expansion.
+func (db *DB) ChangeMangaCategoriesWithMetaExcludingSource(ctx context.Context, uid model.UserID, manga []model.MangaID, add, remove []model.CategoryID, excludeSource model.SourceID) (bool, error) {
 	var metaChanged bool
 	err := db.tx(ctx, func(tx *sql.Tx) error {
-		expanded, err := expandWorkMembers(ctx, tx, uid, manga)
+		expanded, err := expandWorkMembersExcludingSource(ctx, tx, uid, manga, excludeSource)
 		if err != nil {
 			return err
 		}
@@ -528,9 +566,20 @@ func (db *DB) ChangeMangaCategoriesWithMeta(ctx context.Context, uid model.UserI
 		}
 		var missing int
 		original, _ := json.Marshal(nonNil(manga))
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM (SELECT DISTINCT value FROM json_each(?2))
-			WHERE value NOT IN (SELECT manga_id FROM library_entry WHERE user_id = ?1)`, uid, string(original)).Scan(&missing); err != nil {
-			return err
+		if excludeSource == 0 {
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM (SELECT DISTINCT value FROM json_each(?2))
+				WHERE value NOT IN (SELECT manga_id FROM library_entry WHERE user_id = ?1)`, uid, string(original)).Scan(&missing); err != nil {
+				return err
+			}
+		} else {
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM (SELECT DISTINCT value FROM json_each(?2))
+				WHERE value NOT IN (
+					SELECT l.manga_id FROM library_entry l
+					JOIN manga m ON m.id = l.manga_id
+					WHERE l.user_id = ?1 AND m.source_id != ?3
+				)`, uid, string(original), excludeSource).Scan(&missing); err != nil {
+				return err
+			}
 		}
 		if missing > 0 {
 			return fmt.Errorf("%w: %d of the manga are not in the library", model.ErrNotFound, missing)

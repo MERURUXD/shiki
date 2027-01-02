@@ -774,11 +774,13 @@ func chapterMeta(ctx context.Context, db querier, uid model.UserID, ids []model.
 }
 
 // HistoryClear names what history to clear: chapters, every chapter of
-// manga, or with All everything the user read.
+// manga, or with All everything the user read. When ExcludeSource is non-zero,
+// chapters and orphan history belonging to that source are left untouched.
 type HistoryClear struct {
-	Chapters []model.ChapterID
-	Manga    []model.MangaID
-	All      bool
+	Chapters      []model.ChapterID
+	Manga         []model.MangaID
+	All           bool
+	ExcludeSource model.SourceID
 }
 
 // ClearHistory forgets when the user read the chapters, which takes them
@@ -815,6 +817,11 @@ func (db *DB) ClearHistoryWithActivity(ctx context.Context, uid model.UserID, c 
 		args = append(args, sql.Named("ids", string(list)))
 	default:
 		return 0, false, nil
+	}
+	if c.ExcludeSource != 0 {
+		chapters += ` AND NOT EXISTS (SELECT 1 FROM chapter ch JOIN manga m ON m.id = ch.manga_id WHERE ch.id = chapter_id AND m.source_id = :excludeSource)`
+		orphans += ` AND NOT EXISTS (SELECT 1 FROM manga m WHERE m.id = mihon_orphan_history.manga_id AND m.source_id = :excludeSource)`
+		args = append(args, sql.Named("excludeSource", c.ExcludeSource))
 	}
 	var n, activity int64
 	err := db.tx(ctx, func(tx *sql.Tx) error {
