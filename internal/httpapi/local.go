@@ -188,3 +188,38 @@ func (s *server) checkLocalWork(r *http.Request, uid model.UserID, id model.Work
 	}
 	return s.checkLocalManga(r, work.MangaIDs)
 }
+
+// checkLocalWorks rejects any work ID belonging to uid that contains a hidden
+// local member. Unknown work IDs are ignored so callers preserve their own
+// validation and conflict semantics.
+func (s *server) checkLocalWorks(r *http.Request, uid model.UserID, ids []model.WorkID) error {
+	src := s.excludedSource(r)
+	if len(ids) == 0 || src == 0 {
+		return nil
+	}
+	local, err := s.DB.HasWorksInSource(r.Context(), uid, ids, src)
+	if err != nil {
+		return err
+	}
+	if local {
+		return model.ErrNotFound
+	}
+	return nil
+}
+
+// checkLocalMangaWorks rejects any manga ID that belongs to the hidden local
+// source or shares a work (for uid) with a hidden local manga.
+func (s *server) checkLocalMangaWorks(r *http.Request, uid model.UserID, ids []model.MangaID) error {
+	src := s.excludedSource(r)
+	if len(ids) == 0 || src == 0 {
+		return nil
+	}
+	local, err := s.DB.HasMangaOrWorkMembersInSource(r.Context(), uid, ids, src)
+	if err != nil {
+		return err
+	}
+	if local {
+		return model.ErrNotFound
+	}
+	return nil
+}

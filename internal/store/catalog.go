@@ -778,6 +778,112 @@ func (db *DB) HasMangaInSource(ctx context.Context, ids []model.MangaID, source 
 	return found, err
 }
 
+// MangaInSource returns the subset of ids that belong to source.
+func (db *DB) MangaInSource(ctx context.Context, ids []model.MangaID, source model.SourceID) (map[model.MangaID]bool, error) {
+	if len(ids) == 0 || source == 0 {
+		return nil, nil
+	}
+	list, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.r.QueryContext(ctx, `SELECT DISTINCT m.id
+		FROM json_each(?) j
+		JOIN manga m ON m.id = j.value
+		WHERE m.source_id = ?`, string(list), source)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[model.MangaID]bool)
+	for rows.Next() {
+		var id model.MangaID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
+
+// WorksInSource returns the subset of work IDs for uid that have at least one
+// member manga in source.
+func (db *DB) WorksInSource(ctx context.Context, uid model.UserID, ids []model.WorkID, source model.SourceID) (map[model.WorkID]bool, error) {
+	if len(ids) == 0 || source == 0 {
+		return nil, nil
+	}
+	list, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.r.QueryContext(ctx, `SELECT DISTINCT wm.work_id
+		FROM json_each(?2) j
+		JOIN work_member wm ON wm.user_id = ?1 AND wm.work_id = j.value
+		JOIN manga m ON m.id = wm.manga_id
+		WHERE m.source_id = ?3`, uid, string(list), source)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[model.WorkID]bool)
+	for rows.Next() {
+		var id model.WorkID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
+
+// HasWorksInSource reports whether any of the given work IDs for uid has at
+// least one member manga in source.
+func (db *DB) HasWorksInSource(ctx context.Context, uid model.UserID, ids []model.WorkID, source model.SourceID) (bool, error) {
+	if len(ids) == 0 || source == 0 {
+		return false, nil
+	}
+	list, err := json.Marshal(ids)
+	if err != nil {
+		return false, err
+	}
+	var found bool
+	err = db.r.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1
+		FROM json_each(?2) j
+		JOIN work_member wm ON wm.user_id = ?1 AND wm.work_id = j.value
+		JOIN manga m ON m.id = wm.manga_id
+		WHERE m.source_id = ?3
+	)`, uid, string(list), source).Scan(&found)
+	return found, err
+}
+
+// HasMangaOrWorkMembersInSource reports whether any manga in ids belongs to
+// source or shares a work (for uid) with a manga in source.
+func (db *DB) HasMangaOrWorkMembersInSource(ctx context.Context, uid model.UserID, ids []model.MangaID, source model.SourceID) (bool, error) {
+	if len(ids) == 0 || source == 0 {
+		return false, nil
+	}
+	list, err := json.Marshal(ids)
+	if err != nil {
+		return false, err
+	}
+	var found bool
+	err = db.r.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1
+		FROM json_each(?2) j
+		JOIN manga m ON m.id = j.value
+		WHERE m.source_id = ?3
+	) OR EXISTS (
+		SELECT 1
+		FROM json_each(?2) j
+		JOIN work_member wm1 ON wm1.user_id = ?1 AND wm1.manga_id = j.value
+		JOIN work_member wm2 ON wm2.user_id = ?1 AND wm2.work_id = wm1.work_id
+		JOIN manga m ON m.id = wm2.manga_id
+		WHERE m.source_id = ?3
+	)`, uid, string(list), source).Scan(&found)
+	return found, err
+}
+
 // ActiveLocalBooks returns local comic manga that still have at least one
 // chapter without a missing timestamp.
 func (db *DB) ActiveLocalBooks(ctx context.Context) (map[string]model.MangaID, error) {
