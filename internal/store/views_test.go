@@ -939,3 +939,156 @@ func TestLibraryItemsByIDs(t *testing.T) {
 		t.Fatalf("bob LibraryItemsByIDs(m2) = %+v, %v", bobOnly, err)
 	}
 }
+
+func TestClearHistoryWithActivityExcludeSource(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+
+	localSrc, err := f.db.UpsertSource(ctx, model.Source{Key: "synthetic.local", Kind: model.SourcePlugin, Name: "SyntheticLocal", Lang: "zh"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localMangaList, err := f.db.AddBrowsedManga(ctx, localSrc, []model.MangaInfo{{URL: "/local/book", Title: "Synthetic Local Book"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localManga := localMangaList[0].ID
+	localSync, err := f.db.SyncChapters(ctx, localManga, []model.ChapterInfo{
+		{URL: "local/1", Name: "Ch 1", Number: 1, SourceOrder: 1},
+		{URL: "local/2", Name: "Ch 2", Number: 2, SourceOrder: 0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteCh1, remoteCh2 := f.chapters[0], f.chapters[1]
+	localCh1, localCh2 := localSync.IDs[0], localSync.IDs[1]
+
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	seedAll := func() {
+		t.Helper()
+		// remoteCh1 & localCh1: have last_read_at, history_residue, and read_event.
+		for i, cid := range []model.ChapterID{remoteCh1, localCh1} {
+			at := base.Add(time.Duration(i) * time.Minute)
+			if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{cid}, StatePatch{Read: ptr(true), ReadAt: at}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.db.RecordReading(ctx, f.alice, []ReadSession{{
+				Chapter:   cid,
+				StartedAt: at,
+				Duration:  90 * time.Second,
+			}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// remoteCh2 & localCh2: last_read_at IS NULL, but history_residue IS NOT NULL.
+		if err := f.db.PatchChapterStates(ctx, f.alice, []model.ChapterID{remoteCh2, localCh2}, StatePatch{Read: ptr(true)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.tx(ctx, func(tx *sql.Tx) error {
+			for _, cid := range []model.ChapterID{remoteCh1, remoteCh2, localCh1, localCh2} {
+				if _, err := tx.ExecContext(ctx, `UPDATE chapter_state SET history_residue = X'CAFE' WHERE user_id = ? AND chapter_id = ?`, f.alice, cid); err != nil {
+					return err
+				}
+			}
+			for _, row := range []struct {
+				mid model.MangaID
+				url string
+			}{
+				{f.manga, "fiction/1"},
+				{f.manga, "fiction/orphan"},
+				{localManga, "local/1"},
+				{localManga, "local/orphan"},
+			} {
+				if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO mihon_orphan_history (user_id, manga_id, url, data) VALUES (?, ?, ?, X'BEEF')`,
+					f.alice, row.mid, row.url); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	countResidue := func(cid model.ChapterID) int {
+		t.Helper()
+		var n int
+		if err := f.db.r.QueryRowContext(ctx, `SELECT count(*) FROM chapter_state WHERE user_id = ? AND chapter_id = ? AND history_residue IS NOT NULL`, f.alice, cid).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	countReadEvents := func(cid model.ChapterID) int {
+		t.Helper()
+		var n int
+		if err := f.db.r.QueryRowContext(ctx, `SELECT count(*) FROM read_event WHERE user_id = ? AND chapter_id = ?`, f.alice, cid).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	countOrphans := func(mid model.MangaID) int {
+		t.Helper()
+		var n int
+		if err := f.db.r.QueryRowContext(ctx, `SELECT count(*) FROM mihon_orphan_history WHERE user_id = ? AND manga_id = ?`, f.alice, mid).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// 1. All=true with ExcludeSource=localSrc clears only remote rows and leaves all local rows intact.
+	seedAll()
+	n, changed, err := f.db.ClearHistoryWithActivity(ctx, f.alice, HistoryClear{All: true, ExcludeSource: localSrc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 || !changed {
+		t.Fatalf("All with ExcludeSource: n=%d changed=%t, want n=1 changed=true", n, changed)
+	}
+	if st, err := f.db.ChapterStates(ctx, f.alice, f.manga); err != nil || !st[remoteCh1].LastReadAt.IsZero() {
+		t.Fatalf("remoteCh1 last_read_at not cleared: %+v %v", st, err)
+	}
+	if countResidue(remoteCh1) != 0 || countResidue(remoteCh2) != 0 || countReadEvents(remoteCh1) != 0 || countOrphans(f.manga) != 0 {
+		t.Fatalf("remote history artifacts not cleared: res1=%d res2=%d ev=%d orphan=%d",
+			countResidue(remoteCh1), countResidue(remoteCh2), countReadEvents(remoteCh1), countOrphans(f.manga))
+	}
+	if st, err := f.db.ChapterStates(ctx, f.alice, localManga); err != nil || st[localCh1].LastReadAt.IsZero() {
+		t.Fatalf("localCh1 last_read_at was cleared: %+v %v", st, err)
+	}
+	if countResidue(localCh1) != 1 || countResidue(localCh2) != 1 || countReadEvents(localCh1) != 1 || countOrphans(localManga) != 2 {
+		t.Fatalf("local history artifacts were cleared: res1=%d res2=%d ev=%d orphan=%d",
+			countResidue(localCh1), countResidue(localCh2), countReadEvents(localCh1), countOrphans(localManga))
+	}
+
+	// Repeat All=true with ExcludeSource=localSrc: no remote rows left -> n=0, changed=false.
+	n, changed, err = f.db.ClearHistoryWithActivity(ctx, f.alice, HistoryClear{All: true, ExcludeSource: localSrc})
+	if err != nil || n != 0 || changed {
+		t.Fatalf("repeat All with ExcludeSource: n=%d changed=%t err=%v, want 0/false/nil", n, changed, err)
+	}
+
+	// 2. Manga & Chapters branches with ExcludeSource=localSrc also refuse to clear local rows.
+	n, changed, err = f.db.ClearHistoryWithActivity(ctx, f.alice, HistoryClear{Manga: []model.MangaID{localManga}, ExcludeSource: localSrc})
+	if err != nil || n != 0 || changed {
+		t.Fatalf("Manga branch with ExcludeSource: n=%d changed=%t err=%v, want 0/false/nil", n, changed, err)
+	}
+	n, changed, err = f.db.ClearHistoryWithActivity(ctx, f.alice, HistoryClear{Chapters: []model.ChapterID{localCh1}, ExcludeSource: localSrc})
+	if err != nil || n != 0 || changed {
+		t.Fatalf("Chapters branch with ExcludeSource: n=%d changed=%t err=%v, want 0/false/nil", n, changed, err)
+	}
+	if countResidue(localCh1) != 1 || countReadEvents(localCh1) != 1 || countOrphans(localManga) != 2 {
+		t.Fatalf("local rows modified by excluded Manga/Chapters clear")
+	}
+
+	// 3. ExcludeSource=0 clears everything including local rows.
+	n, changed, err = f.db.ClearHistoryWithActivity(ctx, f.alice, HistoryClear{All: true})
+	if err != nil || n != 1 || !changed {
+		t.Fatalf("All with ExcludeSource=0: n=%d changed=%t err=%v, want 1/true/nil", n, changed, err)
+	}
+	if st, err := f.db.ChapterStates(ctx, f.alice, localManga); err != nil || !st[localCh1].LastReadAt.IsZero() {
+		t.Fatalf("localCh1 not cleared when ExcludeSource=0: %+v %v", st, err)
+	}
+	if countResidue(localCh1) != 0 || countResidue(localCh2) != 0 || countReadEvents(localCh1) != 0 || countOrphans(localManga) != 0 {
+		t.Fatalf("local artifacts not cleared when ExcludeSource=0: res1=%d res2=%d ev=%d orphan=%d",
+			countResidue(localCh1), countResidue(localCh2), countReadEvents(localCh1), countOrphans(localManga))
+	}
+}

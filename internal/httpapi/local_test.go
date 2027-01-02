@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	"github.com/MERURUXD/shiki/internal/model"
 	"github.com/MERURUXD/shiki/internal/plugin"
 	"github.com/MERURUXD/shiki/internal/sources"
+	"github.com/MERURUXD/shiki/internal/store"
 	"github.com/MERURUXD/shiki/internal/store/storetest"
 )
 
@@ -1191,4 +1193,254 @@ func TestLocalRootSSERouting(t *testing.T) {
 				len(readerWin.sources), len(readerWin.library), len(readerWin.manga), len(readerWin.jobs))
 		}
 	})
+}
+
+func TestLocalLibraryAndHistoryWriteIsolation(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	fix := newLocalBatchFixture(t, false, 2, 2)
+	e := fix.env
+	uid := fix.regularUser.ID
+	adminID := fix.adminUser.ID
+	remoteA, remoteB := fix.remoteManga[0], fix.remoteManga[1]
+	remoteChA, remoteChB := fix.remoteChaps[0], fix.remoteChaps[2]
+	localM := fix.localManga
+	localCh1, localCh2 := fix.localChapters[0], fix.localChapters[1]
+
+	// Seed library entries for both regular user (e.g., pre-existing before demotion)
+	// and admin user, including a mixed work containing remoteA + localM.
+	for _, u := range []model.UserID{uid, adminID} {
+		for _, mid := range []model.MangaID{remoteA, remoteB, localM} {
+			if err := e.db.AddToLibrary(ctx, u, mid); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, _, err := e.db.SaveWork(ctx, u, 0, 0, remoteA, []model.MangaID{remoteA, localM}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	catA, err := e.db.CreateCategory(ctx, uid, "ShelfA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	catB, err := e.db.CreateCategory(ctx, uid, "ShelfB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminCatA, err := e.db.CreateCategory(ctx, adminID, "AdminShelfA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminCatB, err := e.db.CreateCategory(ctx, adminID, "AdminShelfB")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Put both remoteA and localM in catA initially for regular user.
+	if err := e.db.SetMangaCategories(ctx, uid, remoteA, []model.CategoryID{catA.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	mangaCats := func(u model.UserID, mid model.MangaID) []model.CategoryID {
+		t.Helper()
+		lib, err := e.db.Library(ctx, u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range lib {
+			if item.MangaID == mid {
+				return item.Categories
+			}
+		}
+		t.Fatalf("manga %d not in library for user %d", mid, u)
+		return nil
+	}
+	inLibrary := func(u model.UserID, mid model.MangaID) bool {
+		t.Helper()
+		lib, err := e.db.Library(ctx, u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range lib {
+			if item.MangaID == mid {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Non-admin direct & mixed-batch library removals must reject hidden local IDs with 404.
+	var apiErr api.Error
+	e.want(http.StatusNotFound, "DELETE", fmt.Sprintf("/api/v1/library/%d", localM), fix.userToken, nil, &apiErr)
+	if !inLibrary(uid, localM) {
+		t.Fatal("non-admin DELETE /library/{local} removed hidden local manga")
+	}
+
+	e.want(http.StatusNotFound, "POST", "/api/v1/library/delete", fix.userToken, api.MangaIDs{IDs: []int64{int64(localM)}}, &apiErr)
+	if !inLibrary(uid, localM) {
+		t.Fatal("non-admin POST /library/delete removed hidden local manga")
+	}
+
+	e.want(http.StatusNotFound, "POST", "/api/v1/library/delete", fix.userToken, api.MangaIDs{IDs: []int64{int64(remoteB), int64(localM)}}, &apiErr)
+	if !inLibrary(uid, remoteB) || !inLibrary(uid, localM) {
+		t.Fatalf("mixed POST /library/delete caused partial write: remoteB=%t localM=%t", inLibrary(uid, remoteB), inLibrary(uid, localM))
+	}
+
+	// Unknown or already-removed remote IDs stay idempotent 204.
+	e.want(http.StatusNoContent, "DELETE", "/api/v1/library/999999", fix.userToken, nil, nil)
+	e.want(http.StatusNoContent, "POST", "/api/v1/library/delete", fix.userToken, api.MangaIDs{IDs: []int64{999999}}, nil)
+
+	// 2. Non-admin category writes: direct local ID and mixed batch return 404;
+	// mixed-work remote member updates only remote member without fanning out to hidden local member.
+	e.want(http.StatusNotFound, "PUT", fmt.Sprintf("/api/v1/library/%d/categories", localM), fix.userToken,
+		api.SetCategories{CategoryIDs: []int64{int64(catB.ID)}}, &apiErr)
+	if !slices.Equal(mangaCats(uid, localM), []model.CategoryID{catA.ID}) {
+		t.Fatalf("direct PUT categories modified local manga: %v", mangaCats(uid, localM))
+	}
+
+	e.want(http.StatusNotFound, "POST", "/api/v1/library/categories", fix.userToken,
+		api.ChangeCategories{MangaIDs: []int64{int64(remoteB), int64(localM)}, Add: []int64{int64(catB.ID)}}, &apiErr)
+	if len(mangaCats(uid, remoteB)) != 0 || !slices.Equal(mangaCats(uid, localM), []model.CategoryID{catA.ID}) {
+		t.Fatalf("mixed POST /library/categories caused partial write: remoteB=%v localM=%v", mangaCats(uid, remoteB), mangaCats(uid, localM))
+	}
+
+	// Mixed work: non-admin PUT on remoteA must update remoteA only, leaving localM in catA.
+	e.want(http.StatusNoContent, "PUT", fmt.Sprintf("/api/v1/library/%d/categories", remoteA), fix.userToken,
+		api.SetCategories{CategoryIDs: []int64{int64(catB.ID)}}, nil)
+	if !slices.Equal(mangaCats(uid, remoteA), []model.CategoryID{catB.ID}) {
+		t.Fatalf("remoteA categories = %v, want [%d]", mangaCats(uid, remoteA), catB.ID)
+	}
+	if !slices.Equal(mangaCats(uid, localM), []model.CategoryID{catA.ID}) {
+		t.Fatalf("mixed-work PUT on remoteA fanned out to localM: %v, want [%d]", mangaCats(uid, localM), catA.ID)
+	}
+
+	// Mixed work: non-admin POST /library/categories on remoteA must not affect localM.
+	e.want(http.StatusNoContent, "POST", "/api/v1/library/categories", fix.userToken,
+		api.ChangeCategories{MangaIDs: []int64{int64(remoteA)}, Add: []int64{int64(catA.ID)}, Remove: []int64{int64(catB.ID)}}, nil)
+	if !slices.Equal(mangaCats(uid, remoteA), []model.CategoryID{catA.ID}) {
+		t.Fatalf("remoteA categories after POST = %v, want [%d]", mangaCats(uid, remoteA), catA.ID)
+	}
+	if !slices.Equal(mangaCats(uid, localM), []model.CategoryID{catA.ID}) {
+		t.Fatalf("mixed-work POST on remoteA modified localM: %v, want [%d]", mangaCats(uid, localM), catA.ID)
+	}
+	e.want(http.StatusNoContent, "POST", "/api/v1/library/categories", fix.userToken,
+		api.ChangeCategories{MangaIDs: []int64{int64(remoteA)}, Remove: []int64{int64(catA.ID)}}, nil)
+	if len(mangaCats(uid, remoteA)) != 0 {
+		t.Fatalf("remoteA categories after remove = %v, want empty", mangaCats(uid, remoteA))
+	}
+	if !slices.Equal(mangaCats(uid, localM), []model.CategoryID{catA.ID}) {
+		t.Fatalf("mixed-work POST remove on remoteA removed catA from localM: %v", mangaCats(uid, localM))
+	}
+
+	// 3. Non-admin history deletion: seed remote and local reading history + sessions.
+	baseTime := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	seedHistory := func(u model.UserID) {
+		t.Helper()
+		for i, cid := range []model.ChapterID{remoteChA, remoteChB, localCh1, localCh2} {
+			at := baseTime.Add(time.Duration(i) * time.Minute)
+			if err := e.db.PatchChapterStates(ctx, u, []model.ChapterID{cid}, store.StatePatch{
+				Read:   ptr(true),
+				ReadAt: at,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.db.RecordReading(ctx, u, []store.ReadSession{{
+				Chapter:   cid,
+				StartedAt: at,
+				Duration:  120 * time.Second,
+			}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	seedHistory(uid)
+	seedHistory(adminID)
+
+	// Direct & mixed mangaIds/chapterIds targeting hidden local manga/chapters -> 404, no writes.
+	e.want(http.StatusNotFound, "POST", "/api/v1/history/delete", fix.userToken,
+		api.HistoryDelete{MangaIDs: []int64{int64(localM)}}, &apiErr)
+	e.want(http.StatusNotFound, "POST", "/api/v1/history/delete", fix.userToken,
+		api.HistoryDelete{MangaIDs: []int64{int64(remoteA), int64(localM)}}, &apiErr)
+	e.want(http.StatusNotFound, "POST", "/api/v1/history/delete", fix.userToken,
+		api.HistoryDelete{ChapterIDs: []int64{int64(localCh1)}}, &apiErr)
+	e.want(http.StatusNotFound, "POST", "/api/v1/history/delete", fix.userToken,
+		api.HistoryDelete{ChapterIDs: []int64{int64(remoteChA), int64(localCh1)}}, &apiErr)
+
+	// Verify neither remote nor local history was cleared by the rejected calls.
+	if states, err := e.db.ChapterStates(ctx, uid, remoteA); err != nil || states[remoteChA].LastReadAt.IsZero() {
+		t.Fatalf("rejected mixed history delete cleared remoteChA: %+v %v", states, err)
+	}
+	if states, err := e.db.ChapterStates(ctx, uid, localM); err != nil || states[localCh1].LastReadAt.IsZero() {
+		t.Fatalf("rejected history delete cleared localCh1: %+v %v", states, err)
+	}
+
+	// Non-admin all=true must clear ONLY remote history (cleared=2) and keep hidden local history + stats intact.
+	var deleted api.HistoryDeleted
+	e.want(http.StatusOK, "POST", "/api/v1/history/delete", fix.userToken, api.HistoryDelete{All: true}, &deleted)
+	if deleted.Cleared != 2 {
+		t.Fatalf("non-admin all=true cleared = %d, want 2 (remote only)", deleted.Cleared)
+	}
+	if states, err := e.db.ChapterStates(ctx, uid, remoteA); err != nil || !states[remoteChA].LastReadAt.IsZero() {
+		t.Fatalf("remoteChA still has last_read_at after all=true: %+v %v", states, err)
+	}
+	if states, err := e.db.ChapterStates(ctx, uid, remoteB); err != nil || !states[remoteChB].LastReadAt.IsZero() {
+		t.Fatalf("remoteChB still has last_read_at after all=true: %+v %v", states, err)
+	}
+	localStates, err := e.db.ChapterStates(ctx, uid, localM)
+	if err != nil || localStates[localCh1].LastReadAt.IsZero() || localStates[localCh2].LastReadAt.IsZero() {
+		t.Fatalf("non-admin all=true cleared hidden local history: %+v %v", localStates, err)
+	}
+	// Verify hidden local read_event sessions survived (2 chapters * 120s = 240s).
+	stats, err := e.db.Stats(ctx, uid, store.StatsQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Duration != 240*time.Second {
+		t.Fatalf("hidden local reading duration after non-admin all=true = %v, want 240s", stats.Duration)
+	}
+
+	// Repeating all=true must be idempotent and report cleared=0 (not leaking hidden local count).
+	deleted = api.HistoryDeleted{Cleared: -1}
+	e.want(http.StatusOK, "POST", "/api/v1/history/delete", fix.userToken, api.HistoryDelete{All: true}, &deleted)
+	if deleted.Cleared != 0 {
+		t.Fatalf("repeat non-admin all=true cleared = %d, want 0", deleted.Cleared)
+	}
+
+	// 4. Admin retains full capability over local and mixed works.
+	e.want(http.StatusNoContent, "PUT", fmt.Sprintf("/api/v1/library/%d/categories", remoteA), fix.adminToken,
+		api.SetCategories{CategoryIDs: []int64{int64(adminCatA.ID)}}, nil)
+	if !slices.Equal(mangaCats(adminID, remoteA), []model.CategoryID{adminCatA.ID}) ||
+		!slices.Equal(mangaCats(adminID, localM), []model.CategoryID{adminCatA.ID}) {
+		t.Fatalf("admin mixed-work PUT did not update both members: remoteA=%v localM=%v",
+			mangaCats(adminID, remoteA), mangaCats(adminID, localM))
+	}
+	e.want(http.StatusNoContent, "POST", "/api/v1/library/categories", fix.adminToken,
+		api.ChangeCategories{MangaIDs: []int64{int64(localM)}, Add: []int64{int64(adminCatB.ID)}}, nil)
+	if !slices.Equal(mangaCats(adminID, localM), []model.CategoryID{adminCatA.ID, adminCatB.ID}) {
+		t.Fatalf("admin POST categories on localM = %v", mangaCats(adminID, localM))
+	}
+
+	deleted = api.HistoryDeleted{}
+	e.want(http.StatusOK, "POST", "/api/v1/history/delete", fix.adminToken, api.HistoryDelete{ChapterIDs: []int64{int64(localCh1)}}, &deleted)
+	if deleted.Cleared != 1 {
+		t.Fatalf("admin chapterIds delete on localCh1 cleared = %d, want 1", deleted.Cleared)
+	}
+	deleted = api.HistoryDeleted{}
+	e.want(http.StatusOK, "POST", "/api/v1/history/delete", fix.adminToken, api.HistoryDelete{All: true}, &deleted)
+	if deleted.Cleared != 3 {
+		t.Fatalf("admin all=true cleared = %d, want 3", deleted.Cleared)
+	}
+
+	e.want(http.StatusNoContent, "DELETE", fmt.Sprintf("/api/v1/library/%d", localM), fix.adminToken, nil, nil)
+	if inLibrary(adminID, localM) {
+		t.Fatal("admin DELETE /library/{local} did not remove local manga")
+	}
+	if err := e.db.AddToLibrary(ctx, adminID, localM); err != nil {
+		t.Fatal(err)
+	}
+	e.want(http.StatusNoContent, "POST", "/api/v1/library/delete", fix.adminToken, api.MangaIDs{IDs: []int64{int64(localM)}}, nil)
+	if inLibrary(adminID, localM) {
+		t.Fatal("admin POST /library/delete did not remove local manga")
+	}
 }
