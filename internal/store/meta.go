@@ -338,8 +338,10 @@ func listMeta(ctx context.Context, db querier, uid model.UserID, f MetaFilter) (
 }
 
 // filterExcludedGlobalMeta removes global meta keys that reference manga in
-// excludeSource (legacy work mark keys) or works whose members all belong to
-// excludeSource.
+// excludeSource (legacy work mark keys), works whose members all belong to
+// excludeSource, or work link undo records that reference any manga in
+// excludeSource (directly in their JSON or via the work's current members) or
+// cannot be decoded safely.
 func filterExcludedGlobalMeta(ctx context.Context, q querier, uid model.UserID, excludeSource model.SourceID, out map[model.MetaKey]string) error {
 	if excludeSource == 0 || len(out) == 0 {
 		return nil
@@ -352,28 +354,67 @@ func filterExcludedGlobalMeta(ctx context.Context, q querier, uid model.UserID, 
 		key model.MetaKey
 		wid model.WorkID
 	}
+	type linkEntry struct {
+		key      model.MetaKey
+		wid      model.WorkID
+		mangaIDs []model.MangaID
+	}
 	var legacy []legacyEntry
 	var mangaIDs []model.MangaID
 	seenManga := map[model.MangaID]bool{}
 	var works []workEntry
+	var links []linkEntry
 	var workIDs []model.WorkID
 	seenWork := map[model.WorkID]bool{}
 
-	for k := range out {
+	addManga := func(id model.MangaID) {
+		if id > 0 && !seenManga[id] {
+			seenManga[id] = true
+			mangaIDs = append(mangaIDs, id)
+		}
+	}
+	addWork := func(id model.WorkID) {
+		if id > 0 && !seenWork[id] {
+			seenWork[id] = true
+			workIDs = append(workIDs, id)
+		}
+	}
+
+	for k, raw := range out {
 		if mid, ok := LegacyWorkMarkMangaID(k); ok {
 			legacy = append(legacy, legacyEntry{key: k, mid: mid})
-			if !seenManga[mid] {
-				seenManga[mid] = true
-				mangaIDs = append(mangaIDs, mid)
-			}
+			addManga(mid)
 			continue
 		}
 		if wid, ok := parseWorkMarkKey(k.Key); ok {
 			works = append(works, workEntry{key: k, wid: wid})
-			if !seenWork[wid] {
-				seenWork[wid] = true
-				workIDs = append(workIDs, wid)
+			addWork(wid)
+			continue
+		}
+		if wid, ok := parseWorkLinkKey(k.Key); ok {
+			var rec workLinkUndo
+			if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+				// Fail closed on corrupt undo payloads so hidden local IDs cannot leak.
+				delete(out, k)
+				continue
 			}
+			var refs []model.MangaID
+			collect := func(w Work) {
+				if w.PrimaryMangaID > 0 {
+					refs = append(refs, w.PrimaryMangaID)
+					addManga(w.PrimaryMangaID)
+				}
+				for _, mid := range w.MangaIDs {
+					if mid > 0 {
+						refs = append(refs, mid)
+						addManga(mid)
+					}
+				}
+			}
+			collect(rec.Previous)
+			collect(rec.Other)
+			links = append(links, linkEntry{key: k, wid: wid, mangaIDs: refs})
+			addWork(wid)
 		}
 	}
 
@@ -419,6 +460,14 @@ func filterExcludedGlobalMeta(ctx context.Context, q querier, uid model.UserID, 
 				delete(out, e.key)
 			}
 		}
+		for _, l := range links {
+			for _, mid := range l.mangaIDs {
+				if excluded[mid] {
+					delete(out, l.key)
+					break
+				}
+			}
+		}
 	}
 
 	if len(workIDs) > 0 {
@@ -449,6 +498,7 @@ func filterExcludedGlobalMeta(ctx context.Context, q querier, uid model.UserID, 
 			return err
 		}
 		hiddenWorks := map[model.WorkID]bool{}
+		worksWithExcluded := map[model.WorkID]bool{}
 		for rows.Next() {
 			var wid model.WorkID
 			var total, visible int
@@ -459,6 +509,9 @@ func filterExcludedGlobalMeta(ctx context.Context, q querier, uid model.UserID, 
 			if total > 0 && visible == 0 {
 				hiddenWorks[wid] = true
 			}
+			if total > visible {
+				worksWithExcluded[wid] = true
+			}
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
@@ -467,6 +520,11 @@ func filterExcludedGlobalMeta(ctx context.Context, q querier, uid model.UserID, 
 		for _, w := range works {
 			if hiddenWorks[w.wid] {
 				delete(out, w.key)
+			}
+		}
+		for _, l := range links {
+			if worksWithExcluded[l.wid] {
+				delete(out, l.key)
 			}
 		}
 	}

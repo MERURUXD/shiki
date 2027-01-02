@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"fmt"
 	"testing"
 
@@ -121,5 +122,134 @@ func TestListMetaExcludeSource(t *testing.T) {
 	}
 	if len(allMangaMeta) != 2 {
 		t.Fatalf("MetaManga ExcludeSource=0 len = %d, want 2", len(allMangaMeta))
+	}
+}
+
+func TestFilterExcludedGlobalMetaWorkLinkUndo(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	ctx := t.Context()
+
+	localSrc, err := f.db.UpsertSource(ctx, model.Source{Key: model.LocalSourceKey, Kind: model.SourcePlugin, Name: "Local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localBooks, err := f.db.AddBrowsedManga(ctx, localSrc, []model.MangaInfo{
+		{URL: "/local/undo/1", Title: "Local Undo 1"},
+		{URL: "/local/undo/2", Title: "Local Undo 2"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lm1, lm2 := localBooks[0].ID, localBooks[1].ID
+
+	remoteBooks, err := f.db.AddBrowsedManga(ctx, f.source, []model.MangaInfo{
+		{URL: "/remote/undo/2", Title: "Remote Undo 2"},
+		{URL: "/remote/undo/3", Title: "Remote Undo 3"},
+		{URL: "/remote/undo/4", Title: "Remote Undo 4"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rm1 := f.manga
+	rm2, rm3, rm4 := remoteBooks[0].ID, remoteBooks[1].ID, remoteBooks[2].ID
+
+	// 1. Newly created mixed work (undo record has Previous.ID == 0, current work contains lm1).
+	mixedCreated, _, err := f.db.SaveWork(ctx, f.alice, 0, 0, rm1, []model.MangaID{rm1, lm1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Merged work where Other (deleted from work_member after merge) contained lm2.
+	remoteToMerge, _, err := f.db.SaveWork(ctx, f.alice, 0, 0, rm2, []model.MangaID{rm2, rm3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localOther, _, err := f.db.SaveWork(ctx, f.alice, 0, 0, lm2, []model.MangaID{lm2, rm4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergedMixed, err := f.db.MergeWorks(ctx, f.alice, remoteToMerge.ID, remoteToMerge.Revision, localOther.ID, localOther.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Pure remote work (should remain visible to non-admin).
+	extraRemote, err := f.db.AddBrowsedManga(ctx, f.source, []model.MangaInfo{
+		{URL: "/remote/undo/5", Title: "Remote Undo 5"},
+		{URL: "/remote/undo/6", Title: "Remote Undo 6"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pureRemote, _, err := f.db.SaveWork(ctx, f.alice, 0, 0, extraRemote[0].ID, []model.MangaID{extraRemote[0].ID, extraRemote[1].ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Orphaned/historical undo record whose work no longer exists in work_member,
+	//    but whose Previous/Other JSON references a local manga.
+	orphanKey := workLinkKey(999901)
+	orphanVal := fmt.Sprintf(`{"Revision":2,"Previous":{"ID":999901,"Revision":1,"PrimaryMangaID":%d,"MangaIDs":[%d,%d]},"Other":{"ID":999902,"Revision":1,"PrimaryMangaID":%d,"MangaIDs":[%d,%d]}}`,
+		rm1, rm1, lm1, lm2, lm2, rm2)
+
+	// 5. Corrupt JSON under sukimi.work.link.<id> (must fail closed for ExcludeSource != 0).
+	corruptKey := workLinkKey(999903)
+
+	if err := f.db.tx(ctx, func(tx *sql.Tx) error {
+		if err := putGlobalMark(ctx, tx, f.alice, orphanKey, orphanVal); err != nil {
+			return err
+		}
+		return putGlobalMark(ctx, tx, f.alice, corruptKey, "{not-valid-json")
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Check both prefix query and explicit Keys query with ExcludeSource = localSrc.
+	for _, filter := range []MetaFilter{
+		{Scope: model.MetaGlobal, Prefix: "sukimi.work.link.", ExcludeSource: localSrc},
+		{Scope: model.MetaGlobal, ExcludeSource: localSrc},
+		{Scope: model.MetaGlobal, Keys: []string{
+			workLinkKey(mixedCreated.ID),
+			workLinkKey(mergedMixed.ID),
+			workLinkKey(pureRemote.ID),
+			orphanKey,
+			corruptKey,
+		}, ExcludeSource: localSrc},
+	} {
+		got, err := f.db.ListMeta(ctx, f.alice, filter)
+		if err != nil {
+			t.Fatalf("ListMeta(%+v): %v", filter, err)
+		}
+		for _, forbidden := range []string{
+			workLinkKey(mixedCreated.ID),
+			workLinkKey(mergedMixed.ID),
+			orphanKey,
+			corruptKey,
+		} {
+			if _, ok := got[model.MetaKey{Scope: model.MetaGlobal, Key: forbidden}]; ok {
+				t.Fatalf("ListMeta(%+v) leaked %q: %+v", filter, forbidden, got)
+			}
+		}
+		if _, ok := got[model.MetaKey{Scope: model.MetaGlobal, Key: workLinkKey(pureRemote.ID)}]; !ok {
+			t.Fatalf("ListMeta(%+v) missing pure remote undo key %q: %+v", filter, workLinkKey(pureRemote.ID), got)
+		}
+	}
+
+	// Admin (ExcludeSource == 0) still receives all link undo records.
+	adminGot, err := f.db.ListMeta(ctx, f.alice, MetaFilter{Scope: model.MetaGlobal, Prefix: "sukimi.work.link."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{
+		workLinkKey(mixedCreated.ID),
+		workLinkKey(mergedMixed.ID),
+		workLinkKey(pureRemote.ID),
+		orphanKey,
+		corruptKey,
+	} {
+		if _, ok := adminGot[model.MetaKey{Scope: model.MetaGlobal, Key: key}]; !ok {
+			t.Fatalf("admin ListMeta missing %q: %+v", key, adminGot)
+		}
 	}
 }

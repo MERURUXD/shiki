@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+	"strings"
 
 	"github.com/MERURUXD/shiki/internal/model"
 )
@@ -22,6 +23,18 @@ type workLinkUndo struct {
 
 func workLinkKey(id model.WorkID) string {
 	return WorkMarkPrefix + "link." + strconv.FormatInt(int64(id), 10)
+}
+
+func parseWorkLinkKey(key string) (model.WorkID, bool) {
+	raw, ok := strings.CutPrefix(key, WorkMarkPrefix+"link.")
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n <= 0 || strconv.FormatInt(n, 10) != raw {
+		return 0, false
+	}
+	return model.WorkID(n), true
 }
 
 func putWorkLinkUndo(ctx context.Context, tx *sql.Tx, uid model.UserID, id model.WorkID, record workLinkUndo) error {
